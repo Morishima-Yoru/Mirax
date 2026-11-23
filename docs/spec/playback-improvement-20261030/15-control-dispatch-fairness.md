@@ -1,0 +1,100 @@
+# PLY-015：控制 dispatch 公平性與 owner 等待上限
+
+- ID: PLY-015
+- priority: P2
+- type: 控制面／可靠性
+- triage: ready-for-agent（LOCAL ONLY）
+- status: blocked（PLY-014 未整合；未取得控制迴圈 RED）
+- Dependencies: [PLY-014](14-rtsp-transaction-ownership.md) 的共用交易准入；必要實機驗收另先 [PLY-001](01-real-cast-diagnosis.md)。
+- Start conditions: 014 的交易語義已整合；先有有限連續 inbound 訊息造成 dispatch 飢餓、以及 owner 延遲／不回覆的 fixture。改程式前依既有 exchange／READ_TIMEOUT deadline 凍結有限工作與等待預算；實機需後續授權，不延後 001。
+
+## Scope
+
+- 限現有 RTSP control pump 的工作排程與 owner 查詢邊界，讓控制及交易 deadline 不依賴 socket 安靜。
+- 涵蓋 `SinkConnectionController`、`WfdOwnerBridge` 與既有 owner adapter；保留單一控制 writer 及 014 的所有權。
+- Deliverable: 有界 pump／owner 修補、最小測試接縫、飢餓與卡住 owner 回歸及授權後的控制互通紀錄。
+- Disposition: 無重現 fixture 或無法界定 owner 等待則 blocked，不只搬動呼叫順序。實機不可用則實機項 blocked；沒有量測時效能收益為 not-applicable。
+
+## Problem Statement
+
+目前 M15 與週期性交換逾時檢查只在 socket read timeout 分支執行，且先同步查詢 groupState；持續 inbound 可排擠它們。IDR 另有資料分支末尾及即時回呼路徑，不應把它誤寫成只在 timeout 派送。
+Helper 的 LocalSocket 回覆讀取缺乏明確 timeout；只把控制移到查詢之前，仍不能避免下一輪被卡住。現有 READ_TIMEOUT 是 socket 讀取設定，不是實機控制延遲保證。
+
+## Solution
+
+- 同一迴圈在有界訊息批次後及 timeout 事件執行共同 tick，先服務到期交易與可送控制，再做 owner 輪詢。
+- 為 owner request 的讀取及整體生命週期建立有限期限／可取消處置，使失聯 helper 不能永久凍結控制與拆除。
+- 沿用既有 pump、adapter 與單 writer，不增設執行緒協調框架，不用 busy-wait 或無依據提高輪詢頻率。
+
+## User Stories
+
+1. As an 觸控使用者, I want 來源持續傳控制訊息時 M15 仍獲服務, so that 觸控啟用不必等待 socket 安靜。
+2. As an 畫面恢復使用者, I want 有 inbound 資料時 IDR 請求仍被派送, so that 必要恢復不會被訊息流永久排擠。
+3. As an 協定維護者, I want 交易期限在每種迴圈路徑都被檢查, so that 持續來訊不掩蓋已逾時交換。
+4. As an helper 故障使用者, I want owner 查詢有可退出的等待上限, so that 失聯 helper 不會凍結控制與停止。
+5. As an 串流維護者, I want 控制封包維持單 writer 與交易所有權, so that 公平性修補不引入交錯寫入。
+6. As an 回歸測試維護者, I want 有限訊息腳本可確定重現飢餓, so that 驗證不依賴真實時鐘競速或永久卡住測試。
+7. As an 重連使用者, I want 延遲 owner 結果只影響原活動連線, so that 舊結果不會拆掉新連線。
+
+## Implementation Decisions
+
+- 沿用 `SinkConnectionController` 的 pump 與單一控制送出邊界；既有即時 IDR 入口亦經該邊界，所有派送服從 `RtspSinkSession` 已整合的交易准入，不增競爭 writer。
+- 改程式前依既有 exchange deadline 與 READ_TIMEOUT 定義每批完整訊息數、迴圈工作、owner 輪詢及 request 總期限的有限預算；不將設定值包裝成已實測保證。
+- 完整訊息達批次／工作界限及 timeout 事件都執行同一 tick；已在 buffer 的訊息下輪繼續，不能為讓出控制而丟訊息或改 wire 順序。
+- tick 先處理交易到期與可送控制，再進入 owner poll；仍維持 trigger 應答與後續請求順序、斷線／錯誤終止語義。
+- `WfdOwnerBridge` 與實際使用的 owner adapter 必須界定讀取及整個 request 的退出／取消；LocalSocket 部分回覆不能靠持續少量資料無限延長期限。
+- 非搶占式查詢若仍可能卡住，須在既有 adapter 補 timeout／取消或可界定的既有隔離路徑；只調呼叫順序不算完成，晚到結果須檢查活動連線歸屬。
+- 既有測試無法驅動 pump 時，只加小型頂層 pump／owner adapter 接縫；不建立新 coordinator、測試框架或多個控制 writer。
+- 不忙等、不無依據縮短 poll 間隔；失敗沿既有可見錯誤／拆除路徑處理，不以重試風暴掩蓋 owner 失聯。
+
+## Testing Decisions
+
+- 延用 `WfdProtocolTest` 的 wire／clock 與 `WfdOwnerBridgeTest` 的 owner 替身先例；後者未涵蓋卡住查詢，不把既有綠測試當完整證據。
+- 用有限且足夠跨多個工作批次的連續 inbound 完整 frame 腳本，安排已就緒 M15／IDR，證明結束前已有 tick 與派送。
+- 用可控 clock 讓交易到期，同時保持 inbound 活躍，確認進入既有逾時錯誤，不能等到腳本結束才檢查。
+- owner 替身覆蓋延遲、完全不回覆、部分回覆及取消；等待均有有界退路，不留永遠阻塞的測試執行緒。
+- 驗證 ready 控制先於 owner poll、owner 等待能退出、晚到結果不污染新活動連線，以及停止／拆除可達。
+- 驗證單 writer、014 的交易准入、訊息順序與正常協商不退步；斷言服務機會與明確終態，不做實機毫秒效能斷言。
+- 真實控制互通只在後續獲授權且 001 後執行；合成 clock 只證明排程／期限語義，任何延遲收益另按 [共同驗收](acceptance.md) 實測 A-B-B-A。
+
+## Acceptance Criteria
+
+- [x] 014 的交易准入已整合，本單不另造第二套 outstanding 管理。
+- [ ] 修改前以有限連續 inbound 腳本重現控制飢餓，另有 owner 延遲／卡住案例。
+- [ ] 改程式前記錄訊息批次、迴圈工作、owner 讀取與 request 總期限的有限預算及既有 deadline 依據。
+- [ ] 連續 inbound 與 timeout 路徑皆執行共同 tick，不必先出現安靜 socket。
+- [ ] buffer 中未處理訊息可繼續服務，沒有額外丟棄、亂序或無界內層處理。
+- [ ] 可送 M15／IDR 與到期交易先於 owner poll 獲服務，保留必要應答順序。
+- [ ] helper 無回覆或持續部分回覆皆能在 request 期限退出／取消，不永久封鎖後續控制或逾時檢查。
+- [ ] 非搶占式 owner 查詢已有真實可退出機制，不能只靠調整呼叫順序通過。
+- [ ] 控制始終由單一 writer 送出，沒有新增無界重試、busy-wait 或任意提高輪詢頻率。
+- [ ] owner 晚到結果、停止與拆除保持活動連線歸屬，舊查詢不影響新連線。
+- [ ] 聚焦回歸、正常協商、必要 build／審查及獲授權實機控制項逐條留證，未驗證項不勾通過。
+- [ ] 結論僅為有界服務與期限語義正確，不宣稱 READ_TIMEOUT 是控制延遲上限或來源速度改善。
+
+## 離線隔離預檢：未取得 RED
+
+`SinkConnectionController.kt:530,1061–1086` 在第一筆讀取前須取得 owner 尺寸並等待 main `Handler` 回呼；`:673–684,979–986` 進入 PLAY 後會啟動游標。現在的 RTP 替身無法隔離 `MicrosoftCursorChannel.kt:70–95` 的真實 UDP 建立與綁定。未建 fixture、未跑 Gradle；**沒有飢餓 RED、owner 等待期限或實機效能證據**。不為預檢擴建替身架構；產品實作仍等待 PLY-014。
+
+## Out of Scope
+
+- 不改 RTP／codec／影片接收佇列，不新增控制執行緒框架或通用 scheduler。
+- 不重寫 owner 權限／廣告架構、RTSP 協定或 014 的回覆狀態機，不把所有 helper 功能擴成新專案。
+- 不承諾固定實機毫秒延遲、不做未量測 FPS 宣稱；沒有收益主張就不強迫本功能單跑效能 A-B-B-A。
+
+## Further Notes
+
+- 本單明確採用 [共同驗收](acceptance.md) 的可靠性／功能驗收與交付要求；參考 [補充研究 A3](../../research/mirax-additional-opportunities-20261031.md)。
+- 保留領域活動連線與 ADR 0004 外部接縫；本工作樹不是已安裝 APK，不能推定現場已發生或已修復卡住。
+- 本單不得延後 001，也不將有界 fixture 準備擴成舊工具／證明流程。
+- 目前僅本地新增規格，不實作、不執行測試／build／裝置操作、不提交、不發布、不建立或恢復已取消 Goal。
+
+2026-11-23：離線驗收逐條核對（1／12）
+
+已勾（1）：AC1 `Ply014WireRedTest.deferralSlot_refusesSecondTriggerInsteadOfQueueing`（014 的交易准入已整合，無第二套 outstanding 管理）。
+
+未勾（11）：AC2 需控制飢餓 RED fixture 與 owner 延遲／卡住案例，本單記錄為「未取得 RED」，尚無 fixture。AC4–AC10 需 inbound timeout 共同 tick、buffered 訊息續服、M15／IDR 先於 owner poll、helper 無回覆退出、非搶占式 owner 查詢的可退出機制、單一 writer 無 busy-wait、owner 晚到結果歸屬；這些都需要修補與對應測試，目前不存在（`WfdOwnerBridgeTest` 只覆蓋 encode／rename）。AC3、AC11、AC12 為預算凍結、實機驗證與結論措辭，屬決策／交付項。
+
+**這是本輪唯一無法靠既有證據推進的工單**：它的核心驗收（飢餓重現、共同 tick、owner 退出）需要先寫修補與 fixture，屬於實作工作而非核對工作。未操作裝置。
+
+驗證：全套 57 suites／681 tests 零失敗；本單不宣稱控制延遲。
