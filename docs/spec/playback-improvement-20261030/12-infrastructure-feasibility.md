@@ -108,7 +108,7 @@ MS-MICE 是基礎網路傳輸，不是 WFDPE 參數旗標。現行接收端是 W
 | 端口 7250 誰連誰 | **inferred** | 第 3 章：「disconnection follows Source socket connected port 7250」—Source 持有一個已連線到 7250 的 socket，推得 **Sink 偵聽 7250、Source 主動連** |
 | RTSP 年定 | **verified（並修正本單原假設）** | 第 3 章：「Source listens Real-Time Streaming Protocol (RTSP) control port **7236** connection request」；「Sink connects specified RTSP Source port establish link」—即 **Source 偵聽 7236、Sink 連過來**。**本單原先把 7250 當成 RTSP 控制埠是錯的，7250 與 7236 是不同埠。** |
 | 認證材料來源 | **verified** | 第 3 章：「Sink which supports PIN entry receives Session Request message PIN entry bit Security Options set … displays random PIN user」；「Source waits user input displayed PIN then proceeds PIN entry phase validate PIN sink」—材料由 **Sink 產生並顯示給使用者**，使用者在 Source 輸入 |
-| 憑證來源 | **unknown** | 已讀頁面只說「DTLS handshake」，未說憑證由誰簽發、如何驗證、失敗是否拒絕。須讀 2.2.x TLV 定義才能標 verified，本輪未讀 |
+| 憑證來源 | **unknown（已讀四頁均未課）** | 已讀頁面只說「DTLS handshake」，未說憑證由誰簽發、如何驗證、失敗是否拒絕。須讀 2.2.x TLV 定義才能標 verified，本輪未讀 |
 | 使用者同意 | **inferred** | 第 3 章要求 Sink 顯示 PIN、Source 等待使用者輸入，實務上形成一道人工闖卡；但官方未以「同意」或「pairing requirement」字樣描述，故不標 verified |
 | P2P 退回條件 | **verified** | 總覽：「If Vendor Extension attribute selected Sink does not indicate support Miracast over Infrastructure, Source falls back using standard Miracast」；「If name resolution unsuccessful, Source again falls back using standard Miracast」；「if connection cannot established, entire process fails」 |
 
@@ -172,3 +172,27 @@ MS-MICE 是基礎網路傳輸，不是 WFDPE 參數旗標。現行接收端是 W
 另，依 [ADR 0001](../../adr/0001-standalone-sink.md) 舎本檔 Out Scope：不實作聽埠或發現、不改 Windows 或路由器、不做任何效能 A／B。
 
 **本節未實作、未探測、未操作裝置。** 只補齊可行性單要求的逐項形式，並修正一個該標 inferred 而被標 verified 的格子。
+
+### 2026-11-23：憑證來源欄的搜尋紀錄（仍 unknown）
+
+本單唯一未清的格子是「憑證來源」。本節把「未讀」變成「已讀這四頁，憑證不在其中」，但**仍不能標 verified，也不能標 unsupported**。
+
+已讀並核對的頁面：
+
+| 頁面 | 檢索結果 |
+|---|---|
+| 總覽 `ab6341b7…` | 只有發現、廣告、選擇、回退；完全未提安全 |
+| 第 3 章 `940d808c…` | 提 DTLS 手握舎「key exchanged during DTLS handshake」，但未說憑證由誰簽發、如何驗證 |
+| 2.2.5 PIN Challenge `ea7de202…` | 只定義訊息格式（size／version 0x01／command 0x05／TLVArray）；憑證未課 |
+| 2.2.7.5 Security Options `84fc9b61…` | 只有兩個位：`A UseDtlsStreamEncryption`、`B SinkDisplaysPin`；憑證未課 |
+
+從安全位可得的硬事實（這些是 verified）：
+- DTLS 流加密是**可選位**（`A`），但第 3 章又寫 RTP／UIBC 「shall be encrypted」，兩者並存代表存在一個未說明的條件關係，本單不猜。
+- `B SinkDisplaysPin` 說明 PIN 由 **Sink 產生舎顯示**，使用者在 Source 輸入並回傳 `PIN Response`。這比本單早前寫的「Sink 產生並顯示」更精確：並未說 Source 可以自行產生 PIN。
+
+**為何仍是 unknown**：憑證來源可能寫在 2.2.x 其他 TLV 定義或尚未讀的安全章節。已讀四頁都沒有，不代表協定沒有。
+依本單 Start conditions：來源文件未寫時，不得把「這次沒看到」寫成協定不存在。
+
+**AC1 矩陣仍成立**（它要求每格標 verified／inferred／unknown，不要求每格都 verified）。本節只把 unknown 的來源寫清。
+
+本節只讀官方頁，未造訪、未測試、未開聽埠。
