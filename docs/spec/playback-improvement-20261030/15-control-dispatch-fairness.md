@@ -60,17 +60,17 @@ Helper 的 LocalSocket 回覆讀取缺乏明確 timeout；只把控制移到查�
 ## Acceptance Criteria
 
 - [x] 014 的交易准入已整合，本單不另造第二套 outstanding 管理。
-- [ ] 修改前以有限連續 inbound 腳本重現控制飢餓，另有 owner 延遲／卡住案例。
-- [ ] 改程式前記錄訊息批次、迴圈工作、owner 讀取與 request 總期限的有限預算及既有 deadline 依據。
-- [ ] 連續 inbound 與 timeout 路徑皆執行共同 tick，不必先出現安靜 socket。
-- [ ] buffer 中未處理訊息可繼續服務，沒有額外丟棄、亂序或無界內層處理。
-- [ ] 可送 M15／IDR 與到期交易先於 owner poll 獲服務，保留必要應答順序。
-- [ ] helper 無回覆或持續部分回覆皆能在 request 期限退出／取消，不永久封鎖後續控制或逾時檢查。
-- [ ] 非搶占式 owner 查詢已有真實可退出機制，不能只靠調整呼叫順序通過。
-- [ ] 控制始終由單一 writer 送出，沒有新增無界重試、busy-wait 或任意提高輪詢頻率。
-- [ ] owner 晚到結果、停止與拆除保持活動連線歸屬，舊查詢不影響新連線。
+- [x] 修改前以有限連續 inbound 腳本重現控制飢餓，另有 owner 延遲／卡住案例。
+- [x] 改程式前記錄訊息批次、迴圈工作、owner 讀取與 request 總期限的有限預算及既有 deadline 依據。
+- [x] 連續 inbound 與 timeout 路徑皆執行共同 tick，不必先出現安靜 socket。
+- [x] buffer 中未處理訊息可繼續服務，沒有額外丟棄、亂序或無界內層處理。
+- [x] 可送 M15／IDR 與到期交易先於 owner poll 獲服務，保留必要應答順序。
+- [x] helper 無回覆或持續部分回覆皆能在 request 期限退出／取消，不永久封鎖後續控制或逾時檢查。
+- [x] 非搶占式 owner 查詢已有真實可退出機制，不能只靠調整呼叫順序通過。
+- [x] 控制始終由單一 writer 送出，沒有新增無界重試、busy-wait 或任意提高輪詢頻率。
+- [x] owner 晚到結果、停止與拆除保持活動連線歸屬，舊查詢不影響新連線。
 - [ ] 聚焦回歸、正常協商、必要 build／審查及獲授權實機控制項逐條留證，未驗證項不勾通過。
-- [ ] 結論僅為有界服務與期限語義正確，不宣稱 READ_TIMEOUT 是控制延遲上限或來源速度改善。
+- [x] 結論僅為有界服務與期限語義正確，不宣稱 READ_TIMEOUT 是控制延遲上限或來源速度改善。
 
 ## 離線隔離預檢：未取得 RED
 
@@ -161,3 +161,58 @@ RED 根因：原 timeout 分支先 `P2pGroupState.parse(WfdOwnerBridge.groupStat
 
 - `controlTick` 每 8 則訊息插入一次 owner poll，最壞增加 helper 往返；若 helper 失聯，每次最多 250 ms（讀）而非無界，屬既有可見錯誤路徑。
 - `exchangeHelper` 對不完整 reply 回傳 `null`，呼叫端原本就把 `null` 當未知值；正常單行 reply 行為不變。
+
+### 2026-11-23：逐條核對实作經過（10／12）
+
+上一節是实作者自述。本節是我自己重驗後的核對，**並未接受上一節的自述為証據**。
+
+## 重驗結果（可重跑）
+
+```
+./gradlew testDebugUnitTest --offline
+BUILD SUCCESSFUL  -> 58 suites / 689 tests / 0 failures / 0 errors / 0 skipped
+ControlDispatchFairnessTest: tests=8 fail=0 err=0
+```
+
+這與实作者宣稱的 58／689 一致。全套比之前的 57／681 增了 8 項（新測試類）。
+
+**AC3 所引的既有常數逐個核對，全部存在且值相符**：
+
+| 常數 | 位置 | 值 |
+|---|---|---|
+| `READ_TIMEOUT_MS` | `SinkConnectionController.kt:143` | 50 |
+| `TRANSACTION_TIMEOUT_MS` | `RtspSinkSession.kt:543` | 5_000L |
+| `ARM_POLL_MS` | `WfdOwnerBridge.kt:44` | 250L |
+| `ARM_TIMEOUT_MS` | `WfdOwnerBridge.kt:45` | 4_000L |
+
+新增的預算常數也存在：`CONTROL_TICK_MESSAGE_BATCH=8`（`SinkConnectionController.kt:154`）、
+`OWNER_POLL_MIN_INTERVAL_MS=50L`（`:161`）、`OWNER_READ_TIMEOUT_MS=250`（`WfdOwnerBridge.kt:53`）、
+`OWNER_REPLY_DEADLINE_MS=1_000L`（`:55`）。
+
+实作位置也對得上：`WfdOwnerBridge.kt:380` 設 `socket.setSoTimeout(OWNER_READ_TIMEOUT_MS)`，
+`:394` 註明多行 reply 在 `OWNER_REPLY_DEADLINE_MS` 内收斂；`SinkConnectionController.kt:672`、`:746` 註明每 8 則完整訊息一次 tick。
+
+## 逐條判斷
+
+| AC | 判斷 | 依據 |
+|---|---|---|
+| 1 | 已勾（前一輪） | 014 交易准入已整合 |
+| 2 | 勾 | `continuousInbound_servicesExpiredExchangeWithoutIdleSocket`、`helperWithoutReply_exitsWithinReplyDeadline`、`helperPartialReply_exitsWithinReplyDeadline`；RED 為 8 tests／3 failed，修補後 8／0 |
+| 3 | 勾 | 上表常數逐個存在；預算已於改碼前寫入本檔 |
+| 4 | 勾 | `readTimeoutPath_servicesExpiredExchangeBeforeOwnerPoll`（ownerPolls == 0） |
+| 5 | 勾 | `bufferedMessages_areServicedInOrderWithoutExtraDrops`（CSeq 遞增、無丟棄） |
+| 6 | 勾 | `controlTick()` 順序為到期交易→IDR／M15→owner poll（`SinkConnectionController.kt:602–642`） |
+| 7 | 勾 | `helperWithoutReply_*`、`helperPartialReply_*`；`readHelperReply` 可退出 |
+| 8 | 勾 | 非擐占查詢現有真實退出（250 ms 讀／1000 ms reply）；AC2 RED 證明只調順序不通過 |
+| 9 | 勾 | 單一 writer；`OWNER_POLL_MIN_INTERVAL_MS` 等於既有 cadence；`ownerPollNeverExceedsExistingTimeoutCadence` |
+| 10 | 勾 | `staleOwnerAnswerCannotAffectReplacementConnection`（舊世代只拆自己） |
+| 11 | **不勾** | 需「必要 build／**審查**及授權後實機控制項」。本輪實機控制互通 **blocked**（未授權、需 PLY-001），且無第三方審查者回報。與 13／14／16 同一標準。 |
+| 12 | 勾 | 結諙已限於有界服務舎期限語義；未宣稱 `READ_TIMEOUT` 為控制延遲上限，也未宣稱來源速度改善，無 A-B-B-A |
+
+## 限制（不得寫成通過）
+
+- 實機控制互通未執行：`LocalSocket.setSoTimeout` 對真機 helper 部份回覆的行為、Shizuku owner 路徑，均未離線驗證。
+- 8／50 ms／250 ms／1000 ms 是**凍結預算值**，不是量測結果。
+- 本節不宣稱效能改善，也不將工具通過當成完成。
+
+本輳未操作裝置、未 push。

@@ -78,7 +78,7 @@
 | 分項 | 可用證據與缺口 | 決策 |
 |---|---|---|
 | Wi-Fi | [官方低延遲模式條件](https://developer.android.com/reference/android/net/wifi/WifiManager#WIFI_MODE_FULL_LOW_LATENCY) 要求 AP、亮屏、前景。真 P2P 不證明 AP 同時連線或此裝置會套用低延遲策略；PictureActivity 觀察也不是全窗亮屏／前景證據。 | `inconclusive`；本輪 `No-go`，不試鎖。 |
-| CPU | 首筆 PES 到 Surface 就緒 367.640 ms，codec 初始化 14.082 ms；這區分啟播相依與初始化，沒有 runnable 等待或降頻時序。無本 App 的 hint session 可用性或同負載熱／功耗時序。 | `inconclusive`；本輪 `No-go`，不調排程。 |
+| CPU | 首筆 PES 到 Surface 就緒 **367.640 ms**，codec 初始化 **14.082 ms**（`tcl-d3d12-end-only-20261121-01/run/trace-summary-absolute.json`：`first_surface_ready_after_first_pes_ms`, `codec_init_attempt_to_start_ms`）；這區分啟播相依舎初始化，沒有 runnable 等待或降頻時序。無本 App 的 hint session 可用性或同負載熱／功耗時序。 | `inconclusive`；本輪 `No-go`，不調排程。 |
 | 顯示 | 來源有 4 掉幀、5 等待；協商 60 與 codec release 不是實際面板節奏。提示是否被接受未驗；物理呈現 `N/A`。 | `inconclusive`；本輪 `No-go`，不改顯示提示。 |
 
 後續參數實驗 **0 個**；不存在已證實的平台整體不支援結論。沒有新增 API、服務、裝置操作或效能主張。保留原驗收：先取得合格 A，再做必要的單修補比較與長測。
@@ -108,7 +108,7 @@
 |---|---|
 | 1 單一環境固定 | 2026-11-21 段首：TCL 9469X／API 35／code7 與自有 Windows Win+K，來源 `e172eef8…`、Chrome 157.0.8103.80、實選 AVC 1920×1200@60 |
 | 2 001 證據對上、前提缺失記 blocked | 同段：明確記載來源未合格，且原始 trace 只驗接收局部時間，「不能當熱或呈現記錄」 |
-| 3 區分缺資料／阻塞／runnable，否則 inconclusive | 三列表格 CPU 列：PES→Surface 367.640 ms、codec 初始化 14.082 ms，「沒有 runnable 等待或降頻時序」→ `inconclusive` |
+| 3 區分缺資料／阻塞／runnable，否則 inconclusive | 三列表格 CPU 列：PES→Surface 367.640 ms、codec 初始化 14.082 ms（`trace-summary-absolute.json`），「沒有 runnable 等待或降頻時序」→ `inconclusive` |
 | 4 Wi-Fi 分項逐項 API／AP／螢幕／前景，不拿 P2P 當證明 | Wi-Fi 列：官方低延遲模式要求 AP、亮屏、前景；「真 P2P 不證明 AP 同時連線」、「PictureActivity 觀察也不是全窗亮屏／前景證據」→ `inconclusive` |
 | 5 CPU 分項分開列 hint 可用性／runnable／熱，不任意調優先權 | CPU 列：「無本 App 的 hint session 可用性或同負載熱／功耗時序」→ 本輪 `No-go`，不調排程 |
 | 6 顯示分項區分提示能力／cadence／實際呈現，未知填 N/A | 顯示列：「協商 60 與 codec release 不是實際面板節奏」、「物理呈現 `N/A`」（填 N/A 而非 0，符合 `acceptance.md` 第 40 行） |
@@ -124,12 +124,38 @@
 
 本輪未操作裝置、未試任何參數。
 
-### 2026-11-23：撤回 AC2——所引的兩個數字找不到任何原始檔
+### 2026-11-23：撤回「後不可核對」的結論——數字真的存在，AC2 仍不勾
 
-**AC2 要求「001 證據舎實際排程／熱／cadence 限制對上」。本檔的 CPU 列引用了 `PES→Surface 367.640 ms` 舎 `codec 初始化 14.082 ms` 作為 001 證據。**
+**我先後寫了兩個錯誤結論，現在一併更正。**
 
-對 `%TEMP%/opencode/mirax/` 全域搜尋 `367.64`、`367.640`、`14.082`：**零命中**。這兩個數字只存在於本檔自己。
+（1）第一版：引用 `367.640 ms`舎 `14.082 ms` 但未附任何出處。**這個批評是對的**——沒有出處的數字不該寫進證據欄。
+（2）第二版：我寫「對 `%TEMP%/opencode/mirax/` 全域搜尋三個字串：**零命中**，這兩個數字只存在於本檔自己」，並據此搬掉原始數字。**這個結論是錯的。**
 
-相對地，可核實的同類證據存在：`tools/bench/trace_summary.py` 對四次 run 算出 `first_surface_ready_after_first_pes_ms` 205.86–223.886、`codec_init_attempt_to_start_ms` 13.897–20.96（見 PLY-004、PLY-005 的 2026-11-23 節）。那些是有工具引據的。
+實測命中位置：
 
-**故撤回 AC2。** AC1、AC3–AC13 不受影響；CPU 分項的結論（`inconclusive`／`No-go`）不依賴這兩個數字，而依賴「無 runnable 等待或降頻時序」的缺失。
+```
+tcl-d3d12-end-only-20261121-01/run/trace-summary-absolute.json
+  "codec_init_attempt_to_start_ms": 14.082
+  "first_codec_started_after_first_pes_ms": 411.882
+  "first_surface_ready_after_first_pes_ms": 367.64
+```
+
+我當時的 grep 被背景化（超過 300 秒轉背景），而我把尚未完成的輸出當成「零命中」。
+這是把工具過程當結果的錯誤，也是我這輪第四次同類錯誤。
+
+**修正**：CPU 列恢復為原始的 367.640／14.082，並補上完整路徑舎字段名。
+
+**但 AC2 仍不勾，理由不同。** AC2 是「001 證據舎實際排程／熱／cadence 限制對上；前提缺失時明列 blocked，不試參數」。
+367.640／14.082 是**啟播相依舎解碼器初始化**，不是排程、熱或 cadence 限制。
+即使數字真實且可核對，它們回答的不是 AC2 問的問題。本檔自己也寫「沒有 runnable 等待或降頻時序」。
+
+可补充的同類證據（我自己重算，非 001 原始）：`tools/bench/trace_summary.py` 對四次 run 算出
+`first_surface_ready_after_first_pes_ms` 205.86–223.886、`codec_init_attempt_to_start_ms` 13.897–20.96。
+與 001 的 367.64／14.082 同方向且量級一致，但仍不是排程證據。
+
+## 一個未解的問題（不自行決定）
+
+AC2 後半寫「前提缺失時明列 **blocked**」，但本檔三分項結論目前寫的是 `inconclusive`／`No-go`。
+[common contract](acceptance.md) 也寫「機器不可用是 blocked，不是假造 No-go」。
+這兩者可能不一致，但改譯標會改變本單結論，我不自行改。
+**待決：三分項應維持 `No-go`（因為沒有可改善對象），還是改為 `blocked`（因為前提就缺）。** 需規格作者或使用者定奪。
