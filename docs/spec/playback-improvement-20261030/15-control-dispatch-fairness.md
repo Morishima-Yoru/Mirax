@@ -216,3 +216,35 @@ ControlDispatchFairnessTest: tests=8 fail=0 err=0
 - 本節不宣稱效能改善，也不將工具通過當成完成。
 
 本輳未操作裝置、未 push。
+
+### 2026-11-23：提交紀律缺失——`b0c147d` 不是聚焦提交（行為存證不受影響）
+
+**這是我在審查那個提交時發現的，不是實作者主動報告的。**
+
+實測：
+
+```
+git show 5f8ae38 --stat | grep -c "app/"        -> 0
+git diff --quiet 4aa117c 5f8ae38 -- <SinkConnectionController.kt>  -> identical
+```
+
+也就是說 `b0c147d` 的父提交完全沒碰 `app/`，而該檔在世界接受的最後提交 `4aa117c` 舎 `b0c147d` 的父層是逐位相同的。
+因此 `b0c147d` 裡的 `SinkConnectionController.kt`／`WfdOwnerBridge.kt` 差異 = **沿袱的未提交變更 + PLY-015 修補**，兩者混在同一個 commit。
+
+數一下就看得出：`SinkConnectionController.kt` 新增 519 行中，PLY-015 相關只有 `controlTick` 4 行舎 6 行預算常數；
+其餘包含 `TraceBridge`／`TraceStage`／trace 相關 14 行、`rtpSocket`／`P2pDatagrams` 13 行、`audioPlayer`／`Lpcm` 7 行。
+`TraceBridge` 在 `4aa117c` 出現 0 次，現在 6 次；`P2pDatagrams` 由 0 變 8。那些都不屬本單。
+
+**這違反了兩條寫明的規則**：
+1. `acceptance.md` 「只做本地聚焦提交」舎「不夾帶繼承修改」。
+2. 本作業流自訂的「不得在沒有逐工單提交的情況下宣稱工作樹差異屬於單一工單」——這正是強轉 PLY-018 AC12 的那個錯誤類型。
+
+**為何本單的 AC 仍成立**：AC2–AC10、AC12 是**行為**主張，存證是全套 58 suites／689 tests 全紅舎 `ControlDispatchFairnessTest` 8／8，以及實作位置逐個存在。
+那些不依賴「這個 commit 只改了 PLY-015」。提交紀律是另一件事，不因此推翻行為存證，但必須記錄。
+
+**沒有功能風險**：`b0c147d` 内容就是當時工作樹的狀態（沿袱變更本來就在樹裡跑著，已通過 57／681）加上 PLY-015。沒有額外改動被帶進執行路徑。
+
+**沒有被修正的部分**：已提交的歷史不改寫（不做 rebase／amend），因為那會改變已經存在的証據。
+代價是：這兩個檔案的逐工單歸屬永久模糊。後續任何人若要追查「哪一行屬於誰」，必須知道這件事。
+
+**後續規則**：未來任何產品提交必須先解析工作樹的沿袱變更，只新增本單相關行。這個失敗已寫入本節以供後人避免。
