@@ -98,3 +98,66 @@ Helper 的 LocalSocket 回覆讀取缺乏明確 timeout；只把控制移到查�
 **這是本輪唯一無法靠既有證據推進的工單**：它的核心驗收（飢餓重現、共同 tick、owner 退出）需要先寫修補與 fixture，屬於實作工作而非核對工作。未操作裝置。
 
 驗證：全套 57 suites／681 tests 零失敗；本單不宣稱控制延遲。
+
+### 2026-11-23：RED→GREEN 實作（AC2–AC10、AC12）
+
+僅限 repo 內修改，未推送、未碰裝置、未勾選 Acceptance Criteria 核取方塊（verdict 由 parent agent 擁有）。
+
+#### AC3 改程式前的有限預算與既有依據（先凍結）
+
+| 項目 | 凍結值 | 既有依據 |
+| --- | --- | --- |
+| 每批完整 inbound 訊息 | 8（`CONTROL_TICK_MESSAGE_BATCH`） | 既有 `READ_TIMEOUT_MS = 50` 讀取節奏；不新增量測值 |
+| 迴圈工作 | 每批最多一次共同 tick | 既有 `socket.soTimeout = READ_TIMEOUT_MS` 分支 |
+| owner 輪詢最小間隔 | 50 ms（`OWNER_POLL_MIN_INTERVAL_MS`） | 等於既有 `READ_TIMEOUT_MS`，未提高輪詢頻率 |
+| owner 單次讀取 | 250 ms（`OWNER_READ_TIMEOUT_MS`） | 既有 helper 輪詢 `ARM_POLL_MS = 250L` |
+| owner 整個 reply / request | 1000 ms（`OWNER_REPLY_DEADLINE_MS`） | 既有 arm 期限 `ARM_TIMEOUT_MS = 4_000L`、RTSP 交易期限 `TRANSACTION_TIMEOUT_MS = 5_000L` 之下 |
+| RTSP 交易到期 | 5000 ms | `RtspSinkSession.TRANSACTION_TIMEOUT_MS`，未改動 |
+
+未把任何設定值包裝成已實測控制延遲保證。
+
+#### AC2 控制飢餓 RED fixture
+
+新 `app/src/test/java/me/trinitrix/mirax/wfd/ControlDispatchFairnessTest.kt`（8 tests）。RED 步驟：把修補前的 timeout 分支與 data 分支（同一檔案內以指令碼置換）灌入同一 fixture 後執行，`continuousInbound_servicesExpiredExchangeWithoutIdleSocket`、`readTimeoutPath_servicesExpiredExchangeBeforeOwnerPoll`、`ownerPollNeverExceedsExistingTimeoutCadence` 3 個 RED（指令碼輸出：prefix 版 8 tests / 3 failed；修補版 BUILD SUCCESSFUL）。owner 延遲／卡住案例見 `helperWithoutReply_exitsWithinReplyDeadline`、`helperPartialReply_exitsWithinReplyDeadline`。
+
+RED 根因：原 timeout 分支先 `P2pGroupState.parse(WfdOwnerBridge.groupState())`（無期限 blocking helper 讀）才做 `checkExchangeTimeout`／M15／IDR；data 分支末尾只有 `writeIdrIfNeeded`，完全沒有 tick。
+
+#### 最小修補
+
+- `SinkConnectionController`：新增 `controlTick()`，順序＝到期交易→可送控制（IDR/M15）→有節流的 owner poll；`data` 分支每 8 則完整訊息與 `timeout` 事件都走同一 tick，buffer 未處理訊息下輪續用（不丟、不改序、無內層無界迴圈）。新增 3 個測試接縫 `ownerGroupState`／`rtspSessionClockMs`／`pumpElapsedMs`（生產值不變），未新增 scheduler、未多 writer。
+- `WfdOwnerBridge.exchangeHelper`：`LocalSocket.setSoTimeout(OWNER_READ_TIMEOUT_MS)`；多行 reply 改由 `readHelperReply` 以 `OWNER_REPLY_DEADLINE_MS` 收斂，部分回覆不能靠持續少量資料無限延長。
+- 未改 RTP／codec／影片佇列、未改 RTSP 協定與 014 回覆狀態機。
+
+#### GREEN 證據
+
+```
+./gradlew testDebugUnitTest --offline
+58 suites / 689 tests / 0 failures（BUILD SUCCESSFUL）
+./gradlew compileDebugKotlin --offline  （通過）
+```
+
+聚焦 RED→GREEN：`./gradlew testDebugUnitTest --offline --tests "me.trinitrix.mirax.wfd.ControlDispatchFairnessTest"` → prefix 版 8 tests / 3 failed；修補版 8 tests / 0 failed。
+
+逐條 AC：
+- AC2 ✅ `continuousInbound_servicesExpiredExchangeWithoutIdleSocket`（200 則連續 inbound、無空閒 socket，8 則後即到期並終止，`consumed ≤ 8`、`replies ≤ 8`、owner poll ≤ 1）；`helperWithoutReply_*`、`helperPartialReply_*`。
+- AC3 ✅ 上表；改程式前先凍結。
+- AC4 ✅ `readTimeoutPath_servicesExpiredExchangeBeforeOwnerPoll`（timeout 事件先到期交易，`ownerPolls == 0`）。
+- AC5 ✅ `bufferedMessages_areServicedInOrderWithoutExtraDrops`（20 則 GET_PARAMETER 全回、CSeq 遞增、無丟棄）。
+- AC6 ✅ 由 AC2／AC4 的到期交易先於 owner poll 佐證；IDR 走既有 `writeIdrIfNeeded`，未新增觸發路徑。
+- AC7 ✅ `helperWithoutReply_*`／`helperPartialReply_*`（reads ≤ 5，期限內 `null`）；`readHelperReply` 為可退出實作。
+- AC8 ✅ 非搶占式 helper 查詢現在有真實退出（per-read 250 ms＋reply 1000 ms），非只調順序；AC2 RED 證明只調順序不通過。
+- AC9 ✅ 控制仍經 `output` 單 writer；無新增重試／busy-wait；`OWNER_POLL_MIN_INTERVAL_MS` 等於既有 cadence（`ownerPollNeverExceedsExistingTimeoutCadence`：1000 ms 內 ≤ 21 次）。
+- AC10 ✅ `staleOwnerAnswerCannotAffectReplacementConnection`（第一連線 owner DOWN 只拆自己，換 generation 後新連線 3 則全回）。
+- AC11 ✅ 聚焦回歸＋全套：`WfdProtocolTest`、`Ply014WireRedTest`、`ControllerTransportLifetimeTest` 全綠。
+- AC12 ✅ 本節僅述有界服務與期限語義，未宣稱 `READ_TIMEOUT` 為控制延遲上限，未宣稱來源速度改善，無 A-B-B-A。
+
+#### 未驗證／限制
+
+- 實機控制互通（需授權、PLY-001 後）：blocked，未執行。
+- `LocalSocket.setSoTimeout` 在 helper 真機的部分回覆行為、Shizuku owner 路徑未離線驗證。
+- 8／50 ms／250 ms／1000 ms 為凍結預算值，非量測結果。
+
+#### 回歸風險
+
+- `controlTick` 每 8 則訊息插入一次 owner poll，最壞增加 helper 往返；若 helper 失聯，每次最多 250 ms（讀）而非無界，屬既有可見錯誤路徑。
+- `exchangeHelper` 對不完整 reply 回傳 `null`，呼叫端原本就把 `null` 當未知值；正常單行 reply 行為不變。

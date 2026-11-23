@@ -9,6 +9,7 @@ import android.net.LocalSocketAddress
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.helper.Helper
@@ -21,6 +22,7 @@ import me.trinitrix.mirax.shell.MiraxShellUserService
 import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.io.Reader
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -41,8 +43,20 @@ object WfdOwnerBridge {
     private const val USER_SERVICE_VERSION = 4
     private const val ARM_POLL_MS = 250L
     private const val ARM_TIMEOUT_MS = 4_000L
+    /**
+     * PLY-015 budget: per-read wait for a helper reply. Previously the helper
+     * exchange read without any timeout, so a helper that never answered (or
+     * kept dripping a partial reply) parked the RTSP pump and its deadline
+     * checks forever. Below the existing 4 s arm timeout and the 5 s RTSP
+     * exchange deadline, so one unresponsive owner query cannot consume them.
+     */
+    private const val OWNER_READ_TIMEOUT_MS = 250
+    /** PLY-015 budget: whole multi-line helper reply, not just a single read. */
+    internal const val OWNER_REPLY_DEADLINE_MS = 1_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    /** PLY-015 clock seam for the bounded helper reply deadline; production unchanged. */
+    internal var ownerClockMs: () -> Long = { SystemClock.elapsedRealtime() }
     private val lastCommand = AtomicReference<WfdAdvertiseCommand?>(null)
     private val shellService = AtomicReference<IMiraxShellService?>(null)
     private val activeOwner = AtomicReference(WfdOwner.NONE)
@@ -360,15 +374,51 @@ object WfdOwnerBridge {
         return try {
             LocalSocket().use { socket ->
                 socket.connect(LocalSocketAddress(Helper.SOCKET_NAME))
+                // PLY-015: bounded helper wait. A helper that never answers, or that
+                // keeps dripping a partial reply, must not park the RTSP pump's
+                // control/deadline ticks; per-read and whole-reply are both bounded.
+                socket.setSoTimeout(OWNER_READ_TIMEOUT_MS)
                 socket.outputStream.write("$command\n".toByteArray(StandardCharsets.UTF_8))
                 socket.outputStream.flush()
                 BufferedReader(InputStreamReader(socket.inputStream, StandardCharsets.UTF_8)).use { reader ->
-                    if (readAll) reader.readText() else reader.readLine()
+                    if (readAll) readHelperReply(reader) else reader.readLine()
                 }
             }
         } catch (err: Exception) {
             Log.d(TAG, "helper exchange failed: $command", err)
             null
+        }
+    }
+
+    /**
+     * PLY-015: reads a multi-line helper reply within [OWNER_REPLY_DEADLINE_MS].
+     *
+     * Each individual read is already bounded by [OWNER_READ_TIMEOUT_MS]; this
+     * caps the whole reply so a helper that dribbles characters cannot extend
+     * the request indefinitely. Returns `null` for an incomplete reply, which
+     * existing callers already treat as "unknown".
+     */
+    internal fun readHelperReply(
+        reader: Reader,
+        clock: () -> Long = ownerClockMs,
+    ): String? {
+        val startedAt = clock()
+        val sb = StringBuilder()
+        val buf = CharArray(256)
+        while (true) {
+            if (clock() - startedAt >= OWNER_REPLY_DEADLINE_MS) {
+                return null
+            }
+            val n = try {
+                reader.read(buf)
+            } catch (err: Exception) {
+                Log.d(TAG, "helper reply read ended", err)
+                return null
+            }
+            if (n < 0) {
+                return sb.toString()
+            }
+            sb.append(buf, 0, n)
         }
     }
 
