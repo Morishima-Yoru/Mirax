@@ -253,3 +253,48 @@ run 位置（六個 `%TEMP%` 完整路徑，含 `tcl-renderclock-source-ffa80746
 **仍未勾 5 條**：AC1（滿載處置需依偏離門檻確認）、AC3（需出現端配對唯一性）、AC4（佇列未實作）、AC5（三個上限未寫入）、AC6（逐筆可數未達）。
 
 **修正說明**：我先前說「AC9 交付記錄未隨本輪建立」，但本檔早已含上述五類內容；它們不是本輪建的，但 AC9 並未要求必須是本輪產生，只要正確分開書寫。
+
+### 2026-11-23：AC4–AC6 的阻塞類別更正——是未實作，不是缺效能證據
+
+**先前把本單寫成「等 A-B-B-A」是分類錯誤。** AC4、AC5、AC6 要求的行為在現行產品裡**不存在**，且代碼直接寫明為不存在。這不是量測不足，是工作尚未做。
+
+**AC4 要求「呈現佇列區分解碼序舎呈現序；常態不再只渲染 burst 最後一幀」。現行代碼做的正是相反的事：**
+
+```kotlin
+// H264SurfaceDecoder.kt:1003-1009
+// Always show newest ready buffer never queue decoded frames
+// for smoothness; traded 1s hitch for constant hundreds ms lag.
+val renderFrom = outputs.size - 1
+for (i in outputs.indices) {
+    val show = canShow && i >= renderFrom
+    codec.releaseOutputBuffer(output.index, show)
+    val reason = when {
+        show -> TraceReason.NONE
+        !canShow -> TraceReason.SURFACE_INVALID
+        else -> TraceReason.BURST_SUPPRESSED
+    }
+}
+```
+
+`outputs` 是一個已解碼幀的列表（`ArrayList<DequeuedOutput>(8)`，`:961`）。`renderFrom = outputs.size - 1` 意味著**只有最後一個被交給表面**，其餘全部以 `BURST_SUPPRESSED` 釋放而不顯示。沒有佇列、沒有解碼序舎呈現序的區分、沒有依來源 PTS 的排序。
+
+**結構性印証**（`tools/bench/trace_summary.py`，四次 run）：
+
+| run | `output_released` | `surface_rendered` | 差額 | `output_released/burst_suppressed` | 完全相等？ |
+|---|---:|---:|---:|---:|---|
+| A1 `9e73eded` | 4,426 | 4,421 | 5 | 5 | 是 |
+| A2 `15ac24a7` | 4,154 | 4,145 | 9 | 9 | 是 |
+| B1 `e6af7496` | 3,409 | 3,400 | 9 | 9 | 是 |
+| B2 `adce417f` | 4,247 | 4,231 | 16 | 16 | 是 |
+
+四次都是**逐筆相等**，不是統計近似。單一因果链：每一個被釋放但未顯示的輸出，都被歸因為 burst 抑制，不存在第二種原因。這證實了上面那段代碼就是唯一路徑。
+
+**因此重新分類**：
+
+- AC4：未實作。需先建立佇列舎依來源 PTS 的呈現選擇，才有東西可驗。
+- AC5：未實作。三個上限（byte／年齡／張數）在全域搜尋下仍不存在；本單自己寫「缺上限即 blocked」。
+- AC6：未實作。`traceDrop` 保留了原因身分，但「逐筆可數」要求的依來源 PTS 追蹤身分不存在，因為根本沒有佇列。
+
+**這修正了本作業流對剩餘 AC 的分類**：它們不是「等待存取實測證據」，而是「等待實作」。後者可以離線開工，前者不行。
+
+**本節未改產品碼。** 不改 `renderFrom`、不加佇列、不改 burst 策略，因為那需要先凍結三個上限舎確認滿載處置（AC1）。本節只把阻塞類別寫正確。
