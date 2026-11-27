@@ -62,7 +62,7 @@ class MiraxSession(
     private companion object {
         private const val TAG = "MiraxSession"
 
-        fun clampAutoStopMinutes(minutes: Int): Int = minutes.coerceIn(1, 180)
+        fun clampAutoStopMinutes(minutes: Int): Int = DisplayPreferences.clampAutoStopMinutes(minutes)
 
         private fun normalizeOverride(value: String?): String? {
             if (value == null) return null
@@ -334,6 +334,7 @@ class MiraxSession(
             widgetStatus = resolveWidget(owner, phase),
             advertisingEnabled = advertisingState.advertisingEnabledState,
             shouldRequestShizukuPermission = pendingPermissionRequest,
+            canOfferShizukuPermission = privilege.shizukuServiceRunning && !privilege.shizukuAuthorized,
             canReadWmSize = canRead,
             showCompatibilityNotice = phase == ScreenPhase.FROZEN || advertisingState.isDeniedByPrivilege(),
             rootAvailable = privilege.rootAvailable,

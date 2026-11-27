@@ -10,7 +10,7 @@ Vocabulary: [`docs/CONTEXT.md`](docs/CONTEXT.md). Design: [`docs/design.md`](doc
 |------|--------|
 | Phone | Android 14 (API 34)+, Wi‑Fi available |
 | PC | Windows 11 with inbox Win+K Miracast |
-| Privilege | Most Samsung models need [Shizuku](https://shizuku.rikka.app/) (see below) |
+| Privilege | Needs a supported privilege path, e.g. Shizuku (see below) |
 
 Miracast sink advertising calls `WifiP2pManager.setWfdInfo()`, which requires `CONFIGURE_WIFI_DISPLAY` (signature / known-signer). A normal Play-signed APK alone is **not** enough.
 
@@ -27,9 +27,9 @@ Miracast sink advertising calls `WifiP2pManager.setWfdInfo()`, which requires `C
 
 ## Other privilege paths
 
-| Target | How Mirax gets the privilege |
+| Privilege path | How Mirax gets the privilege |
 |--------|------------------------------|
-| **Samsung (many models)** | Install Shizuku and authorize Mirax. Shell UID 2000 can call `setWfdInfo` on builds that still grant that permission to `com.android.shell`. |
+| **Shizuku** | Install Shizuku and authorize Mirax. Shell UID 2000 can call `setWfdInfo` on builds that still grant that permission to `com.android.shell`. |
 | **Rooted** | Magisk / KernelSU / `su`. Mirax starts the helper entry as UID 0 so the sink beacon runs with full WFD permission. |
 | **Manual ADB shell** | Build and launch the helper JAR from a connected PC. This is the fallback when Shizuku and root are unavailable. |
 

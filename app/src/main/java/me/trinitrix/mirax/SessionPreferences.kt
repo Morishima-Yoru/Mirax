@@ -103,7 +103,7 @@ object SessionPreferences {
                 true
             },
             cameraCutoutAffectsLayout = prefs.getBoolean(KEY_CAMERA_CUTOUT_AFFECTS_LAYOUT, false),
-            broadcastAutoStopMinutes = prefs.getInt(KEY_BROADCAST_AUTO_STOP_MINUTES, 1),
+            broadcastAutoStopMinutes = prefs.getInt(KEY_BROADCAST_AUTO_STOP_MINUTES, 5),
             controlPanelEnabled = prefs.getBoolean(KEY_CONTROL_PANEL_ENABLED, true),
             controlPanelEntry = when (prefs.getString(KEY_CONTROL_PANEL_ENTRY, null)) {
                 ControlPanelEntry.VOLUME_KEYS.name -> ControlPanelEntry.VOLUME_KEYS

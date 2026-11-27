@@ -24,7 +24,7 @@ import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
  * Shows three theme choices (Landscape / Matter / Hardline) and three
  * language choices (follow-system / Traditional Chinese / English). All display
  * strings come from resources; stored identifiers are never translated.
- * Selection is announced with a text marker plus `contentDescription`, never
+ * Selection is announced through native radio checked state, never
  * by color alone. Every option has at least a 48dp touch target (both
  * `minimumWidth` and `minimumHeight`), and DPAD focus forms a complete chain:
  * up/down/left/right plus forward all follow theme options then language
@@ -177,12 +177,11 @@ class StandbySettingsPanelView @JvmOverloads constructor(
     }
 
     /**
-     * Renders [model] without touching storage; check marks plus
-     * `contentDescription` carry the selected state.
+     * Renders [model] without touching storage; native radio checked state
+     * carries the selected state.
      *
-     * TalkBack always perceives selection: selected options append the
-     * selected suffix to their base description, unselected options revert to
-     * the base description with no residue.
+     * TalkBack perceives selection through checked state. Labels and
+     * `contentDescription` keep base text with no selected suffix.
      *
      * Call with the host's confirmed state on the main thread. A later host
      * change to a different selection supersedes the pending completion.
@@ -197,13 +196,11 @@ class StandbySettingsPanelView @JvmOverloads constructor(
     private fun renderOptions(model: StandbySettingsPanelModel) {
         suppressCallbacks = true
         try {
-            val suffix = resources.getString(R.string.standby_settings_selected_suffix)
             for ((id, button) in themeButtons) {
                 val selected = model.isThemeSelected(id)
                 val base = themeBaseDescriptions[id].orEmpty()
                 val control = radioButtonControl(button)
-                StandbySettingsPanelA11y.applySelection(control, base, suffix, selected)
-                button.text = control.label
+                StandbySettingsPanelA11y.applySelection(control, base, selected)
                 button.contentDescription = control.description
                 button.isChecked = selected
             }
@@ -211,8 +208,7 @@ class StandbySettingsPanelView @JvmOverloads constructor(
                 val selected = model.isLanguageSelected(language)
                 val base = languageBaseDescriptions[language].orEmpty()
                 val control = radioButtonControl(button)
-                StandbySettingsPanelA11y.applySelection(control, base, suffix, selected)
-                button.text = control.label
+                StandbySettingsPanelA11y.applySelection(control, base, selected)
                 button.contentDescription = control.description
                 button.isChecked = selected
             }
@@ -364,9 +360,6 @@ class StandbySettingsPanelView @JvmOverloads constructor(
             override var checked: Boolean
                 get() = button.isChecked
                 set(value) { button.isChecked = value }
-            override var label: String
-                get() = button.text.toString()
-                set(value) { button.text = value }
             override var description: String?
                 get() = button.contentDescription?.toString()
                 set(value) { button.contentDescription = value }
@@ -401,14 +394,6 @@ class StandbySettingsPanelView @JvmOverloads constructor(
                 get() = button.isFocusableInTouchMode
                 set(value) { button.isFocusableInTouchMode = value }
         }
-    }
-
-    private fun withSelectionMarker(label: String, suffix: String, selected: Boolean): String {
-        // Kept as the single label-marker helper; selection description is
-        // handled by [StandbySettingsPanelA11y.applySelection] so TalkBack
-        // and text stay in sync.
-        val stripped = if (label.endsWith(suffix)) label.dropLast(suffix.length) else label
-        return if (selected) stripped + suffix else stripped
     }
 
     companion object {

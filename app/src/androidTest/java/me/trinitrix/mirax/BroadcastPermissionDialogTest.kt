@@ -1,0 +1,92 @@
+package me.trinitrix.mirax
+
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.DialogInterface
+import android.content.Intent
+import android.view.View
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
+import androidx.test.core.app.ActivityScenario
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.google.common.truth.Truth.assertThat
+import me.trinitrix.mirax.session.ScreenPhase
+import me.trinitrix.mirax.session.SessionSnapshot
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Actual frozen dialog render from synthetic snapshots; never mutates session or Shizuku. */
+@RunWith(AndroidJUnit4::class)
+class BroadcastPermissionDialogTest {
+    @Test
+    fun frozenDialog_eligibilityRenderGuideAndReadyDismiss() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = ApplicationProvider.getApplicationContext<MiraxApp>()
+        val live = app.session.snapshot()
+        val ineligible = live.copy(phase = ScreenPhase.FROZEN, canOfferShizukuPermission = false, shouldRequestShizukuPermission = false, effects = emptyList())
+        val eligible = ineligible.copy(canOfferShizukuPermission = true)
+        val ready = live.copy(phase = ScreenPhase.READY, canOfferShizukuPermission = false, shouldRequestShizukuPermission = false, effects = emptyList())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                show.invoke(activity, ineligible)
+                val first = checkNotNull(dialog(activity))
+                checkBody(activity, first)
+                assertThat(neutral(first, activity).visibility).isEqualTo(View.GONE)
+                render.invoke(activity, eligible)
+                val second = checkNotNull(dialog(activity))
+                assertThat(second).isSameInstanceAs(first)
+                checkBody(activity, second)
+                assertThat(neutral(second, activity).visibility).isEqualTo(View.VISIBLE)
+                render.invoke(activity, ready)
+                assertThat(first.isShowing).isFalse()
+                show.invoke(activity, ineligible)
+            }
+            var captured: Intent? = null
+            val monitor = object : Instrumentation.ActivityMonitor() {
+                override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult {
+                    captured = Intent(intent)
+                    return Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null)
+                }
+            }
+            instrumentation.addMonitor(monitor)
+            try {
+                scenario.onActivity { checkNotNull(dialog(it)).getButton(DialogInterface.BUTTON_NEGATIVE).performClick() }
+                instrumentation.waitForIdleSync()
+            } finally {
+                instrumentation.removeMonitor(monitor)
+            }
+            val sent = checkNotNull(captured) { "Guide intent not captured" }
+            assertThat(sent.action).isEqualTo(Intent.ACTION_VIEW)
+            assertThat(sent.dataString).isEqualTo("https://github.com/Morishima-Yoru/Mirax#other-privilege-paths")
+            scenario.onActivity { assertThat(dialog(it)?.isShowing ?: false).isFalse() }
+        }
+    }
+
+    private fun dialog(activity: MainActivity): AlertDialog? = dialogField.get(activity) as? AlertDialog
+
+    private fun neutral(dialog: AlertDialog, activity: MainActivity): TextView {
+        val button = checkNotNull(dialog.getButton(DialogInterface.BUTTON_NEUTRAL))
+        assertThat(button.text.toString()).isEqualTo(activity.getString(R.string.frozen_open_shizuku))
+        return button as TextView
+    }
+
+    private fun checkBody(activity: MainActivity, dialog: AlertDialog) {
+        val decor = checkNotNull(dialog.window?.decorView)
+        fun count(text: String): Int {
+            val found = ArrayList<View>()
+            decor.findViewsWithText(found, text, View.FIND_VIEWS_WITH_TEXT)
+            return found.filterIsInstance<TextView>().count { it.text.toString() == text && it.visibility == View.VISIBLE }
+        }
+        assertThat(count(activity.getString(R.string.frozen_dialog_title))).isEqualTo(1)
+        assertThat(count(activity.getString(R.string.frozen_dialog_body))).isEqualTo(1)
+        assertThat(count(activity.getString(R.string.waiting_retry))).isEqualTo(0)
+        assertThat(dialog.getButton(DialogInterface.BUTTON_POSITIVE).text.toString()).isEqualTo(activity.getString(android.R.string.ok))
+        assertThat(dialog.getButton(DialogInterface.BUTTON_NEGATIVE).text.toString()).isEqualTo(activity.getString(R.string.frozen_open_guide))
+    }
+
+    private val dialogField by lazy { MainActivity::class.java.getDeclaredField("frozenDialog").apply { isAccessible = true } }
+    private val show by lazy { MainActivity::class.java.getDeclaredMethod("showFrozenInfoDialog", SessionSnapshot::class.java).apply { isAccessible = true } }
+    private val render by lazy { MainActivity::class.java.getDeclaredMethod("render", SessionSnapshot::class.java).apply { isAccessible = true } }
+}

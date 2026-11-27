@@ -1,0 +1,464 @@
+package me.trinitrix.mirax
+
+import android.graphics.Rect
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.util.concurrent.atomic.AtomicReference
+import me.trinitrix.mirax.session.ConnectionRunFact
+import me.trinitrix.mirax.session.SessionAction
+import me.trinitrix.mirax.session.StandbyDestination
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Lane 41 RED: History toggle keeps scroll position. Seeded via public session actions.
+ * Overflow from filler rows, not the Terminal. 200-line log verifies the inner Terminal.
+ */
+@RunWith(AndroidJUnit4::class)
+class ScrollPositionRedTest {
+
+    @Test
+    fun historySameRowCollapse_keepsScrollAndRowPosition() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            try {
+                seedHistoryWithFillers()
+                onActivity(scenario) { openPage(it, StandbyDestination.HISTORY) }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                assertEquals(2, targetHeaderCount(scenario))
+                assertEquals(0, singleOpenCount(scenario))
+                onActivity(scenario) { headers(it)[HEADER_A].performClick() }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                assertTrue(headerFrameChildCount(scenario, HEADER_A) > 1)
+                val before = scrollHeaderToVisible(scenario, HEADER_A, 200)
+                assertTrue("History fixture INCOMPLETE: no nonzero scroll", before.scrollY > 0)
+                assertTrue("History fixture INCOMPLETE: header not visible", before.headerVisible)
+                onActivity(scenario) { headers(it)[HEADER_A].performClick() }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                assertTrue(headerFrameChildCount(scenario, HEADER_A) == 1)
+                val after = scrollAndRowY(scenario, HEADER_A)
+                assertTrue("RED: history same-row collapse jumped to top", after.scrollY > 0)
+                assertEquals(before.scrollY, after.scrollY)
+                assertEquals(before.rowY, after.rowY)
+            } finally {
+                clearHistorySync()
+            }
+        }
+    }
+
+    @Test
+    fun historySwitchRow_keepsClickedRowY() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            try {
+                seedHistoryWithFillers()
+                onActivity(scenario) { openPage(it, StandbyDestination.HISTORY) }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                onActivity(scenario) { headers(it)[HEADER_B].performClick() }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                assertTrue(headerFrameChildCount(scenario, HEADER_B) > 1)
+                assertEquals(1, singleOpenCount(scenario))
+                val before = scrollHeaderToVisible(scenario, HEADER_A, 200)
+                assertTrue("History fixture INCOMPLETE: no nonzero scroll", before.scrollY > 0)
+                assertTrue("History fixture INCOMPLETE: header not visible", before.headerVisible)
+                onActivity(scenario) { headers(it)[HEADER_A].performClick() }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                assertTrue(headerFrameChildCount(scenario, HEADER_A) > 1)
+                assertTrue(headerFrameChildCount(scenario, HEADER_B) == 1)
+                assertEquals(1, singleOpenCount(scenario))
+                val terminal = terminalState(scenario, HEADER_A)
+                assertTrue("History terminal height INCOMPLETE: ${terminal.first}", terminal.first in 1..1000)
+                assertTrue("History terminal must scroll internally", terminal.second)
+                onActivity(scenario) { innerScroll(it, HEADER_A).scrollTo(0, 100_000) }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                val innerAfter = terminalState(scenario, HEADER_A)
+                assertTrue("History terminal did not retain inner scroll", innerAfter.third > 0)
+                val after = scrollAndRowY(scenario, HEADER_A)
+                assertEquals(before.rowY, after.rowY)
+                assertNestedHandoffToOuter(scenario, HEADER_A)
+            } finally {
+                clearHistorySync()
+            }
+        }
+    }
+
+    @Test
+    fun advancedStepperPlus_keepsScrollAndRowPosition() {
+        autoStopDelta_keepsScrollAndRowPosition(child = 2, delta = 1)
+    }
+
+    @Test
+    fun advancedStepperMinus_keepsScrollAndRowPosition() {
+        autoStopDelta_keepsScrollAndRowPosition(child = 0, delta = -1)
+    }
+
+    private fun autoStopDelta_keepsScrollAndRowPosition(child: Int, delta: Int) {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val original = snapshotMinutes()
+            onActivity(scenario) { activity ->
+                MiraxApp.instance.session.handle(SessionAction.SetBroadcastAutoStopMinutes(90))
+                openPage(activity, StandbyDestination.ADVANCED)
+            }
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+            try {
+                onActivity(scenario) { activity ->
+                    val column = autoStopRow(activity).parent as LinearLayout
+                    column.addView(View(activity), LinearLayout.LayoutParams(1, pageScroll(activity).height))
+                }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                val before = scrollAutoStopRowToVisible(scenario)
+                assertTrue(
+                    "Advanced fixture INCOMPLETE: no scroll " +
+                        "(child=${before.childH} view=${before.viewH})",
+                    before.scrollY > 0,
+                )
+                assertTrue("Advanced fixture INCOMPLETE: row not visible", before.rowVisible)
+                val scrollId = outerScrollIdentity(scenario)
+                val rowId = autoStopRowIdentity(scenario)
+                onActivity(scenario) { autoStopButton(it, child).performClick() }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                val after = autoStopReading(scenario)
+                assertEquals(before.minutes + delta, after.minutes)
+                assertEquals(scrollId, outerScrollIdentity(scenario))
+                assertEquals(rowId, autoStopRowIdentity(scenario))
+                assertTrue("RED: advanced stepper jumped to top", after.scrollY > 0)
+                assertEquals(before.scrollY, after.scrollY)
+                assertEquals(before.rowY, after.rowY)
+            } finally {
+                onActivity(scenario) { activity ->
+                    MiraxApp.instance.session.handle(SessionAction.SetBroadcastAutoStopMinutes(original))
+                    SessionHost.commit(activity)
+                }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+            }
+        }
+    }
+
+    private data class ScrollRow(val scrollY: Int, val rowY: Int)
+
+    private data class ScrollHeader(val scrollY: Int, val rowY: Int, val headerVisible: Boolean)
+
+    private data class AutoStop(
+        val minutes: Int,
+        val scrollY: Int,
+        val rowY: Int,
+        val rowVisible: Boolean,
+        val childH: Int,
+        val viewH: Int,
+    )
+
+    private companion object {
+        private const val HEADER_A = 0
+        private const val HEADER_B = 1
+        private const val FILLERS_EACH_SIDE = 12
+    }
+
+    private fun onActivity(scenario: ActivityScenario<MainActivity>, action: (MainActivity) -> Unit) {
+        val failure = AtomicReference<Throwable?>(null)
+        scenario.onActivity { activity ->
+            try {
+                action(activity)
+            } catch (error: Throwable) {
+                failure.set(error)
+            }
+        }
+        failure.get()?.let { throw it }
+    }
+
+    private fun <T> onActivityValue(scenario: ActivityScenario<MainActivity>, action: (MainActivity) -> T): T {
+        val out = AtomicReference<T?>(null)
+        val failure = AtomicReference<Throwable?>(null)
+        scenario.onActivity { activity ->
+            try {
+                out.set(action(activity))
+            } catch (error: Throwable) {
+                failure.set(error)
+            }
+        }
+        failure.get()?.let { throw it }
+        return requireNotNull(out.get())
+    }
+
+    private fun openPage(activity: MainActivity, target: StandbyDestination) {
+        MainActivity::class.java.getDeclaredMethod("openPage", StandbyDestination::class.java)
+            .apply { isAccessible = true }.invoke(activity, target)
+    }
+
+    private fun historySize(): Int {
+        val out = AtomicReference<Int?>(null)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            out.set(MiraxApp.instance.session.snapshot().connectionRuns.size)
+        }
+        return requireNotNull(out.get())
+    }
+
+    private fun clearHistorySync() {
+        repeat(3) {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                MiraxApp.instance.session.handle(SessionAction.ClearConnectionHistory)
+            }
+            // Clear persists on an IO scheduler; settle so a stale clear cannot wipe the next seed.
+            Thread.sleep(1500)
+            val start = System.currentTimeMillis()
+            while (System.currentTimeMillis() - start < 10_000L) {
+                if (historySize() == 0) {
+                    Thread.sleep(500)
+                    if (historySize() == 0) return
+                }
+                Thread.sleep(100)
+            }
+        }
+        throw AssertionError("History clear did not settle")
+    }
+
+    private fun seedHistoryWithFillers() {
+        clearHistorySync()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val session = MiraxApp.instance.session
+            for (index in 0 until FILLERS_EACH_SIDE) {
+                session.handle(SessionAction.BeginConnectionRun("history-fill-bottom-$index"))
+                session.handle(SessionAction.AppendConnectionLog("filler $index"))
+                session.handle(SessionAction.FinishConnectionRun(false, emptyList()))
+            }
+            session.handle(SessionAction.BeginConnectionRun("history-red-target-a"))
+            repeat(200) { index -> session.handle(SessionAction.AppendConnectionLog("target a log line $index")) }
+            session.handle(SessionAction.FinishConnectionRun(false, listOf(ConnectionRunFact("outcome", "closed"))))
+            session.handle(SessionAction.BeginConnectionRun("history-red-target-b"))
+            repeat(200) { index -> session.handle(SessionAction.AppendConnectionLog("target b log line $index")) }
+            session.handle(SessionAction.FinishConnectionRun(true, listOf(ConnectionRunFact("outcome", "played"))))
+            for (index in 0 until FILLERS_EACH_SIDE) {
+                session.handle(SessionAction.BeginConnectionRun("history-fill-top-$index"))
+                session.handle(SessionAction.AppendConnectionLog("filler top $index"))
+                session.handle(SessionAction.FinishConnectionRun(false, emptyList()))
+            }
+        }
+        val start = System.currentTimeMillis()
+        val expected = FILLERS_EACH_SIDE * 2 + 2
+        while (System.currentTimeMillis() - start < 10_000L) {
+            if (historySize() == expected) return
+            Thread.sleep(100)
+        }
+        throw AssertionError("History seed INCOMPLETE: size=${historySize()}")
+    }
+
+    private fun pageScroll(activity: MainActivity): ScrollView =
+        activity.findViewById<FrameLayout>(R.id.pageStart).getChildAt(0) as ScrollView
+
+    private fun headers(activity: MainActivity): List<View> {
+        val found = mutableListOf<View>()
+        fun walk(view: View) {
+            val description = view.contentDescription?.toString().orEmpty()
+            if (view.isClickable && description.startsWith("history-red-target-")) {
+                found.add(view)
+            }
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) walk(view.getChildAt(index))
+            }
+        }
+        walk(activity.findViewById(R.id.pageStart))
+        return found.sortedBy { it.contentDescription.toString() }
+    }
+
+    private fun targetHeaderCount(scenario: ActivityScenario<MainActivity>): Int =
+        onActivityValue(scenario) { headers(it).size }
+
+    private fun rowYOnScreen(view: View): Int {
+        val at = IntArray(2)
+        view.getLocationOnScreen(at)
+        return at[1]
+    }
+
+    private fun headerVisibleOnScreen(view: View): Boolean {
+        val rect = Rect()
+        return view.getGlobalVisibleRect(rect) && !rect.isEmpty
+    }
+
+    private fun scrollAndRowY(scenario: ActivityScenario<MainActivity>, index: Int): ScrollRow =
+        onActivityValue(scenario) { activity ->
+            ScrollRow(pageScroll(activity).scrollY, rowYOnScreen(headers(activity)[index]))
+        }
+
+    private fun scrollHeaderToVisible(scenario: ActivityScenario<MainActivity>, index: Int, marginPx: Int): ScrollHeader {
+        val measured = onActivityValue(scenario) { activity ->
+            val scroll = pageScroll(activity)
+            val header = headers(activity)[index]
+            val rect = Rect()
+            header.getDrawingRect(rect)
+            scroll.offsetDescendantRectToMyCoords(header, rect)
+            val childH = (scroll.getChildAt(0)?.height ?: 0)
+            Pair(Pair(rect.top, (childH - scroll.height).coerceAtLeast(0)), rowYOnScreen(header))
+        }
+        val rectTop = measured.first.first
+        val maxScroll = measured.first.second
+        val desired = (rectTop - marginPx).coerceIn(1, (maxScroll - 1).coerceAtLeast(1))
+        onActivity(scenario) { activity -> pageScroll(activity).scrollTo(0, desired) }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        return onActivityValue(scenario) { activity ->
+            val scroll = pageScroll(activity)
+            val header = headers(activity)[index]
+            ScrollHeader(scroll.scrollY, rowYOnScreen(header), headerVisibleOnScreen(header))
+        }
+    }
+
+    private fun singleOpenCount(scenario: ActivityScenario<MainActivity>): Int =
+        onActivityValue(scenario) { activity ->
+            headers(activity).count { (it.parent as LinearLayout).childCount > 1 }
+        }
+
+    private fun innerScroll(activity: MainActivity, index: Int): ScrollView {
+        val frame = headers(activity)[index].parent as LinearLayout
+        return requireNotNull(frame.findViewWithTag("history-terminal"))
+    }
+
+    private fun terminalState(scenario: ActivityScenario<MainActivity>, index: Int): Triple<Int, Boolean, Int> =
+        onActivityValue(scenario) { activity ->
+            val terminal = innerScroll(activity, index)
+            Triple(
+                terminal.height,
+                (terminal.getChildAt(0)?.height ?: 0) > terminal.height,
+                terminal.scrollY,
+            )
+        }
+
+    private fun headerFrameChildCount(scenario: ActivityScenario<MainActivity>, index: Int): Int =
+        onActivityValue(scenario) { activity ->
+            (headers(activity)[index].parent as LinearLayout).childCount
+        }
+
+    private data class TerminalGeometry(val bounds: Rect, val innerMax: Int, val outerRoom: Int)
+
+    /** One real gesture through the decor root; inner hits boundary and same stream moves outer. */
+    private fun assertNestedHandoffToOuter(scenario: ActivityScenario<MainActivity>, index: Int) {
+        val geometry = onActivityValue(scenario) { activity ->
+            val terminal = innerScroll(activity, index)
+            val outer = pageScroll(activity)
+            outer.scrollTo(0, outer.scrollY + rowYOnScreen(terminal) - rowYOnScreen(outer))
+            val bounds = Rect()
+            check(terminal.getGlobalVisibleRect(bounds)) { "History terminal fixture INCOMPLETE: not visible" }
+            val innerMax = requireNotNull(terminal.getChildAt(0)).height - terminal.height
+            val outerRoom = requireNotNull(outer.getChildAt(0)).height - outer.height - outer.scrollY
+            TerminalGeometry(bounds, innerMax, outerRoom)
+        }
+        val bounds = geometry.bounds
+        val inset = (bounds.height() / 5).coerceAtLeast(16)
+        assertTrue(
+            "History terminal fixture INCOMPLETE: insufficient drag or scroll range",
+            bounds.height() - inset * 2 > 80 && geometry.innerMax > 80 && geometry.outerRoom > 80,
+        )
+        val primed = onActivityValue(scenario) { activity ->
+            val terminal = innerScroll(activity, index)
+            terminal.scrollTo(0, geometry.innerMax - 32)
+            terminal.scrollY to pageScroll(activity).scrollY
+        }
+        assertEquals("History terminal fixture INCOMPLETE: could not prime", geometry.innerMax - 32, primed.first)
+        val rootX = bounds.centerX().toFloat()
+        val rootStartY = (bounds.bottom - inset).toFloat()
+        val rootEndY = (bounds.top + inset).toFloat()
+        val moved = onActivityValue(scenario) { activity ->
+            val decor = activity.window.decorView
+            val downTime = SystemClock.uptimeMillis()
+            var dispatched = true
+            var eventTime = downTime
+            fun send(action: Int, y: Float) {
+                eventTime += 8
+                var event: MotionEvent? = null
+                try {
+                    event = MotionEvent.obtain(downTime, eventTime, action, rootX, y, 0).apply {
+                        source = InputDevice.SOURCE_TOUCHSCREEN
+                    }
+                    dispatched = decor.dispatchTouchEvent(event) && dispatched
+                } finally {
+                    event?.recycle()
+                }
+            }
+            send(MotionEvent.ACTION_DOWN, rootStartY)
+            val steps = 24
+            for (step in 1..steps) {
+                send(MotionEvent.ACTION_MOVE, rootStartY + (rootEndY - rootStartY) * step / steps)
+            }
+            val innerAtBoundary = innerScroll(activity, index).scrollY
+            val outerDuringStream = pageScroll(activity).scrollY
+            send(MotionEvent.ACTION_UP, rootEndY)
+            Triple(dispatched, innerAtBoundary, outerDuringStream)
+        }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        assertEquals(
+            "Terminal gesture missed inner boundary during stream; dispatched=${moved.first} " +
+                "inner ${primed.first} -> ${moved.second}/${geometry.innerMax} " +
+                "outer ${primed.second} -> ${moved.third}",
+            geometry.innerMax,
+            moved.second,
+        )
+        assertTrue(
+            "Terminal gesture did not continue scrolling the page during stream; dispatched=${moved.first} " +
+                "inner ${primed.first} -> ${moved.second}/${geometry.innerMax} " +
+                "outer ${primed.second} -> ${moved.third}",
+            moved.third > primed.second,
+        )
+    }
+
+    private fun snapshotMinutes(): Int {
+        val out = AtomicReference<Int?>(null)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            out.set(MiraxApp.instance.session.snapshot().broadcastAutoStopMinutes)
+        }
+        return requireNotNull(out.get())
+    }
+
+    private fun autoStopRow(activity: MainActivity): LinearLayout {
+        val label = activity.findViewById<FrameLayout>(R.id.pageStart)
+            .findViewWithTag<TextView>("auto-stop")
+        return requireNotNull(label).parent as LinearLayout
+    }
+
+    private fun autoStopButton(activity: MainActivity, child: Int): View = autoStopRow(activity).getChildAt(child)
+
+    private fun autoStopReading(scenario: ActivityScenario<MainActivity>): AutoStop =
+        onActivityValue(scenario) { activity ->
+            val scroll = pageScroll(activity)
+            val row = autoStopRow(activity)
+            val label = row.findViewWithTag<TextView>("auto-stop")
+            AutoStop(
+                requireNotNull(label).text.toString().split(" ").first().toInt(),
+                scroll.scrollY,
+                rowYOnScreen(row),
+                headerVisibleOnScreen(row),
+                scroll.getChildAt(0)?.height ?: -1,
+                scroll.height,
+            )
+        }
+
+    private fun scrollAutoStopRowToVisible(scenario: ActivityScenario<MainActivity>): AutoStop {
+        val measured = onActivityValue(scenario) { activity ->
+            val scroll = pageScroll(activity)
+            val row = autoStopRow(activity)
+            val rect = Rect()
+            row.getDrawingRect(rect)
+            scroll.offsetDescendantRectToMyCoords(row, rect)
+            val childH = (scroll.getChildAt(0)?.height ?: 0)
+            Pair(Pair(rect.top, (childH - scroll.height).coerceAtLeast(0)), rowYOnScreen(row))
+        }
+        val rectTop = measured.first.first
+        val maxScroll = measured.first.second
+        val desired = (rectTop - 200).coerceIn(1, (maxScroll - 1).coerceAtLeast(1))
+        onActivity(scenario) { activity -> pageScroll(activity).scrollTo(0, desired) }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        return autoStopReading(scenario)
+    }
+
+    private fun outerScrollIdentity(scenario: ActivityScenario<MainActivity>): Int =
+        onActivityValue(scenario) { System.identityHashCode(pageScroll(it)) }
+
+    private fun autoStopRowIdentity(scenario: ActivityScenario<MainActivity>): Int =
+        onActivityValue(scenario) { System.identityHashCode(autoStopRow(it)) }
+}

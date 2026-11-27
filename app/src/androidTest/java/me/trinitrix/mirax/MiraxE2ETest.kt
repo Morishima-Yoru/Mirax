@@ -872,7 +872,7 @@ class MiraxE2ETest {
         openDrawer()
 
         waitForDrawerCard(currentText(R.string.nav_about), 5000).click()
-        waitForPageText(R.string.nav_about)
+        waitForPageText(R.string.about_body)
 
         // Navigate back
         device.pressBack()
@@ -881,16 +881,44 @@ class MiraxE2ETest {
         waitForStandby()
     }
 
-    /** Legacy's own History shortcut and Standby link preserve the Standby root and theme. */
+    /**
+     * Legacy Dashboard carries no page-level shortcuts; History opens only through the drawer.
+     *
+     * Asserts the removed `Back to standby` and inline Connection history
+     * controls are absent from the visible Legacy page, opens History from
+     * the drawer, then proves Back returns to the unchanged Legacy Standby
+     * root.
+     */
     @Test
     fun testDualHome_switchAndOriginReturn() = withLegacyStandby {
-        waitForPageControl(By.pkg(packageName).descContains(currentText(R.string.history_entry))).click()
+        assertLegacyPageHasNoText(currentText(R.string.dashboard_open_standby))
+        assertLegacyPageHasNoText(currentText(R.string.history_entry))
+
+        openDrawer()
+        waitForDrawerCard(currentText(R.string.history_title), 5000).click()
         waitForPageText(R.string.history_body)
         device.pressBack()
         assertLegacyStandbyRoot()
+    }
 
-        waitForPageControl(By.pkg(packageName).text(currentText(R.string.dashboard_open_standby))).click()
-        assertLegacyStandbyRoot()
+    /**
+     * Requires localized text to be absent from the visible page containers.
+     *
+     * @param text localized text that must not appear outside the drawer.
+     */
+    private fun assertLegacyPageHasNoText(text: String) {
+        val startTime = SystemClock.elapsedRealtime()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val activity = checkNotNull(resumedActivity()) { "Legacy Standby Main is not resumed" }
+            check(activity.hasWindowFocus()) { "Legacy Standby Main lost window focus" }
+            check(!activity.findViewById<View>(R.id.drawer).isShown) { "Drawer must be closed" }
+            check(!activity.findViewById<View>(R.id.drawerScrim).isShown) { "Drawer scrim must be hidden" }
+            val visible = listOf(R.id.pageStart, R.id.pageEnd).any { containerId ->
+                hasVisibleText(activity.findViewById(containerId), text)
+            }
+            check(!visible) { "Removed Legacy shortcut is still visible: $text" }
+        }
+        check(hasWaitBudget(startTime, 5000)) { "Removed Legacy shortcut check exceeded budget" }
     }
 
     /**
@@ -1146,6 +1174,7 @@ class MiraxE2ETest {
             fixture.observe {
                 Log.i("MiraxCheck4Back", "CHECK4_EXIT locked main=${System.identityHashCode(main)} task=$oldTaskId startupCreated=${startupCreations.get()}")
                 drawerRoute(StandbyDestination.DASHBOARD, R.string.nav_dashboard_legacy, StandbyDestination.DASHBOARD)
+                drawerRoute(StandbyDestination.STANDBY, R.string.nav_standby, StandbyDestination.STANDBY)
                 val dialogStart = SystemClock.elapsedRealtime()
                 nativeExitClickControl(dialogStart, main, "frozenInfo", R.string.frozen_dialog_title)
                 val title = readNativeBackOnMain(dialogStart) { main.getString(R.string.frozen_dialog_title) }
@@ -1155,7 +1184,7 @@ class MiraxE2ETest {
                         unchanged()
                         check(resumedActivity() === main && main.taskId == oldTaskId) { "CHECK4_EXIT dialog replaced Main/task" }
                         val value = nativeBackReading(main)
-                        check(value.navigation == dashboard && StandbyDestination.DASHBOARD in value.visiblePages &&
+                        check(value.navigation == standby && StandbyDestination.STANDBY in value.visiblePages &&
                             !value.rootPending && value.rootSince == null) { "CHECK4_EXIT dialog changed route/root confirmation" }
                         val dialog = nativeExitField(MainActivity::class.java, "frozenDialog").get(main) as Dialog?
                         if (dialog?.isShowing != true || dialog.window?.decorView?.hasWindowFocus() != true) {
@@ -1209,7 +1238,7 @@ class MiraxE2ETest {
                     }
                     if (gone) {
                         val value = reading(dismissStart)
-                        verify(value, dashboard)
+                        verify(value, standby)
                         check(!value.rootPending && value.rootSince == null && !value.drawerVisible) {
                             "CHECK4_EXIT dialog Back armed root or opened drawer"
                         }
@@ -1221,9 +1250,6 @@ class MiraxE2ETest {
                     within(dismissStart)
                     SystemClock.sleep(25L)
                     within(dismissStart)
-                }
-                step(StandbyDestination.STANDBY, StandbyDestination.STANDBY) { start ->
-                    nativeExitClickControl(start, main, "openStandby", R.string.dashboard_open_standby)
                 }
                 val mediaStart = SystemClock.elapsedRealtime()
                 val available = runBlocking { app.standbyMediaStore.snapshot() } as? StandbySnapshot.Available
@@ -1457,21 +1483,36 @@ class MiraxE2ETest {
     /** Reads a fixed private field only. @param type Declaring type. @param name Fixed source field. @return Accessible field metadata. */
     private fun nativeExitField(type: Class<*>, name: String): Field = type.getDeclaredField(name).apply { isAccessible = true }
 
-    /** Clicks the public control only after its SDK bounds match the actual Dashboard tag. @param start Original input phase. @param main Locked Main. @param tag Existing control tag. @param title Existing label resource. */
+    /** Clicks the public control only after its SDK bounds match the actual Standby foreground dock. @param start Original input phase. @param main Locked Main. @param tag Removed Legacy page tag, kept for strict call-site identity. @param title Existing ambient label resource. */
     private fun nativeExitClickControl(start: Long, main: MainActivity, tag: String, title: Int) {
+        // Genuinely reachable route: FROZEN dialog opens only from the ambient
+        // Standby foreground dock. Legacy Dashboard no longer hosts page
+        // shortcuts, so drawer travel replaces the removed direct clicks.
+        check(tag == "frozenInfo" && title == R.string.frozen_dialog_title) {
+            "Legacy Dashboard no longer hosts page shortcut $tag"
+        }
         val label = readNativeBackOnMain(start) { main.getString(title) }
-        val control = waitForPageControl(By.pkg(packageName).text(label))
+        openDrawer()
+        check(hasWaitBudget(start, 5000L)) { "CHECK4_EXIT fixture=INCOMPLETE drawer open deadline" }
+        waitForDrawerCard(currentText(R.string.nav_standby), 5000).click()
+        check(hasWaitBudget(start, 5000L)) { "CHECK4_EXIT fixture=INCOMPLETE drawer route deadline" }
+        waitForStandby()
+        check(hasWaitBudget(start, 5000L)) { "CHECK4_EXIT fixture=INCOMPLETE standby readiness deadline" }
+        val control = waitForControl(By.pkg(packageName).desc(label), 5000)
         check(hasWaitBudget(start, 5000L)) { "CHECK4_EXIT fixture=INCOMPLETE control lookup deadline" }
         val nativeBounds = readNativeBackOnMain(start) {
             check(resumedActivity() === main && main.hasWindowFocus()) { "CHECK4_EXIT fixture=INCOMPLETE control Main changed" }
-            val page = listOf(R.id.pageStart, R.id.pageEnd).mapNotNull { id ->
-                main.findViewById<ViewGroup>(id)?.getChildAt(0)
-            }.singleOrNull { it.tag == StandbyDestination.DASHBOARD && isVisible(it) }
-                ?: throw AssertionError("CHECK4_EXIT fixture=INCOMPLETE visible Dashboard missing")
-            val view = page.findViewWithTag<View>(tag)
-                ?: throw AssertionError("CHECK4_EXIT fixture=INCOMPLETE tagged Dashboard control missing")
+            val host = findStandbyHost(checkNotNull(main.window?.decorView))
+                ?: throw AssertionError("CHECK4_EXIT fixture=INCOMPLETE standby host missing")
+            val view = (0 until host.childCount).map { host.getChildAt(it) }
+                .filterIsInstance<StandbyForegroundView>().filter(::isVisible).singleOrNull()
+                ?.findViewWithTag<View>(StandbyForegroundTags.BROADCAST)
+                ?: throw AssertionError("CHECK4_EXIT fixture=INCOMPLETE visible Standby dock missing")
             check(view.isClickable && view.isEnabled && isVisible(view)) {
-                "CHECK4_EXIT fixture=INCOMPLETE Dashboard control not actionable"
+                "CHECK4_EXIT fixture=INCOMPLETE Standby dock not actionable"
+            }
+            check(view.contentDescription?.toString() == label) {
+                "CHECK4_EXIT fixture=INCOMPLETE Standby dock is not the FROZEN info control"
             }
             val location = IntArray(2)
             view.getLocationOnScreen(location)
@@ -1813,8 +1854,8 @@ class MiraxE2ETest {
             enterCustom()
             parkWidth(tapWidth())
             drawerCycle()
-            routes.drawerRoute(StandbyDestination.DASHBOARD, R.string.nav_dashboard_legacy, StandbyDestination.DASHBOARD)
-            route = StandbyNavigationState(StandbyDestination.DASHBOARD, StandbyDestination.DASHBOARD)
+            routes.drawerRoute(StandbyDestination.STANDBY, R.string.nav_standby, StandbyDestination.STANDBY)
+            route = StandbyNavigationState(StandbyDestination.STANDBY, StandbyDestination.STANDBY)
             dialogCycle()
         }
     }
@@ -2436,7 +2477,7 @@ class MiraxE2ETest {
             NativeFocusDialog(dialog, decor, token, focus, main.currentFocus, nativeFocusBounds(nativeTitle), focusedChild)
         }
 
-        /** Uses only the real frozenInfo control, one geometric DPAD direction and one native Back. */
+        /** Uses only the real ambient Standby dock, one geometric DPAD direction and one native Back. */
         fun dialogCycle() {
             val openStart = SystemClock.elapsedRealtime()
             state(openStart)

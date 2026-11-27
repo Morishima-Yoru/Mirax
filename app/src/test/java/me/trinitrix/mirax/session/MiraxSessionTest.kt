@@ -103,6 +103,35 @@ class MiraxSessionTest {
     }
 
     @Test
+    fun explicitShizukuOffer_followsLiveProbeThroughAutoWait() {
+        val session = freshSession()
+        session.handle(SessionAction.OpenApp)
+        assertThat(session.snapshot().canOfferShizukuPermission).isFalse()
+
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        assertThat(session.snapshot().phase).isEqualTo(ScreenPhase.FROZEN)
+        assertThat(session.snapshot().canOfferShizukuPermission).isTrue()
+
+        session.handle(SessionAction.AutoWait)
+        assertThat(session.snapshot().canOfferShizukuPermission).isTrue()
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = false, shizukuAuthorized = false),
+        )
+        assertThat(session.snapshot().canOfferShizukuPermission).isFalse()
+
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = true),
+        )
+        val ready = session.snapshot()
+        assertThat(ready.canOfferShizukuPermission).isFalse()
+        assertThat(ready.phase).isEqualTo(ScreenPhase.READY)
+    }
+
+    @Test
     fun helperOnly_ownerIsHelper_readyWhenAdvertisingOff() {
         val session = freshSession()
         session.report(PrivilegeReport(helperRunning = true))
@@ -237,9 +266,15 @@ class MiraxSessionTest {
     }
 
     @Test
-    fun broadcastAutoStop_defaultsToOneMinute() {
+    fun broadcastAutoStop_defaultsToFiveMinutes_invalidNegativeFallsBack() {
         val session = freshSession()
-        assertThat(session.exportSettings().broadcastAutoStopMinutes).isEqualTo(1)
+        assertThat(session.exportSettings().broadcastAutoStopMinutes).isEqualTo(5)
+        session.handle(SessionAction.SetBroadcastAutoStopMinutes(-3))
+        assertThat(session.snapshot().broadcastAutoStopMinutes).isEqualTo(1)
+        session.handle(SessionAction.SetBroadcastAutoStopMinutes(0))
+        assertThat(session.snapshot().broadcastAutoStopMinutes).isEqualTo(0)
+        session.handle(SessionAction.SetBroadcastAutoStopMinutes(200))
+        assertThat(session.snapshot().broadcastAutoStopMinutes).isEqualTo(180)
     }
 
     @Test
@@ -2132,7 +2167,7 @@ class MiraxSessionTest {
         val snap = session.snapshot()
         assertThat(snap.advertisingEnabled).isFalse()
         assertThat(snap.phase).isEqualTo(ScreenPhase.READY)
-        assertThat(snap.broadcastAutoStopMinutes).isEqualTo(1)
+        assertThat(snap.broadcastAutoStopMinutes).isEqualTo(5)
         assertThat(snap.wfdAdvertise).isNull()
     }
 

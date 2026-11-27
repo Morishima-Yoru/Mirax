@@ -1,5 +1,6 @@
 package me.trinitrix.mirax
 
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -77,6 +78,7 @@ import me.trinitrix.mirax.session.BroadcastNameRules
 import me.trinitrix.mirax.session.ConnectionRun
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.DeviceNameReport
+import me.trinitrix.mirax.session.DisplayPreferences
 import me.trinitrix.mirax.session.LanguagePreference
 import me.trinitrix.mirax.session.MiraxDisplayReport
 import me.trinitrix.mirax.session.PictureScale
@@ -106,7 +108,6 @@ import kotlin.math.abs
 import me.trinitrix.mirax.session.RootExitConfirmation
 import me.trinitrix.mirax.session.StandbyDestination
 import me.trinitrix.mirax.session.StandbyNavigationState
-import me.trinitrix.mirax.session.WfdOwner
 
 private typealias Page = StandbyDestination
 
@@ -217,7 +218,12 @@ class MainActivity : AppCompatActivity() {
         setInputEnabled = ::setLanguageInputEnabled,
         logFailure = { Log.e("MainActivity", "Cannot persist language preference", it) },
     )
-    private val historyOpen = mutableSetOf<Int>()
+    private val historyOpenKey = mutableSetOf<String>()
+    private fun historyRunKey(snapshot: SessionSnapshot): String =
+        historyRunKey(snapshot.connectionRuns)
+
+    private fun historyRunKey(runs: List<ConnectionRun>): String =
+        runs.joinToString { "${it.startedAtEpochMs}:${it.succeeded}:${it.remoteHost}" }
     private var customDragFrom: Int? = null
     private var modesRatio: String = "16:9"
     private var modesSize: Pair<Int, Int>? = null
@@ -1189,6 +1195,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun render(snapshot: SessionSnapshot) {
+        pruneHistoryOpen(snapshot)
         val wide = wideWindow()
         val visualParent = visualSectionParent(page)
         val startPage = if (wide && visualParent != null) visualParent else page
@@ -1269,7 +1276,8 @@ class MainActivity : AppCompatActivity() {
         if (snapshot.phase != ScreenPhase.FROZEN) {
             frozenDialog?.dismiss()
         } else if (frozenDialog?.isShowing == true) {
-            frozenDialog?.setMessage(frozenFactsText(snapshot))
+            frozenDialog?.setMessage(getString(R.string.frozen_dialog_body))
+            syncFrozenShizukuVisibility(frozenDialog, snapshot.canOfferShizukuPermission)
         }
     }
 
@@ -1305,7 +1313,12 @@ class MainActivity : AppCompatActivity() {
         val pageChanged = existing?.tag != target
         val samePage = existing?.tag == target && existing.getTag(R.id.page_signature) == signature
         val switchingPage = existing != null && existing.tag != target
-        if (!samePage && (!hostHasFocus(host) || switchingPage)) {
+        if (existing != null && !switchingPage && target == Page.ADVANCED) {
+            // Advanced stepper only changes local content.
+            updatePage(existing, target, snapshot)
+            return
+        }
+        if (!samePage && (!hostHasFocus(host) || switchingPage || target == Page.HISTORY)) {
             host.removeAllViews()
             val built = buildPage(target, snapshot)
             built.setTag(R.id.page_signature, signature)
@@ -1637,7 +1650,7 @@ class MainActivity : AppCompatActivity() {
             Page.SCALE -> snapshot.pictureScale.name
             Page.LANGUAGE -> snapshot.languagePreference.name
             Page.ADVANCED -> "${snapshot.showDebugMessages}|${snapshot.cameraCutoutAffectsLayout}|${snapshot.broadcastAutoStopMinutes}|${snapshot.controlPanelEntry}"
-            Page.HISTORY -> snapshot.connectionRuns.joinToString { "${it.startedAtEpochMs}:${it.succeeded}" } + historyOpen.joinToString()
+            Page.HISTORY -> historyRunKey(snapshot)
             Page.ABOUT -> versionName()
         }
     }
@@ -1689,10 +1702,12 @@ class MainActivity : AppCompatActivity() {
                 updateSwitch(root, "debug", snapshot.showDebugMessages)
                 updateSwitch(root, "cutout", snapshot.cameraCutoutAffectsLayout)
                 restyleChoices(root, "control-panel-entry", snapshot.controlPanelEntry.name)
-                contentColumn(root).findViewWithTag<TextView>("auto-stop")?.text =
-                    getString(R.string.broadcast_auto_stop_value, snapshot.broadcastAutoStopMinutes)
+                contentColumn(root).findViewWithTag<TextView>("auto-stop")?.apply {
+                    text = formatAutoStop(snapshot.broadcastAutoStopMinutes)
+                    contentDescription = autoStopDescription(snapshot.broadcastAutoStopMinutes)
+                }
             }
-            Page.HISTORY -> replacePage(root, target, snapshot)
+            Page.HISTORY -> Unit
             Page.ABOUT -> Unit
         }
         updatingControls = false
@@ -1755,31 +1770,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Formats localized status facts for the frozen dialog.
+     * Opens the permission setup guide in the project README.
      *
-     * @param snapshot Current session state to read live facts from.
-     * @return Formatted notice with WFD owner and root availability.
+     * Shows localized feedback when no handler can open the link.
      */
-    private fun frozenFactsText(snapshot: SessionSnapshot): String {
-        val ownerText = when (snapshot.wfdOwner) {
-            WfdOwner.NONE -> getString(R.string.fact_none)
-            WfdOwner.HELPER -> getString(R.string.wfd_owner_helper)
-            WfdOwner.SHIZUKU -> getString(R.string.wfd_owner_shizuku)
-        }
-        val rootText = if (snapshot.rootAvailable) {
-            getString(R.string.fact_available)
-        } else {
-            getString(R.string.fact_none)
-        }
-        return buildString {
-            append(getString(R.string.frozen_fact_wfd_owner, ownerText))
-            append("\n")
-            append(getString(R.string.frozen_fact_root, rootText))
+    private fun openPermissionGuide() {
+        val intent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse(PERMISSION_GUIDE_URL),
+        )
+        try {
+            startActivity(intent)
+        } catch (err: android.content.ActivityNotFoundException) {
+            Log.w("MainActivity", "Cannot open permission guide", err)
+            Toast.makeText(this, R.string.frozen_guide_unavailable, Toast.LENGTH_LONG).show()
+        } catch (err: SecurityException) {
+            Log.w("MainActivity", "Cannot open permission guide", err)
+            Toast.makeText(this, R.string.frozen_guide_unavailable, Toast.LENGTH_LONG).show()
         }
     }
 
     /**
-     * Shows a dialog explaining why broadcast is unavailable and what privilege paths exist.
+     * Shows a dialog explaining why broadcast is unavailable.
      *
      * @param snapshot Current session state to inspect.
      */
@@ -1791,28 +1803,41 @@ class MainActivity : AppCompatActivity() {
         frozenDialog?.dismiss()
         val builder = MaterialAlertDialogBuilder(this)
             .setTitle(R.string.frozen_dialog_title)
-            .setMessage(frozenFactsText(snapshot))
+            .setMessage(R.string.frozen_dialog_body)
             .setPositiveButton(android.R.string.ok) { dialog, _ ->
                 dialog.dismiss()
             }
-            .setNegativeButton(R.string.waiting_retry) { _, _ ->
-                if (MiraxApp.instance.session.snapshot().phase == ScreenPhase.FROZEN) onRetry()
+            .setNegativeButton(R.string.frozen_open_guide) { _, _ ->
+                openPermissionGuide()
             }
-        if (snapshot.shouldRequestShizukuPermission) {
-            builder.setNeutralButton(R.string.frozen_open_shizuku) { _, _ ->
+            .setNeutralButton(R.string.frozen_open_shizuku) { _, _ ->
                 val current = MiraxApp.instance.session.snapshot()
-                if (current.shouldRequestShizukuPermission) {
-                    maybeRequestShizuku(current)
+                if (current.phase == ScreenPhase.FROZEN && current.canOfferShizukuPermission) {
+                    SessionPlatformBinding.platform.requestShizukuPermission(this)
                 }
             }
-        }
         builder.setOnCancelListener {
             rootExit.reset()
         }
-        builder.setOnDismissListener {
-            frozenDialog = null
+        builder.setOnDismissListener { dialog ->
+            if (frozenDialog === dialog) {
+                frozenDialog = null
+            }
         }
-        frozenDialog = builder.show()
+        val shown = builder.show()
+        frozenDialog = shown
+        syncFrozenShizukuVisibility(shown, snapshot.canOfferShizukuPermission)
+    }
+
+    /**
+     * Shows or hides the already-created neutral Shizuku action in place.
+     *
+     * @param dialog Dialog owning the neutral button, or null.
+     * @param offer Whether live eligibility currently offers the action.
+     */
+    private fun syncFrozenShizukuVisibility(dialog: androidx.appcompat.app.AlertDialog?, offer: Boolean) {
+        dialog?.getButton(DialogInterface.BUTTON_NEUTRAL)?.visibility =
+            if (offer) View.VISIBLE else View.GONE
     }
 
     private fun buildBigStandby(snapshot: SessionSnapshot): BigStandbyHost {
@@ -1830,7 +1855,12 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onDismissFailure = { SessionHost.dismissPrePlayFailure() },
-            onOpenShizuku = { maybeRequestShizuku(MiraxApp.instance.session.snapshot()) },
+            onOpenShizuku = {
+                val live = MiraxApp.instance.session.snapshot()
+                if (live.canOfferShizukuPermission) {
+                    SessionPlatformBinding.platform.requestShizukuPermission(this)
+                }
+            },
             onShowFrozenInfo = { showFrozenInfoDialog(MiraxApp.instance.session.snapshot()) },
             onOpenSettings = { openDrawer() },
             onStopBroadcastWhilePaused = {
@@ -1955,7 +1985,7 @@ class MainActivity : AppCompatActivity() {
         val state = StandbyForegroundState(
             phase = snapshot.phase,
             advertisingEnabled = snapshot.advertisingEnabled,
-            shouldOfferShizuku = snapshot.shouldRequestShizukuPermission,
+            shouldOfferShizuku = snapshot.canOfferShizukuPermission,
             receiverName = snapshot.effectiveBroadcastName,
             clockText = standbyClockText(snapshot),
             failureCause = cause,
@@ -2057,11 +2087,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun replacePage(root: View, target: Page, snapshot: SessionSnapshot) {
-        val host = root.parent as? android.widget.FrameLayout ?: return
-        updatingControls = false
-        host.removeAllViews()
-        host.addView(buildPage(target, snapshot))
+    private fun outerScrollOf(view: View): ScrollView? = enclosingScroll(view)
+
+    private fun pruneHistoryOpen(snapshot: SessionSnapshot) {
+        historyOpenKey.retainAll(snapshot.connectionRuns.map(::historyKey).toSet())
+    }
+
+    /** One attached row identity for direct toggle without rebuilding the page. */
+    private fun historyRows(column: LinearLayout): List<LinearLayout> =
+        (0 until column.childCount).mapNotNull { column.getChildAt(it) as? LinearLayout }
+            .filter { it.getChildAt(0) is LinearLayout && (it.getChildAt(0) as LinearLayout).isClickable }
+
+    private fun historyHeaderOf(frame: LinearLayout): LinearLayout = frame.getChildAt(0) as LinearLayout
+
+    private fun historyToggleAttached(header: LinearLayout) {
+        val tappedY = rectOnScreen(header).top
+        val frame = header.parent as? LinearLayout ?: return
+        frame.post {
+            val scroll = outerScrollOf(frame) ?: return@post
+            val child = scroll.getChildAt(0) ?: return@post
+            val max = (child.height - scroll.height).coerceAtLeast(0)
+            val delta = rectOnScreen(header).top - tappedY
+            scroll.scrollTo(0, (scroll.scrollY + delta).coerceIn(0, max))
+        }
+    }
+
+    private fun rectOnScreen(view: View): android.graphics.Rect {
+        val at = IntArray(2)
+        view.getLocationOnScreen(at)
+        return android.graphics.Rect(at[0], at[1], at[0] + view.width, at[1] + view.height)
     }
 
     private fun buildDashboard(snapshot: SessionSnapshot): LinearLayout {
@@ -2074,18 +2128,6 @@ class MainActivity : AppCompatActivity() {
         column.addView(hint(if (frozen) getString(R.string.waiting_body) else dashboardHint(snapshot)).apply {
             tag = "hint"
         })
-        if (frozen) {
-            column.addView(linkButton(getString(R.string.frozen_dialog_title)) {
-                showFrozenInfoDialog(MiraxApp.instance.session.snapshot())
-            }.apply {
-                tag = "frozenInfo"
-                (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
-            })
-            column.addView(linkButton(getString(R.string.waiting_retry)) { onRetry() }.apply {
-                tag = "retry"
-                (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
-            })
-        }
         val isPaused = snapshot.phase == ScreenPhase.WIFI_PAUSED
         column.addView(broadcastButton(
             broadcastLabel(snapshot),
@@ -2102,15 +2144,6 @@ class MainActivity : AppCompatActivity() {
                 render(SessionHost.setAdvertising(this, true))
             }
         }.apply { tag = "broadcast" })
-        column.addView(linkButton(getString(R.string.dashboard_open_standby)) {
-            openHome(Page.STANDBY)
-        }.apply {
-            tag = "openStandby"
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
-        })
-        column.addView(jump(getString(R.string.history_entry), historyCount(snapshot), topDp = 24) {
-            openPage(Page.HISTORY)
-        })
         if (!frozen) {
             column.addView(handshakeScroller())
             updateDashboard(column, snapshot)
@@ -2192,22 +2225,32 @@ class MainActivity : AppCompatActivity() {
             return column
         }
         snapshot.connectionRuns.forEachIndexed { index, run ->
-            column.addView(historyRun(index, run, index == 0))
+            column.addView(historyRun(run, index == 0))
         }
         return column
     }
 
-    private fun historyRun(index: Int, run: ConnectionRun, first: Boolean): LinearLayout {
-        val whenText = SimpleDateFormat("yyyy-MM-dd HH:mm", resources.configuration.locales[0])
-            .format(Date(run.startedAtEpochMs))
-        val host = run.remoteHost.ifBlank { getString(R.string.history_unknown_host) }
-        val result = getString(if (run.succeeded) R.string.history_success else R.string.history_failure)
-        val open = index in historyOpen
+    private fun historyRun(run: ConnectionRun, first: Boolean): LinearLayout {
+        val open = historyKey(run) in historyOpenKey
         val frame = framed()
         frame.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = dp(if (first) 28 else 16) }
+        val header = historyHeader(run, open)
+        frame.addView(header)
+        if (!open) {
+            return frame
+        }
+        addHistoryDetail(frame, run)
+        return frame
+    }
+
+    private fun historyHeader(run: ConnectionRun, open: Boolean): LinearLayout {
+        val whenText = SimpleDateFormat("yyyy-MM-dd HH:mm", resources.configuration.locales[0])
+            .format(Date(run.startedAtEpochMs))
+        val host = run.remoteHost.ifBlank { getString(R.string.history_unknown_host) }
+        val result = getString(if (run.succeeded) R.string.history_success else R.string.history_failure)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2215,10 +2258,6 @@ class MainActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
             contentDescription = "$host, $whenText, $result"
-            setOnClickListener {
-                if (index in historyOpen) historyOpen.remove(index) else historyOpen.add(index)
-                render(MiraxApp.instance.session.snapshot())
-            }
         }
         val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         main.addView(TextView(this).apply {
@@ -2241,10 +2280,54 @@ class MainActivity : AppCompatActivity() {
             setTextColor(getColor(if (run.succeeded) R.color.mirax_link else R.color.mirax_bad))
             setPadding(dp(12), 0, 0, 0)
         })
-        frame.addView(header)
-        if (!open) {
-            return frame
+        applyHistoryHeaderState(header, open)
+        header.setOnClickListener { toggleHistoryRow(header) }
+        return header
+    }
+
+    private fun applyHistoryHeaderState(header: LinearLayout, open: Boolean) {
+        val state = getString(if (open) R.string.history_expanded else R.string.history_collapsed)
+        header.stateDescription = state
+        header.isSelected = open
+    }
+
+    private fun toggleHistoryRow(header: LinearLayout) {
+        val scroll = outerScrollOf(header) ?: return
+        val runs = MiraxApp.instance.session.snapshot().connectionRuns
+        val column = contentColumn(scroll)
+        val frames = historyRows(column)
+        if (frames.size != runs.size) {
+            render(MiraxApp.instance.session.snapshot())
+            return
         }
+        // Bound once: installed rows and their runs share one index map.
+        val tapped = frames.indexOfFirst { historyHeaderOf(it) === header }
+        if (tapped < 0 || tapped >= runs.size) return
+        val tappedKey = historyKey(runs[tapped])
+        historyOpenKey.retainAll(runs.map(::historyKey).toSet())
+        frames.forEachIndexed { index, frame ->
+            val rowHeader = historyHeaderOf(frame)
+            if (index != tapped && frame.childCount > 1) {
+                closeHistoryFrame(frame)
+                applyHistoryHeaderState(rowHeader, false)
+            }
+        }
+        val frame = frames[tapped]
+        val rowHeader = historyHeaderOf(frame)
+        if (frame.childCount > 1) {
+            closeHistoryFrame(frame)
+            historyOpenKey.remove(tappedKey)
+            applyHistoryHeaderState(rowHeader, false)
+        } else {
+            addHistoryDetail(frame, runs[tapped])
+            historyOpenKey.clear()
+            historyOpenKey.add(tappedKey)
+            applyHistoryHeaderState(rowHeader, true)
+        }
+        historyToggleAttached(header)
+    }
+
+    private fun addHistoryDetail(frame: LinearLayout, run: ConnectionRun) {
         val labelWidth = factLabelColumnWidth(
             (run.metadata + run.configuration).map { it.label },
         )
@@ -2252,9 +2335,41 @@ class MainActivity : AppCompatActivity() {
         frame.addView(kv(run.metadata.map { it.label to it.value }, labelWidth))
         frame.addView(frameLabel(getString(R.string.history_configuration), topDp = 16))
         frame.addView(kv(run.configuration.map { it.label to it.value }, labelWidth))
-        frame.addView(frameLabel(getString(R.string.history_log), topDp = 16))
-        frame.addView(logText(run.log.ifBlank { getString(R.string.fact_none) }))
-        return frame
+        frame.addView(historyLogScroller(run.log.ifBlank { getString(R.string.fact_none) }))
+    }
+
+    private fun historyKey(run: ConnectionRun): String = "${run.startedAtEpochMs}:${run.remoteHost}:${run.succeeded}"
+
+    private fun closeHistoryFrame(frame: LinearLayout) {
+        while (frame.childCount > 1) frame.removeViewAt(1)
+    }
+
+    private fun historyLogScroller(text: String): ScrollView {
+        val log = logText(text)
+        val frame = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(R.color.mirax_frame, 16, R.color.mirax_stroke, 1)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+            addView(frameLabel(getString(R.string.history_log), topDp = 0))
+            addView(log)
+        }
+        return ScrollView(this).apply {
+            tag = "history-terminal"
+            isFillViewport = false
+            isNestedScrollingEnabled = true
+            visibility = View.VISIBLE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(140),
+            ).apply { topMargin = dp(16) }
+            addView(
+                frame,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
     }
 
     private fun kv(rows: List<Pair<String, String>>, labelWidth: Int): TableLayout {
@@ -3299,79 +3414,268 @@ class MainActivity : AppCompatActivity() {
             tag = "debug"
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
         })
-        column.addView(switchRow(
-            getString(R.string.camera_cutout_affects_layout),
-            snapshot.cameraCutoutAffectsLayout,
-        ) { enabled ->
-            val session = MiraxApp.instance.session
-            session.handle(SessionAction.SetCameraCutoutAffectsLayout(enabled))
-            persist(session)
-            render(session.snapshot())
-            refreshDashboardInsets()
-        }.apply {
-            tag = "cutout"
+        val cutoutHint = hint(getString(R.string.camera_cutout_affects_layout_hint)).apply {
+            tag = "cutout-hint"
+            visibility = View.GONE
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
+        }
+        column.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "cutout-row"
+            val cutoutSwitch = switchRow(
+                getString(R.string.camera_cutout_affects_layout),
+                snapshot.cameraCutoutAffectsLayout,
+            ) { enabled ->
+                val session = MiraxApp.instance.session
+                session.handle(SessionAction.SetCameraCutoutAffectsLayout(enabled))
+                persist(session)
+                render(session.snapshot())
+                refreshDashboardInsets()
+            }.apply {
+                tag = "cutout"
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    topMargin = dp(8)
+                }
+            }
+            addView(cutoutSwitch)
+            addView(infoToggle(
+                "cutout-info",
+                cutoutHint,
+                R.string.cutout_info_label,
+                R.string.cutout_info_expanded,
+                R.string.cutout_info_collapsed,
+            ))
         })
-        column.addView(hint(getString(R.string.camera_cutout_affects_layout_hint)).apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
-        })
-        column.addView(section(getString(R.string.broadcast_auto_stop)).apply {
+        column.addView(cutoutHint)
+        val autoStopTitle = section(getString(R.string.broadcast_auto_stop)).apply {
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
+            layoutParams.width = 0
+            (layoutParams as LinearLayout.LayoutParams).weight = 1f
+        }
+        val autoStopHint = hint(getString(R.string.broadcast_auto_stop_hint)).apply {
+            tag = "auto-stop-hint"
+            visibility = View.GONE
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
+        }
+        val autoStopInfo = infoToggle(
+            "auto-stop-info",
+            autoStopHint,
+            R.string.auto_stop_info_label,
+            R.string.auto_stop_info_expanded,
+            R.string.auto_stop_info_collapsed,
+        )
+        column.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(autoStopTitle)
+            addView(autoStopInfo)
         })
         column.addView(autoStopRow(snapshot.broadcastAutoStopMinutes))
-        column.addView(hint(getString(R.string.broadcast_auto_stop_hint)).apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
-        })
+        column.addView(autoStopHint)
         return column
     }
 
     private fun autoStopRow(minutes: Int): LinearLayout {
         return LinearLayout(this).apply {
+            tag = "auto-stop-row"
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(stepButton("−") { changeAutoStopMinutes(-1) })
+            val minus = stepButton("−", R.string.broadcast_auto_stop_decrease) { changeAutoStopMinutes(-1) }
+            addView(minus)
+            setStepperRepeat(minus, -1)
             addView(TextView(context).apply {
                 tag = "auto-stop"
-                text = getString(R.string.broadcast_auto_stop_value, minutes)
+                text = formatAutoStop(minutes)
+                contentDescription = autoStopDescription(minutes)
                 textSize = 18f
                 gravity = Gravity.CENTER
                 setTextColor(getColor(R.color.mirax_on_surface))
+                isFocusable = true
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
-            addView(stepButton("+") { changeAutoStopMinutes(1) })
+            val plus = stepButton("+", R.string.broadcast_auto_stop_increase) { changeAutoStopMinutes(1) }
+            addView(plus)
+            setStepperRepeat(plus, 1)
         }
     }
 
-    private fun stepButton(label: String, onClick: () -> Unit): TextView {
+    private fun stepButton(label: String, labelRes: Int, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
+            contentDescription = getString(labelRes)
             textSize = 22f
             gravity = Gravity.CENTER
             setTextColor(getColor(R.color.mirax_on_surface))
             background = rounded(R.color.mirax_chip, 16)
             isClickable = true
             isFocusable = true
+            minHeight = dp(48)
+            minimumWidth = dp(48)
             setOnClickListener { onClick() }
+            clipRipple(this)
             layoutParams = LinearLayout.LayoutParams(dp(56), dp(48))
         }
     }
 
-    private fun changeAutoStopMinutes(delta: Int) {
+    private fun changeAutoStopMinutes(delta: Int): Boolean {
         val session = MiraxApp.instance.session
-        val next = session.snapshot().broadcastAutoStopMinutes + delta
+        val current = session.snapshot().broadcastAutoStopMinutes
+        val next = (current + delta).coerceIn(
+            DisplayPreferences.AUTO_STOP_DISABLED_MINUTES,
+            DisplayPreferences.AUTO_STOP_MAX_MINUTES,
+        )
+        if (next == current) return false
         session.handle(SessionAction.SetBroadcastAutoStopMinutes(next))
         render(SessionHost.commit(this))
+        return true
+    }
+
+    private fun formatAutoStop(minutes: Int): String {
+        return if (minutes <= 0) {
+            getString(R.string.broadcast_auto_stop_off)
+        } else {
+            getString(R.string.broadcast_auto_stop_value, minutes)
+        }
+    }
+
+    private fun autoStopDescription(minutes: Int): String {
+        return "${formatAutoStop(minutes)}. ${getString(R.string.broadcast_auto_stop_adjust_hint)}"
+    }
+
+    private fun infoToggle(
+        tagValue: String,
+        hintView: TextView,
+        labelRes: Int,
+        expandedRes: Int,
+        collapsedRes: Int,
+    ): TextView {
+        return TextView(this).apply {
+            tag = tagValue
+            text = "ⓘ"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            minimumWidth = dp(48)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setTextColor(getColor(R.color.mirax_muted))
+            background = rounded(R.color.mirax_chip, 16)
+            isClickable = true
+            isFocusable = true
+            contentDescription = getString(labelRes)
+            setOnClickListener {
+                val nowVisible = hintView.visibility != View.VISIBLE
+                hintView.visibility = if (nowVisible) View.VISIBLE else View.GONE
+                isSelected = nowVisible
+                stateDescription = getString(if (nowVisible) expandedRes else collapsedRes)
+            }
+            isSelected = false
+            stateDescription = getString(collapsedRes)
+            clipRipple(this)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        }
+    }
+
+    private fun setStepperRepeat(button: TextView, delta: Int) {
+        // Sticky cancel: leaving bounds ends this press; re-enter then UP never clicks.
+        var invalidated = false
+        var holdFired = false
+        val holdRunnable = object : Runnable {
+            override fun run() {
+                if (!button.isAttachedToWindow || !button.isPressed || invalidated) return
+                holdFired = true
+                // Bound reached: stop repeat, no trailing increment.
+                if (!changeAutoStopMinutes(delta)) {
+                    invalidated = true
+                    button.isPressed = false
+                    button.removeCallbacks(this)
+                    return
+                }
+                val pause = (ViewConfiguration.getLongPressTimeout() / 3).toLong().coerceIn(40L, 150L)
+                button.postDelayed(this, pause)
+            }
+        }
+        // Touch path handles repeat; native click still serves keyboard/TalkBack.
+        button.setOnTouchListener { touchView, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    invalidated = false
+                    holdFired = false
+                    touchView.parent?.requestDisallowInterceptTouchEvent(true)
+                    button.isPressed = true
+                    button.removeCallbacks(holdRunnable)
+                    button.postDelayed(holdRunnable, ViewConfiguration.getLongPressTimeout().toLong())
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val w = button.width.toFloat()
+                    val h = button.height.toFloat()
+                    if (invalidated || event.x !in 0f..w || event.y !in 0f..h) {
+                        invalidated = true
+                        button.isPressed = false
+                        button.removeCallbacks(holdRunnable)
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    touchView.parent?.requestDisallowInterceptTouchEvent(false)
+                    val fired = holdFired
+                    val wasInvalid = invalidated
+                    invalidated = true
+                    button.isPressed = false
+                    button.removeCallbacks(holdRunnable)
+                    // Hold already stepped; tap steps exactly once; stale UP never clicks.
+                    if (!wasInvalid && !fired) touchView.performClick()
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    touchView.parent?.requestDisallowInterceptTouchEvent(false)
+                    invalidated = true
+                    button.isPressed = false
+                    button.removeCallbacks(holdRunnable)
+                }
+            }
+            true
+        }
+        button.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                v.removeCallbacks(holdRunnable)
+            }
+        })
     }
 
     private fun buildAbout(): LinearLayout {
         val column = column()
-        column.addView(pageTitle(getString(R.string.nav_about)))
-        column.addView(kicker(getString(R.string.about_app_label)))
-        column.addView(valueText(getString(R.string.app_name)))
-        column.addView(kicker(getString(R.string.about_version)))
-        column.addView(valueText(versionName()))
+        val markSize = dp(40)
+        val brandRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_mirax_mark)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                isFocusable = false
+            }, LinearLayout.LayoutParams(markSize, markSize))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(this@MainActivity).apply {
+                    text = getString(R.string.app_name)
+                    textSize = 22f
+                    typeface = weight(650)
+                    setTextColor(getColor(R.color.mirax_on_surface))
+                    isAccessibilityHeading = true
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = versionName()
+                    textSize = 13f
+                    setTextColor(getColor(R.color.mirax_muted))
+                    setPadding(0, dp(4), 0, 0)
+                })
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(12)
+            })
+        }
+        column.addView(brandRow)
         column.addView(hint(getString(R.string.about_body)).apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(16)
         })
         return column
     }
@@ -4080,6 +4384,8 @@ class MainActivity : AppCompatActivity() {
         private const val WIDE_BREAKPOINT_DP = 600
         private const val STATE_PAGE = "dashboard_page"
         private const val STATE_HOME = "dashboard_home"
+        private const val PERMISSION_GUIDE_URL =
+            "https://github.com/Morishima-Yoru/Mirax#other-privilege-paths"
 
         @Volatile
         private var showing: Boolean = false

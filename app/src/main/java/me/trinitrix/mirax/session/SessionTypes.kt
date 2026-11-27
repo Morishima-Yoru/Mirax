@@ -341,8 +341,8 @@ data class SessionSettings(
     val touchEnabled: Boolean = true,
     val showDebugMessages: Boolean = true,
     val cameraCutoutAffectsLayout: Boolean = false,
-    /** Minutes of advertising before it turns itself off. Default one minute. */
-    val broadcastAutoStopMinutes: Int = 1,
+    /** Minutes of advertising before it turns itself off. 0 disables. Default five minutes. */
+    val broadcastAutoStopMinutes: Int = 5,
     /** Show debug overlay with stream info, frame tree, and crop controls. */
     val showDebugOverlay: Boolean = false,
     /** Enable/disable the control panel. Default true. */
@@ -458,6 +458,7 @@ data class SessionSnapshot(
     val widgetStatus: WidgetStatus,
     val advertisingEnabled: Boolean,
     val shouldRequestShizukuPermission: Boolean,
+    val canOfferShizukuPermission: Boolean = false,
     val canReadWmSize: Boolean,
     /**
      * True after a privilege owner failed to arm listening, or while frozen
@@ -517,7 +518,7 @@ data class SessionSnapshot(
     /** Source device name for display, if set. */
     val sourceDeviceName: String? = null,
     /** Minutes until an active broadcast turns itself off. */
-    val broadcastAutoStopMinutes: Int = 1,
+    val broadcastAutoStopMinutes: Int = 5,
     /**
      * English handshake lines for the open attempt. Empty unless the phase
      * is [ScreenPhase.CONNECTING] and [showDebugMessages] is true. The underlying
@@ -783,7 +784,7 @@ sealed interface SessionAction {
     /** User asked whether dashboard padding should clear the camera cutout. */
     data class SetCameraCutoutAffectsLayout(val enabled: Boolean) : SessionAction
 
-    /** Minutes until an active broadcast turns itself off. Clamped to 1–180. */
+    /** Minutes until an active broadcast turns itself off. 0 disables; clamped to 0–180. */
     data class SetBroadcastAutoStopMinutes(val minutes: Int) : SessionAction
 
     /**

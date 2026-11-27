@@ -15,7 +15,6 @@ class StandbySettingsPanelAccessibilityTest {
 
     private class FakeControl(override val viewId: Int) : StandbySettingsPanelA11y.OptionControl {
         override var checked: Boolean = false
-        override var label: String = "label"
         override var description: String? = "base"
         override var minWidthPx: Int = 0
         override var minimumWidthPx: Int = 0
@@ -74,24 +73,22 @@ class StandbySettingsPanelAccessibilityTest {
     }
 
     @Test
-    fun selectionSyncsDescriptionWithSelectedSemantics() {
+    fun selectionSetsCheckedAndBaseDescription() {
         val control = FakeControl(1)
-        StandbySettingsPanelA11y.applySelection(control, "base", " (selected)", true)
+        StandbySettingsPanelA11y.applySelection(control, "base", true)
         assertThat(control.checked).isTrue()
-        assertThat(control.description).isEqualTo("base (selected)")
-        assertThat(control.label).isEqualTo("label (selected)")
+        assertThat(control.description).isEqualTo("base")
     }
 
     @Test
-    fun deselectionLeavesNoSelectedResidue() {
-        val control = FakeControl(1)
-        control.label = "label (selected)"
-        control.description = "base (selected)"
-        control.checked = true
-        StandbySettingsPanelA11y.applySelection(control, "base", " (selected)", false)
+    fun deselectionClearsCheckedAndKeepsBaseDescription() {
+        val control = FakeControl(1).apply {
+            checked = true
+            description = "base"
+        }
+        StandbySettingsPanelA11y.applySelection(control, "base", false)
         assertThat(control.checked).isFalse()
         assertThat(control.description).isEqualTo("base")
-        assertThat(control.label).isEqualTo("label")
     }
 
     @Test
