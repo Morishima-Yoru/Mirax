@@ -151,6 +151,9 @@
     <string name="history_metadata">中繼資料</string>
     <string name="history_configuration">設定值</string>
     <string name="history_log">除錯紀錄</string>
+    <string name="history_log_hint">這筆連線的事件與錯誤。</string>
+    <string name="history_standard_modes_more">+ %1$d 組</string>
+    <string name="history_standard_modes_less">收合</string>
     <string name="history_unknown_host">未知來源</string>
     <string name="history_empty">還沒有連線紀錄。</string>
     <plurals name="history_count">
@@ -207,7 +210,7 @@
     <string name="max_video_bitrate">最大視訊碼率</string>
     <string name="max_video_bitrate_unit">kbps</string>
     <string name="max_video_bitrate_hint">1000–40000，重新連線後生效。</string>
-    <string name="about_body">Windows Miracast 第二螢幕 · Android 14+</string>
+    <string name="about_body">把 Windows 桌面無線延伸到 Android。</string>
     <string name="overlay_request_title">顯示在其他應用程式上層</string>
     <string name="overlay_request_body">浮動球需要顯示在其他應用程式上層。系統會顯示權限提示。</string>
     <string name="overlay_deny">不允許</string>

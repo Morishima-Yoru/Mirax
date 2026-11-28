@@ -152,6 +152,9 @@
     <string name="history_metadata">Metadata</string>
     <string name="history_configuration">Settings</string>
     <string name="history_log">Debug log</string>
+    <string name="history_log_hint">Connection events and errors.</string>
+    <string name="history_standard_modes_more">+ %1$d more</string>
+    <string name="history_standard_modes_less">Show less</string>
     <string name="history_unknown_host">Unknown source</string>
     <string name="history_empty">No connections yet.</string>
     <plurals name="history_count">
@@ -209,7 +212,7 @@
     <string name="max_video_bitrate">Max video bitrate</string>
     <string name="max_video_bitrate_unit">kbps</string>
     <string name="max_video_bitrate_hint">1000–40000. Reconnect to apply.</string>
-    <string name="about_body">Windows Miracast second screen · Android 14+</string>
+    <string name="about_body">Extend your Windows desktop wirelessly to Android.</string>
     <string name="overlay_request_title">Display over other apps</string>
     <string name="overlay_request_body">The floating ball needs permission to display over other apps. Android will show the permission prompt.</string>
     <string name="overlay_deny">Don\'t allow</string>

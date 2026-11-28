@@ -1681,7 +1681,7 @@ class MainActivity : AppCompatActivity() {
             Page.ADVANCED -> buildAdvanced(snapshot)
             Page.ABOUT -> buildAbout()
         }
-        return scroll(content).apply { tag = target }
+        return scroll(content, target == Page.ABOUT).apply { tag = target }
     }
 
     private fun updatePage(root: View, target: Page, snapshot: SessionSnapshot) {
@@ -2322,6 +2322,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun addHistoryDetail(frame: LinearLayout, run: ConnectionRun) {
         val labelWidth = factLabelColumnWidth(
+            frame,
             (run.metadata + run.configuration).map { it.label },
         )
         frame.addView(frameLabel(getString(R.string.history_metadata), topDp = 16))
@@ -2331,41 +2332,111 @@ class MainActivity : AppCompatActivity() {
         frame.addView(historyLogScroller(run.log.ifBlank { getString(R.string.fact_none) }))
     }
 
+    private fun historyModesValue(label: String, value: String): View {
+        // Long multi-mode lists stay an ordinary Settings fact: first 3, then +N.
+        val formatted = factValue(label, value)
+        val modes = formatted.split("\n").filter { it.isNotBlank() }
+        if (label != "standard modes" || modes.size <= 3) {
+            return TextView(this).apply {
+                text = formatted
+                textSize = 14f
+                setTextColor(getColor(R.color.mirax_on_surface))
+                setLineSpacing(0f, 1.45f)
+            }
+        }
+        val full = modes.joinToString("\n")
+        val head = modes.take(3).joinToString("\n")
+        val restCount = modes.size - 3
+        val body = TextView(this).apply {
+            text = head
+            textSize = 14f
+            setTextColor(getColor(R.color.mirax_on_surface))
+            setLineSpacing(0f, 1.45f)
+        }
+        val toggle = TextView(this).apply {
+            tag = "history-standard-modes"
+            textSize = 14f
+            setTextColor(getColor(R.color.mirax_muted))
+            setLineSpacing(0f, 1.45f)
+            minHeight = dp(48)
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            val collapsed = getString(R.string.history_standard_modes_more, restCount)
+            text = collapsed
+            contentDescription = collapsed
+            stateDescription = getString(R.string.history_collapsed)
+            clipRipple(this)
+            setOnClickListener {
+                val expanded = body.text.toString() != full
+                body.text = if (expanded) full else head
+                val shown = if (expanded) {
+                    getString(R.string.history_standard_modes_less)
+                } else {
+                    collapsed
+                }
+                text = shown
+                contentDescription = shown
+                isSelected = expanded
+                stateDescription = getString(
+                    if (expanded) R.string.history_expanded else R.string.history_collapsed,
+                )
+            }
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(body)
+            addView(toggle)
+        }
+    }
+
     private fun historyKey(run: ConnectionRun): String = "${run.startedAtEpochMs}:${run.remoteHost}:${run.succeeded}"
 
     private fun closeHistoryFrame(frame: LinearLayout) {
         while (frame.childCount > 1) frame.removeViewAt(1)
     }
 
-    private fun historyLogScroller(text: String): ScrollView {
+    private fun historyLogScroller(text: String): View {
         val log = logText(text)
-        val frame = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(R.color.mirax_frame, 16, R.color.mirax_stroke, 1)
-            setPadding(dp(16), dp(18), dp(16), dp(16))
-            addView(frameLabel(getString(R.string.history_log), topDp = 0))
-            addView(log)
-        }
-        return ScrollView(this).apply {
+        val viewportDp = (resources.configuration.screenHeightDp / 2).coerceIn(180, 280)
+        val body = ScrollView(this).apply {
             tag = "history-terminal"
             isFillViewport = false
             isNestedScrollingEnabled = true
             visibility = View.VISIBLE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(140),
-            ).apply { topMargin = dp(16) }
+                dp(viewportDp),
+            )
             addView(
-                frame,
+                log,
                 ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ),
             )
         }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(16) }
+            background = rounded(R.color.mirax_frame, 16, R.color.mirax_stroke, 1)
+            setPadding(dp(16), dp(18), dp(16), dp(16))
+            addView(frameLabel(getString(R.string.history_log), topDp = 0))
+            addView(hint(getString(R.string.history_log_hint)).apply {
+                textSize = 13f
+                setPadding(0, dp(4), 0, dp(8))
+            })
+            addView(body)
+        }
     }
 
-    private fun kv(rows: List<Pair<String, String>>, labelWidth: Int): TableLayout {
+    private fun kv(
+        rows: List<Pair<String, String>>,
+        labelWidth: Int,
+    ): TableLayout {
         return TableLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2393,11 +2464,15 @@ class MainActivity : AppCompatActivity() {
                             },
                         )
                         addView(
-                            TextView(context).apply {
-                                text = factValue(label, value)
-                                textSize = 14f
-                                setTextColor(getColor(R.color.mirax_on_surface))
-                                setLineSpacing(0f, 1.45f)
+                            if (label == "standard modes") {
+                                historyModesValue(label, value)
+                            } else {
+                                TextView(context).apply {
+                                    text = factValue(label, value)
+                                    textSize = 14f
+                                    setTextColor(getColor(R.color.mirax_on_surface))
+                                    setLineSpacing(0f, 1.45f)
+                                }
                             },
                             TableRow.LayoutParams(
                                 0,
@@ -2417,7 +2492,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun factLabelColumnWidth(labels: List<String>): Int {
+    private fun factLabelColumnWidth(frame: LinearLayout, labels: List<String>): Int {
         val paint = TextPaint(TextPaint.ANTI_ALIAS_FLAG).apply {
             textSize = TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_SP,
@@ -2426,7 +2501,15 @@ class MainActivity : AppCompatActivity() {
             )
         }
         val widest = labels.maxOfOrNull { paint.measureText(factLabel(it)) } ?: 0f
-        return widest.toInt().coerceAtLeast(dp(72))
+        val frameWidthPx = if (frame.width > 0) {
+            frame.width
+        } else {
+            dp(minOf(resources.configuration.screenWidthDp, 480) - 2 * 28)
+        }
+        val horizontal = frame.paddingLeft + frame.paddingRight + dp(12)
+        // Keep value col usable: labels take roughly half fact width.
+        val cap = ((frameWidthPx - horizontal).coerceAtLeast(0)) / 2
+        return minOf(widest.toInt().coerceAtLeast(dp(72)), cap)
     }
 
     private fun factLabel(label: String): String {
@@ -3416,6 +3499,10 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             tag = "cutout-row"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
             val cutoutSwitch = switchRow(
                 getString(R.string.camera_cutout_affects_layout),
                 snapshot.cameraCutoutAffectsLayout,
@@ -3427,9 +3514,7 @@ class MainActivity : AppCompatActivity() {
                 refreshDashboardInsets()
             }.apply {
                 tag = "cutout"
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    topMargin = dp(8)
-                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             addView(cutoutSwitch)
             addView(infoToggle(
@@ -3438,7 +3523,12 @@ class MainActivity : AppCompatActivity() {
                 R.string.cutout_info_label,
                 R.string.cutout_info_expanded,
                 R.string.cutout_info_collapsed,
-            ))
+            ).apply {
+                (layoutParams as LinearLayout.LayoutParams).apply {
+                    marginStart = dp(8)
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+            })
         })
         column.addView(cutoutHint)
         val autoStopTitle = section(getString(R.string.broadcast_auto_stop)).apply {
@@ -3636,39 +3726,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildAbout(): LinearLayout {
-        val column = column()
-        val markSize = dp(40)
-        val brandRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.ic_mirax_mark)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                isFocusable = false
-            }, LinearLayout.LayoutParams(markSize, markSize))
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(TextView(this@MainActivity).apply {
-                    text = getString(R.string.app_name)
-                    textSize = 22f
-                    typeface = weight(650)
-                    setTextColor(getColor(R.color.mirax_on_surface))
-                    isAccessibilityHeading = true
-                })
-                addView(TextView(this@MainActivity).apply {
-                    text = versionName()
-                    textSize = 13f
-                    setTextColor(getColor(R.color.mirax_muted))
-                    setPadding(0, dp(4), 0, 0)
-                })
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(12)
-            })
-        }
-        column.addView(brandRow)
+        val column = column().apply { gravity = Gravity.CENTER_HORIZONTAL }
+        column.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_mirax_mark)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            isFocusable = false
+        }, LinearLayout.LayoutParams(dp(84), dp(84)).apply { topMargin = dp(26) })
+        column.addView(TextView(this).apply {
+            text = getString(R.string.app_name)
+            textSize = 26f
+            typeface = weight(650)
+            setTextColor(getColor(R.color.mirax_on_surface))
+            gravity = Gravity.CENTER
+            isAccessibilityHeading = true
+        })
+        column.addView(TextView(this).apply {
+            text = versionName()
+            textSize = 13f
+            setTextColor(getColor(R.color.mirax_muted))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, 0)
+        })
+        column.addView(View(this).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            isFocusable = false
+            setBackgroundColor(getColor(R.color.mirax_accent))
+        }, LinearLayout.LayoutParams(dp(44), dp(2)).apply { topMargin = dp(20) })
         column.addView(hint(getString(R.string.about_body)).apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(16)
+            gravity = Gravity.CENTER
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
         })
         return column
     }
@@ -3877,14 +3964,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun scroll(content: LinearLayout): ScrollView {
+    private fun scroll(content: LinearLayout, centerContent: Boolean = false): ScrollView {
         val host = FrameLayout(this)
         host.addView(
             content,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-            ),
+            ).apply {
+                // Other pages keep left alignment; About centers its capped column.
+                if (centerContent) gravity = Gravity.CENTER_HORIZONTAL
+            },
         )
         val maxWidth = dp(480)
         host.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->

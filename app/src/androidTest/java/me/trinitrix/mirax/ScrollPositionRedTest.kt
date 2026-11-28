@@ -79,6 +79,7 @@ class ScrollPositionRedTest {
                 val terminal = terminalState(scenario, HEADER_A)
                 assertTrue("History terminal height INCOMPLETE: ${terminal.first}", terminal.first in 1..1000)
                 assertTrue("History terminal must scroll internally", terminal.second)
+                assertHistoryUx(scenario, HEADER_A, terminal.first)
                 onActivity(scenario) { innerScroll(it, HEADER_A).scrollTo(0, 100_000) }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 val innerAfter = terminalState(scenario, HEADER_A)
@@ -318,6 +319,115 @@ class ScrollPositionRedTest {
     private fun innerScroll(activity: MainActivity, index: Int): ScrollView {
         val frame = headers(activity)[index].parent as LinearLayout
         return requireNotNull(frame.findViewWithTag("history-terminal"))
+    }
+
+    private data class HistoryUxSetup(val screenHeightDp: Int, val density: Float)
+
+    /** History UX acceptance on the already-open row; leaves row open and modes collapsed. */
+    private fun assertHistoryUx(scenario: ActivityScenario<MainActivity>, index: Int, terminalHeight: Int) {
+        val setup = onActivityValue(scenario) { activity ->
+            val host = headers(activity)[index].contentDescription.toString().split(",").first().trim()
+            val run = MiraxApp.instance.session.snapshot().connectionRuns
+                .firstOrNull { it.remoteHost == host }
+                ?: error("History UX fixture INCOMPLETE: no run for $host")
+            val modes = run.configuration.firstOrNull { it.label == "standard modes" }
+                ?.value.orEmpty().split(", ").filter { it.isNotBlank() }
+            check(modes.size > 3) { "History UX fixture INCOMPLETE: standard modes <=3 for $host" }
+            val full = modes.joinToString("\n")
+            val preview = modes.take(3).joinToString("\n")
+            val remainder = modes.size - 3
+            val isZh = activity.resources.configuration.locales[0].language == "zh"
+            val moreExpected = if (isZh) "+ $remainder 組" else "+ $remainder more"
+            val collapsed = activity.getString(R.string.history_collapsed)
+            val expanded = activity.getString(R.string.history_expanded)
+            val logHint = activity.getString(R.string.history_log_hint)
+            val modesLabel = activity.getString(R.string.fact_standard_modes)
+            val muted = activity.getColor(R.color.mirax_muted)
+            fun isBold(view: TextView): Boolean =
+                ((view.typeface?.style ?: android.graphics.Typeface.NORMAL) and android.graphics.Typeface.BOLD) != 0 ||
+                    view.paint.isFakeBoldText
+            val frame = headers(activity)[index].parent as LinearLayout
+            val labelViews = shownTextViews(frame).filter { it.text.toString() == modesLabel }
+            check(labelViews.size == 1) { "Standard modes label count=${labelViews.size}, need 1 <$modesLabel>" }
+            check(labelViews.single().currentTextColor == muted) { "Standard modes label must use mirax_muted" }
+            check(!isBold(labelViews.single())) { "Standard modes label must be nonbold" }
+            val refLabel = activity.getString(R.string.fact_broadcast_name)
+            val refViews = shownTextViews(frame).filter { it.text.toString() == refLabel }
+            check(refViews.size == 1) { "Reference label count=${refViews.size}, need 1 <$refLabel>" }
+            check(refViews.single().currentTextColor == labelViews.single().currentTextColor) {
+                "Standard modes label color must match ordinary Settings labels"
+            }
+            check(!isBold(refViews.single())) { "Reference label fixture INCOMPLETE: bold <$refLabel>" }
+            val toggle = requireNotNull(frame.findViewWithTag<TextView>("history-standard-modes"))
+            check(toggle.stateDescription.toString() == collapsed) {
+                "History modes must start collapsed, got ${toggle.stateDescription}"
+            }
+            check(toggle.text.toString() == moreExpected) {
+                "History modes toggle <${toggle.text}> need <$moreExpected>"
+            }
+            check(shownTextViews(frame).count { it.text.toString() == preview } == 1) {
+                "History modes preview missing first 3 <$preview>"
+            }
+            check(shownTextViews(frame).none { it.text.toString() == full }) {
+                "History modes leaked full list while collapsed"
+            }
+            toggle.performClick()
+            check(toggle.stateDescription.toString() == expanded) {
+                "History modes must expand, got ${toggle.stateDescription}"
+            }
+            check(shownTextViews(frame).count { it.text.toString() == full } == 1) {
+                "History modes missing exact list after expand"
+            }
+            toggle.performClick()
+            check(toggle.stateDescription.toString() == collapsed) {
+                "History modes must re-collapse, got ${toggle.stateDescription}"
+            }
+            check(toggle.text.toString() == moreExpected) {
+                "History modes toggle after re-collapse <${toggle.text}> need <$moreExpected>"
+            }
+            check(shownTextViews(frame).count { it.text.toString() == preview } == 1) {
+                "History modes preview missing after re-collapse <$preview>"
+            }
+            check(shownTextViews(frame).none { it.text.toString() == full }) {
+                "History modes leaked full list after re-collapse"
+            }
+            val terminal = frame.findViewWithTag<ScrollView>("history-terminal")
+            val hintViews = shownTextViews(frame).filter { it.text.toString() == logHint }
+            check(hintViews.size == 1) { "History log hint count=${hintViews.size}, need 1" }
+            var parent = hintViews.single().parent as? View
+            while (parent != null && parent !== frame) {
+                check(parent !== terminal) { "History log hint must sit outside history-terminal" }
+                parent = parent.parent as? View
+            }
+            HistoryUxSetup(activity.resources.configuration.screenHeightDp, activity.resources.displayMetrics.density)
+        }
+        val heightDp = (terminalHeight / setup.density).toInt()
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+            putString("history_terminal", "h=${terminalHeight}px (${heightDp}dp) screen=${setup.screenHeightDp}dp")
+        })
+        val dp220 = (220 * setup.density).toInt()
+        val dp280 = (280 * setup.density).toInt()
+        assertTrue(
+            "History terminal too tall: ${terminalHeight}px (${heightDp}dp), cap 280dp",
+            terminalHeight <= dp280 + 1,
+        )
+        if (setup.screenHeightDp / 2 >= 220) {
+            assertTrue(
+                "History terminal too short: ${terminalHeight}px (${heightDp}dp), need 220..280dp",
+                terminalHeight >= dp220 - 1,
+            )
+        }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+    }
+
+    private fun shownTextViews(root: View): List<TextView> {
+        val out = mutableListOf<TextView>()
+        fun walk(view: View) {
+            if (view is TextView && view.visibility == View.VISIBLE) out.add(view)
+            if (view is ViewGroup) for (i in 0 until view.childCount) walk(view.getChildAt(i))
+        }
+        walk(root)
+        return out
     }
 
     private fun terminalState(scenario: ActivityScenario<MainActivity>, index: Int): Triple<Int, Boolean, Int> =

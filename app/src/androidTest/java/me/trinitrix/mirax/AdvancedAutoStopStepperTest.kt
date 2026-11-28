@@ -1,5 +1,6 @@
 package me.trinitrix.mirax
 
+import android.graphics.Rect
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -12,6 +13,8 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
+import kotlin.math.abs
 import me.trinitrix.mirax.session.SessionAction
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -166,9 +169,33 @@ class AdvancedAutoStopStepperTest {
             scenario.onActivity { activity -> openAdvanced(activity) }
             idle()
             scenario.onActivity { activity ->
+                val cutout = checkNotNull(activity.window.decorView.findViewWithTag<View>("cutout"))
+                val cutoutInfo = infoView(activity, "cutout-info")
+                verifyLaidOut(cutout)
+                verifyLaidOut(cutoutInfo)
+                val cutoutRect = Rect().also { cutout.getGlobalVisibleRect(it) }
+                val infoRect = Rect().also { cutoutInfo.getGlobalVisibleRect(it) }
+                val gapPx = if (infoRect.left >= cutoutRect.right) {
+                    infoRect.left - cutoutRect.right
+                } else {
+                    cutoutRect.left - infoRect.right
+                }
+                val minGapPx = dpPx(activity, 8)
+                assertWithMessage(
+                    "cutout-info vs cutout horizontal gap=${gapPx}px, need >=${minGapPx}px (8dp)",
+                ).that(gapPx).isAtLeast(minGapPx)
+                val overlapPx = minOf(cutoutRect.bottom, infoRect.bottom) - maxOf(cutoutRect.top, infoRect.top)
+                assertThat(overlapPx).isGreaterThan(0)
+                val cutoutCenterY = (cutoutRect.top + cutoutRect.bottom) / 2
+                val infoCenterY = (infoRect.top + infoRect.bottom) / 2
+                assertThat(abs(cutoutCenterY - infoCenterY)).isAtMost(1)
+                val minTargetPx = dpPx(activity, 48)
+                assertThat(cutout.width).isAtLeast(minTargetPx)
+                assertThat(cutout.height).isAtLeast(minTargetPx)
+                assertThat(cutoutInfo.width).isAtLeast(minTargetPx)
+                assertThat(cutoutInfo.height).isAtLeast(minTargetPx)
                 val cutoutHint = hintView(activity, "cutout-hint")
                 val autoHint = hintView(activity, "auto-stop-hint")
-                val cutoutInfo = infoView(activity, "cutout-info")
                 val autoInfo = infoView(activity, "auto-stop-info")
                 assertThat(cutoutHint.visibility).isEqualTo(View.GONE)
                 assertThat(autoHint.visibility).isEqualTo(View.GONE)
@@ -226,6 +253,9 @@ class AdvancedAutoStopStepperTest {
         assertThat(view.width).isGreaterThan(0)
         assertThat(view.height).isGreaterThan(0)
     }
+
+    private fun dpPx(activity: MainActivity, value: Int): Int =
+        (value * activity.resources.displayMetrics.density).toInt()
 
     private fun touch(view: View, action: Int, x: Float, y: Float) {
         val now = SystemClock.uptimeMillis()
