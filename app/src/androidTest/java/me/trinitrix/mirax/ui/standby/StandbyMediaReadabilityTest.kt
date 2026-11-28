@@ -59,7 +59,7 @@ class StandbyMediaReadabilityTest {
                     failureCause = PrePlayFailureCause.PRE_PLAY_TIMEOUT,
                     failureText = "Timeout",
                 ),
-                base.copy(phase = ScreenPhase.FROZEN, shouldOfferShizuku = true),
+                base.copy(phase = ScreenPhase.FROZEN),
                 base.copy(phase = ScreenPhase.WIFI_PAUSED),
             )
             try {
@@ -99,7 +99,7 @@ class StandbyMediaReadabilityTest {
                             )
                             ScreenPhase.FROZEN -> {
                                 // Every theme carries the FROZEN info action on the dock artwork only.
-                                required.add("foreground_shizuku")
+                                Unit
                             }
                             ScreenPhase.WIFI_PAUSED -> required.addAll(
                                 listOf(StandbyForegroundTags.WIFI_WARNING, StandbyForegroundTags.WIFI_STOP),
@@ -275,7 +275,6 @@ class StandbyMediaReadabilityTest {
     private fun callbacks() = StandbyForegroundCallbacks(
         onToggleBroadcast = {},
         onDismissFailure = {},
-        onOpenShizuku = {},
         onShowFrozenInfo = {},
         onOpenSettings = {},
         onStopBroadcastWhilePaused = {},

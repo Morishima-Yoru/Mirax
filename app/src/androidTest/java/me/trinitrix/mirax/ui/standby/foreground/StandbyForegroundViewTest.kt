@@ -317,12 +317,11 @@ class StandbyForegroundViewTest {
                         val callbacks = StandbyForegroundCallbacks(
                             onDismissFailure = { dismissCalls++; view.updateFailure(null, "") },
                             onToggleBroadcast = { otherActions++ }, onOpenSettings = { otherActions++ },
-                            onShowFrozenInfo = { otherActions++ }, onOpenShizuku = { otherActions++ },
+                            onShowFrozenInfo = { otherActions++ },
                             onStopBroadcastWhilePaused = { otherActions++ },
                         )
                         val state = StandbyForegroundState(phase,
                             advertisingEnabled = phase == ScreenPhase.ADVERTISING || phase == ScreenPhase.WIFI_PAUSED,
-                            shouldOfferShizuku = phase == ScreenPhase.FROZEN,
                             isProjecting = phase == ScreenPhase.CONNECTED)
                         view.render(state, "Host title", "HOST STATUS", "Arbitrary host detail", callbacks)
                         val hint = view.findViewWithTag<TextView>("foreground_hint")
@@ -353,7 +352,7 @@ class StandbyForegroundViewTest {
                             assertEquals(hintBefore, hint?.text?.toString())
                         }
                         val retainedActions = when (phase) {
-                            ScreenPhase.FROZEN -> listOf(StandbyForegroundTags.BROADCAST, "foreground_shizuku")
+                            ScreenPhase.FROZEN -> listOf(StandbyForegroundTags.BROADCAST)
                             ScreenPhase.WIFI_PAUSED -> listOf(StandbyForegroundTags.WIFI_STOP)
                             else -> listOf(StandbyForegroundTags.MENU)
                         }
@@ -424,7 +423,7 @@ class StandbyForegroundViewTest {
                 )
                 view.render(state.copy(phase = ScreenPhase.FROZEN), "Title", "FROZEN", "", callbacks)
                 assertEquals(View.VISIBLE, broadcast.visibility)
-                assertNull(view.findViewWithTag<View>(StandbyForegroundTags.FROZEN_INFO))
+                assertNull(view.findViewWithTag<View>("foreground_frozen_info"))
                 assertEquals(0, actions)
             }
         }
@@ -482,7 +481,7 @@ class StandbyForegroundViewTest {
                 assertEquals(0, toggles)
                 //Regression: the dock is the only FROZEN info action on every theme, so no
                 //separate visible text action duplicates it.
-                assertNull(view.findViewWithTag<View>(StandbyForegroundTags.FROZEN_INFO))
+                assertNull(view.findViewWithTag<View>("foreground_frozen_info"))
 
                 view.render(state.copy(phase = ScreenPhase.WIFI_PAUSED, advertisingEnabled = true), "Title", "PAUSED", "", callbacks)
                 assertSame(dock, view.findViewWithTag<View>(StandbyForegroundTags.BROADCAST))

@@ -44,11 +44,40 @@ class BroadcastAutoStopTimerTest {
     }
 
     @Test
-    fun zeroClampsToOneMinute() {
+    fun disabledNeverSchedulesAndStaleExpiryNeverStops() {
+        val harness = Harness(idleSnapshot(minutes = 5))
+        harness.timer.sync(idleSnapshot(minutes = 5))
+        assertThat(harness.fake.scheduled).hasSize(1)
+        val stale = harness.fake.scheduled.single().second
+        // Disable: already armed timer cancelled and expiry suppressed.
+        harness.timer.sync(idleSnapshot(minutes = 0))
+        assertThat(harness.fake.scheduled).isEmpty()
+        harness.current = idleSnapshot(minutes = 0)
+        stale()
+        assertThat(harness.stops).isEqualTo(0)
+        // Re-enable arms a fresh delay.
+        harness.timer.sync(idleSnapshot(minutes = 1))
+        assertThat(harness.fake.scheduled.single().first).isEqualTo(60_000L)
+    }
+
+    @Test
+    fun negativeFallsBackToOneMinute_zeroDisables() {
+        val harness = Harness(idleSnapshot(minutes = 1))
+        harness.timer.sync(idleSnapshot(minutes = -3))
+        assertThat(harness.fake.scheduled.single().first).isEqualTo(60_000L)
+        harness.timer.sync(idleSnapshot(minutes = 0))
+        assertThat(harness.fake.scheduled).isEmpty()
+        harness.timer.sync(idleSnapshot(minutes = 3))
+        assertThat(harness.fake.scheduled.single().first).isEqualTo(3L * 60_000L)
+    }
+
+    @Test
+    fun zeroDisablesTimer_upperLimitUnchanged() {
         val harness = Harness(idleSnapshot(minutes = 1))
         harness.timer.sync(idleSnapshot(minutes = 0))
-        assertThat(harness.fake.scheduled).hasSize(1)
-        assertThat(harness.fake.scheduled.single().first).isEqualTo(60_000L)
+        assertThat(harness.fake.scheduled).isEmpty()
+        harness.timer.sync(idleSnapshot(minutes = 200))
+        assertThat(harness.fake.scheduled.single().first).isEqualTo(180L * 60_000L)
     }
 
     @Test

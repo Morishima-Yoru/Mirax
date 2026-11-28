@@ -10,7 +10,7 @@ internal class DisplayPreferences(
     initialTouchEnabled: Boolean = true,
     initialShowDebugMessages: Boolean = true,
     initialCameraCutoutAffectsLayout: Boolean = false,
-    initialBroadcastAutoStopMinutes: Int = 1,
+    initialBroadcastAutoStopMinutes: Int = 5,
     initialShowDebugOverlay: Boolean = false,
     initialControlPanelEnabled: Boolean = true,
     initialControlPanelEntry: ControlPanelEntry = ControlPanelEntry.FLOATING_BUTTON,
@@ -91,6 +91,20 @@ internal class DisplayPreferences(
     }
 
     companion object {
-        fun clampAutoStopMinutes(minutes: Int): Int = minutes.coerceIn(1, 180)
+        const val AUTO_STOP_DISABLED_MINUTES = 0
+        const val AUTO_STOP_MAX_MINUTES = 180
+        /** Minimum positive countdown; fallback for invalid negative input. */
+        const val AUTO_STOP_INVALID_FALLBACK_MINUTES = 1
+
+        /**
+         * Shared auto-stop range policy: exact 0 is deliberate Off, 1-180
+         * count down, over 180 clamps to 180, negative is invalid and falls
+         * back to 1 so it can never silence into Off.
+         */
+        fun clampAutoStopMinutes(minutes: Int): Int = when {
+            minutes < AUTO_STOP_DISABLED_MINUTES -> AUTO_STOP_INVALID_FALLBACK_MINUTES
+            minutes > AUTO_STOP_MAX_MINUTES -> AUTO_STOP_MAX_MINUTES
+            else -> minutes
+        }
     }
 }

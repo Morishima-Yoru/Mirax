@@ -46,26 +46,15 @@ internal class StandbyForegroundControls(
     private val dismiss = action(StandbyForegroundTags.FAILED_DISMISS, R.string.preplay_failed_dismiss) {
         callbacks.onDismissFailure?.invoke()
     }
-    private val shizuku = action("foreground_shizuku", R.string.frozen_open_shizuku) {
-        callbacks.onOpenShizuku?.invoke()
-    }
     private val warning = notice(StandbyForegroundTags.WIFI_WARNING).apply { setText(R.string.standby_wifi_warning) }
     private val wifiStop = action(StandbyForegroundTags.WIFI_STOP, R.string.standby_wifi_warning_stop) {
         callbacks.onStopBroadcastWhilePaused?.invoke()
     }
     private val failureRow = row(failed, dismiss)
-    // Leading spacer column keeps Shizuku right-aligned in the FROZEN row; the explanation
-    // copy itself belongs to the dialog, so this placeholder carries no text. The boxed info
-    // action is gone: the dock artwork is its single FROZEN affordance on every theme.
-    private val frozenLabel = notice("foreground_frozen_label").apply {
-        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-    }
-    private val frozenRow = row(frozenLabel, shizuku)
     private val wifiRow = row(warning, wifiStop)
     private val notices = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         addView(failureRow)
-        addView(frozenRow)
         addView(wifiRow)
     }
     private val noticeScroll = ScrollView(context).apply {
@@ -229,7 +218,7 @@ internal class StandbyForegroundControls(
         for (notice in listOf(failed, warning)) {
             updateTextSize(notice, 13f)
         }
-        for (action in listOf(dismiss, shizuku, wifiStop)) {
+        for (action in listOf(dismiss, wifiStop)) {
             updateTextSize(action, 12f)
             if (action.minimumWidth != minimumTouchSize) action.minimumWidth = minimumTouchSize
             if (action.minimumHeight != minimumTouchSize) action.minimumHeight = minimumTouchSize
@@ -256,9 +245,7 @@ internal class StandbyForegroundControls(
         phase = state.phase
         val isFrozen = state.phase == ScreenPhase.FROZEN
         val isPaused = state.phase == ScreenPhase.WIFI_PAUSED
-        //Dock broadcast artwork is the only FROZEN info affordance on every theme.
-        shizuku.visibility = if (isFrozen && state.shouldOfferShizuku && callbacks.onOpenShizuku != null) VISIBLE else GONE
-        frozenRow.visibility = if (shizuku.visibility == VISIBLE) VISIBLE else GONE
+        // Privilege actions belong inside the dialog; the dock stays the only FROZEN entry.
         warning.visibility = if (isPaused) VISIBLE else GONE
         wifiStop.visibility = if (isPaused && callbacks.onStopBroadcastWhilePaused != null) VISIBLE else GONE
         wifiRow.visibility = if (isPaused) VISIBLE else GONE
@@ -335,10 +322,10 @@ internal class StandbyForegroundControls(
      */
     private fun measureNotices(width: Int, height: Int, besideDock: Boolean) {
         val actionMaxWidth = if (besideDock) width else (width / 3).coerceAtLeast(minimumTouchSize)
-        for (action in listOf(dismiss, shizuku, wifiStop)) {
+        for (action in listOf(dismiss, wifiStop)) {
             if (action.maxWidth != actionMaxWidth) action.maxWidth = actionMaxWidth
         }
-        for (row in listOf(failureRow, frozenRow, wifiRow)) {
+        for (row in listOf(failureRow, wifiRow)) {
             val actions = (1 until row.childCount).map { row.getChildAt(it) as TextView }
                 .filter { it.visibility == VISIBLE }
             val requiredWidth = minimumTouchSize + if (besideDock) {
@@ -364,7 +351,7 @@ internal class StandbyForegroundControls(
     }
 
     /** @return Whether any notice row is currently visible. */
-    internal fun hasVisibleNotice(): Boolean = listOf(failureRow, frozenRow, wifiRow).any { it.visibility == VISIBLE }
+    internal fun hasVisibleNotice(): Boolean = listOf(failureRow, wifiRow).any { it.visibility == VISIBLE }
 
     /**
      * Validates and pins notices inside an explicit foreground-pixel lane without obstacle inflation.
@@ -386,8 +373,8 @@ internal class StandbyForegroundControls(
         measureNotices(lane.width(), lane.height(), besideDock = true)
         noticeScroll.scrollTo(0, 0)
         noticeScroll.layout(lane.left, lane.top, lane.left + noticeScroll.measuredWidth, lane.top + noticeScroll.measuredHeight)
-        val textViews = listOf(failed, warning, dismiss, shizuku, wifiStop)
-        val visibleActions = listOf(dismiss, shizuku, wifiStop).filter { it.visibility == VISIBLE }
+        val textViews = listOf(failed, warning, dismiss, wifiStop)
+        val visibleActions = listOf(dismiss, wifiStop).filter { it.visibility == VISIBLE }
         val fits = notices.measuredWidth <= lane.width() &&
             notices.measuredHeight <= noticeScroll.measuredHeight &&
             notices.measuredHeight <= lane.height() &&
@@ -522,8 +509,8 @@ internal class StandbyForegroundControls(
         for (view in primary + other) appendVisibleContent(view)
         if (menu.visibility == VISIBLE) obstacles.add(menuHitBounds())
         if (broadcast.visibility == VISIBLE) obstacles.add(Rect(broadcast.left, broadcast.top, broadcast.right, broadcast.bottom))
-        val textViews = listOf(failed, warning, dismiss, shizuku, wifiStop)
-        val visibleActions = listOf(dismiss, shizuku, wifiStop).filter { it.visibility == VISIBLE }
+        val textViews = listOf(failed, warning, dismiss, wifiStop)
+        val visibleActions = listOf(dismiss, wifiStop).filter { it.visibility == VISIBLE }
         val upper = Rect(noticeScroll.left, noticeScroll.top, noticeScroll.right, noticeScroll.bottom)
         if (!noticesBesideDock && upper.left >= 0 && upper.top >= 0 && upper.right <= width && upper.bottom <= height &&
             notices.measuredHeight <= noticeScroll.measuredHeight && textViews.all(::completeTextFits) &&
@@ -579,61 +566,9 @@ internal class StandbyForegroundControls(
                 return
             }
         }
-        if (placeScrolledFrozenExplanation(obstacles)) {
-            noticesBesideDock = false
-            sideFitReported = false
-            return
-        }
         if (!sideFitReported) Log.e("StandbyForeground", "No unobstructed notice viewport can fit the complete actions")
         sideFitReported = true
     }
-
-    /**
-     * Wraps approved FROZEN explanation in its own scroll viewport when the upper slot overflows.
-     * Complete copy stays reachable by scrolling; dock, font sizes and 48dp targets unchanged.
-     * @param obstacles unobstructed primary artwork rectangles in controls pixels.
-     * @return whether placement committed.
-     */
-    private fun placeScrolledFrozenExplanation(obstacles: List<Rect>): Boolean {
-        val frozenExplains = frozenRow.visibility == VISIBLE &&
-            failureRow.visibility != VISIBLE && wifiRow.visibility != VISIBLE
-        if (!frozenExplains) return false
-        val dockTop = if (broadcast.visibility == VISIBLE) minOf(actionTop, broadcast.top) else actionTop + actionSize
-        val bandBottom = (dockTop - dp(6f)).coerceAtLeast(0)
-        val yEdges = (listOf(0, bandBottom) + obstacles.flatMap { listOf(it.top, it.bottom) })
-            .map { it.coerceIn(0, bandBottom) }.distinct().sorted()
-        var bestTop = 0
-        var bestBottom = 0
-        for (topIndex in yEdges.indices) {
-            for (bottomIndex in topIndex + 1 until yEdges.size) {
-                val band = Rect(0, yEdges[topIndex], width, yEdges[bottomIndex])
-                if (band.height() < minimumTouchSize) continue
-                if (obstacles.any { Rect.intersects(it, band) }) continue
-                if (band.height() > bestBottom - bestTop) {
-                    bestTop = band.top
-                    bestBottom = band.bottom
-                }
-            }
-        }
-        if (bestBottom - bestTop < minimumTouchSize) return false
-        measureNotices(width, bestBottom - bestTop, besideDock = false)
-        val scrollWidth = noticeScroll.measuredWidth
-        val scrollHeight = noticeScroll.measuredHeight
-        val actions = listOf(shizuku).filter { it.visibility == VISIBLE }
-        if (scrollWidth < minimumTouchSize || scrollHeight < minimumTouchSize ||
-            actions.any { it.width > scrollWidth || it.height > scrollHeight }
-        ) {
-            measureUpperNotice()
-            return false
-        }
-        val noticeLeft = ((viewportWidth - scrollWidth) / 2 - left)
-            .coerceIn(0, (width - scrollWidth).coerceAtLeast(0))
-        val noticeTop = (bestBottom - scrollHeight).coerceAtLeast(bestTop)
-        noticeScroll.scrollTo(0, 0)
-        noticeScroll.layout(noticeLeft, noticeTop, noticeLeft + scrollWidth, noticeTop + scrollHeight)
-        return true
-    }
-
 
     /**
      * Chooses a hit rectangle that contains the unchanged artwork and avoids the menu.

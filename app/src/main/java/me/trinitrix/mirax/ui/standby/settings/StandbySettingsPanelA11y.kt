@@ -6,7 +6,8 @@ package me.trinitrix.mirax.ui.standby.settings
  * The Android view delegates selection description, touch target, and DPAD
  * chain setup here so JVM tests can verify behavior on fakes without
  * inflating real views. Every option keeps at least a 48dp touch target and
- * announces selection through `contentDescription`, never by color alone.
+ * announces selection through native checked state, never by color alone.
+ * No text marker is appended to the label or `contentDescription`.
  */
 object StandbySettingsPanelA11y {
 
@@ -22,10 +23,7 @@ object StandbySettingsPanelA11y {
         /** Checked state. */
         var checked: Boolean
 
-        /** Visible label text. */
-        var label: String
-
-        /** TalkBack description; base text when unselected. */
+        /** TalkBack description; always base text. */
         var description: String?
 
         /** Minimum width in pixels. */
@@ -60,21 +58,6 @@ object StandbySettingsPanelA11y {
     }
 
     /**
-     * Selection description with selected semantics.
-     *
-     * Selected controls append [suffix]; unselected controls return [base]
-     * unchanged so no selected residue remains.
-     *
-     * @param base unselected base description.
-     * @param suffix selected suffix from resources.
-     * @param selected true when this option is selected.
-     * @return description to expose to TalkBack.
-     */
-    fun selectedContentDescription(base: String, suffix: String, selected: Boolean): String {
-        return if (selected) base + suffix else base
-    }
-
-    /**
      * Whether a touch target meets the minimum.
      *
      * @param widthPx measured width in pixels.
@@ -89,23 +72,16 @@ object StandbySettingsPanelA11y {
     /**
      * Applies selection state to a control.
      *
-     * Updates checked state, visible label marker, and `contentDescription`
-     * together so TalkBack always perceives the selected state.
+     * Sets `checked` and restores the base `contentDescription`. Label and
+     * description never carry a selected marker.
      *
      * @param control target control.
-     * @param base unselected base description.
-     * @param suffix selected suffix from resources.
+     * @param base base description.
      * @param selected true when selected.
      */
-    fun applySelection(control: OptionControl, base: String, suffix: String, selected: Boolean) {
+    fun applySelection(control: OptionControl, base: String, selected: Boolean) {
         control.checked = selected
-        val stripped = if (control.label.endsWith(suffix)) {
-            control.label.dropLast(suffix.length)
-        } else {
-            control.label
-        }
-        control.label = if (selected) stripped + suffix else stripped
-        control.description = selectedContentDescription(base, suffix, selected)
+        control.description = base
     }
 
     /**

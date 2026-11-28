@@ -71,7 +71,7 @@ class SessionPreferencesTest {
             showDebugMessages = true,
             showDebugOverlay = false,
             cameraCutoutAffectsLayout = false,
-            broadcastAutoStopMinutes = 1,
+            broadcastAutoStopMinutes = 5,
             controlPanelEnabled = true,
             controlPanelEntry = ControlPanelEntry.FLOATING_BUTTON,
             orientationLockEnabled = false,

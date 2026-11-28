@@ -13,7 +13,6 @@
     <string name="standby_settings_theme_read_failed">無法載入待機主題。</string>
     <string name="standby_settings_theme_save_failed">無法確認待機主題設定。</string>
     <string name="standby_settings_language_failed">無法確認語言設定。</string>
-    <string name="standby_settings_selected_suffix">（已選取）</string>
     <string name="standby_settings_cd_theme_landscape">選擇待機主題：山霧 · 流動地景</string>
     <string name="standby_settings_cd_theme_matter">選擇待機主題：微粒 · 黑白場域</string>
     <string name="standby_settings_cd_theme_hardline">選擇待機主題：硬線 · MIRAX 形構</string>

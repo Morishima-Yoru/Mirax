@@ -5,6 +5,7 @@ import android.os.Looper
 import me.trinitrix.mirax.MainActivity
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
+import me.trinitrix.mirax.session.DisplayPreferences
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionSnapshot
 
@@ -33,6 +34,12 @@ internal class BroadcastAutoStopTimer(
     private var armedMinutes: Int? = null
     private var armedToken = 0L
 
+    /**
+     * Clamp auto-stop minutes before arming via shared range policy: 0
+     * disables, 1-180 countdown, over 180 clamps to 180, negative falls
+     * back to 1. Callers keep explicit edge stepping (1 -> 0 disables;
+     * 0 -> 1 on increment), not the clamped value.
+     */
     fun sync(snapshot: SessionSnapshot) {
         // Only idle advertising may expire. Arming / connecting must not be
         // cut mid-handshake by the auto-stop clock.
@@ -42,7 +49,13 @@ internal class BroadcastAutoStopTimer(
             armedToken++
             return
         }
-        val minutes = snapshot.broadcastAutoStopMinutes.coerceIn(1, 180)
+        val minutes = DisplayPreferences.clampAutoStopMinutes(snapshot.broadcastAutoStopMinutes)
+        if (minutes == 0) {
+            cancel()
+            armedMinutes = null
+            armedToken++
+            return
+        }
         if (armedMinutes == minutes) {
             return
         }

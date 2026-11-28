@@ -30,7 +30,7 @@ class StandbySettingsSubmissionTest {
         }
     }
 
-    private class FakeControl(override val viewId: Int, override var label: String) :
+    private class FakeControl(override val viewId: Int) :
         StandbySettingsPanelA11y.OptionControl {
         override var checked = false
         override var description: String? = null
@@ -50,8 +50,8 @@ class StandbySettingsSubmissionTest {
         val dispatcher = ManualDispatcher()
         val owner = SupervisorJob()
         val scope = CoroutineScope(owner + dispatcher)
-        val follow = FakeControl(1, "Follow")
-        val english = FakeControl(2, "English")
+        val follow = FakeControl(1)
+        val english = FakeControl(2)
         val events = mutableListOf<String>()
         val states = mutableListOf<StandbySettingsPanelModel>()
         val errors = mutableListOf<Exception>()
@@ -63,11 +63,10 @@ class StandbySettingsSubmissionTest {
             dispatcher = dispatcher,
             render = { model ->
                 renders.add(model)
-                StandbySettingsPanelA11y.applySelection(follow, "Follow", " selected", model.language == null)
+                StandbySettingsPanelA11y.applySelection(follow, "Follow", model.language == null)
                 StandbySettingsPanelA11y.applySelection(
                     english,
                     "English",
-                    " selected",
                     model.language == StandbyLanguage.ENGLISH,
                 )
             },
@@ -112,7 +111,7 @@ class StandbySettingsSubmissionTest {
         assertThat(fixture.submission.confirmed.language).isNull()
         assertThat(fixture.follow.checked).isTrue()
         assertThat(fixture.english.checked).isFalse()
-        assertThat(fixture.follow.description).isEqualTo("Follow selected")
+        assertThat(fixture.follow.description).isEqualTo("Follow")
         assertThat(fixture.english.description).isEqualTo("English")
 
         gate.complete(Unit)
@@ -122,8 +121,7 @@ class StandbySettingsSubmissionTest {
         assertThat(fixture.events).containsExactly("first:state", "first:state-end", "first:locale").inOrder()
         assertThat(fixture.enabled).isTrue()
         assertThat(fixture.english.checked).isTrue()
-        assertThat(fixture.english.label).isEqualTo("English selected")
-        assertThat(fixture.english.description).isEqualTo("English selected")
+        assertThat(fixture.english.description).isEqualTo("English")
         assertThat(fixture.follow.description).isEqualTo("Follow")
     }
 
@@ -163,10 +161,8 @@ class StandbySettingsSubmissionTest {
         assertThat(fixture.submission.confirmed).isEqualTo(original)
         assertThat(fixture.renders.last()).isEqualTo(original)
         assertThat(fixture.follow.checked).isTrue()
-        assertThat(fixture.follow.label).isEqualTo("Follow selected")
-        assertThat(fixture.follow.description).isEqualTo("Follow selected")
+        assertThat(fixture.follow.description).isEqualTo("Follow")
         assertThat(fixture.english.checked).isFalse()
-        assertThat(fixture.english.label).isEqualTo("English")
         assertThat(fixture.english.description).isEqualTo("English")
         assertThat(fixture.enabled).isTrue()
         assertThat(fixture.events).containsExactly("first:error")

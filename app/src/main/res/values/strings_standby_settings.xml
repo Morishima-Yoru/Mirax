@@ -13,7 +13,6 @@
     <string name="standby_settings_theme_read_failed">Could not load the standby theme.</string>
     <string name="standby_settings_theme_save_failed">Could not confirm the standby theme.</string>
     <string name="standby_settings_language_failed">Could not confirm the language setting.</string>
-    <string name="standby_settings_selected_suffix"> (selected)</string>
     <string name="standby_settings_cd_theme_landscape">Select standby theme: Landscape</string>
     <string name="standby_settings_cd_theme_matter">Select standby theme: Matter</string>
     <string name="standby_settings_cd_theme_hardline">Select standby theme: Hardline</string>
