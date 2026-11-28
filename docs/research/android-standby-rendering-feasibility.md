@@ -2,6 +2,15 @@
 
 狀態：研究；原型交集已更新至 v13，Android 未實作、效能／OLED 未實測，不取代 ADR。觀察日期：2026-10-29。
 
+> Archive note: live `design/` prototype links below are historical. The 116
+> prototype files are archived in release 0.0.8; read them at immutable
+> commit `8d58c242730dd3e87720fece4da519d451146138` (for example
+> `design/big-standby-prototype.html`,
+> `design/standby-prototype-todo.md`,
+> `design/big-standby-motion-prototype/verify-c-parallax.cjs`). Raw commands,
+> hashes, and line numbers are preserved as evidence, not rewritten. GitHub
+> blob links in this file pin the same commit.
+
 ## 決策摘要
 
 **首選：沿用既有 Views，在獨立裝飾 View 使用硬體 Canvas；資訊保留原生文字 View，操作區不參與裝飾變形。** 粒子位置先用 CPU 計算、Canvas 交由 HWUI 繪製；View 本來已有 RenderNode，不先建立另一套引擎或自行管理 RenderNode。[S1][S3]
@@ -399,7 +408,7 @@ remain unverified. Rendering selection and Android project dependencies are unch
 This checkpoint replaces its earlier pending-product snapshot in place. The
 parent independently verified all eleven product changes; their original request
 wording remains before the implementation matrix, now checked for BUILD only in
-[`design/standby-prototype-todo.md`](../../design/standby-prototype-todo.md#v35-scope-delegation-and-evidence).
+[`design/standby-prototype-todo.md` at immutable commit `8d58c242730dd3e87720fece4da519d451146138`](https://github.com/Morishima-Yoru/Mirax/blob/8d58c242730dd3e87720fece4da519d451146138/design/standby-prototype-todo.md#v35-scope-delegation-and-evidence).
 All v35 product/agent/browser QA gates passed, including the final new UI suite,
 latest D-diff oracle and Git/votes/source audit. Historical v30-v34 records and
 all older manual acceptance stay unchanged and OPEN where previously open. This
@@ -443,7 +452,7 @@ visually reviewed `C:/Users/User/AppData/Local/Temp/opencode/` artifacts
 Official preview:
 `https://desktop-2jhjlhh.tail90ee25.ts.net:8443/big-standby-prototype.html?variant=D&v=35`.
 Exact unit/backend/browser reproduction commands are maintained once in
-[the v35 reproduction section](../../design/standby-prototype-todo.md#v35-reproduction).
+[the v35 reproduction section at immutable commit `8d58c242730dd3e87720fece4da519d451146138`](https://github.com/Morishima-Yoru/Mirax/blob/8d58c242730dd3e87720fece4da519d451146138/design/standby-prototype-todo.md#v35-reproduction).
 
 ### Completed agent/browser QA and interpretation limits
 
@@ -595,7 +604,7 @@ not fictional CSS border keyframes. Receiver layout retains OLED pure translatio
 Upper-left status row three, lower two rows, 64px/52px/-16px geometry, exact status
 copy/font/colors/gates, opaque #090909 original five-path X and default118 sources remain intact.
 
-The [final v37 checklist](../../design/standby-prototype-todo.md#v37-final-acceptance)
+The [final v37 checklist at immutable commit `8d58c242730dd3e87720fece4da519d451146138`](https://github.com/Morishima-Yoru/Mirax/blob/8d58c242730dd3e87720fece4da519d451146138/design/standby-prototype-todo.md#v37-final-acceptance)
 contains exact gate/native-clock/PNG coverage counts, the four parent-read HTTPS
 artifacts, preview URL, final product/vote digests and all retained raw archives.
 Those screenshots are paused/seeked illustrations; actual suites establish motion.
@@ -636,7 +645,7 @@ Wave/magenta deltas all 0 with qualified face coverage; 1,850/4,410 outside pixe
 changed. Receiver backing/gray-AA/both label ink/transparent-border control and
 ordinary 257-seek full words at 568x320/480x375 PASS without dodging.
 
-The [sealed v38 checklist](../../design/standby-prototype-todo.md#v38-final-acceptance-whole-x-and-safe-left-receiver-section)
+The [sealed v38 checklist at immutable commit `8d58c242730dd3e87720fece4da519d451146138`](https://github.com/Morishima-Yoru/Mirax/blob/8d58c242730dd3e87720fece4da519d451146138/design/standby-prototype-todo.md#v38-final-acceptance-whole-x-and-safe-left-receiver-section)
 records exact final digests, protected-source audit, four parent-read HTTPS PNG
 artifacts and open limits. Those paused stills illustrate appearance; native suites
 prove motion. Original X group/symbol, full 17/118/209/votes hashes, metadata-only
@@ -661,7 +670,7 @@ The parent supplied final actual browser/HTTPS evidence; this lane edited docs o
 - [x] All six browser fixtures, native motion/lifecycle/7,500ms gates and HTTPS PASS.
   Test-only DOMRect tolerance corrects floating-point false failures, not product size.
 
-The [final v39 checklist and evidence](../../design/standby-prototype-todo.md#v39-final-acceptance-matching-brand-rule-and-tighter-receiver-gap)
+The [final v39 checklist and evidence at immutable commit `8d58c242730dd3e87720fece4da519d451146138`](https://github.com/Morishima-Yoru/Mirax/blob/8d58c242730dd3e87720fece4da519d451146138/design/standby-prototype-todo.md#v39-final-acceptance-matching-brand-rule-and-tighter-receiver-gap)
 records exact gate counts/timings, PNG negative controls, four parent-read paused
 artifacts, product digests and the preview. Native suites, not stills, prove motion.
 Complete sealed v38 and older raw prefixes remain intact; baseline

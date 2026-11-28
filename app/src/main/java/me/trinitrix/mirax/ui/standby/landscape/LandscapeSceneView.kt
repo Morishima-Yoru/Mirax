@@ -22,8 +22,8 @@ import kotlin.math.max
  * Standalone background-only candidate for the approved Landscape visual
  * (formal name `山霧 · 流動地景`, English identity Landscape).
  *
- * Ports the observable `#landscape` background from
- * `design/big-standby-prototype.html`: the `1600x1000` `xMidYMid slice`
+ * Ports the observable `#landscape` background from archived
+ * `design/big-standby-prototype.html` at `8d58c242730dd3e87720fece4da519d451146138`: the `1600x1000` `xMidYMid slice`
  * stage, sky/near/mist/light gradients with day/night stops, far/middle/near
  * ridges, drifting mist band, foreground slope, bank, foot, and the sun/moon
  * orbits with the 3.6s broadcast transition. No theme text, plates, buttons,

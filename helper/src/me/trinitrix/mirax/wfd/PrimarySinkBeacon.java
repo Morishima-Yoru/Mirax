@@ -47,8 +47,8 @@ import java.util.regex.Pattern;
  * group's source address. Implements WPS Push Button Configuration for trust
  * pairing with Windows. Persistent groups are preserved across sessions so
  * reinvocation works without re-pairing. Must run as shell (UID 2000) or root
- * — never from the Mirax app process. Does not touch Samsung SmartMirroring
- * or SecondScreenPlayer.
+ * — never from the Mirax app process. It does not invoke vendor-specific
+ * receiver apps.
  *
  * Method-level permission suppressions cover shared code scanned against the
  * app manifest: these calls run in the privileged helper, not the app process.
@@ -1501,7 +1501,7 @@ public final class PrimarySinkBeacon {
                     return;
                 }
                 // Prefer client (Windows as GO). Phh/MTK often wins GO with
-                // AUTO intent; Fold stays client. AOSP WifiDisplay uses MIN.
+                // AUTO intent; reference device stays client. AOSP WifiDisplay uses MIN.
                 if (config != null) {
                     int before = config.groupOwnerIntent;
                     config.groupOwnerIntent = 0;
