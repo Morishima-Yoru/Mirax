@@ -15,7 +15,6 @@ import me.trinitrix.mirax.session.ScreenPhase
  *
  * @param phase real screen phase.
  * @param advertisingEnabled real broadcast intent.
- * @param shouldOfferShizuku real Shizuku affordance flag from the snapshot.
  * @param receiverName real effective broadcast name, blank when unknown.
  * @param clockText host-formatted clock, blank to hide the clock line.
  * @param failureCause genuine cause when the host presentation is Shown, else null.
@@ -26,7 +25,6 @@ import me.trinitrix.mirax.session.ScreenPhase
 data class StandbyForegroundState(
     val phase: ScreenPhase,
     val advertisingEnabled: Boolean,
-    val shouldOfferShizuku: Boolean = false,
     val receiverName: String = "",
     val clockText: String = "",
     val failureCause: PrePlayFailureCause? = null,

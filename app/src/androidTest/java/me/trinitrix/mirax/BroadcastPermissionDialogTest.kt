@@ -12,6 +12,8 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
+import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionSnapshot
 import org.junit.Test
@@ -64,6 +66,29 @@ class BroadcastPermissionDialogTest {
         }
     }
 
+    @Test
+    fun standbyFrozen_noSeparateShizukuAction() {
+        val app = ApplicationProvider.getApplicationContext<MiraxApp>()
+        val live = app.session.snapshot()
+        val frozen = live.copy(phase = ScreenPhase.FROZEN, canOfferShizukuPermission = true, shouldRequestShizukuPermission = false, effects = emptyList())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                themeField.set(activity, StandbyThemeId.LANDSCAPE)
+                render.invoke(activity, frozen)
+                val decor = checkNotNull(activity.window?.decorView)
+                val dock = checkNotNull(decor.findViewWithTag<View>("foreground_broadcast")) { "Standby dock missing" }
+                assertThat(dock.isShown).isTrue()
+                assertThat(dock.contentDescription?.toString()).isEqualTo(activity.getString(R.string.frozen_dialog_title))
+                val shizukuText = activity.getString(R.string.frozen_open_shizuku)
+                val matches = ArrayList<View>()
+                decor.findViewsWithText(matches, shizukuText, View.FIND_VIEWS_WITH_TEXT or View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+                decor.findViewWithTag<View>("foreground_shizuku")?.let(matches::add)
+                val visible = matches.filter { it.isShown }
+                assertWithMessage("Standby must not render a separate Shizuku authorization action").that(visible).isEmpty()
+            }
+        }
+    }
+
     private fun dialog(activity: MainActivity): AlertDialog? = dialogField.get(activity) as? AlertDialog
 
     private fun neutral(dialog: AlertDialog, activity: MainActivity): TextView {
@@ -87,6 +112,7 @@ class BroadcastPermissionDialogTest {
     }
 
     private val dialogField by lazy { MainActivity::class.java.getDeclaredField("frozenDialog").apply { isAccessible = true } }
+    private val themeField by lazy { MainActivity::class.java.getDeclaredField("standbyTheme").apply { isAccessible = true } }
     private val show by lazy { MainActivity::class.java.getDeclaredMethod("showFrozenInfoDialog", SessionSnapshot::class.java).apply { isAccessible = true } }
     private val render by lazy { MainActivity::class.java.getDeclaredMethod("render", SessionSnapshot::class.java).apply { isAccessible = true } }
 }

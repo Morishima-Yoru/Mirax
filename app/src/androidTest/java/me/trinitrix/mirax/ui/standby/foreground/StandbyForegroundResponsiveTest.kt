@@ -85,7 +85,7 @@ internal fun foregroundSnapshot(caseId: String, root: View, vararg targets: View
     val inspected = if (targets.isNotEmpty()) targets.toList() else listOf(
         StandbyForegroundTags.BRAND, StandbyForegroundTags.PHASE_TITLE, StandbyForegroundTags.RECEIVER_NAME,
         StandbyForegroundTags.MATTER_PLATE, "foreground_hint", StandbyForegroundTags.BROADCAST, StandbyForegroundTags.MENU,
-        StandbyForegroundTags.FAILED, StandbyForegroundTags.FAILED_DISMISS, "foreground_shizuku",
+        StandbyForegroundTags.FAILED, StandbyForegroundTags.FAILED_DISMISS,
     ).mapNotNull { root.findViewWithTag<View>(it) }
     // shortcut: cap ancestor nodes at 24 and text lines at four, increase limits for larger fixtures.
     val nodes = (listOf(root) + inspected + inspected.flatMap { target ->
@@ -1537,14 +1537,13 @@ class StandbyForegroundResponsiveTest {
             val view = MatterStandbyForegroundView(context)
             var toggles = 0
             var infoClicks = 0
-            var shizukuClicks = 0
             var wifiStops = 0
             val callbacks = StandbyForegroundCallbacks(
                 onToggleBroadcast = { toggles++ }, onShowFrozenInfo = { infoClicks++ },
-                onOpenShizuku = { shizukuClicks++ }, onStopBroadcastWhilePaused = { wifiStops++ },
+                onStopBroadcastWhilePaused = { wifiStops++ },
             )
             view.render(
-                StandbyForegroundState(ScreenPhase.FROZEN, true, shouldOfferShizuku = true),
+                StandbyForegroundState(ScreenPhase.FROZEN, true),
                 "", "FROZEN", "", callbacks,
             )
             val dock = requireNotNull(view.findViewWithTag<View>(StandbyForegroundTags.BROADCAST))
@@ -1554,11 +1553,11 @@ class StandbyForegroundResponsiveTest {
             assertFalse(dockNode.isCheckable)
             dockNode.recycle()
             //Focused regression: the dock is this theme's only FROZEN info action.
-            assertNull(view.findViewWithTag<View>(StandbyForegroundTags.FROZEN_INFO))
-            assertEquals(View.VISIBLE, requireNotNull(view.findViewWithTag<View>("foreground_shizuku")).visibility)
+            assertNull(view.findViewWithTag<View>("foreground_frozen_info"))
+            assertNull(view.findViewWithTag<View>("foreground_shizuku"))
             layout(view, px(context, 360f), px(context, 800f))
             val minimum = ceil(48.0 * context.resources.displayMetrics.density).toInt()
-            for (tag in listOf(StandbyForegroundTags.BROADCAST, "foreground_shizuku")) {
+            for (tag in listOf(StandbyForegroundTags.BROADCAST)) {
                 val control = requireNotNull(view.findViewWithTag<View>(tag))
                 assertTrue(control.isFocusable)
                 assertTrue(control.width >= minimum)
@@ -1566,24 +1565,21 @@ class StandbyForegroundResponsiveTest {
             }
             assertEquals(0, infoClicks)
             assertEquals(0, toggles)
-            assertEquals(0, shizukuClicks)
             assertEquals(0, wifiStops)
             assertTrue(dock.performClick())
             assertEquals(1, infoClicks)
             assertEquals(0, toggles)
-            assertEquals(0, shizukuClicks)
             assertEquals(0, wifiStops)
             view.render(
                 StandbyForegroundState(ScreenPhase.WIFI_PAUSED, true), "", "PAUSED", "", callbacks,
             )
             assertEquals(View.VISIBLE, requireNotNull(view.findViewWithTag<View>(StandbyForegroundTags.WIFI_WARNING)).visibility)
             assertEquals(View.VISIBLE, requireNotNull(view.findViewWithTag<View>(StandbyForegroundTags.WIFI_STOP)).visibility)
-            assertNull(view.findViewWithTag<View>(StandbyForegroundTags.FROZEN_INFO))
+            assertNull(view.findViewWithTag<View>("foreground_frozen_info"))
             view.render(StandbyForegroundState(ScreenPhase.WIFI_PAUSED, true), "", "PAUSED", "", StandbyForegroundCallbacks())
             assertEquals(View.GONE, requireNotNull(view.findViewWithTag<View>(StandbyForegroundTags.WIFI_STOP)).visibility)
             assertEquals(1, infoClicks)
             assertEquals(0, toggles)
-            assertEquals(0, shizukuClicks)
             assertEquals(0, wifiStops)
         }
     }

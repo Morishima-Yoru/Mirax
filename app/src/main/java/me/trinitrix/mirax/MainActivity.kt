@@ -1855,12 +1855,6 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onDismissFailure = { SessionHost.dismissPrePlayFailure() },
-            onOpenShizuku = {
-                val live = MiraxApp.instance.session.snapshot()
-                if (live.canOfferShizukuPermission) {
-                    SessionPlatformBinding.platform.requestShizukuPermission(this)
-                }
-            },
             onShowFrozenInfo = { showFrozenInfoDialog(MiraxApp.instance.session.snapshot()) },
             onOpenSettings = { openDrawer() },
             onStopBroadcastWhilePaused = {
@@ -1985,7 +1979,6 @@ class MainActivity : AppCompatActivity() {
         val state = StandbyForegroundState(
             phase = snapshot.phase,
             advertisingEnabled = snapshot.advertisingEnabled,
-            shouldOfferShizuku = snapshot.canOfferShizukuPermission,
             receiverName = snapshot.effectiveBroadcastName,
             clockText = standbyClockText(snapshot),
             failureCause = cause,

@@ -332,17 +332,17 @@ class StandbyForegroundContractTest {
                     }
                     for (phase in listOf(ScreenPhase.READY, ScreenPhase.FROZEN, ScreenPhase.WIFI_PAUSED)) {
                         controls.update(StandbyForegroundState(phase, true,
-                            shouldOfferShizuku = true, failureCause = PrePlayFailureCause.PRE_PLAY_TIMEOUT,
+                            failureCause = PrePlayFailureCause.PRE_PLAY_TIMEOUT,
                             failureText = "Complete failure explanation. ".repeat(80)),
                             StandbyForegroundCallbacks(onToggleBroadcast = {}, onDismissFailure = {},
-                                onShowFrozenInfo = {}, onOpenShizuku = {}, onStopBroadcastWhilePaused = {}))
+                                onShowFrozenInfo = {}, onStopBroadcastWhilePaused = {}))
                         layout(controls, controls.viewportWidth, controls.viewportHeight)
                         assertNull(controls.parent)
                         val scroll = controls.getChildAt(0) as ScrollView
                         assertTrue(scroll.getChildAt(0).height > scroll.height)
                         for (tag in listOf(StandbyForegroundTags.FAILED,
                             StandbyForegroundTags.WIFI_WARNING, StandbyForegroundTags.FAILED_DISMISS,
-                            "foreground_shizuku", StandbyForegroundTags.WIFI_STOP)) {
+                            StandbyForegroundTags.WIFI_STOP)) {
                             val text = requireNotNull(controls.findViewWithTag<TextView>(tag))
                             if (text.visibility != View.VISIBLE) continue
                             val textLayout = requireNotNull(text.layout)
@@ -983,26 +983,26 @@ class StandbyForegroundContractTest {
                     visible.offset(-target.scrollX, -target.scrollY)
                     return visible.contains(0, 0, target.width, target.height) && scrollViewport().contains(boundsInScroll(target))
                 }
+                // Long copy keeps a real overflow viewport for the single remaining dismiss action.
+                val dismissFailureCopy = "Host timeout. ".repeat(20).trim()
                 // The standalone controls have no host foreground obstacles; use the real dock and layout pass.
                 val placeNotices = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                     ownedControls?.avoidForegroundObstacles(emptyList(), emptyList())
                 }
                 try {
                     scenario.onActivity { activity ->
-                        // Real remaining FROZEN actions are the dismissal and the Shizuku offer; the boxed
-                        // info action is gone on every theme because the dock artwork owns it.
+                        // The boxed info action is gone on every theme because the dock artwork owns it.
                         val controls = StandbyForegroundControls(activity, StandbyControlTheme.HARDLINE)
                         ownedControls = controls
                         controls.viewportWidth = px(activity, widthDp)
                         controls.viewportHeight = px(activity, heightDp)
                         controls.update(
                             StandbyForegroundState(
-                                ScreenPhase.FROZEN, false, shouldOfferShizuku = true,
-                                failureCause = PrePlayFailureCause.PRE_PLAY_TIMEOUT, failureText = "Host timeout",
+                                ScreenPhase.FROZEN, false,
+                                failureCause = PrePlayFailureCause.PRE_PLAY_TIMEOUT, failureText = dismissFailureCopy,
                             ),
                             StandbyForegroundCallbacks(
-                                onDismissFailure = { otherClicks++ }, onShowFrozenInfo = { otherClicks++ },
-                                onOpenShizuku = { clicks++ },
+                                onDismissFailure = { clicks++ }, onShowFrozenInfo = { otherClicks++ },
                             ),
                         )
                         if (strict) controls.addOnLayoutChangeListener(placeNotices)
@@ -1015,7 +1015,6 @@ class StandbyForegroundContractTest {
                     scenario.onActivity { activity ->
                         val actionLabels = listOf(
                             StandbyForegroundTags.FAILED_DISMISS to R.string.preplay_failed_dismiss,
-                            "foreground_shizuku" to R.string.frozen_open_shizuku,
                         )
                         actions = actionLabels.map { (tag, labelId) ->
                             requireNotNull(controls.findViewWithTag<TextView>(tag)).also {
@@ -1044,7 +1043,7 @@ class StandbyForegroundContractTest {
                                 minOf(target.measuredWidth, target.measuredHeight, target.width, target.height) >= minimum)
                         }
                         val notice = requireNotNull(controls.findViewWithTag<TextView>(StandbyForegroundTags.FAILED))
-                        assertEquals(evidence, "Host timeout", notice.text.toString())
+                        assertEquals(evidence, dismissFailureCopy, notice.text.toString())
                         if (strict) {
                             val dock = controls.broadcast
                             val side = Rect(scroll.left, scroll.top, scroll.right, scroll.bottom)
@@ -1084,13 +1083,6 @@ class StandbyForegroundContractTest {
                             tapAt(controls, action, minimum - 0.5f, minimum - 0.5f)
                         }
                         awaitCondition(scenario) { clicks >= 2 }
-                        // Check the earlier actions only after the original unprimed Shizuku reveal and taps.
-                        for (target in actions.dropLast(1)) {
-                            scenario.onActivity { assertTrue("$fixture focus ${target.tag}", target.requestFocusFromTouch()) }
-                            awaitCondition(scenario, { foregroundSnapshot(fixture, controls, target, scroll) }) {
-                                isFullyRevealed(target)
-                            }
-                        }
                     }
                     scenario.onActivity {
                         assertEquals(fixture, if (strict) 2 else 0, clicks)
@@ -1175,9 +1167,9 @@ class StandbyForegroundContractTest {
                     assertEquals(0xFFE0E4DF.toInt(), (hardlineDot.background as GradientDrawable).color?.defaultColor)
                     val narrow = HardlineStandbyForegroundView(activity)
                     narrow.render(
-                        StandbyForegroundState(ScreenPhase.FROZEN, false, shouldOfferShizuku = true),
+                        StandbyForegroundState(ScreenPhase.FROZEN, false),
                         "Title", "FROZEN", "Detail",
-                        StandbyForegroundCallbacks(onShowFrozenInfo = { frozenClicks++ }, onOpenShizuku = {}),
+                        StandbyForegroundCallbacks(onShowFrozenInfo = { frozenClicks++ }),
                     )
                     activity.contentRoot.addView(narrow, ViewGroup.LayoutParams(px(activity, 199f), px(activity, 500f)))
                 }
@@ -1185,22 +1177,21 @@ class StandbyForegroundContractTest {
                 scenario.onActivity { activity ->
                     val root = activity.contentRoot
                     val infoDock = requireNotNull(root.findViewWithTag<View>(StandbyForegroundTags.BROADCAST))
-                    val shizuku = requireNotNull(root.findViewWithTag<View>("foreground_shizuku"))
-                    for (action in listOf(infoDock, shizuku)) {
+                    for (action in listOf(infoDock)) {
                         assertTrue(action.width >= px(activity, 48f))
                         assertTrue(action.height >= px(activity, 48f))
                         assertTrue(action.isFocusable)
                         assertTrue(action.getGlobalVisibleRect(Rect()))
                     }
                     infoDock.isFocusableInTouchMode = true
-                    shizuku.isFocusableInTouchMode = true
                     assertTrue(infoDock.requestFocus())
                     assertTrue(infoDock.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER)))
                     assertTrue(infoDock.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER)))
                     assertEquals(1, frozenClicks)
-                    assertTrue(shizuku.requestFocus())
-                    // Explicit absence on this exercised Hardline narrow lane: no boxed FROZEN duplicate.
-                    assertNull(root.findViewWithTag<View>(StandbyForegroundTags.FROZEN_INFO))
+                    // Explicit absence on this exercised Hardline narrow lane: no boxed FROZEN duplicate
+                    // and no separate inline Shizuku action.
+                    assertNull(root.findViewWithTag<View>("foreground_frozen_info"))
+                    assertNull(root.findViewWithTag<View>("foreground_shizuku"))
                 }
             } finally {
                 scenario.onActivity { it.contentRoot.removeAllViews() }
@@ -1209,7 +1200,7 @@ class StandbyForegroundContractTest {
     }
 
     @Test
-    fun veryShortNotices_scrollToBothMinimumTouchTargets() {
+    fun veryShortNotices_dockKeepsMinimumTouchTarget() {
         ActivityScenario.launch(StandbyProbeActivity::class.java).use { scenario ->
             for ((strict, widthDp, heightDp) in listOf(Triple(false, 119f, 120f), Triple(true, 216f, 216f))) {
                 val fixture = "veryShortNotices ${if (strict) "strict" else "stress"} ${widthDp}x${heightDp}dp"
@@ -1223,14 +1214,15 @@ class StandbyForegroundContractTest {
                         ownedView = view
                         view.applySecurityInsets(Insets.NONE)
                         view.render(
-                            StandbyForegroundState(ScreenPhase.FROZEN, false, shouldOfferShizuku = true),
+                            StandbyForegroundState(ScreenPhase.FROZEN, false),
                             "Title", "FROZEN", "Detail",
-                            StandbyForegroundCallbacks(onShowFrozenInfo = { callbacks++ }, onOpenShizuku = { callbacks++ }),
+                            StandbyForegroundCallbacks(onShowFrozenInfo = { callbacks++ }),
                         )
                         activity.contentRoot.addView(view, ViewGroup.LayoutParams(px(activity, widthDp), px(activity, heightDp)))
-                        actions = listOf(StandbyForegroundTags.BROADCAST, "foreground_shizuku").map { tag ->
+                        actions = listOf(StandbyForegroundTags.BROADCAST).map { tag ->
                             requireNotNull(view.findViewWithTag<View>(tag)).apply { isFocusableInTouchMode = true }
                         }
+                        assertNull(view.findViewWithTag<View>("foreground_shizuku"))
                     }
                     val view = requireNotNull(ownedView)
                     awaitForegroundLayout(scenario, view)

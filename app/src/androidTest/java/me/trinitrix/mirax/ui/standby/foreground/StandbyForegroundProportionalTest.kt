@@ -26,7 +26,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
-import me.trinitrix.mirax.R
 import me.trinitrix.mirax.session.PrePlayFailureCause
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.standbyprobe.StandbyProbeActivity
@@ -520,7 +519,7 @@ class StandbyForegroundProportionalTest {
     }
 
     @Test
-    fun frozenActionsAt360pAndDensityThree_doNotOverlapPrimaryContent() {
+    fun frozenFreesScrollViewportForSingleFailureAction() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val windowFocused = CountDownLatch(1)
         val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
@@ -569,13 +568,12 @@ class StandbyForegroundProportionalTest {
                     lateinit var view: StandbyForegroundView
                     lateinit var actions: List<TextView>
                     var infoClicks = 0
-                    var shizukuClicks = 0
                     var dismissClicks = 0
                     var menuClicks = 0
-                    val fixture = "frozenActionsAt360p ${if (strict) "strict" else "stress"} ${width}x$height theme=$theme withFailure=$withFailure"
+                    val fixture = "frozenScroll ${if (strict) "strict" else "stress"} ${width}x$height theme=$theme withFailure=$withFailure"
                     // Long failure copy guarantees a real overflow viewport on both sizes;
                     // the withFailure leg is the deterministic scroll-displacement fixture.
-                    val failureCopy = if (withFailure) "Host timeout. ".repeat(20).trim() else ""
+                    val failureCopy = if (withFailure) "Host timeout. ".repeat(80).trim() else ""
                     fun observeOwnedCase(assertions: (StandbyProbeActivity) -> Unit) {
                         scenario.onActivity { activity ->
                             check(view.parent === activity.contentRoot && view.isAttachedToWindow &&
@@ -595,7 +593,7 @@ class StandbyForegroundProportionalTest {
                             "windowFocus=${view.rootView.hasWindowFocus()} targetFocus=${action.hasFocus()} " +
                             "touchMode=${action.isInTouchMode} pressed=${action.isPressed} " +
                             "rootFocus=${view.rootView.findFocus()?.tag} " +
-                            "callbacks=info:$infoClicks,shizuku:$shizukuClicks,dismiss:$dismissClicks,menu:$menuClicks"
+                            "callbacks=info:$infoClicks,dismiss:$dismissClicks,menu:$menuClicks"
                     val ctx = context(480)
                     scenario.onActivity { activity ->
                         view = when (theme) {
@@ -607,14 +605,14 @@ class StandbyForegroundProportionalTest {
                         view.applySecurityInsets(Insets.NONE)
                         view.render(
                             StandbyForegroundState(
-                                ScreenPhase.FROZEN, false, shouldOfferShizuku = true,
+                                ScreenPhase.FROZEN, false,
                                 receiverName = "Receiver",
                                 failureCause = if (withFailure) PrePlayFailureCause.PRE_PLAY_TIMEOUT else null,
                                 failureText = failureCopy,
                             ),
                             "Frozen", "FROZEN", "Detail",
                             StandbyForegroundCallbacks(
-                                onShowFrozenInfo = { infoClicks++ }, onOpenShizuku = { shizukuClicks++ },
+                                onShowFrozenInfo = { infoClicks++ },
                                 onDismissFailure = { dismissClicks++ }, onOpenSettings = { menuClicks++ },
                             ),
                         )
@@ -630,26 +628,28 @@ class StandbyForegroundProportionalTest {
                         Log.i("StandbyGeometry", evidence)
                         check(density == 3f && view.measuredWidth == width && view.measuredHeight == height &&
                             view.width == width && view.height == height && strict == (usableShortDp >= 144f)) { evidence }
-                        val shizuku = requireNotNull(view.findViewWithTag<TextView>("foreground_shizuku"))
                         val dismiss = requireNotNull(view.findViewWithTag<TextView>(StandbyForegroundTags.FAILED_DISMISS))
-                        actions = if (withFailure) listOf(dismiss, shizuku) else listOf(shizuku)
+                        assertNull(view.findViewWithTag<View>("foreground_shizuku"))
+                        actions = if (withFailure) listOf(dismiss) else emptyList()
                         val failed = requireNotNull(view.findViewWithTag<TextView>(StandbyForegroundTags.FAILED))
                         val failureVisibility = if (withFailure) View.VISIBLE else View.GONE
                         assertEquals(evidence, failureVisibility, failed.visibility)
                         assertEquals(evidence, failureVisibility, dismiss.visibility)
                         assertEquals(evidence, failureCopy, failed.text.toString())
+                        val dock = requireNotNull(view.findViewWithTag<View>(StandbyForegroundTags.BROADCAST))
+                        assertEquals(evidence, View.VISIBLE, dock.visibility)
                         val nameTag = if (theme == 1) "foreground_hint_title" else StandbyForegroundTags.RECEIVER_NAME
                         assertEquals(evidence, "Receiver", requireNotNull(view.findViewWithTag<TextView>(nameTag)).text.toString())
-                        val scroll = noticeScroll(shizuku)
-                        check(scroll.isAttachedToWindow && scroll.isLaidOut && scroll.rootView === view.rootView) { evidence }
-                        assertTrue(evidence, scroll.width > 0 && scroll.height > 0)
                         if (withFailure) {
-                            assertTrue("Expected scrollable content: ${geometryMessage(view, shizuku)}", scroll.getChildAt(0).height > scroll.height)
+                            val scroll = noticeScroll(dismiss)
+                            check(scroll.isAttachedToWindow && scroll.isLaidOut && scroll.rootView === view.rootView) { evidence }
+                            assertTrue(evidence, scroll.width > 0 && scroll.height > 0)
+                            assertTrue("Expected scrollable content: ${geometryMessage(view, dismiss)}", scroll.getChildAt(0).height > scroll.height)
                             // Start at the actual top so initial focus cannot exhaust the travel before observation.
                             scroll.scrollTo(0, 0)
                         }
-                        assertEquals(evidence, 0, infoClicks + shizukuClicks + dismissClicks + menuClicks)
-                        if (strict) {
+                        assertEquals(evidence, 0, infoClicks + dismissClicks + menuClicks)
+                        if (strict && withFailure) {
                             trackedActions = actions
                             actions.forEach { action ->
                                 action.setOnKeyListener { _, keyCode, event ->
@@ -715,9 +715,9 @@ class StandbyForegroundProportionalTest {
                             assertTrue("Expected scrollable content: $evidence", scroll.getChildAt(0).height > scroll.height)
                             assertTrue("No action followed a nonzero scroll: $evidence", scrollDisplaced)
                         }
-                        if (!strict) assertEquals(fixture, 0, infoClicks + shizukuClicks + dismissClicks + menuClicks)
+                        if (!strict) assertEquals(fixture, 0, infoClicks + dismissClicks + menuClicks)
                     }
-                    if (!strict) return
+                    if (!strict || !withFailure) return
                     val released = CountDownLatch(1)
                     var pressedObserver: ViewTreeObserver? = null
                     val pressedListener = ViewTreeObserver.OnPreDrawListener {
@@ -770,8 +770,7 @@ class StandbyForegroundProportionalTest {
                         val message = "$fixture ${geometryMessage(view, actions.last())}"
                         requireFocusedWindow(activity, actions.first())
                         assertEquals("Info callback: $message", 0, infoClicks)
-                        assertEquals("Shizuku callback: $message", 1, shizukuClicks)
-                        assertEquals("Dismiss callback: $message", if (withFailure) 1 else 0, dismissClicks)
+                        assertEquals("Dismiss callback: $message", 1, dismissClicks)
                         assertEquals("Menu callback: $message", 0, menuClicks)
                         revealAction(noticeScroll(actions.first()), actions.first())
                         val firstMessage = geometryMessage(view, actions.first())
@@ -814,8 +813,7 @@ class StandbyForegroundProportionalTest {
                         requireFocusedWindow(activity, actions.last())
                         val message = "$fixture ${geometryMessage(view, actions.last())}"
                         assertEquals("DPAD info callback: $message", 0, infoClicks)
-                        assertEquals("DPAD Shizuku callback: $message", 2, shizukuClicks)
-                        assertEquals("DPAD dismiss callback: $message", if (withFailure) 2 else 0, dismissClicks)
+                        assertEquals("DPAD dismiss callback: $message", 2, dismissClicks)
                         assertEquals("DPAD menu callback: $message", 0, menuClicks)
                     }
                 }
@@ -840,19 +838,19 @@ class StandbyForegroundProportionalTest {
                     }
                 }
             } catch (error: Throwable) {
-                recordFailure("frozenActionsAt360p fixture", error)
+                recordFailure("frozenScroll fixture", error)
             } finally {
                 if (ownedView != null || trackedActions.isNotEmpty()) {
                     try {
-                        removeOwnedCase("frozenActionsAt360p fallback")
+                        removeOwnedCase("frozenScroll fallback")
                     } catch (cleanup: Throwable) {
-                        recordFailure("frozenActionsAt360p cleanup owned case", cleanup)
+                        recordFailure("frozenScroll cleanup owned case", cleanup)
                     }
                 }
                 try {
                     scenario.onActivity { observer?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener) }
                 } catch (cleanup: Throwable) {
-                    recordFailure("frozenActionsAt360p cleanup window focus observer", cleanup)
+                    recordFailure("frozenScroll cleanup window focus observer", cleanup)
                 }
             }
             firstFailure?.let { throw it }
@@ -860,7 +858,7 @@ class StandbyForegroundProportionalTest {
     }
 
     @Test
-    fun frozenPortrait_preservesCompleteLocalizedTextAndReachableActions() {
+    fun frozenPortrait_keepsDockEntryWithoutSeparateAction() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         ActivityScenario.launch(StandbyProbeActivity::class.java).use { scenario ->
             try {
@@ -868,9 +866,7 @@ class StandbyForegroundProportionalTest {
                     for (theme in 0..2) for (withInfo in listOf(true, false)) {
                         val ctx = context(160, fontScale, locale)
                         lateinit var view: StandbyForegroundView
-                        lateinit var actions: List<TextView>
                         var infoClicks = 0
-                        var shizukuClicks = 0
                         scenario.onActivity { activity ->
                             view = when (theme) {
                                 0 -> LandscapeStandbyForegroundView(ctx)
@@ -879,13 +875,12 @@ class StandbyForegroundProportionalTest {
                             }
                             view.render(
                                 StandbyForegroundState(
-                                    ScreenPhase.FROZEN, false, shouldOfferShizuku = true,
+                                    ScreenPhase.FROZEN, false,
                                     receiverName = "Receiver",
                                 ),
                                 "Frozen", "FROZEN", "Detail",
                                 StandbyForegroundCallbacks(
                                     onShowFrozenInfo = if (withInfo) ({ infoClicks++ }) else null,
-                                    onOpenShizuku = { shizukuClicks++ },
                                 ),
                             )
                             // The logical portrait viewport can extend below the physical window.
@@ -895,35 +890,20 @@ class StandbyForegroundProportionalTest {
                         scenario.onActivity {
                             assertEquals(390, view.width)
                             assertEquals(844, view.height)
-                            val shizuku = requireNotNull(view.findViewWithTag<TextView>("foreground_shizuku"))
                             val dock = requireNotNull(view.findViewWithTag<View>(StandbyForegroundTags.BROADCAST))
-                            val scroll = noticeScroll(shizuku)
-                            val message = "locale=$locale fontScale=$fontScale withInfo=$withInfo ${geometryMessage(view, shizuku)}"
+                            val message = "locale=$locale fontScale=$fontScale withInfo=$withInfo ${geometryMessage(view, dock)}"
                             assertEquals(message, if (withInfo) View.VISIBLE else View.GONE, dock.visibility)
-                            if (withInfo) assertTrue(message, bounds(view, scroll).left >= bounds(view, dock).right)
-                                                assertEquals(message, ctx.getString(R.string.frozen_open_shizuku), shizuku.text.toString())
-                            if (locale == Locale.ENGLISH) assertEquals(message, "Open Shizuku authorization", shizuku.text.toString())
-                                                assertNull(message, shizuku.ellipsize)
-                                                val expectedSize = android.util.TypedValue.applyDimension(
-                                android.util.TypedValue.COMPLEX_UNIT_SP, 12f, ctx.resources.displayMetrics,
-                            ) / ctx.resources.displayMetrics.density
-                            assertEquals(message, expectedSize, shizuku.textSize, 0.01f)
-                            actions = listOf(shizuku)
-                        }
-                        for (action in actions) {
-                            scenario.onActivity {
-                                revealAction(noticeScroll(action), action)
+                            assertNull(message, view.findViewWithTag<View>("foreground_shizuku"))
+                            if (withInfo) {
                                 val minimum = kotlin.math.ceil(48.0 * ctx.resources.displayMetrics.density).toInt()
-                                assertActionVisible(view, action, minimum)
-                                val rect = bounds(view, action)
-                                tap(view, rect.exactCenterX(), rect.exactCenterY(), geometryMessage(view, action))
+                                assertTrue(message, minOf(dock.width, dock.height) >= minimum)
+                                tap(view, bounds(view, dock).exactCenterX(), bounds(view, dock).exactCenterY(), message)
                             }
-                            instrumentation.waitForIdleSync()
                         }
+                        instrumentation.waitForIdleSync()
                         scenario.onActivity { activity ->
-                            val finalMessage = "locale=$locale fontScale=$fontScale withInfo=$withInfo ${geometryMessage(view, actions.last())}"
-                            assertEquals(finalMessage, 0, infoClicks)
-                            assertEquals(finalMessage, 1, shizukuClicks)
+                            val finalMessage = "locale=$locale fontScale=$fontScale withInfo=$withInfo ${geometryMessage(view, view.findViewWithTag(StandbyForegroundTags.BROADCAST))}"
+                            assertEquals(finalMessage, if (withInfo) 1 else 0, infoClicks)
                             activity.contentRoot.removeView(view)
                         }
                     }

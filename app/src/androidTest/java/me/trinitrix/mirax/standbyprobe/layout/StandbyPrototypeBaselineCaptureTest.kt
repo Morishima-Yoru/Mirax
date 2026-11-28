@@ -54,7 +54,6 @@ import me.trinitrix.mirax.ui.standby.foreground.HardlineStandbyForegroundView
 import me.trinitrix.mirax.ui.standby.foreground.LandscapeStandbyForegroundView
 import me.trinitrix.mirax.ui.standby.foreground.StandbyForegroundCallbacks
 import me.trinitrix.mirax.ui.standby.foreground.StandbyForegroundState
-import me.trinitrix.mirax.ui.standby.foreground.StandbyForegroundTags
 import me.trinitrix.mirax.ui.standby.foreground.StandbyForegroundView
 import me.trinitrix.mirax.ui.standby.hardline.HardlineSceneView
 import me.trinitrix.mirax.ui.standby.landscape.LandscapeSceneView
@@ -302,7 +301,6 @@ class StandbyPrototypeBaselineCaptureTest {
         val prototypePhase: String,
         val advertisingEnabled: Boolean,
         val receiverName: String,
-            val shouldOfferShizuku: Boolean = false,
         val failureCause: PrePlayFailureCause? = null,
     ) {
         val referenceCapturePhase: String get() = if (failureCause != null) "failed" else prototypePhase
@@ -1011,7 +1009,6 @@ class StandbyPrototypeBaselineCaptureTest {
                 prototypePhase = "frozen",
                 advertisingEnabled = false,
                 receiverName = nameArg,
-                shouldOfferShizuku = false,
             ),
             SupplementalCase(
                 id = "zh-portrait-preplay-timeout-failed",
@@ -1022,7 +1019,6 @@ class StandbyPrototypeBaselineCaptureTest {
                 prototypePhase = "connecting",
                 advertisingEnabled = true,
                 receiverName = nameArg,
-                shouldOfferShizuku = false,
                 failureCause = PrePlayFailureCause.PRE_PLAY_TIMEOUT,
             ),
         ).let { allCases ->
@@ -1053,7 +1049,6 @@ class StandbyPrototypeBaselineCaptureTest {
                 JSONObject().put("id", c.id).put("orientation", if (c.landscape) "LANDSCAPE" else "PORTRAIT")
                     .put("requestedLocale", c.languageTag).put("requestedState", c.phase.name)
                     .put("requestedBroadcast", c.advertisingEnabled).put("requestedName", c.receiverName)
-                    .put("shouldOfferShizuku", c.shouldOfferShizuku)
             }))
             .put("pairs", pairs)
         val limits = when (pack) {
@@ -1146,10 +1141,9 @@ class StandbyPrototypeBaselineCaptureTest {
                                 .put("requestedState", case.phase.name)
                                 .put("requestedBroadcast", case.advertisingEnabled)
                                 .put("requestedName", case.receiverName)
-                                .put("shouldOfferShizuku", case.shouldOfferShizuku)
                                 .put("requestedFailureCause", case.failureCause?.name ?: JSONObject.NULL)
                                 .put("requestedIsProjecting", false)
-                                .put("callbackModel", "Main-shaped availability; all six callbacks are local no-ops; capture invokes no actions")
+                                .put("callbackModel", "Main-shaped availability; all five callbacks are local no-ops; capture invokes no actions")
                             if (case.locale == Locale.ENGLISH) {
                                 pair.put("referenceLabel", "English-text-normalized frozen zh-Hant reference")
                             } else if (case.failureCause != null) {
@@ -1211,7 +1205,7 @@ class StandbyPrototypeBaselineCaptureTest {
                             } else ""
                             val expectedState = StandbyForegroundState(
                                 phase = case.phase, advertisingEnabled = case.advertisingEnabled, receiverName = case.receiverName,
-                                shouldOfferShizuku = case.shouldOfferShizuku, isProjecting = false,
+                                isProjecting = false,
                                 failureCause = case.failureCause, failureText = failureText,
                             )
                             if (case.failureCause != null) {
@@ -1300,7 +1294,7 @@ class StandbyPrototypeBaselineCaptureTest {
                                     setLocale(case.locale)
                                 })
                                 val callbacks = StandbyForegroundCallbacks(
-                                    onToggleBroadcast = {}, onDismissFailure = {}, onOpenShizuku = {},
+                                    onToggleBroadcast = {}, onDismissFailure = {},
                                     onShowFrozenInfo = {}, onOpenSettings = {}, onStopBroadcastWhilePaused = {},
                                 )
                                 val native = BigStandbyHost(ContextThemeWrapper(context, R.style.Theme_Mirax), callbacks)
@@ -1990,13 +1984,12 @@ class StandbyPrototypeBaselineCaptureTest {
         assertEquals("Actual broadcast intent", expectedState.advertisingEnabled, state.advertisingEnabled)
         assertEquals("Actual raw receiver", expectedState.receiverName, state.receiverName)
         assertEquals("Actual frozen notice flag", expectedState, state)
-        assertEquals("Actual Shizuku offer flag", expectedState.shouldOfferShizuku, state.shouldOfferShizuku)
         assertEquals("Observed failure cause", expectedState.failureCause, state.failureCause)
         assertEquals("Observed failure text", expectedState.failureText, state.failureText)
         val expectsFailure = expectedState.failureCause != null
         assertEquals("Explicit non-projecting fixture", false, state.isProjecting)
         val capabilities = JSONObject().put("onToggleBroadcast", callbacks.onToggleBroadcast != null)
-            .put("onDismissFailure", callbacks.onDismissFailure != null).put("onOpenShizuku", callbacks.onOpenShizuku != null)
+            .put("onDismissFailure", callbacks.onDismissFailure != null)
             .put("onShowFrozenInfo", callbacks.onShowFrozenInfo != null).put("onOpenSettings", callbacks.onOpenSettings != null)
             .put("onStopBroadcastWhilePaused", callbacks.onStopBroadcastWhilePaused != null)
         for (key in capabilities.keys()) {
@@ -2035,7 +2028,7 @@ class StandbyPrototypeBaselineCaptureTest {
             for ((role, tag) in mapOf("detail" to "foreground_phase_detail",
                 "wifiWarning" to "foreground_wifi_warning", "failedNotice" to "foreground_failed",
                 "failedDismiss" to "foreground_failed_dismiss",
-                "shizuku" to "foreground_shizuku", "wifiStop" to "foreground_wifi_stop")) {
+                "wifiStop" to "foreground_wifi_stop")) {
                 val view = checkNotNull(foreground.findViewWithTag<View>(tag)) { "Missing required supplemental tag: $tag" }
                 elements.put(role, nativeView(view, host, isSupplemental = true))
             }
@@ -2043,15 +2036,19 @@ class StandbyPrototypeBaselineCaptureTest {
             // the dock artwork owns it. Record the verified absence instead of inventing geometry.
             assertNull(
                 "Boxed FROZEN info action must not exist",
-                foreground.findViewWithTag<View>(StandbyForegroundTags.FROZEN_INFO),
+                foreground.findViewWithTag<View>("foreground_frozen_info"),
+            )
+            assertNull(
+                "Separate FROZEN Shizuku action must not exist",
+                foreground.findViewWithTag<View>("foreground_shizuku"),
             )
             elements.put("frozenInfo", JSONObject().put("status", "ABSENT_REMOVED_FROM_NATIVE_TREE"))
-            val frozen = state.phase == ScreenPhase.FROZEN
+            elements.put("shizuku", JSONObject().put("status", "ABSENT_REMOVED_FROM_NATIVE_TREE"))
             val paused = state.phase == ScreenPhase.WIFI_PAUSED
             for ((role, shown) in mapOf("detail" to false,
                 "wifiWarning" to paused,
                 "wifiStop" to (paused && capabilities.getBoolean("onStopBroadcastWhilePaused")),
-                "shizuku" to false, "failedNotice" to expectsFailure, "failedDismiss" to expectsFailure, "broadcast" to true, "menu" to true)) {
+                "failedNotice" to expectsFailure, "failedDismiss" to expectsFailure, "broadcast" to true, "menu" to true)) {
                 val actual = elements.getJSONObject(role)
                 assertEquals("Native $role raw visibility", if (shown) View.VISIBLE else View.GONE, actual.getInt("visibility"))
                 assertEquals("Native $role shown", shown, actual.getBoolean("shown"))
@@ -2059,12 +2056,11 @@ class StandbyPrototypeBaselineCaptureTest {
             val context = foreground.context
             for ((role, text) in mapOf("detail" to "", "failedNotice" to expectedState.failureText,
                 "wifiWarning" to context.getString(R.string.standby_wifi_warning), "wifiStop" to context.getString(R.string.standby_wifi_warning_stop),
-                "shizuku" to context.getString(R.string.frozen_open_shizuku), "failedDismiss" to context.getString(R.string.preplay_failed_dismiss))) {
+                "failedDismiss" to context.getString(R.string.preplay_failed_dismiss))) {
                 assertEquals("Native $role complete copy", text,
                     elements.getJSONObject(role).getJSONArray("textViews").getJSONObject(0).getString("text"))
             }
-            assertFalse("No Shizuku offer in this pack", state.shouldOfferShizuku)
-            for (role in listOf("broadcast", "menu", "wifiStop", "shizuku", "failedDismiss")) {
+            for (role in listOf("broadcast", "menu", "wifiStop", "failedDismiss")) {
                 val action = elements.getJSONObject(role)
                 assertTrue("Native $role action properties", action.getBoolean("enabled") && action.getBoolean("clickable") &&
                     action.getBoolean("focusable") && action.getBoolean("hasOnClickListeners"))
@@ -2189,7 +2185,7 @@ class StandbyPrototypeBaselineCaptureTest {
                 .put("callbackCapabilities", capabilities).put("callbackExecution", "LOCAL_NOOP_CAPTURE_INVOKES_NO_ACTIONS")
                 .put("observedState", JSONObject().put("phase", state.phase.name).put("advertisingEnabled", state.advertisingEnabled)
                     .put("receiverName", state.receiverName)
-                    .put("shouldOfferShizuku", state.shouldOfferShizuku).put("isProjecting", state.isProjecting ?: JSONObject.NULL)
+                    .put("isProjecting", state.isProjecting ?: JSONObject.NULL)
                     .put("failureCause", state.failureCause?.name ?: JSONObject.NULL).put("failureText", state.failureText)
                     .put("copyMotionAllowed", state.copyMotionAllowed))
                 .put("auxiliaryRoleLimits", "Native persistent notices and extra actions have no automatic reference-dialog counterpart; do not compare their rectangles.")
@@ -2206,8 +2202,8 @@ class StandbyPrototypeBaselineCaptureTest {
         val actual = native.getJSONObject("elements")
         for (role in actual.keys()) {
             val element = actual.getJSONObject(role)
-            if (role == "frozenInfo") {
-                // Only verified-absence record: no native geometry was ever captured.
+            if (role == "frozenInfo" || role == "shizuku") {
+                // Only verified-absence records: no native geometry was ever captured.
                 assertEquals("ABSENT_REMOVED_FROM_NATIVE_TREE", element.optString("status"))
                 assertFalse(element.has("rectRootPx"))
                 continue
@@ -2218,7 +2214,7 @@ class StandbyPrototypeBaselineCaptureTest {
                     continue
                 }
                 "hint" -> if (element.optString("status") == "UNSUPPORTED_NO_NATIVE_HINT") continue
-                "wifiWarning", "failedNotice", "failedDismiss", "wifiStop", "shizuku" -> {
+                "wifiWarning", "failedNotice", "failedDismiss", "wifiStop" -> {
                     element.getJSONObject("rectRootPx")
                     continue // Native-only persistent notices/actions, not counterparts of the reference dialog.
                 }

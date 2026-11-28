@@ -349,7 +349,6 @@ internal object StandbyForegroundTags {
     const val CLOCK = "foreground_clock"
     const val FAILED = "foreground_failed"
     const val FAILED_DISMISS = "foreground_failed_dismiss"
-    const val FROZEN_INFO = "foreground_frozen_info"
     const val WIFI_WARNING = "foreground_wifi_warning"
     const val WIFI_STOP = "foreground_wifi_stop"
     const val BROADCAST = "foreground_broadcast"
