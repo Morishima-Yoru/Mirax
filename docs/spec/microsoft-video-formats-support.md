@@ -2,7 +2,7 @@
 
 ## Problem Statement
 
-Windows sources without custom-format support cannot negotiate the native Galaxy Z Fold 5 resolution (`2176×1812`) through `microsoft_custom_video_formats`. Before this feature Mirax advertised `microsoft_video_formats: 000000000000`, so users could not enable Microsoft's fixed high-resolution 3:2 modes as another compatibility option. Windows could instead choose an offered CEA/VESA/HH mode; this was not necessarily limited to 1080p or 720p. Windows 10 does not gain custom-format support by installing a Windows 11 update.
+Windows sources without custom-format support cannot negotiate a 2176×1812 display mode through `microsoft_custom_video_formats`. Before this feature Mirax advertised `microsoft_video_formats: 000000000000`, so users could not enable Microsoft's fixed high-resolution 3:2 modes as another compatibility option. Windows could instead choose an offered CEA/VESA/HH mode; this was not necessarily limited to 1080p or 720p. Windows 10 does not gain custom-format support by installing a Windows 11 update.
 
 ## Solution
 

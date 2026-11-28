@@ -82,7 +82,7 @@ enum class WfdOwner {
      * already listens on the helper socket).
      */
     HELPER,
-    /** Samsung / OEM shell path via authorized Shizuku. */
+    /** Shell path via authorized Shizuku. */
     SHIZUKU,
 }
 

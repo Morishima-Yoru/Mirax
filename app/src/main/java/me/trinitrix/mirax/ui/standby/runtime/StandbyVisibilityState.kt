@@ -3,7 +3,8 @@ package me.trinitrix.mirax.ui.standby.runtime
 /**
  * Lifecycle visibility for Big Standby ambient work.
  *
- * Maps the web prototype gate (`design/big-standby-prototype.html` lines
+ * Maps the archived web prototype gate (`design/big-standby-prototype.html` at
+ * `8d58c242730dd3e87720fece4da519d451146138`, lines
  * 1229-1231 `oledShiftActive`: not paused, not hidden, home is big, phase is
  * not projecting) onto a closed native set. Only [Visible] permits ambient
  * rendering, sensor parallax, and OLED drift; every other state releases

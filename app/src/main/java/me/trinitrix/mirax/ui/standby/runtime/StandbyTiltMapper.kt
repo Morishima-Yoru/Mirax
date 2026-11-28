@@ -8,7 +8,8 @@ import kotlin.math.sin
 /**
  * Pure gyroscope tilt math for issue 07.
  *
- * Faithful port of `design/big-standby-c-gyroscope.js` lines 152-202,
+ * Faithful port of archived `design/big-standby-c-gyroscope.js` at
+ * `8d58c242730dd3e87720fece4da519d451146138`, lines 152-202,
  * Android writes stripped:
  *
  * - First sample or gap `elapsed > 250` emits `(0, 0)` (lines 184-187).

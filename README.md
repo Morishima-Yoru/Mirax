@@ -1,6 +1,6 @@
 # Mirax
 
-Use a supported Android phone as a Windows Miracast second screen. Windows stays on the built-in **Win+K** flow. The phone owns the sink: discovery, RTSP, decode, and UIBC touch/pen input.
+Use a supported Android device as a Windows Miracast second screen. Windows stays on the built-in **Win+K** flow. The device owns the sink: discovery, RTSP, decode, and UIBC touch/pen input.
 
 Vocabulary: [`docs/CONTEXT.md`](docs/CONTEXT.md). Design: [`docs/design.md`](docs/design.md).
 
@@ -8,7 +8,7 @@ Vocabulary: [`docs/CONTEXT.md`](docs/CONTEXT.md). Design: [`docs/design.md`](doc
 
 | Item | Detail |
 |------|--------|
-| Phone | Android 14 (API 34)+, Wi‑Fi available |
+| Device | Android 14 (API 34)+, Wi‑Fi available |
 | PC | Windows 11 with inbox Win+K Miracast |
 | Privilege | Needs a supported privilege path, e.g. Shizuku (see below) |
 
@@ -16,11 +16,11 @@ Miracast sink advertising calls `WifiP2pManager.setWfdInfo()`, which requires `C
 
 ## Install (Shizuku path, recommended)
 
-1. Install and start [Shizuku](https://shizuku.rikka.app/) on the phone; enable it via wireless debugging or root as documented there.
+1. Install and start [Shizuku](https://shizuku.rikka.app/) on the device; enable it via wireless debugging or root as documented there.
 2. Download the latest APK from [GitHub Releases](https://github.com/Morishima-Yoru/Mirax/releases/latest) and sideload it.
 3. Open Mirax and grant Shizuku access when prompted.
 4. Turn on broadcast in Mirax (or use the Quick Settings tile).
-5. On Windows, press **Win+K**, pick the phone, and allow input from the device when you want touch or pen input. Enable Touch in Mirax's Picture settings, then interact with the projected Windows content; pen availability depends on the phone.
+5. On Windows, press **Win+K**, pick the device, and allow input from the device when you want touch or pen input. Enable Touch in Mirax's Picture settings, then interact with the projected Windows content; pen availability depends on the device.
 
 > The Release APK is signed with the Android debug keystore for sideload/testing only. It is not a Play Store signing key.
 > The v0.0.5 APK has a different signing certificate from v0.0.1. Android cannot update v0.0.1 in place; uninstalling the old APK first deletes its local app data.
@@ -43,7 +43,7 @@ adb shell "CLASSPATH=/data/local/tmp/mirax-helper.jar app_process /system/bin me
 
 Leave the ADB shell command running while Mirax uses the helper. Mirax prefers authorized Shizuku, then its root-started helper, then this manual ADB helper.
 
-Stock OEM phones that grant `CONFIGURE_WIFI_DISPLAY` neither to shell nor to a sideloaded APK (and are not rooted) are **out of scope**.
+Stock OEM devices that grant `CONFIGURE_WIFI_DISPLAY` neither to shell nor to a sideloaded APK (and are not rooted) are **out of scope**.
 
 ## Build from source
 

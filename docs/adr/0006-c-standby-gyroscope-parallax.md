@@ -2,6 +2,11 @@
 
 狀態：接受（Prototype）；網頁已接入裝置方向感測，Android 原生感測器整合尚未實作。
 
+> Archive note: the prototype verify scripts below are archived in 0.0.8.
+> They remain readable at immutable commit
+> `8d58c242730dd3e87720fece4da519d451146138` under
+> `design/big-standby-motion-prototype/`; raw command names are preserved.
+
 依使用者新版要求，本決策取代先前「只有粒子背景傾斜、前景不動」的限制：只有 C 主題的粒子背景、品牌、左下連線提示、右下狀態時鐘與 HUD 接收同一方向輸入，以獨立移動狀態表現遠近。原型評分、設定與導航不做視差，以免影響操作；不移動包含這些控制項的整頁根節點。v20 改為分層純平移，取消透視、旋轉與動態縮放，避免反向一側局部放大；HUD 的獨立橢圓晃動另以實際可用空間限幅，不把兩種動態混為同一個百分比。
 
 ## Prototype 邊界
