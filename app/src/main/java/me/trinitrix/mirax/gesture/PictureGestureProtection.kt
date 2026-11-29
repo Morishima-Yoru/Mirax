@@ -395,6 +395,10 @@ internal class PictureGestureProtection(
         if (!isResumed || locked || !snapshot.showPicture || !hostFocused) {
             cancelPendingCloseRequests()
         }
+        // The standby must not idle outside the protectable window; it returns on the next attach.
+        if (!snapshot.preventGestureExit || !snapshot.showPicture || locked || !foreground || !hostFocused) {
+            controller.discardStandby()
+        }
         if (foreground && hostFocused && !locked && snapshot.showPicture && predecessor != null &&
             pendingCloseRequests.isEmpty() && (canProtect || snapshot.controlPanelExpanded && !predecessor.inputGone())
         ) {

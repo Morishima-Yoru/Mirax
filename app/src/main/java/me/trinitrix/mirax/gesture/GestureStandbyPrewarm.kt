@@ -20,6 +20,10 @@ internal typealias StandbyLost = (Member, String, Throwable?) -> Unit
  * runs its own normal bootstrap. At most one standby exists per controller; a peer death or a
  * disconnection discards it without touching the live epoch.
  *
+ * Binding and discard are serialized on this object: either the bind is fully issued before a
+ * concurrent discard removes it, or the discard wins and the bind is skipped. A discarded standby
+ * never leaves an ownerless registration behind.
+ *
  * @param tag Unique activation tag for this standby's own Shizuku/AMS bindings.
  * @param slot Fixed dedicated broker slot this standby owns.
  * @param connect Creates the standby-only binding boundary from this standby's own [Events].
@@ -41,6 +45,9 @@ internal class GestureStandbyPrewarm(
     private val gSeen = AtomicBoolean(false)
     private val phase = AtomicReference(Phase.BINDING)
     private val adoptedLost = AtomicReference<StandbyLost?>(null)
+    // Guarded by synchronized(this); read by close() to remove only what was actually issued.
+    private var wBindIssued = false
+    private var gBindIssued = false
 
     /** Binding callbacks: pre-adoption they pin peers or discard, post-adoption they only forward loss. */
     val events: Events = object : Events {
@@ -108,6 +115,24 @@ internal class GestureStandbyPrewarm(
     fun isReady(): Boolean = phase.get() == Phase.READY && wPeer.get() != null && gPeer.get() != null
 
     /**
+     * Issues both standby binds exactly once unless the standby is already gone.
+     * A bind that throws leaves only the members issued before it; the caller must discard this
+     * standby so those registrations are removed.
+     *
+     * @param bindWatchdog Issues the W bind; runs only while this standby is still BINDING.
+     * @param bindManaged Issues the G bind; runs only after the W bind was issued.
+     * @return Whether both binds were issued.
+     */
+    fun issueBinds(bindWatchdog: () -> Unit, bindManaged: () -> Unit): Boolean = synchronized(this) {
+        if (phase.get() != Phase.BINDING) return false
+        bindWatchdog()
+        wBindIssued = true
+        bindManaged()
+        gBindIssued = true
+        true
+    }
+
+    /**
      * @param lost Adopting epoch's own loss callback, installed before the peers are handed over.
      * @return The adopted peers, or null unless READY; adoption happens at most once.
      * This standby's pre-adoption death recipients are unlinked here so the epoch owns them next.
@@ -125,25 +150,68 @@ internal class GestureStandbyPrewarm(
     }
 
     /**
-     * Discards this standby: unlinks its own death recipients and removes its own bindings.
-     * Safe to call repeatedly; a consumed standby keeps its bindings for the adopting epoch.
+     * Releases a consumed standby whose adoption failed partway: the peers are already detached,
+     * so the bindings must be removed here instead of kept for an epoch that never took them.
+     * Only the adopting epoch calls this, only after a failed adoption.
+     */
+    fun closeForFailedAdoption() {
+        var removeWatchdog = false
+        var unbindManaged = false
+        synchronized(this) {
+            phase.set(Phase.CLOSED)
+            removeWatchdog = wBindIssued
+            unbindManaged = gBindIssued
+        }
+        adoptedLost.set(null)
+        if (removeWatchdog) {
+            runCatching { connection.removeWatchdog() }
+                .onFailure { Log.w(TAG, "tag=$tag standby W removal after failed adoption failed", it) }
+        }
+        if (unbindManaged) {
+            runCatching { connection.unbindManaged() }
+                .onFailure { Log.w(TAG, "tag=$tag standby G unbind after failed adoption failed", it) }
+        }
+        runCatching { connection.stopWatchingManager() }
+            .onFailure { Log.w(TAG, "tag=$tag standby manager unwatch after failed adoption failed", it) }
+    }
+
+    /**
+     * Discards this standby: unlinks its own death recipients and removes only the bindings that
+     * were actually issued. Safe to call repeatedly; a consumed standby keeps its bindings for the
+     * adopting epoch.
      */
     fun close() {
-        val previous = phase.getAndSet(Phase.CLOSED)
-        wPeer.getAndSet(null)?.let {
+        var previous = Phase.CLOSED
+        var watchdog: StandbyPeer<IGestureLeaseService>? = null
+        var broker: StandbyPeer<IManagedSessionBroker>? = null
+        var removeWatchdog = false
+        var unbindManaged = false
+        synchronized(this) {
+            previous = phase.getAndSet(Phase.CLOSED)
+            watchdog = wPeer.getAndSet(null)
+            broker = gPeer.getAndSet(null)
+            removeWatchdog = wBindIssued
+            unbindManaged = gBindIssued
+        }
+        watchdog?.let {
             runCatching { it.binder.unlinkToDeath(it.death, 0) }
                 .onFailure { error -> Log.w(TAG, "tag=$tag standby W unlink on discard failed", error) }
         }
-        gPeer.getAndSet(null)?.let {
+        broker?.let {
             runCatching { it.binder.unlinkToDeath(it.death, 0) }
                 .onFailure { error -> Log.w(TAG, "tag=$tag standby G unlink on discard failed", error) }
         }
         if (previous == Phase.CLOSED || previous == Phase.CONSUMED) return
         adoptedLost.set(null)
-        runCatching { connection.removeWatchdog() }
-            .onFailure { Log.w(TAG, "tag=$tag standby W removal on discard failed", it) }
-        runCatching { connection.unbindManaged() }
-            .onFailure { Log.w(TAG, "tag=$tag standby G unbind on discard failed", it) }
+        // The manager listener is added when the connection is created, so it is always removed.
+        if (removeWatchdog) {
+            runCatching { connection.removeWatchdog() }
+                .onFailure { Log.w(TAG, "tag=$tag standby W removal on discard failed", it) }
+        }
+        if (unbindManaged) {
+            runCatching { connection.unbindManaged() }
+                .onFailure { Log.w(TAG, "tag=$tag standby G unbind on discard failed", it) }
+        }
         runCatching { connection.stopWatchingManager() }
             .onFailure { Log.w(TAG, "tag=$tag standby manager unwatch on discard failed", it) }
     }

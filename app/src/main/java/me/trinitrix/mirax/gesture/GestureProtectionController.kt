@@ -451,10 +451,13 @@ internal class GestureProtectionController internal constructor(private val bind
             }
             if (!live(epoch)) return@worker
             epoch.owner.set(bindings.ownerDeath())
-            if (adoptStandby(epoch)) {
-                starting(epoch, Stage.BINDING)
-                bootstrap(epoch)
-                return@worker
+            when (adoptStandby(epoch)) {
+                StandbyAdoption.ADOPTED -> {
+                    starting(epoch, Stage.BINDING)
+                    bootstrap(epoch)
+                    return@worker
+                }
+                StandbyAdoption.NONE -> Unit
             }
             val connection = bindings.connection(epoch.tag, epoch.slot, object : Events {
                 override fun watchdogConnected(watchdog: IGestureLeaseService) {
@@ -561,15 +564,21 @@ internal class GestureProtectionController internal constructor(private val bind
                 created.close()
                 return@worker
             }
-            if (!live(epoch)) {
+            try {
+                val bound = created.issueBinds(
+                    bindWatchdog = { created.connection.bindWatchdog() },
+                    bindManaged = { created.connection.bindManaged() },
+                )
+                if (!bound) {
+                    if (standby.compareAndSet(created, null)) created.close()
+                    return@worker
+                }
+            } catch (error: Throwable) {
+                Log.d(TAG, "epoch=${epoch.number} standby bind failed", error)
                 if (standby.compareAndSet(created, null)) created.close()
                 return@worker
             }
-            try {
-                created.connection.bindWatchdog()
-                created.connection.bindManaged()
-            } catch (error: Throwable) {
-                Log.d(TAG, "epoch=${epoch.number} standby bind failed", error)
+            if (!live(epoch)) {
                 if (standby.compareAndSet(created, null)) created.close()
                 return@worker
             }
@@ -577,19 +586,26 @@ internal class GestureProtectionController internal constructor(private val bind
         }
     }
 
+    /** How a new epoch relates to the surviving standby, if any. */
+    private enum class StandbyAdoption { ADOPTED, NONE }
+
     /**
      * @param epoch New epoch that may adopt the standby bound for its own slot.
-     * @return Whether the standby peers were installed, in which case binding must be skipped.
-     * A standby that is not ready is discarded so the normal cold path runs instead; a standby for
-     * the other slot is kept because it still belongs to a future generation.
+     * @return ADOPTED when ready peers were installed and binding must be skipped, NONE when no
+     * usable standby exists and the normal cold path runs. A standby for the other slot is kept
+     * because it still belongs to a future generation; a same-slot standby that is still binding
+     * or poisoned is discarded so the epoch falls back to a single clean cold bind.
      */
-    private fun adoptStandby(epoch: Epoch): Boolean {
-        val created = standby.get() ?: return false
-        if (created.slot != epoch.slot) return false
+    private fun adoptStandby(epoch: Epoch): StandbyAdoption {
+        val created = standby.get() ?: return StandbyAdoption.NONE
+        if (created.slot != epoch.slot) return StandbyAdoption.NONE
         if (!created.isReady()) {
             if (standby.compareAndSet(created, null)) created.close()
-            return false
+            return StandbyAdoption.NONE
         }
+        // Claim the standby slot first: after consume() the peers are detached and must land on
+        // this epoch, so a lost claim race must fall back before consuming, never after.
+        if (!standby.compareAndSet(created, null)) return StandbyAdoption.NONE
         val peers = created.consume { member, detail, cause ->
             retirementTrace?.mark(RetirementTrace.Point.DEATH_DISPATCH_ENTER)
             try {
@@ -597,8 +613,11 @@ internal class GestureProtectionController internal constructor(private val bind
             } finally {
                 retirementTrace?.mark(RetirementTrace.Point.DEATH_DISPATCH_EXIT)
             }
-        } ?: return false
-        if (!standby.compareAndSet(created, null)) return false
+        }
+        if (peers == null) {
+            created.close()
+            return StandbyAdoption.NONE
+        }
         val (watchdog, broker) = peers
         try {
             val watchdogLink = deathLink(epoch, watchdog.binder, "WATCHDOG Binder died")
@@ -616,15 +635,20 @@ internal class GestureProtectionController internal constructor(private val bind
             epoch.connection.set(created.connection)
         } catch (error: Throwable) {
             Log.d(TAG, "epoch=${epoch.number} standby adoption failed", error)
-            created.close()
-            return false
+            created.closeForFailedAdoption()
+            return StandbyAdoption.NONE
         }
         Log.d(TAG, "epoch=${epoch.number} adopted standby slot=${created.slot}")
-        return true
+        return StandbyAdoption.ADOPTED
     }
 
     /** @return Whether only this exact epoch can still admit work. */
     private fun live(epoch: Epoch): Boolean = current.get() === epoch && epoch.terminal.get() == null
+
+    /** Discards the unarmed standby pair; the live epoch keeps its own bindings. Only the coordinator calls this. */
+    fun discardStandby() {
+        clearStandby()
+    }
 
     /** Runs a binding independently; finally reconciles registration that outlived early cleanup. */
     private fun bind(epoch: Epoch, member: Member, attempt: BindAttempt, action: () -> Unit) {
@@ -852,6 +876,7 @@ internal class GestureProtectionController internal constructor(private val bind
                 } catch (error: Throwable) {
                     val cause = failure(Reason.ROOT_FAILED, "Actual H root startup failed", error)
                     if (cause.cause is HostRootLifetime.AdmissionRevoked) {
+                        clearStandby()
                         terminate(epoch, Failure(Reason.STOPPED, "Protection admission revoked"))
                         requestRootClose(epoch)
                     } else if (live(epoch)) {
@@ -886,6 +911,9 @@ internal class GestureProtectionController internal constructor(private val bind
         retirementTrace?.mark(RetirementTrace.Point.TERMINAL_CAS)
         epoch.managedRetirement.claim.compareAndSet(ManagedClaim.OPEN, ManagedClaim.UNCLAIMED)
         epoch.activation.incrementAndGet()
+        // A non-stop terminal never preserves a standby: only an explicit panel close may do that,
+        // and only its own close(preserveStandby = true) call runs before termination.
+        if (cause.reason != Reason.STOPPED) clearStandby()
         // Owner-thread die would block W/G; queue it before any collector or IO dispatch can stall.
         enqueueOwnedRootClose(epoch)
         noteIdleRoot(epoch)

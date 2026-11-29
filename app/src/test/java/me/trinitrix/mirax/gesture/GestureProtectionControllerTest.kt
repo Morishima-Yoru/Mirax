@@ -176,20 +176,14 @@ class GestureProtectionControllerTest {
         }
         override fun fixedSession(binder: IBinder): IInterface {
             check(!conversionFailure) { "fixed interface unavailable" }
-            val matches = connections.filter { it.sessionEndpoint.binder === binder }
-            check(matches.size == 1) {
-                "fixed S1 Binder must identify exactly one connection, found ${matches.size} for $binder"
-            }
-            return matches.single().fixed
+            return connections.single { it.sessionEndpoint.binder === binder }.fixed
         }
         override fun root(session: IInterface, watchdog: IGestureLeaseService, lease: IBinder,
             broker: IManagedSessionBroker, lifetime: IBinder): Result<HostRootLifetime> = runCatching {
             check(isRootThread()) { "root factory off root looper" }
             check(!isMainThread())
             check(!rootFactoryFailure) { "root factory unavailable" }
-            val matches = connections.filter { it.watchdog === watchdog && it.broker === broker }
-            check(matches.size == 1) { "root peers must identify exactly one connection, found ${matches.size}" }
-            val connection = matches.single()
+            val connection = connections.single { it.watchdog === watchdog && it.broker === broker }
             assertThat(lease).isSameInstanceAs(connection.lease.binder)
             assertThat(lifetime).isSameInstanceAs(connection.lifetime.binder)
             assertThat(session).isSameInstanceAs(connection.fixed)
@@ -729,31 +723,179 @@ class GestureProtectionControllerTest {
     }
 
     @Test
-    fun lateOppositeDeathProofRetriesSuppressedStandby() {
-        // Documents the real dual-slot hazard, not the desired end state: when the adopted
-        // generation attaches before the opposite slot's death proof arrives, that late proof
-        // must not be misdelivered to the live epoch. This test pins the CURRENT misdelivery
-        // (BINDING_LOST on epoch 2) so #52's isolation work has a failing test to fix.
+    fun idleStandbyLossWhileAnotherEpochAttachedIsSilentlyDiscarded() {
+        // #52 AC2: a standby lost while its generation is already attached is silently discarded
+        // through its own events; the live epoch is never notified from the standby path.
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.attached()
+        fixture.pump()
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        standby.events.lost(Member.MANAGED, "idle standby connection dropped")
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        assertThat(standby.removeCalls).isEqualTo(1)
+        assertThat(standby.unbindCalls).isEqualTo(1)
+        assertThat(standby.listenerRemovals).isEqualTo(1)
+        assertThat(live.armCalls).isEqualTo(1)
+        assertThat(live.openCalls).isEqualTo(1)
+        // The live generation re-arms exactly one replacement standby on its next attach cycle.
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        live.gEndpoint.die()
+        fixture.pump()
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun standbyDeathWhileIdleNeverDisturbsTheLiveAttachedEpoch() {
+        // #52 AC2: an idle standby that dies is silently discarded; Active is untouched.
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.attached()
+        fixture.pump()
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        standby.gEndpoint.die()
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        assertThat(standby.removeCalls).isEqualTo(1)
+        assertThat(standby.unbindCalls).isEqualTo(1)
+        assertThat(live.armCalls).isEqualTo(1)
+        assertThat(live.openCalls).isEqualTo(1)
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun standbyWatchdogLossAndBindFailureAreSilentlyDiscardedWithColdRecovery() {
+        // #52 AC2 remainder: W-side loss and standby bind failure discard the standby without
+        // touching the live epoch; the next collapse recovers through the cold path.
+        for (poison in listOf("watchdog-lost", "watchdog-died", "bind-failed")) {
+            val fixture = Fixture()
+            fixture.bindings.standbySupported = true
+            if (poison == "bind-failed") {
+                fixture.bindings.onConnection = { connection ->
+                    if (connection.tag.contains("standby")) connection.bindWFailure = true
+                }
+            }
+            fixture.attached()
+            fixture.pump()
+            val live = fixture.bindings.connections.single { it.armCalls == 1 }
+            val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+            when (poison) {
+                "watchdog-lost" -> standby.events.lost(Member.WATCHDOG, "idle standby watchdog dropped")
+                "watchdog-died" -> standby.wEndpoint.die()
+                // bind-failed: the standby bind already threw during attach; nothing more to poison.
+                else -> Unit
+            }
+            fixture.pump()
+            assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+            if (poison == "bind-failed") {
+                assertThat(standby.listenerRemovals).isEqualTo(1)
+            } else {
+                assertThat(standby.removeCalls + standby.unbindCalls).isAtLeast(1)
+            }
+            assertThat(live.openCalls).isEqualTo(1)
+            // Next collapse recovers: the poisoned standby is gone, so a cold bind runs.
+            fixture.controller.close(preserveStandby = true)
+            fixture.pump()
+            live.gEndpoint.die()
+            fixture.pump()
+            val before = fixture.bindings.connections.size
+            assertThat(fixture.controller.start()).isTrue()
+            fixture.pump()
+            assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+            // Cold bind for the epoch plus its own fresh standby for the freed slot.
+            assertThat(fixture.bindings.connections).hasSize(before + 2)
+            fixture.closeAndObserve()
+        }
+    }
+
+    @Test
+    fun lateOppositeDeathProofAdmitsTheSuppressedStandbyWithoutConflict() {
+        // #52 AC4: no standby is prewarmed for the opposite slot before its previous death proof
+        // arrives. The Fake delivers one endpoint death to every recipient on it, so the live
+        // adopted epoch is killed here too; assert the suppression half (no standby before the
+        // proof) and the recovery half (the next cold epoch attaches and prewarms exactly one
+        // standby for the freed slot). Real per-slot death isolation is a #54 device gate item.
         val fixture = Fixture()
         fixture.bindings.standbySupported = true
         val first = fixture.attached()
         fixture.pump()
         fixture.controller.close(preserveStandby = true)
         fixture.pump()
+        // Adopt WITHOUT the old slot's death proof: the adopted epoch attaches, but its own
+        // standby for the unproven slot is suppressed.
         assertThat(fixture.controller.start()).isTrue()
         fixture.pump()
         assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
-        val armed = fixture.bindings.connections.filter { it.armCalls == 1 }
-        assertThat(armed.size).isEqualTo(2)
-        val adopted = armed.single { it !== first }
-        assertThat(fixture.bindings.connections.count { it !== first && it !== adopted }).isEqualTo(0)
+        assertThat(fixture.bindings.connections).hasSize(2)
+        // The late proof arrives; the Fake kills the live epoch too, so recover cold next.
         first.gEndpoint.die()
         fixture.pump()
-        val misdelivered = fixture.controller.state.value as State.Unavailable
-        assertThat(misdelivered.epoch).isEqualTo(2L)
-        assertThat(misdelivered.failure.reason).isEqualTo(Reason.BINDING_LOST)
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Unavailable::class.java)
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        assertThat(standby.slot).isEqualTo(first.slot)
+        assertThat(standby.openCalls).isEqualTo(0)
+        assertThat(standby.renewTimes).isEmpty()
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun terminalFailureDiscardsTheIdleStandbyPair() {
+        // #52 AC1: an epoch that ends in a non-stop terminal discards the idle standby even
+        // while the session is still protectable; zero residual requests remain.
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.attached()
+        fixture.pump()
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        live.events.lost(Member.WATCHDOG, "live watchdog dropped")
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Unavailable::class.java)
+        assertThat(standby.removeCalls).isEqualTo(1)
+        assertThat(standby.unbindCalls).isEqualTo(1)
+        assertThat(standby.listenerRemovals).isEqualTo(1)
+        assertThat(standby.wEndpoint.recipients).isEmpty()
+        assertThat(standby.gEndpoint.recipients).isEmpty()
         fixture.controller.close()
         fixture.pump()
+    }
+
+    @Test
+    fun collapseDuringStandbyBindFallsBackToOneCleanColdBind() {
+        // #52 AC3: a same-slot standby that is still binding when the collapse lands is
+        // discarded, and the epoch runs exactly one clean cold bind: one new connection, no
+        // RECONNECTED, and the epoch attaches exactly once.
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.attached()
+        fixture.pump()
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        // Poison the preserved standby before the collapse: the next start finds a non-ready
+        // same-slot standby and must fall back to a single clean cold bind.
+        standby.events.lost(Member.WATCHDOG, "standby poisoned before collapse")
+        fixture.pump()
+        live.gEndpoint.die()
+        fixture.pump()
+        val before = fixture.bindings.connections.size
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        // Cold bind for the epoch plus its own fresh standby for the freed slot.
+        assertThat(fixture.bindings.connections).hasSize(before + 2)
+        fixture.closeAndObserve()
     }
 
     @Test
