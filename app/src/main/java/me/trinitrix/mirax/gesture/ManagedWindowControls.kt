@@ -1,5 +1,6 @@
 package me.trinitrix.mirax.gesture
 
+import android.annotation.SuppressLint
 import android.os.IBinder
 import android.os.IInterface
 import android.os.Looper
@@ -135,6 +136,8 @@ internal class ManagedWindowControls private constructor(
         val threwException: Method = instanceMethod(
             observerType, "dispatchingThrewException", Void.TYPE, objectType, Message::class.java, Exception::class.java,
         )
+        // Accessed only after HiddenApiBypass exemptions in GesturePlatformContract.resolve.
+        @SuppressLint("BlockedPrivateApi")
         val observerField: Field = Looper::class.java.getDeclaredField("sObserver").apply {
             check(type === observerType && Modifier.isPrivate(modifiers) && Modifier.isStatic(modifiers) &&
                 !Modifier.isFinal(modifiers)) { "Unexpected Looper.sObserver schema" }
