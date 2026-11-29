@@ -7,30 +7,34 @@ import org.junit.Test
 class GestureSessionProcessTest {
     @Test
     fun onlyExactFullyQualifiedBrokerProcessSkipsDefaultInitialization() {
-        assertThat(GestureSessionProcess.isBrokerProcess("me.trinitrix.mirax:gesture_session")).isTrue()
-        listOf(null, "me.trinitrix.mirax", "me.trinitrix.mirax:wfd", ":gesture_session",
-            "other.app:gesture_session", "me.trinitrix.mirax:gesture_session_extra").forEach { name ->
+        assertThat(GestureSessionProcess.isBrokerProcess("me.trinitrix.mirax:gesture_slot_a")).isTrue()
+        assertThat(GestureSessionProcess.isBrokerProcess("me.trinitrix.mirax:gesture_slot_b")).isTrue()
+        listOf(null, "me.trinitrix.mirax", "me.trinitrix.mirax:wfd", ":gesture_slot_a",
+            "other.app:gesture_slot_a", "me.trinitrix.mirax:gesture_slot_a_extra",
+            "me.trinitrix.mirax:gesture_session").forEach { name ->
             assertThat(GestureSessionProcess.isBrokerProcess(name)).isFalse()
         }
     }
 
     @Test
     fun retirementRequiresExactProcessAndItsExpectedNormalAppUid() {
-        val name = "me.trinitrix.mirax:gesture_session"
-        assertThat(GestureSessionProcess.permitsRetirement(name, 10_123, 10_123)).isTrue()
-        assertThat(GestureSessionProcess.permitsRetirement(name, 110_123, 110_123)).isTrue()
-        assertThat(GestureSessionProcess.permitsRetirement(name, 10_123, 10_124)).isFalse()
+        listOf("me.trinitrix.mirax:gesture_slot_a", "me.trinitrix.mirax:gesture_slot_b").forEach { name ->
+            assertThat(GestureSessionProcess.permitsRetirement(name, 10_123, 10_123)).isTrue()
+            assertThat(GestureSessionProcess.permitsRetirement(name, 110_123, 110_123)).isTrue()
+            assertThat(GestureSessionProcess.permitsRetirement(name, 10_123, 10_124)).isFalse()
+        }
         assertThat(GestureSessionProcess.permitsRetirement("me.trinitrix.mirax", 10_123, 10_123)).isFalse()
-        assertThat(GestureSessionProcess.permitsRetirement("other.app:gesture_session", 10_123, 10_123)).isFalse()
+        assertThat(GestureSessionProcess.permitsRetirement("other.app:gesture_slot_a", 10_123, 10_123)).isFalse()
+        assertThat(GestureSessionProcess.permitsRetirement("me.trinitrix.mirax:gesture_session", 10_123, 10_123)).isFalse()
         assertThat(GestureSessionProcess.permitsRetirement(null, 10_123, 10_123)).isFalse()
     }
 
     @Test
     fun privilegedAndIsolatedUidCannotAuthorizeRetirement() {
         listOf(0, 1_000, 2_000, 9_999, 99_000, 199_999, -1).forEach { uid ->
-            assertThat(GestureSessionProcess.permitsRetirement(
-                "me.trinitrix.mirax:gesture_session", uid, uid,
-            )).isFalse()
+            listOf("me.trinitrix.mirax:gesture_slot_a", "me.trinitrix.mirax:gesture_slot_b").forEach { name ->
+                assertThat(GestureSessionProcess.permitsRetirement(name, uid, uid)).isFalse()
+            }
         }
     }
 

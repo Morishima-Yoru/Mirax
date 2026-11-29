@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicReference
  * Own-G controls clean up after dispatch; the explicit R1 acknowledgement gates the future add.
  * Periodic G-main pulses renew only W's managed deadline; H queued/drop and physical-sleep gates remain.
  */
-class ManagedSessionBrokerService : Service() {
+open class ManagedSessionBrokerService : Service() {
     private var expectedAppUid = -1
     private var controls: ManagedWindowControls? = null
     private var platform: GesturePlatformContract? = null

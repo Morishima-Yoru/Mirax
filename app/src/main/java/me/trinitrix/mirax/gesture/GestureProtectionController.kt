@@ -225,8 +225,13 @@ internal class GestureProtectionController internal constructor(private val bind
         fun preflight(): Failure?
         /** @return A new genuine local H owner-death Binder. */
         fun ownerDeath(): IBinder
-        /** @return Dedicated connections/listener for the supplied unique tag. */
-        fun connection(tag: String, events: Events): Connection
+        /**
+         * @param tag Unique activation tag for the Shizuku user-service binding.
+         * @param slot Fixed dedicated broker slot alternating across epochs.
+         * @param events Activation callbacks for the supplied tag and slot.
+         * @return Dedicated connections/listener for the supplied unique tag and slot.
+         */
+        fun connection(tag: String, slot: BrokerSlot, events: Events): Connection
         /** @return Whether an independent IO coroutine accepted this task. Never runs inline. */
         fun execute(action: Runnable): Boolean
         /** @return Independent startup timeout registration; it never renews H. */
@@ -323,7 +328,7 @@ internal class GestureProtectionController internal constructor(private val bind
     }
 
     /** Mutable ownership receipts only; no Binder/native call runs under its snapshot monitor. */
-    private class Epoch(val number: Long, val tag: String, val managedRetirement: ManagedRetirement) {
+    private class Epoch(val number: Long, val tag: String, val slot: BrokerSlot, val managedRetirement: ManagedRetirement) {
         val activation = AtomicLong(0L)
         val rootTask = AtomicInteger(0)
         val rootFact = AtomicReference(RootFact.NEVER_QUEUED)
@@ -408,7 +413,8 @@ internal class GestureProtectionController internal constructor(private val bind
             val number = sequence.incrementAndGet()
             val witness = AtomicReference<IBinder?>()
             observations.managedWitness = witness
-            Epoch(number, "mirax-gesture-$instanceTag-$number", ManagedRetirement(number, mutableState, witness)).also {
+            val slot = if (number % 2L == 1L) BrokerSlot.A else BrokerSlot.B
+            Epoch(number, "mirax-gesture-$instanceTag-$number", slot, ManagedRetirement(number, mutableState, witness)).also {
                 current.set(it)
             }
         }
@@ -431,7 +437,7 @@ internal class GestureProtectionController internal constructor(private val bind
             }
             if (!live(epoch)) return@worker
             epoch.owner.set(bindings.ownerDeath())
-            val connection = bindings.connection(epoch.tag, object : Events {
+            val connection = bindings.connection(epoch.tag, epoch.slot, object : Events {
                 override fun watchdogConnected(watchdog: IGestureLeaseService) {
                     receive(epoch, Member.WATCHDOG, watchdog, epoch.wSeen, epoch.watchdog, IGestureLeaseService.DESCRIPTOR)
                 }

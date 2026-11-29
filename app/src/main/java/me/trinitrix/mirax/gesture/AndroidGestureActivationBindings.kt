@@ -96,7 +96,7 @@ internal class AndroidGestureActivationBindings(
 
     override fun ownerDeath(): IBinder = Binder()
 
-    override fun connection(tag: String, events: Events): Connection = AndroidConnection(tag, events)
+    override fun connection(tag: String, slot: BrokerSlot, events: Events): Connection = AndroidConnection(tag, slot, events)
 
     override fun execute(action: Runnable): Boolean {
         io.launch { action.run() }
@@ -149,7 +149,7 @@ internal class AndroidGestureActivationBindings(
     }
 
     /** Immutable activation-specific W args and two distinct platform ServiceConnection objects. */
-    private inner class AndroidConnection(tag: String, private val events: Events) : Connection {
+    private inner class AndroidConnection(tag: String, private val slot: BrokerSlot, private val events: Events) : Connection {
         private val args = Shizuku.UserServiceArgs(
             ComponentName(applicationContext.packageName, GestureLeaseUserService::class.java.name),
         ).daemon(false).processNameSuffix("gesture_lease").tag(tag).version(USER_SERVICE_VERSION)
@@ -218,7 +218,8 @@ internal class AndroidGestureActivationBindings(
         override fun bindWatchdog() { Shizuku.bindUserService(args, watchdogConnection) }
 
         override fun bindManaged() {
-            check(applicationContext.bindService(Intent(applicationContext, ManagedSessionBrokerService::class.java),
+            val target = if (slot == BrokerSlot.A) ManagedSessionBrokerSlotA::class.java else ManagedSessionBrokerSlotB::class.java
+            check(applicationContext.bindService(Intent(applicationContext, target),
                 managedConnection, Context.BIND_AUTO_CREATE)) { "AMS refused dedicated G binding" }
         }
 

@@ -124,8 +124,8 @@ class GestureProtectionControllerTest {
             checkShizuku = { grantError?.let { throw it } ?: grant },
         )
         override fun ownerDeath(): IBinder = Endpoint("H-owner").binder.also { ownerTokens.add(it) }
-        override fun connection(tag: String, events: Events): GestureProtectionController.Connection =
-            FakeConnection(this, tag, events, connections.size).also {
+        override fun connection(tag: String, slot: BrokerSlot, events: Events): GestureProtectionController.Connection =
+            FakeConnection(this, tag, slot, events, connections.size).also {
                 connections.add(it)
                 onConnection?.invoke(it)
             }
@@ -267,7 +267,7 @@ class GestureProtectionControllerTest {
     }
 
     /** Real generated protocol interfaces with exact observed identities; no actual G process emulation. */
-    private class FakeConnection(val bindings: FakeBindings, val tag: String, val events: Events, val index: Int) :
+    private class FakeConnection(val bindings: FakeBindings, val tag: String, val slot: BrokerSlot, val events: Events, val index: Int) :
         GestureProtectionController.Connection {
         val wEndpoint = Endpoint(IGestureLeaseService.DESCRIPTOR)
         var watchdogBinder = wEndpoint.binder
@@ -603,6 +603,19 @@ class GestureProtectionControllerTest {
             bindings.advance(GestureLeaseState.MAIN_HEARTBEAT_MS)
             pump()
         }
+    }
+
+    @Test
+    fun brokerSlotAlternatesAcrossEpochsAndEachRetirementTerminates() {
+        val fixture = Fixture()
+        val slots = mutableListOf<BrokerSlot>()
+        repeat(3) {
+            val connection = fixture.attached()
+            slots.add(connection.slot)
+            fixture.closeAndObserve()
+            assertThat(connection.closeCalls).isEqualTo(1)
+        }
+        assertThat(slots).containsExactly(BrokerSlot.A, BrokerSlot.B, BrokerSlot.A).inOrder()
     }
 
     @Test

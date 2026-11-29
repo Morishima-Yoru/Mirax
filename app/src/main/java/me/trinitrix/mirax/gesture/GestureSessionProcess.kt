@@ -1,12 +1,20 @@
 package me.trinitrix.mirax.gesture
 
+/** Managed broker slot for alternating standby/prewarm activations. */
+internal enum class BrokerSlot {
+    A,
+    B,
+}
+
 /** Exact ordinary-broker identity and min eligibility; ABI admission belongs to the local contract. */
 internal object GestureSessionProcess {
     const val APP_PACKAGE = "me.trinitrix.mirax"
-    const val PROCESS_NAME = "$APP_PACKAGE:gesture_session"
+    const val SLOT_A_PROCESS_NAME = "$APP_PACKAGE:gesture_slot_a"
+    const val SLOT_B_PROCESS_NAME = "$APP_PACKAGE:gesture_slot_b"
 
     /** @return Whether only the dedicated broker must skip normal Mirax application initialization. */
-    fun isBrokerProcess(processName: String?): Boolean = processName == PROCESS_NAME
+    fun isBrokerProcess(processName: String?): Boolean =
+        processName == SLOT_A_PROCESS_NAME || processName == SLOT_B_PROCESS_NAME
 
     /**
      * @param processName Actual Application process name, never caller-provided IPC metadata.
