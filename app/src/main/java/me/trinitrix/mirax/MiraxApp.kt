@@ -7,6 +7,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import me.trinitrix.mirax.host.HostEnvironment
+import me.trinitrix.mirax.gesture.GestureSessionProcess
 import me.trinitrix.mirax.session.DeviceNameReport
 import me.trinitrix.mirax.wifi.WifiRadio
 import me.trinitrix.mirax.session.MiraxSession
@@ -27,6 +28,7 @@ class MiraxApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        if (GestureSessionProcess.isBrokerProcess(Application.getProcessName())) return
         instance = this
 
         // Deferred init: DataStore needs context from onCreate()

@@ -37,6 +37,7 @@ class MiraxSession(
         initialControlPanelEnabled = initialSettings.controlPanelEnabled,
         initialControlPanelEntry = initialSettings.controlPanelEntry,
         initialOrientationLockEnabled = initialSettings.orientationLockEnabled,
+        initialPreventGestureExit = initialSettings.preventGestureExit,
     )
     private var activeConnection = ActiveConnectionState()
     private val diagnostics = ConnectionDiagnosticsRepository()
@@ -290,6 +291,9 @@ class MiraxSession(
             is SessionAction.SetOrientationLock -> {
                 display.setOrientationLockEnabled(action.enabled)
             }
+            is SessionAction.SetPreventGestureExit -> {
+                display.setPreventGestureExit(action.enabled)
+            }
             is SessionAction.SetSourceDeviceName -> {
                 sourceDeviceName = action.name
             }
@@ -368,6 +372,7 @@ fun snapshot(): SessionSnapshot {
             controlPanelEntry = display.controlPanelEntry,
             orientationLockEnabled = display.orientationLockEnabled,
             sourceDeviceName = sourceDeviceName,
+            preventGestureExit = display.preventGestureExit,
             handshakeLog = if (phase == ScreenPhase.CONNECTING && display.showDebugMessages) {
                 diagnostics.currentHandshakeLog()
             } else {
@@ -399,6 +404,7 @@ fun snapshot(): SessionSnapshot {
             controlPanelEnabled = display.controlPanelEnabled,
             controlPanelEntry = display.controlPanelEntry,
             orientationLockEnabled = display.orientationLockEnabled,
+            preventGestureExit = display.preventGestureExit,
         )
     }
 
@@ -687,7 +693,7 @@ fun snapshot(): SessionSnapshot {
             return ScreenPhase.WIFI_PAUSED
         }
         // Negotiating or offer frozen = connecting
-        if (connectionPhase == ConnectionPhase.NEGOTIATING 
+        if (connectionPhase == ConnectionPhase.NEGOTIATING
             || connectionPhase == ConnectionPhase.OFFER_FROZEN) {
             return ScreenPhase.CONNECTING
         }

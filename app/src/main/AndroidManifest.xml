@@ -59,6 +59,12 @@
         </service>
 
         <service
+            android:name=".gesture.ManagedSessionBrokerService"
+            android:exported="false"
+            android:isolatedProcess="false"
+            android:process=":gesture_session" />
+
+        <service
             android:name=".shell.MiraxShellUserService"
             android:exported="false"
             android:process=":wfd"

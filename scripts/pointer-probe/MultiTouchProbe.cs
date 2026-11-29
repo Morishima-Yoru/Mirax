@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -77,6 +78,58 @@ public class MultiTouchProbe {
     [DllImport("kernel32.dll")]
     static extern IntPtr GetModuleHandle(string lpModuleName);
 
+    [DllImport("gdi32.dll")]
+    static extern IntPtr GetStockObject(int fnObject);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool RegisterRawInputDevices([In] RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+
+    [DllImport("user32.dll")]
+    static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
+
+    [DllImport("shell32.dll")]
+    static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid riid, out IPropertyStore ppv);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RAWINPUTDEVICE {
+        public ushort usUsagePage;
+        public ushort usUsage;
+        public uint dwFlags;
+        public IntPtr hwndTarget;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RAWINPUTHEADER {
+        public uint dwType;
+        public uint dwSize;
+        public IntPtr hDevice;
+        public IntPtr wParam;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    struct PROPERTYKEY {
+        public Guid fmtid;
+        public uint pid;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 16)]
+    struct PROPVARIANT {
+        [FieldOffset(0)] public ushort vt;
+        [FieldOffset(8)] public short boolVal;
+    }
+
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+        [PreserveSig] int GetCount(out uint cProps);
+        [PreserveSig] int GetAt(uint iProp, out PROPERTYKEY pkey);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+        [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT propvar);
+        [PreserveSig] int Commit();
+    }
+
     delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -142,6 +195,7 @@ public class MultiTouchProbe {
 
     const uint WM_DESTROY = 0x0002;
     const uint WM_CLOSE = 0x0010;
+    const uint WM_INPUT = 0x00FF;
     const uint WM_TOUCH = 0x0240;
     const uint WM_POINTERUPDATE = 0x0245;
     const uint WM_POINTERDOWN = 0x0246;
@@ -177,6 +231,31 @@ public class MultiTouchProbe {
     static bool confirmedTouchPenConcurrent = false;
     static HashSet<string> loggedCandidatePairs = new HashSet<string>();
     static HashSet<uint> loggedQueryFailures = new HashSet<uint>();
+    static int validMoveCount = 0;
+    static string lastMoveLine = null;
+    static string lastUpInfoLine = null;
+
+    // Opt-in edge-capture state (Windows 11 edge swipe verification).
+    static bool edgeCaptureMode = false;
+    static HashSet<int> activeRawSlots = new HashSet<int>();
+    static HashSet<IntPtr> loggedRawDevices = new HashSet<IntPtr>();
+    static int rawTouchDowns = 0;
+    static int rawTouchMoves = 0;
+    static int rawTouchUps = 0;
+
+    const uint RID_INPUT = 0x10000003;
+    const uint RIM_TYPEHID = 2;
+    const uint RIDI_DEVICENAME = 0x20000007;
+    const uint RIDEV_INPUTSINK = 0x00000100;
+
+    // Shared monotonic clock for DOWN/UP/MOVE hold/repeat checks.
+    // NOTE: tMs is Windows receive-side time only; it does not prove Android-side intervals.
+    // NOTE: coords may be virtualized when the process is not DPI-aware;
+    // physical mapping is unverified, do not claim physical-coordinate proof.
+    static readonly Stopwatch monotonicClock = Stopwatch.StartNew();
+    static long CurrentMonotonicMs() {
+        return monotonicClock.ElapsedMilliseconds;
+    }
 
     static StreamWriter logWriter = null;
     static object lockObj = new object();
@@ -329,6 +408,141 @@ public class MultiTouchProbe {
         }
     }
 
+    public static void ProcessRawTouchReport(IntPtr dev, byte[] report, int offset, int length, long tMs) {
+        if (report == null) return;
+        if (length != 10) return;
+        if (offset < 0 || offset + 10 > report.Length) return;
+        int rid = report[offset];
+        if (rid < 1 || rid > 10) return;
+        int flags = report[offset + 1];
+        bool tip = (flags & 0x01) != 0;
+        int cid = report[offset + 2];
+        int x = report[offset + 3] | (report[offset + 4] << 8);
+        int y = report[offset + 5] | (report[offset + 6] << 8);
+        int cnt = report[offset + 9];
+        int slot = (rid << 8) | cid;
+        long devAddr = dev.ToInt64();
+        lock (lockObj) {
+            if (cnt > 0 && tip) {
+                if (activeRawSlots.Add(slot)) {
+                    rawTouchDowns++;
+                    Log(string.Format("RAW-TOUCH-DOWN dev=0x{0:X} rid={1} cid={2} x={3} y={4} flags=0x{5:X2} cnt={6} tMs={7}",
+                        devAddr, rid, cid, x, y, flags, cnt, tMs));
+                } else {
+                    rawTouchMoves++;
+                    Log(string.Format("RAW-TOUCH-MOVE dev=0x{0:X} rid={1} cid={2} x={3} y={4} flags=0x{5:X2} cnt={6} tMs={7}",
+                        devAddr, rid, cid, x, y, flags, cnt, tMs));
+                }
+            } else {
+                if (activeRawSlots.Remove(slot)) {
+                    rawTouchUps++;
+                    Log(string.Format("RAW-TOUCH-UP dev=0x{0:X} rid={1} cid={2} x={3} y={4} flags=0x{5:X2} cnt={6} tMs={7}",
+                        devAddr, rid, cid, x, y, flags, cnt, tMs));
+                }
+            }
+        }
+    }
+
+    static string GetRawDeviceName(IntPtr dev) {
+        try {
+            uint len = 0;
+            GetRawInputDeviceInfo(dev, RIDI_DEVICENAME, IntPtr.Zero, ref len);
+            if (len == 0) return "?";
+            IntPtr nameBuf = Marshal.AllocHGlobal((int)(len * 2 + 2));
+            try {
+                uint r = GetRawInputDeviceInfo(dev, RIDI_DEVICENAME, nameBuf, ref len);
+                if (r == 0 || r == 0xFFFFFFFF) return "?";
+                string name = Marshal.PtrToStringUni(nameBuf);
+                return name != null ? name : "?";
+            } finally {
+                Marshal.FreeHGlobal(nameBuf);
+            }
+        } catch (Exception ex) {
+            Log("RAW-HID-NAME failed: " + ex.Message);
+            return "?";
+        }
+    }
+
+    static void HandleRawInput(IntPtr lParam) {
+        long tMs = CurrentMonotonicMs();
+        uint headerSize = (uint)Marshal.SizeOf(typeof(RAWINPUTHEADER));
+        uint size = 0;
+        GetRawInputData(lParam, RID_INPUT, IntPtr.Zero, ref size, headerSize);
+        if (size < headerSize + 8) return;
+        IntPtr buf = Marshal.AllocHGlobal((int)size);
+        try {
+            uint bufSize = size;
+            uint copied = GetRawInputData(lParam, RID_INPUT, buf, ref bufSize, headerSize);
+            if (copied == 0 || copied == 0xFFFFFFFF || copied > size) return;
+            RAWINPUTHEADER hdr = (RAWINPUTHEADER)Marshal.PtrToStructure(buf, typeof(RAWINPUTHEADER));
+            IntPtr dev = hdr.hDevice;
+            uint dwType = hdr.dwType;
+            if (dwType != RIM_TYPEHID) return;
+            int hidOffset = (int)headerSize;
+            int dwSizeHid = Marshal.ReadInt32(buf, hidOffset);
+            int dwCount = Marshal.ReadInt32(buf, hidOffset + 4);
+            if (dwSizeHid <= 0 || dwCount <= 0) return;
+            int dataOffset = hidOffset + 8;
+            if ((long)dataOffset + (long)dwCount * (long)dwSizeHid > (long)copied) return;
+            bool first;
+            lock (lockObj) {
+                first = loggedRawDevices.Add(dev);
+            }
+            if (first) {
+                Log(string.Format("RAW-HID-DEVICE dev=0x{0:X} name={1}", dev.ToInt64(), GetRawDeviceName(dev)));
+            }
+            byte[] raw = new byte[copied];
+            Marshal.Copy(buf, raw, 0, (int)copied);
+            for (int i = 0; i < dwCount; i++) {
+                int off = dataOffset + i * dwSizeHid;
+                ProcessRawTouchReport(dev, raw, off, dwSizeHid, tMs);
+            }
+        } finally {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
+
+    static void DisableEdgeGesturesForWindow(IntPtr hwnd) {
+        IPropertyStore store = null;
+        try {
+            Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+            int hrGet = SHGetPropertyStoreForWindow(hwnd, ref iid, out store);
+            if (hrGet != 0 || store == null) {
+                Log(string.Format("EDGE-GESTURE-DISABLE ok={0} hrSet=0x{1:X} hrCommit=0x{2:X}", false, hrGet, 0));
+                return;
+            }
+            PROPERTYKEY key = new PROPERTYKEY();
+            key.fmtid = new Guid("32CE38B2-2C9A-41B1-9BC5-B3784394AA44");
+            key.pid = 2;
+            PROPVARIANT val = new PROPVARIANT();
+            val.vt = 11;
+            val.boolVal = -1;
+            int hrSet = store.SetValue(ref key, ref val);
+            int hrCommit = 0;
+            bool ok = false;
+            if (hrSet == 0) {
+                hrCommit = store.Commit();
+                ok = hrCommit == 0;
+            }
+            Log(string.Format("EDGE-GESTURE-DISABLE ok={0} hrSet=0x{1:X} hrCommit=0x{2:X}", ok, hrSet, hrCommit));
+        } catch (Exception ex) {
+            Log("EDGE-GESTURE-DISABLE exception: " + ex.Message);
+        } finally {
+            if (store != null) Marshal.ReleaseComObject(store);
+        }
+    }
+
+    static void RegisterRawDigitizer(IntPtr hwnd) {
+        RAWINPUTDEVICE[] devs = new RAWINPUTDEVICE[1];
+        devs[0].usUsagePage = 0x0D;
+        devs[0].usUsage = 0x04;
+        devs[0].dwFlags = RIDEV_INPUTSINK;
+        devs[0].hwndTarget = hwnd;
+        bool ok = RegisterRawInputDevices(devs, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)));
+        int err = ok ? 0 : Marshal.GetLastWin32Error();
+        Log(string.Format("RAW-INPUT-REGISTERED ok={0} err={1}", ok, err));
+    }
+
     public static void ResetState() {
         lock (lockObj) {
             totalDowns = 0;
@@ -344,12 +558,21 @@ public class MultiTouchProbe {
             confirmedTouchPenConcurrent = false;
             loggedCandidatePairs.Clear();
             loggedQueryFailures.Clear();
+            validMoveCount = 0;
+            lastMoveLine = null;
+            lastUpInfoLine = null;
+            activeRawSlots.Clear();
+            loggedRawDevices.Clear();
+            rawTouchDowns = 0;
+            rawTouchMoves = 0;
+            rawTouchUps = 0;
             queryPointerInfo = GetPointerInfo;
         }
     }
 
     static IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {
         if (msg == WM_POINTERDOWN) {
+            long tMs = CurrentMonotonicMs();
             uint pId = (uint)((ulong)wParam & 0xFFFF);
             uint pType = 0;
             bool ok = GetPointerType(pId, out pType);
@@ -358,8 +581,8 @@ public class MultiTouchProbe {
             string typeName = PointerTypeName(ok, pType);
 
             RecordPointerDown(ok, pType, pId);
-            Log(string.Format("POINTER-DOWN type={0} id={1} x={2} y={3} active={4} penActive={5}",
-                typeName, pId, x, y, activeIds.Count, activePenIds.Count));
+            Log(string.Format("POINTER-DOWN type={0} id={1} x={2} y={3} active={4} penActive={5} tMs={6}",
+                typeName, pId, x, y, activeIds.Count, activePenIds.Count, tMs));
 
             if (activeIds.Count + activePenIds.Count >= 2 || (activeIds.Count > 0 && activePenIds.Count > 0)) {
                 EvaluateCandidateConcurrency();
@@ -367,6 +590,7 @@ public class MultiTouchProbe {
             return IntPtr.Zero;
         }
         else if (msg == WM_POINTERUP) {
+            long tMs = CurrentMonotonicMs();
             uint pId = (uint)((ulong)wParam & 0xFFFF);
             uint pType = 0;
             bool ok = GetPointerType(pId, out pType);
@@ -374,23 +598,116 @@ public class MultiTouchProbe {
             int y = (short)(((ulong)lParam >> 16) & 0xFFFF);
             string typeName = PointerTypeName(ok, pType);
 
+            bool wasTouchUp;
+            bool wasPenUp;
+            lock (lockObj) {
+                wasTouchUp = activeIds.Contains(pId);
+                wasPenUp = activePenIds.Contains(pId);
+            }
+
             RecordPointerUp(pId);
-            Log(string.Format("POINTER-UP type={0} id={1} x={2} y={3} active={4} penActive={5}",
-                typeName, pId, x, y, activeIds.Count, activePenIds.Count));
+            Log(string.Format("POINTER-UP type={0} id={1} x={2} y={3} active={4} penActive={5} tMs={6}",
+                typeName, pId, x, y, activeIds.Count, activePenIds.Count, tMs));
+            // UP alone cannot prove no cancel; fail closed unless id/type/flags/active all match.
+            POINTER_INFO upInfo;
+            if (queryPointerInfo(pId, out upInfo)) {
+                string upResult = null;
+                string upReason = null;
+                if (upInfo.pointerId != pId) {
+                    upResult = "unknown";
+                    upReason = string.Format("id-mismatch got={0}", upInfo.pointerId);
+                } else if (!wasTouchUp && !wasPenUp) {
+                    upResult = "unknown";
+                    upReason = "no-active-down";
+                } else if (wasTouchUp && wasPenUp) {
+                    // Same id in both active sets is ambiguous; never claim a clean UP.
+                    upResult = "unknown";
+                    upReason = "ambiguous-active-sets";
+                } else if ((wasTouchUp && !wasPenUp && upInfo.pointerType != PT_TOUCH) ||
+                    (!wasTouchUp && wasPenUp && upInfo.pointerType != PT_PEN)) {
+                    upResult = "unknown";
+                    upReason = string.Format("type-mismatch expected={0} got={1}",
+                        wasTouchUp ? "TOUCH" : "PEN",
+                        PointerTypeName(true, upInfo.pointerType));
+                } else if ((upInfo.pointerFlags & POINTER_FLAG_CANCELED) != 0) {
+                    upResult = "canceled";
+                } else if ((upInfo.pointerFlags & POINTER_FLAG_CAPTURECHANGED) != 0) {
+                    upResult = "unknown";
+                    upReason = "capturechanged";
+                } else if ((upInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0) {
+                    // UP means contact ended; UP with INCONTACT is contradictory.
+                    upResult = "unknown";
+                    upReason = "up-with-incontact";
+                } else if ((upInfo.pointerFlags & POINTER_FLAG_DOWN) != 0 ||
+                    (upInfo.pointerFlags & POINTER_FLAG_UPDATE) != 0) {
+                    // Unexpected state-change mix on UP; not a clean UP.
+                    upResult = "unknown";
+                    upReason = "up-with-down-or-update";
+                } else if ((upInfo.pointerFlags & POINTER_FLAG_UP) == 0) {
+                    upResult = "unknown";
+                    upReason = "missing-up";
+                } else {
+                    // Only describes this verified UP message, not the whole sequence.
+                    upResult = "up-confirmed";
+                }
+                string upLine;
+                if (upResult == "unknown") {
+                    upLine = string.Format("POINTER-UP-INFO id={0} result=unknown reason={1} flags=0x{2:X8} tMs={3}",
+                        pId, upReason, upInfo.pointerFlags, tMs);
+                } else {
+                    upLine = string.Format("POINTER-UP-INFO type={0} id={1} flags=0x{2:X8} result={3} tMs={4}",
+                        PointerTypeName(true, upInfo.pointerType), pId, upInfo.pointerFlags,
+                        upResult, tMs);
+                }
+                lock (lockObj) { lastUpInfoLine = upLine; }
+                Log(upLine);
+            } else {
+                int upErr = Marshal.GetLastWin32Error();
+                string upLine = string.Format("POINTER-UP-INFO id={0} result=unknown reason=query-failed win32Error={1} tMs={2}",
+                    pId, upErr, tMs);
+                lock (lockObj) { lastUpInfoLine = upLine; }
+                Log(upLine);
+            }
             return IntPtr.Zero;
         }
         else if (msg == WM_POINTERUPDATE) {
+            long tMs = CurrentMonotonicMs();
             uint pId = (uint)((ulong)wParam & 0xFFFF);
             POINTER_INFO info;
             if (queryPointerInfo(pId, out info)) {
-                if ((info.pointerFlags & POINTER_FLAG_CANCELED) != 0 ||
+                if (info.pointerId != pId) {
+                    // Wrong id must never count as valid MOVE and must not touch real active state.
+                    Log(string.Format("POINTER-UPDATE id-mismatch req={0} got={1} flags=0x{2:X8}", pId, info.pointerId, info.pointerFlags));
+                } else if ((info.pointerFlags & POINTER_FLAG_CANCELED) != 0 ||
                     (info.pointerFlags & POINTER_FLAG_INCONTACT) == 0 ||
                     (info.pointerFlags & POINTER_FLAG_UP) != 0 ||
                     (info.pointerFlags & POINTER_FLAG_CAPTURECHANGED) != 0) {
-                    RecordPointerUp(pId);
-                    Log(string.Format("POINTER-UPDATE inactive id={0} flags=0x{1:X8}", pId, info.pointerFlags));
-                } else if (activeIds.Count + activePenIds.Count >= 2 || (activeIds.Count > 0 && activePenIds.Count > 0)) {
-                    EvaluateCandidateConcurrency();
+                    RecordPointerUp(info.pointerId);
+                    Log(string.Format("POINTER-UPDATE inactive id={0} flags=0x{1:X8}", info.pointerId, info.pointerFlags));
+                } else if ((info.pointerFlags & POINTER_FLAG_UPDATE) == 0 ||
+                    (info.pointerFlags & POINTER_FLAG_DOWN) != 0) {
+                    // Simple update requires UPDATE without state-change flags; never a MOVE.
+                    Log(string.Format("POINTER-UPDATE anomalous id={0} flags=0x{1:X8} reason=missing-update-or-extra-down", info.pointerId, info.pointerFlags));
+                } else {
+                    string moveType = PointerTypeName(true, info.pointerType);
+                    bool isTouchMove = info.pointerType == PT_TOUCH && activeIds.Contains(pId);
+                    bool isPenMove = info.pointerType == PT_PEN && activePenIds.Contains(pId);
+                    if (isTouchMove || isPenMove) {
+                        // Real active UPDATE: record id, verified type, flags, coords, monotonic time.
+                        string line = string.Format("POINTER-MOVE type={0} id={1} x={2} y={3} flags=0x{4:X8} tMs={5} dwTime={6} qpc={7}",
+                            moveType, pId, info.ptPixelLocation.x, info.ptPixelLocation.y,
+                            info.pointerFlags, tMs, info.dwTime, info.PerformanceCount);
+                        lock (lockObj) {
+                            validMoveCount++;
+                            lastMoveLine = line;
+                        }
+                        Log(line);
+                    } else {
+                        Log(string.Format("POINTER-UPDATE non-active type={0} id={1} flags=0x{2:X8}", moveType, pId, info.pointerFlags));
+                    }
+                    if (activeIds.Count + activePenIds.Count >= 2 || (activeIds.Count > 0 && activePenIds.Count > 0)) {
+                        EvaluateCandidateConcurrency();
+                    }
                 }
             } else {
                 int err = Marshal.GetLastWin32Error();
@@ -410,6 +727,10 @@ public class MultiTouchProbe {
         else if (msg == WM_TOUCH) {
             Log(string.Format("WM_TOUCH received wParam={0} lParam={1}", wParam, lParam));
             return IntPtr.Zero;
+        }
+        else if (msg == WM_INPUT) {
+            if (edgeCaptureMode) HandleRawInput(lParam);
+            return (IntPtr)DefWindowProc(hWnd, msg, wParam, lParam);
         }
         else if (msg == WM_CLOSE) {
             DestroyWindow(hWnd);
@@ -729,7 +1050,297 @@ public class MultiTouchProbe {
                 return 1;
             }
 
-            // Test 14: A visible window is not ready while another window owns input.
+            // Test 14: valid touch UPDATE records exact MOVE with timing fields
+            ResetState();
+            RecordPointerDown(true, PT_TOUCH, 81);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO info) {
+                info = new POINTER_INFO();
+                info.pointerId = id;
+                info.pointerType = PT_TOUCH;
+                info.pointerFlags = POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+                info.ptPixelLocation.x = 123;
+                info.ptPixelLocation.y = 456;
+                info.dwTime = 777;
+                info.PerformanceCount = 888;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUPDATE, (IntPtr)81, IntPtr.Zero);
+            if (validMoveCount != 1 || lastMoveLine == null) {
+                Console.WriteLine("FAIL: valid touch UPDATE must record one MOVE");
+                return 1;
+            }
+            if (!lastMoveLine.Contains("POINTER-MOVE") || !lastMoveLine.Contains("type=TOUCH") ||
+                !lastMoveLine.Contains("id=81") || !lastMoveLine.Contains("x=123 y=456") ||
+                !lastMoveLine.Contains("tMs=") || !lastMoveLine.Contains("dwTime=777") ||
+                !lastMoveLine.Contains("qpc=888")) {
+                Console.WriteLine("FAIL: touch MOVE line must carry id/type/flags/coords/timing");
+                return 1;
+            }
+            if (activeIds.Count != 1) {
+                Console.WriteLine("FAIL: valid MOVE must keep pointer active");
+                return 1;
+            }
+
+            // Test 15: valid pen UPDATE records exact MOVE
+            ResetState();
+            RecordPointerDown(true, PT_PEN, 82);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO info2) {
+                info2 = new POINTER_INFO();
+                info2.pointerId = id;
+                info2.pointerType = PT_PEN;
+                info2.pointerFlags = POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+                info2.ptPixelLocation.x = 11;
+                info2.ptPixelLocation.y = 22;
+                info2.dwTime = 333;
+                info2.PerformanceCount = 444;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUPDATE, (IntPtr)82, IntPtr.Zero);
+            if (validMoveCount != 1 || lastMoveLine == null ||
+                !lastMoveLine.Contains("type=PEN") || !lastMoveLine.Contains("id=82") ||
+                !lastMoveLine.Contains("x=11 y=22")) {
+                Console.WriteLine("FAIL: valid pen UPDATE must record exact MOVE");
+                return 1;
+            }
+
+            // Test 16: id mismatch, stale/canceled, and query failure never count as MOVE
+            ResetState();
+            RecordPointerDown(true, PT_TOUCH, 83);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO info3) {
+                info3 = new POINTER_INFO();
+                info3.pointerId = (uint)(id + 999);
+                info3.pointerType = PT_TOUCH;
+                info3.pointerFlags = POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUPDATE, (IntPtr)83, IntPtr.Zero);
+            if (validMoveCount != 0) {
+                Console.WriteLine("FAIL: id mismatch must not record MOVE");
+                return 1;
+            }
+            queryPointerInfo = delegate(uint id, out POINTER_INFO info4) {
+                info4 = new POINTER_INFO();
+                info4.pointerId = id;
+                info4.pointerType = PT_TOUCH;
+                info4.pointerFlags = POINTER_FLAG_INCONTACT | POINTER_FLAG_UP;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUPDATE, (IntPtr)83, IntPtr.Zero);
+            if (validMoveCount != 0) {
+                Console.WriteLine("FAIL: stale/UP UPDATE must not record MOVE");
+                return 1;
+            }
+            queryPointerInfo = delegate(uint id, out POINTER_INFO info5) {
+                info5 = new POINTER_INFO();
+                return false;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUPDATE, (IntPtr)83, IntPtr.Zero);
+            if (validMoveCount != 0) {
+                Console.WriteLine("FAIL: query failure must not record MOVE");
+                return 1;
+            }
+
+            // Test 17: WM_POINTERUP is fail-closed; only exact active UP claims up-confirmed
+            ResetState();
+            RecordPointerDown(true, PT_TOUCH, 90);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO upOk) {
+                upOk = new POINTER_INFO();
+                upOk.pointerId = id;
+                upOk.pointerType = PT_TOUCH;
+                upOk.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_INRANGE;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)90, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("POINTER-UP-INFO") ||
+                !lastUpInfoLine.Contains("id=90") || !lastUpInfoLine.Contains("result=up-confirmed")) {
+                Console.WriteLine("FAIL: clean UP must record up-confirmed UP-INFO");
+                return 1;
+            }
+            queryPointerInfo = delegate(uint id, out POINTER_INFO upCancel) {
+                upCancel = new POINTER_INFO();
+                upCancel.pointerId = id;
+                upCancel.pointerType = PT_TOUCH;
+                upCancel.pointerFlags = POINTER_FLAG_CANCELED | POINTER_FLAG_UP;
+                return true;
+            };
+            RecordPointerDown(true, PT_TOUCH, 91);
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)91, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("id=91") ||
+                !lastUpInfoLine.Contains("result=canceled")) {
+                Console.WriteLine("FAIL: canceled UP must record canceled, not clean UP");
+                return 1;
+            }
+            queryPointerInfo = delegate(uint id, out POINTER_INFO upFail) {
+                upFail = new POINTER_INFO();
+                return false;
+            };
+            RecordPointerDown(true, PT_TOUCH, 92);
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)92, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("id=92") ||
+                !lastUpInfoLine.Contains("result=unknown")) {
+                Console.WriteLine("FAIL: UP query failure must record unknown");
+                return 1;
+            }
+            queryPointerInfo = delegate(uint id, out POINTER_INFO upMismatch) {
+                upMismatch = new POINTER_INFO();
+                upMismatch.pointerId = (uint)(id + 7);
+                upMismatch.pointerType = PT_TOUCH;
+                upMismatch.pointerFlags = POINTER_FLAG_UP;
+                return true;
+            };
+            RecordPointerDown(true, PT_TOUCH, 93);
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)93, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("id=93") ||
+                !lastUpInfoLine.Contains("result=unknown")) {
+                Console.WriteLine("FAIL: UP id mismatch must record unknown");
+                return 1;
+            }
+
+            // Test 18: UP fail-closed negative cases via actual WndProc
+            ResetState();
+            RecordPointerDown(true, PT_TOUCH, 100);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO zeroFlags) {
+                zeroFlags = new POINTER_INFO();
+                zeroFlags.pointerId = id;
+                zeroFlags.pointerType = PT_TOUCH;
+                zeroFlags.pointerFlags = POINTER_FLAG_NONE;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)100, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("result=unknown") ||
+                !lastUpInfoLine.Contains("missing-up")) {
+                Console.WriteLine("FAIL: flags=0 UP must be unknown missing-up");
+                return 1;
+            }
+            RecordPointerDown(true, PT_TOUCH, 101);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO captureChanged) {
+                captureChanged = new POINTER_INFO();
+                captureChanged.pointerId = id;
+                captureChanged.pointerType = PT_TOUCH;
+                captureChanged.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CAPTURECHANGED;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)101, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("result=unknown") ||
+                !lastUpInfoLine.Contains("capturechanged")) {
+                Console.WriteLine("FAIL: CAPTURECHANGED UP must be unknown");
+                return 1;
+            }
+            RecordPointerDown(true, PT_TOUCH, 102);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO wrongType) {
+                wrongType = new POINTER_INFO();
+                wrongType.pointerId = id;
+                wrongType.pointerType = PT_PEN;
+                wrongType.pointerFlags = POINTER_FLAG_UP;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)102, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("result=unknown") ||
+                !lastUpInfoLine.Contains("type-mismatch")) {
+                Console.WriteLine("FAIL: wrong-type UP must be unknown");
+                return 1;
+            }
+            // Contradictory UP signals must stay unknown even with an active DOWN.
+            RecordPointerDown(true, PT_TOUCH, 105);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO upIncontact) {
+                upIncontact = new POINTER_INFO();
+                upIncontact.pointerId = id;
+                upIncontact.pointerType = PT_TOUCH;
+                upIncontact.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_INCONTACT;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)105, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("result=unknown") ||
+                !lastUpInfoLine.Contains("up-with-incontact")) {
+                Console.WriteLine("FAIL: UP with INCONTACT must be unknown");
+                return 1;
+            }
+            RecordPointerDown(true, PT_TOUCH, 106);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO upDown) {
+                upDown = new POINTER_INFO();
+                upDown.pointerId = id;
+                upDown.pointerType = PT_TOUCH;
+                upDown.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_DOWN;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)106, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("result=unknown") ||
+                !lastUpInfoLine.Contains("up-with-down-or-update")) {
+                Console.WriteLine("FAIL: UP with DOWN must be unknown");
+                return 1;
+            }
+            RecordPointerDown(true, PT_TOUCH, 107);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO upUpdate) {
+                upUpdate = new POINTER_INFO();
+                upUpdate.pointerId = id;
+                upUpdate.pointerType = PT_TOUCH;
+                upUpdate.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_UPDATE;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)107, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("result=unknown") ||
+                !lastUpInfoLine.Contains("up-with-down-or-update")) {
+                Console.WriteLine("FAIL: UP with UPDATE must be unknown");
+                return 1;
+            }
+            RecordPointerDown(true, PT_TOUCH, 108);
+            RecordPointerDown(true, PT_PEN, 108);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO bothSets) {
+                bothSets = new POINTER_INFO();
+                bothSets.pointerId = id;
+                bothSets.pointerType = PT_TOUCH;
+                bothSets.pointerFlags = POINTER_FLAG_UP;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)108, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("result=unknown") ||
+                !lastUpInfoLine.Contains("ambiguous-active-sets")) {
+                Console.WriteLine("FAIL: UP in both active sets must be unknown");
+                return 1;
+            }
+            queryPointerInfo = delegate(uint id, out POINTER_INFO noDown) {
+                noDown = new POINTER_INFO();
+                noDown.pointerId = id;
+                noDown.pointerType = PT_TOUCH;
+                noDown.pointerFlags = POINTER_FLAG_UP;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUP, (IntPtr)103, IntPtr.Zero);
+            if (lastUpInfoLine == null || !lastUpInfoLine.Contains("result=unknown") ||
+                !lastUpInfoLine.Contains("no-active-down")) {
+                Console.WriteLine("FAIL: UP without active DOWN must be unknown");
+                return 1;
+            }
+            RecordPointerDown(true, PT_TOUCH, 104);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO idStaleCancel) {
+                idStaleCancel = new POINTER_INFO();
+                idStaleCancel.pointerId = (uint)(id + 999);
+                idStaleCancel.pointerType = PT_TOUCH;
+                idStaleCancel.pointerFlags = POINTER_FLAG_CANCELED;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUPDATE, (IntPtr)104, IntPtr.Zero);
+            if (!activeIds.Contains(104) || validMoveCount != 0) {
+                Console.WriteLine("FAIL: mismatched stale UPDATE must not prune real active pointer");
+                return 1;
+            }
+            // MOVE requires UPDATE: INCONTACT+DOWN without UPDATE is anomalous, not a MOVE.
+            ResetState();
+            RecordPointerDown(true, PT_TOUCH, 110);
+            queryPointerInfo = delegate(uint id, out POINTER_INFO noUpdateFlag) {
+                noUpdateFlag = new POINTER_INFO();
+                noUpdateFlag.pointerId = id;
+                noUpdateFlag.pointerType = PT_TOUCH;
+                noUpdateFlag.pointerFlags = POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+                return true;
+            };
+            WndProc(IntPtr.Zero, WM_POINTERUPDATE, (IntPtr)110, IntPtr.Zero);
+            if (validMoveCount != 0 || !activeIds.Contains(110)) {
+                Console.WriteLine("FAIL: UPDATE without UPDATE flag must not count MOVE");
+                return 1;
+            }
+
+            // Test 19: A visible window is not ready while another window owns input.
             IntPtr probeWindow = new IntPtr(1);
             IntPtr otherWindow = new IntPtr(2);
             if (!IsInputWindowReady(probeWindow, probeWindow, new IntPtr[] { probeWindow, probeWindow }) ||
@@ -738,6 +1349,61 @@ public class MultiTouchProbe {
                 IsInputWindowReady(probeWindow, probeWindow, new IntPtr[0]) ||
                 IsInputWindowReady(IntPtr.Zero, IntPtr.Zero, new IntPtr[] { IntPtr.Zero })) {
                 Console.WriteLine("FAIL: input window readiness");
+                return 1;
+            }
+
+            // Test 20: ProcessRawTouchReport down/move/up state machine
+            ResetState();
+            int expectHeader = IntPtr.Size == 8 ? 24 : 16;
+            if (Marshal.SizeOf(typeof(RAWINPUTHEADER)) != expectHeader ||
+                Marshal.OffsetOf(typeof(RAWINPUTHEADER), "dwType").ToInt32() != 0 ||
+                Marshal.OffsetOf(typeof(RAWINPUTHEADER), "hDevice").ToInt32() != 8) {
+                Console.WriteLine("FAIL: RAWINPUTHEADER layout");
+                return 1;
+            }
+            IntPtr rawDev = new IntPtr(0xABCD);
+            byte[] idle = new byte[] { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            ProcessRawTouchReport(rawDev, idle, 0, 10, 100);
+            if (rawTouchDowns != 0 || rawTouchMoves != 0 || rawTouchUps != 0 ||
+                activeRawSlots.Count != 0) {
+                Console.WriteLine("FAIL: idle empty raw report must be ignored");
+                return 1;
+            }
+            byte[] down = new byte[] { 1, 7, 5, 128, 2, 30, 3, 0, 0, 1 };
+            ProcessRawTouchReport(rawDev, down, 0, 10, 200);
+            if (rawTouchDowns != 1 || rawTouchMoves != 0 || activeRawSlots.Count != 1) {
+                Console.WriteLine("FAIL: raw tip down must record DOWN");
+                return 1;
+            }
+            byte[] move = new byte[] { 1, 7, 5, 128, 2, 188, 2, 0, 0, 1 };
+            ProcessRawTouchReport(rawDev, move, 0, 10, 300);
+            if (rawTouchDowns != 1 || rawTouchMoves != 1 || activeRawSlots.Count != 1) {
+                Console.WriteLine("FAIL: raw tip held must record MOVE");
+                return 1;
+            }
+            byte[] up = new byte[] { 1, 6, 5, 128, 2, 28, 2, 0, 0, 1 };
+            ProcessRawTouchReport(rawDev, up, 0, 10, 400);
+            if (rawTouchDowns != 1 || rawTouchMoves != 1 || rawTouchUps != 1 ||
+                activeRawSlots.Count != 0) {
+                Console.WriteLine("FAIL: raw tip release must record UP");
+                return 1;
+            }
+            ResetState();
+            byte[] slot1 = new byte[] { 1, 7, 9, 10, 0, 20, 0, 0, 0, 1 };
+            byte[] slot2 = new byte[] { 2, 7, 9, 30, 0, 40, 0, 0, 0, 1 };
+            ProcessRawTouchReport(rawDev, slot1, 0, 10, 500);
+            ProcessRawTouchReport(rawDev, slot2, 0, 10, 501);
+            if (rawTouchDowns != 2 || activeRawSlots.Count != 2) {
+                Console.WriteLine("FAIL: distinct raw slots must track independently");
+                return 1;
+            }
+            byte[] badLen = new byte[] { 1, 7, 9, 10, 0, 20, 0, 0, 0 };
+            ProcessRawTouchReport(rawDev, badLen, 0, 9, 502);
+            byte[] penRid = new byte[] { 11, 7, 9, 10, 0, 20, 0, 0, 0, 1 };
+            ProcessRawTouchReport(rawDev, penRid, 0, 10, 503);
+            if (rawTouchDowns != 2 || rawTouchMoves != 0 || rawTouchUps != 0 ||
+                activeRawSlots.Count != 2) {
+                Console.WriteLine("FAIL: malformed raw report must be ignored");
                 return 1;
             }
 
@@ -751,7 +1417,10 @@ public class MultiTouchProbe {
 
         if (args.Length > 0) int.TryParse(args[0], out seconds);
         if (args.Length > 1) int.TryParse(args[1], out screenIndex);
-        if (args.Length > 2) logSuffix = args[2];
+        if (args.Length > 2 && args[2] != "--edge-capture") logSuffix = args[2];
+        for (int ai = 0; ai < args.Length; ai++) {
+            if (args[ai] == "--edge-capture") edgeCaptureMode = true;
+        }
 
         string logFile = string.Format("touch-events-{0}.log", logSuffix);
         logWriter = new StreamWriter(new FileStream(logFile, FileMode.Create, FileAccess.Write, FileShare.ReadWrite));
@@ -781,27 +1450,44 @@ public class MultiTouchProbe {
         wc.hInstance = hInst;
         wc.hIcon = IntPtr.Zero;
         wc.hCursor = IntPtr.Zero;
-        wc.hbrBackground = IntPtr.Zero;
+        wc.hbrBackground = edgeCaptureMode ? GetStockObject(4) : IntPtr.Zero;
         wc.lpszMenuName = null;
         wc.lpszClassName = "MultiTouchProbeWindow";
 
         RegisterClass(ref wc);
 
-        IntPtr hwnd = CreateWindowEx(
-            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-            "MultiTouchProbeWindow",
-            "MultiTouchProbe",
-            WS_POPUP | WS_VISIBLE,
-            x, y, w, h,
-            IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero
-        );
+        IntPtr hwnd;
+        if (edgeCaptureMode) {
+            hwnd = CreateWindowEx(
+                WS_EX_TOPMOST,
+                "MultiTouchProbeWindow",
+                "MultiTouchProbe",
+                WS_POPUP | WS_VISIBLE,
+                x, y, w, h,
+                IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero
+            );
+        } else {
+            hwnd = CreateWindowEx(
+                WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                "MultiTouchProbeWindow",
+                "MultiTouchProbe",
+                WS_POPUP | WS_VISIBLE,
+                x, y, w, h,
+                IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero
+            );
+        }
 
         if (hwnd == IntPtr.Zero) {
             Log("Failed to create probe window!");
             return 1;
         }
 
-        SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+        if (edgeCaptureMode) {
+            DisableEdgeGesturesForWindow(hwnd);
+            RegisterRawDigitizer(hwnd);
+        } else {
+            SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+        }
         RegisterTouchWindow(hwnd, 1);
         ShowWindow(hwnd, 1);
         UpdateWindow(hwnd);
@@ -834,6 +1520,12 @@ public class MultiTouchProbe {
             distinctPenIds.Count, touchPenConcurrent, confirmedMaxConcurrent, confirmedTouchPenConcurrent);
         Log(summary);
         Console.WriteLine(summary);
+        if (edgeCaptureMode) {
+            string rawSummary = string.Format("RAW-SUMMARY rawDowns={0} rawMoves={1} rawUps={2}",
+                rawTouchDowns, rawTouchMoves, rawTouchUps);
+            Log(rawSummary);
+            Console.WriteLine(rawSummary);
+        }
 
         if (logWriter != null) {
             logWriter.Flush();

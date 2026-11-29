@@ -38,6 +38,7 @@ class ControlPanelE2ETest {
 
     private lateinit var device: UiDevice
     private lateinit var context: Context
+    private var gesturePreference: LegacyPanelGesturePreference? = null
     private val packageName = "me.trinitrix.mirax"
     private val launchTimeoutMs = 10000L
 
@@ -67,8 +68,12 @@ class ControlPanelE2ETest {
     fun setUp() {
         val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
         device = UiDevice.getInstance(instrumentation)
-        context = ApplicationProvider.getApplicationContext<Context>()
-        val session = (context as MiraxApp).session
+        val app = ApplicationProvider.getApplicationContext<MiraxApp>()
+        context = app
+        val preference = LegacyPanelGesturePreference(app)
+        gesturePreference = preference
+        preference.pinOff()
+        val session = app.session
         if (session.snapshot().controlPanelExpanded) {
             session.handle(me.trinitrix.mirax.session.SessionAction.ToggleControlPanel)
         }
@@ -80,7 +85,11 @@ class ControlPanelE2ETest {
 
     @After
     fun tearDown() {
-        device.pressHome()
+        try {
+            if (::device.isInitialized) device.pressHome()
+        } finally {
+            gesturePreference?.restore()
+        }
     }
 
     /** Verify the debug mock opens the control panel on launch. */
@@ -334,6 +343,10 @@ class ControlPanelE2ETest {
 
             snapshot = session.session.snapshot()
             assertThat(snapshot.phase).isNotEqualTo(me.trinitrix.mirax.session.ScreenPhase.CONNECTED)
+
+            // The confirmed host commit must also retire the live picture surface.
+            SessionHost.confirmEndConnection(activity)
+            assertThat(activity.isFinishing).isTrue()
         }
 
         scenario.close()

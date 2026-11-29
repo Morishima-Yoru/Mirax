@@ -14,6 +14,7 @@ import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
 import androidx.appcompat.widget.AppCompatImageButton
 import androidx.core.animation.doOnEnd
+import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
 import kotlin.math.abs
 
 private const val HANDLE_ALPHA_REST = 144
@@ -141,7 +142,7 @@ internal class ProjectionControlButton(context: Context) : AppCompatImageButton(
     }
 
     /** Cancel a contact without making a second pointer inherit its gesture or activate the panel. */
-    private fun cancelContact() {
+    internal fun cancelContact() {
         if (pointerId == MotionEvent.INVALID_POINTER_ID) return
         pointerId = MotionEvent.INVALID_POINTER_ID
         isPressed = false
@@ -183,8 +184,14 @@ internal class ProjectionControlButton(context: Context) : AppCompatImageButton(
      * @param event Android pointer event in button coordinates
      * @return true because this control never forwards its contact to the picture
      */
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        if ((event.flags and MotionEvent.FLAG_CANCELED) != 0) {
+    override fun onTouchEvent(event: MotionEvent): Boolean = handleTouch(event, canceledPointer = null)
+
+    /** Processes the actual split batch without borrowing another pointer's cancellation flag. */
+    internal fun onProtectedTouchEvent(event: MotionEvent, canceledPointer: Int?): Boolean =
+        handleTouch(event, canceledPointer)
+
+    private fun handleTouch(event: MotionEvent, canceledPointer: Int?): Boolean {
+        if (PictureGestureProtectionGate.cancelsHandleContact(event.actionMasked, event.flags, canceledPointer, pointerId)) {
             cancelContact()
             return true
         }
@@ -229,7 +236,6 @@ internal class ProjectionControlButton(context: Context) : AppCompatImageButton(
                         (container.paddingLeft + container.width - container.paddingRight) / 2f)
                 }
             }
-            MotionEvent.ACTION_CANCEL -> cancelContact()
         }
         return true
     }

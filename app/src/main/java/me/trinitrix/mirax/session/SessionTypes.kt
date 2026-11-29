@@ -325,6 +325,8 @@ data class SessionSettings(
     val controlPanelEntry: ControlPanelEntry = ControlPanelEntry.FLOATING_BUTTON,
     /** Enable/disable orientation lock (ADR 0005). Default false. */
     val orientationLockEnabled: Boolean = false,
+    /** Requested preference only; does not report active gesture-exit protection. */
+    val preventGestureExit: Boolean = false,
 )
 
 /**
@@ -505,6 +507,8 @@ data class SessionSnapshot(
     val connectionOfferModes: Set<VideoMode>? = null,
     /** Preferred mode for this connection's M3, or null before the offer is frozen. */
     val connectionPreferredMode: VideoMode? = null,
+    /** Requested preference only; does not report active gesture-exit protection. */
+    val preventGestureExit: Boolean = false,
 )
 
 /**
@@ -783,6 +787,9 @@ sealed interface SessionAction {
 
     /** Set orientation lock enabled state (ADR 0005). */
     data class SetOrientationLock(val enabled: Boolean) : SessionAction
+
+    /** Set the requested preference only, not active gesture-exit protection. */
+    data class SetPreventGestureExit(val enabled: Boolean) : SessionAction
 
     /** Set the source device name for display. */
     data class SetSourceDeviceName(val name: String?) : SessionAction

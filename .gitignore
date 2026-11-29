@@ -49,3 +49,6 @@ helper/classes/
 
 # Ad-hoc script captures
 /scripts/after-click.png
+
+# Local agent workflow
+.slim/deepwork/

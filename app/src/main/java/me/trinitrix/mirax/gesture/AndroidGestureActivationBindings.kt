@@ -1,0 +1,290 @@
+package me.trinitrix.mirax.gesture
+
+import android.app.Application
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.Binder
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.IInterface
+import android.os.Looper
+import android.os.Process
+import android.view.View
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import me.trinitrix.mirax.gesture.GestureProtectionController.Cancellation
+import me.trinitrix.mirax.gesture.GestureProtectionController.Connection
+import me.trinitrix.mirax.gesture.GestureProtectionController.Events
+import me.trinitrix.mirax.gesture.GestureProtectionController.Failure
+import me.trinitrix.mirax.gesture.GestureProtectionController.MainToken
+import me.trinitrix.mirax.gesture.GestureProtectionController.Member
+import me.trinitrix.mirax.gesture.GestureProtectionController.Reason
+import me.trinitrix.mirax.gesture.GestureProtectionController.RootToken
+import rikka.shizuku.Shizuku
+
+/**
+ * Real separate Shizuku/AMS bindings, independent IO/default timers, H MAIN heartbeats, and one process-lifetime H root looper.
+ *
+ * That [HandlerThread] starts once and is never quit or replaced. The companion stores only the thread and its [Handler].
+ * [contentFactory] runs on the root looper inside [HostRootLifetime.create], never on MAIN.
+ * It may only build a plain unparented view from the supplied WindowContext. Activity, UIBC,
+ * and PictureContactState stay on MAIN; later UI must copy a MotionEvent and post the existing mapping there.
+ * Renewal stays on MAIN. This class does not renew from IO or from the root looper.
+ *
+ * @param applicationContext Own normal H application context, validated before any binding.
+ * @param retirementTrace Null in production; shared primitive-only diagnostics for one native-retirement case.
+ * @param contentFactory Own-WindowContext content. Invoked on the dedicated root looper only.
+ */
+internal class AndroidGestureActivationBindings(
+    private val applicationContext: Context,
+    override val retirementTrace: GestureProtectionController.RetirementTrace? = null,
+    private val contentFactory: (Context) -> View,
+) : GestureProtectionController.Bindings {
+    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val timers = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile
+    private var platform: GesturePlatformContract? = null
+
+    override val hostPid: Int get() = Process.myPid()
+
+    override fun preflight(): Failure? = preflightDecision(
+        sdkInt = Build.VERSION.SDK_INT,
+        checkIdentity = ::checkAppIdentity,
+        probeContract = ::probeContract,
+        checkShizuku = ::checkShizuku,
+    )
+
+    private fun checkAppIdentity(): Failure? {
+        try {
+            if (applicationContext !== applicationContext.applicationContext ||
+                applicationContext.packageName != GestureSessionProcess.APP_PACKAGE ||
+                applicationContext.applicationInfo.uid != Process.myUid() ||
+                Application.getProcessName() != GestureSessionProcess.APP_PACKAGE ||
+                applicationContext.packageManager.getPackagesForUid(Process.myUid())?.singleOrNull() != GestureSessionProcess.APP_PACKAGE
+            ) return Failure(Reason.FOREIGN_CONTEXT, "Own sole-package normal H application context required")
+        } catch (error: Exception) {
+            return Failure(Reason.FOREIGN_CONTEXT, "Cannot validate own H application context", error)
+        }
+        return null
+    }
+
+    private fun probeContract(): Failure? {
+        platform = GesturePlatformContract.resolve(Build.VERSION.SDK_INT)
+        return null
+    }
+
+    private fun checkShizuku(): Failure? = try {
+        when {
+            !Shizuku.pingBinder() -> Failure(Reason.MANAGER_UNAVAILABLE, "Shizuku Binder is unavailable")
+            Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED ->
+                Failure(Reason.PERMISSION_REQUIRED, "Shizuku permission must already be granted")
+            Shizuku.getUid() != SHELL_UID -> Failure(Reason.WRONG_SHIZUKU_UID, "Shizuku must run as shell UID2000, not root")
+            else -> null
+        }
+    } catch (error: Exception) {
+        Failure(Reason.MANAGER_UNAVAILABLE, "Shizuku capability preflight failed", error)
+    }
+
+    override fun ownerDeath(): IBinder = Binder()
+
+    override fun connection(tag: String, events: Events): Connection = AndroidConnection(tag, events)
+
+    override fun execute(action: Runnable): Boolean {
+        io.launch { action.run() }
+        return true
+    }
+
+    override fun timeout(delayMs: Long, action: Runnable): Cancellation {
+        val job = timers.launch {
+            delay(delayMs)
+            action.run()
+        }
+        return object : Cancellation {
+            override fun cancel() { job.cancel() }
+        }
+    }
+
+    override fun isMainThread(): Boolean = Looper.myLooper() === Looper.getMainLooper()
+
+    override fun postMain(token: MainToken, delayMs: Long, action: Runnable): Boolean =
+        main.postDelayed(action, token, delayMs)
+
+    override fun cancelMain(token: MainToken) { main.removeCallbacksAndMessages(token) }
+
+    override fun isRootThread(): Boolean {
+        val thread = synchronized(RootOwnerLock) { rootThread } ?: return false
+        return Looper.myLooper() === thread.looper
+    }
+
+    override fun postRoot(token: RootToken, delayMs: Long, action: Runnable): Boolean =
+        ensureRootHandler().postDelayed(action, token, delayMs)
+
+    override fun cancelRoot(token: RootToken) {
+        val handler = peekRootHandler() ?: return
+        handler.removeCallbacksAndMessages(token)
+    }
+
+    override fun fixedSession(binder: IBinder): IInterface {
+        val session = requireNotNull(platform).root.sessionAsInterface
+            .invoke(null, binder) as? IInterface ?: error("G returned no platform fixed S1 interface")
+        check(session.asBinder() === binder) { "Fixed S1 conversion changed Binder identity" }
+        return session
+    }
+
+    override fun root(session: IInterface, watchdog: IGestureLeaseService, lease: IBinder,
+        broker: IManagedSessionBroker, lifetime: IBinder): Result<HostRootLifetime> {
+        check(isRootThread()) { "Actual root factory must execute on the H root looper" }
+        check(!isMainThread()) { "Actual root factory must not execute on H MAIN" }
+        return HostRootLifetime.create(applicationContext, session, watchdog, lease, broker, lifetime,
+            platform = requireNotNull(platform), retirementTrace = retirementTrace, contentFactory = contentFactory)
+    }
+
+    /** Immutable activation-specific W args and two distinct platform ServiceConnection objects. */
+    private inner class AndroidConnection(tag: String, private val events: Events) : Connection {
+        private val args = Shizuku.UserServiceArgs(
+            ComponentName(applicationContext.packageName, GestureLeaseUserService::class.java.name),
+        ).daemon(false).processNameSuffix("gesture_lease").tag(tag).version(USER_SERVICE_VERSION)
+        private val managerDied = Shizuku.OnBinderDeadListener {
+            events.lost(Member.MANAGER, "Shizuku Binder died")
+        }
+        private val watchdogConnection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                if (binder == null) {
+                    events.lost(Member.WATCHDOG, "null connected Binder")
+                    return
+                }
+                try {
+                    val service = IGestureLeaseService.Stub.asInterface(binder)
+                        ?: error("No W interface")
+                    events.watchdogConnected(service)
+                } catch (error: Exception) {
+                    events.lost(Member.WATCHDOG, "W interface conversion failed", error)
+                }
+            }
+            override fun onServiceDisconnected(name: ComponentName?) {
+                events.lost(Member.WATCHDOG, "service disconnected")
+            }
+            override fun onBindingDied(name: ComponentName?) {
+                events.lost(Member.WATCHDOG, "binding died")
+            }
+            override fun onNullBinding(name: ComponentName?) {
+                events.lost(Member.WATCHDOG, "null binding")
+            }
+        }
+        private val managedConnection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                if (binder == null) {
+                    events.lost(Member.MANAGED, "null connected Binder")
+                    return
+                }
+                try {
+                    val service = IManagedSessionBroker.Stub.asInterface(binder)
+                        ?: error("No G interface")
+                    events.managedConnected(service)
+                } catch (error: Exception) {
+                    events.lost(Member.MANAGED, "G interface conversion failed", error)
+                }
+            }
+            override fun onServiceDisconnected(name: ComponentName?) {
+                events.lost(Member.MANAGED, "service disconnected")
+            }
+            override fun onBindingDied(name: ComponentName?) {
+                events.lost(Member.MANAGED, "binding died")
+            }
+            override fun onNullBinding(name: ComponentName?) {
+                events.lost(Member.MANAGED, "null binding")
+            }
+        }
+
+        init {
+            try {
+                Shizuku.addBinderDeadListener(managerDied)
+            } catch (error: Exception) {
+                try { Shizuku.removeBinderDeadListener(managerDied) }
+                catch (cleanup: Exception) { error.addSuppressed(cleanup) }
+                throw error
+            }
+        }
+
+        override fun bindWatchdog() { Shizuku.bindUserService(args, watchdogConnection) }
+
+        override fun bindManaged() {
+            check(applicationContext.bindService(Intent(applicationContext, ManagedSessionBrokerService::class.java),
+                managedConnection, Context.BIND_AUTO_CREATE)) { "AMS refused dedicated G binding" }
+        }
+
+        override fun removeWatchdog() { Shizuku.unbindUserService(args, watchdogConnection, true) }
+
+        override fun unbindManaged() { applicationContext.unbindService(managedConnection) }
+
+        override fun stopWatchingManager() { Shizuku.removeBinderDeadListener(managerDied) }
+    }
+
+    companion object {
+        private const val SHELL_UID = 2000
+        private const val USER_SERVICE_VERSION = 1
+
+        /**
+         * Production admission order: SDK, ordinary app identity, Shizuku grant, contract shape.
+         * Any denied grant short-circuits to its own failure without contract probing or any
+         * window allocation/binding/request. Only a granted observation proceeds to the
+         * platform contract; Shizuku grant never confers window authority by itself.
+         */
+        internal fun preflightDecision(
+            sdkInt: Int,
+            checkIdentity: () -> Failure?,
+            probeContract: () -> Failure?,
+            checkShizuku: () -> Failure?,
+        ): Failure? {
+            if (!GestureSessionProcess.supportsSdk(sdkInt)) {
+                return Failure(Reason.UNSUPPORTED_SDK, "Platform is below minSdk 34")
+            }
+            checkIdentity()?.let { return it }
+            try {
+                checkShizuku()?.let { return it }
+            } catch (error: Exception) {
+                return Failure(Reason.MANAGER_UNAVAILABLE, "Shizuku capability preflight failed", error)
+            }
+            return try {
+                probeContract()
+            } catch (error: Exception) {
+                Failure(Reason.UNSUPPORTED_CONTRACT, "Required platform contract unavailable", error)
+            } catch (error: LinkageError) {
+                Failure(Reason.UNSUPPORTED_CONTRACT, "Required platform linkage unavailable", error)
+            }
+        }
+        private object RootOwnerLock
+        private var rootThread: HandlerThread? = null
+        private var rootHandler: Handler? = null
+
+        /**
+         * @return The process-lifetime root handler, or null before the first root post.
+         * Cancel uses this so a token removed before start does not create the thread.
+         */
+        internal fun peekRootHandler(): Handler? = synchronized(RootOwnerLock) { rootHandler }
+
+        /**
+         * Starts the one ordinary-H `mirax-gesture-root` looper.
+         * Later calls return the same handler. The thread is never quit or replaced.
+         */
+        internal fun ensureRootHandler(): Handler = synchronized(RootOwnerLock) {
+            val existing = rootHandler
+            if (existing != null) return@synchronized existing
+            val created = HandlerThread("mirax-gesture-root")
+            created.start()
+            Handler(created.looper).also { createdHandler ->
+                rootThread = created
+                rootHandler = createdHandler
+            }
+        }
+    }
+}

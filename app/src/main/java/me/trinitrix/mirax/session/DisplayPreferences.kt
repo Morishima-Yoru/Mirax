@@ -2,7 +2,8 @@ package me.trinitrix.mirax.session
 
 /**
  * Encapsulates UI display preferences: picture scale, floating ball,
- * touch enable, debug messages, auto-stop timer, control panel, and orientation lock.
+ * touch enable, debug messages, auto-stop timer, control panel, orientation lock,
+ * and the prevent-gesture-exit request.
  */
 internal class DisplayPreferences(
     initialFloatingBallEnabled: Boolean = true,
@@ -15,6 +16,7 @@ internal class DisplayPreferences(
     initialControlPanelEnabled: Boolean = true,
     initialControlPanelEntry: ControlPanelEntry = ControlPanelEntry.FLOATING_BUTTON,
     initialOrientationLockEnabled: Boolean = false,
+    initialPreventGestureExit: Boolean = false,
 ) {
 
     var floatingBallEnabled: Boolean = initialFloatingBallEnabled
@@ -45,6 +47,10 @@ internal class DisplayPreferences(
         private set
 
     var orientationLockEnabled: Boolean = initialOrientationLockEnabled
+        private set
+
+    /** User request only. On is not proof that protection is active. */
+    var preventGestureExit: Boolean = initialPreventGestureExit
         private set
 
     fun setFloatingBallEnabled(enabled: Boolean) {
@@ -88,6 +94,11 @@ internal class DisplayPreferences(
     /** Record whether projection orientation is locked. */
     fun setOrientationLockEnabled(enabled: Boolean) {
         orientationLockEnabled = enabled
+    }
+
+    /** Record the prevent-gesture-exit request without activating protection. */
+    fun setPreventGestureExit(enabled: Boolean) {
+        preventGestureExit = enabled
     }
 
     companion object {

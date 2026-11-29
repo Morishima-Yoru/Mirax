@@ -26,6 +26,7 @@ import me.trinitrix.mirax.wfd.UibcContact
 import me.trinitrix.mirax.wfd.UibcPackets
 import me.trinitrix.mirax.wfd.UibcPenContact
 import me.trinitrix.mirax.wfd.UibcTouchChannel
+import org.junit.After
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -37,6 +38,22 @@ import java.util.concurrent.FutureTask
 /** Injects Android gestures without launching the app; Windows delivery requires a separate probe. */
 @RunWith(AndroidJUnit4::class)
 class MiraxMultiTouchInjectionTest {
+    private var gesturePreference: LegacyPanelGesturePreference? = null
+
+    /** Restore the exact preference state after the case's existing contact cleanup. */
+    @After
+    fun restoreGesturePreference() {
+        val preference = gesturePreference ?: return
+        try {
+            onMain {
+                preference.restore()
+                PictureActivity.refreshIfShowing()
+            }
+        } catch (error: Exception) {
+            throw AssertionError("Legacy injection preference restoration unconfirmed", error)
+        }
+    }
+
     @Test
     fun injectTwoFingers_throughPictureActivitySurface() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -376,6 +393,12 @@ class MiraxMultiTouchInjectionTest {
 
     private fun awaitConnectedActivity(): PictureActivity {
         val deadline = SystemClock.uptimeMillis() + CONNECT_TIMEOUT_MS
+        onMain {
+            val preference = LegacyPanelGesturePreference(MiraxApp.instance)
+            gesturePreference = preference
+            preference.pinOff()
+            PictureActivity.refreshIfShowing()
+        }
         while (SystemClock.uptimeMillis() < deadline) {
             val ready = onMain { focusedVisibleConnectedActivity() }
             if (ready != null) return ready
@@ -393,6 +416,7 @@ class MiraxMultiTouchInjectionTest {
         if (activity.isFinishing || !activity.hasWindowFocus() || decor == null || !decor.isShown) return null
         if (surfaceBounds(activity).isEmpty) return null
         val snapshot = MiraxApp.instance.session.snapshot()
+        assertTrue("Prevent Gesture Exit must be Off for the legacy baseline", !snapshot.preventGestureExit)
         return if (snapshot.phase == ScreenPhase.CONNECTED && snapshot.showPicture && snapshot.touchEnabled && snapshot.selectedMode != null) activity else null
     }
 

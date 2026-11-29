@@ -226,7 +226,9 @@ object SessionHost {
     fun confirmEndConnection(context: Context): SessionSnapshot {
         val session = MiraxApp.instance.session
         session.handle(SessionAction.EndConnection)
-        return commit(context)
+        val snapshot = commit(context)
+        PictureActivity.refreshIfShowing()
+        return snapshot
     }
 
     /**
@@ -268,6 +270,22 @@ object SessionHost {
         session.handle(SessionAction.SetOrientationLock(enabled))
         SessionPreferences.saveOrientationLockEnabled(context.applicationContext, enabled)
         return commit(context)
+    }
+
+    /**
+     * Persist the requested preference without claiming active gesture-exit protection.
+     *
+     * @param context Host context used to persist settings and publish status.
+     * @param enabled Whether the user requests gesture-exit prevention.
+     * @return The published session snapshot, not a protection-status report.
+     */
+    fun setPreventGestureExit(context: Context, enabled: Boolean): SessionSnapshot {
+        val session = MiraxApp.instance.session
+        session.handle(SessionAction.SetPreventGestureExit(enabled))
+        SessionPreferences.savePreventGestureExit(context.applicationContext, enabled)
+        val snapshot = commit(context)
+        PictureActivity.refreshIfShowing()
+        return snapshot
     }
 
     /**
