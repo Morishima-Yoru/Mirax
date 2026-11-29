@@ -65,7 +65,7 @@
 - [x] 廣告集合仍含使用者原本要求的 60Hz 模式；通過條件不是刪除全部 60。
 - [x] 相關單元測試與既有回歸通過；實機核對等待 001 的嘗試或診斷完成。
 - [x] 001 為 blocked 時，實機 AC 為 blocked。
-- [ ] 對照 [共同驗收](acceptance.md)：本單可宣稱模式行為，效能欄為 not-applicable。
+- [ ] 對照 [共同驗收](acceptance.md)：本單可宣稱模式行為，效能欄為 not-applicable。現版必要實機互通未驗，效能 N/A 不代替功能驗收。
 
 ## Out of Scope
 
@@ -99,6 +99,10 @@
 
 若只切換權限擁有者且名稱、模式集合不變，舊接收工作仍可能保留；逾時時不借用新擁有者的偏好，只有標準模式時仍可能漏填偏好尺寸。此分支不列為通過。未部署、未驗新版本實機 M4 實選或 S Pen；工單不結案。
 
+**owner-only 逾時覆蓋（2026-11-26）：既有測試未覆蓋。** `ControllerTransportLifetimeTest.kt:372–434,512–520` 直接將 `fallbackPreferred` 傳入 `serve()`，只驗 M3 回包，未經 `sync()`／`watchGroup()` 的 owner 交接。封存 B 此類別 17/17，不能補上這段。原碼 `SinkConnectionController.kt:327–335,394–401` 在名稱／模式相同時可保留舊工作，但讀偏好要完整命令相等；`WfdAdvertiseCommand` 的相等包含 owner（`SessionTypes.kt:394–398`）。因此舊工作讀到新 owner 的命令時不取其明示偏好；這是靜態判讀，非交接實測。不重跑、不新增 harness。
+
+**owner-only 非逾時分支（2026-11-26）：未綁舊接收工作的 owner。** `SinkConnectionController.kt:1281–1294,1301–1312` 回傳 `SessionHost.freezeConnectionOffer(ctx, reading)` 產生的快照，沒有傳入接收工作的命令或 owner。`SessionHost.kt:155–161` 使用目前的 session；`MiraxSession.kt:524–546` 確認目前有 owner、廣播與 Wi-Fi 開啟後，用當前設定凍結偏好，未比對舊 owner。因此舊工作若仍能進入此分支並成功凍結，可採當前偏好；僅是原碼條件判讀，不代表實際發生交接、產品缺陷或實機驗收通過。
+
 2026-11-23：離線驗收逐條核對（10／11）
 
 逐條核對 11 項驗收條件與現有測試，勾選有具名通過測試支持者。
@@ -126,3 +130,27 @@
 沒有實機互通，就不能宣稱模式行為。「實機欄 not-applicable」是單上的註記，不是完成。
 
 **故撤回 AC11。** AC1–AC10 不受影響（AC10 的「001 blocked 則實機 blocked」處置仍成立）。
+
+### 2026-11-26：AC11 封存證據複核（未勾）
+
+- **功能證據：** 封存 B 的 `MiraxSessionTest` 122/122、`WfdProtocolTest` 26/26。具名案例驗證 touch＋wm 保留 1920×1200@60、RTSP preferred 保留 60Hz、實選缺席時不以偏好代替，以及 mismatch 時保留偏好與實選。code7 診斷 `e172eef880bd44829ce76390d359bd7a` 談妥的是 1920×1200@60，原偏好卻是 1440×2200@60；`tcl-d3d12-end-only-20261121-01/run/parent-postflight.json:6–12` 的 RTSP／結束模式相符，封存歷程 SHA-256 回驗 `OK`。這只重用該輪的 mode／mismatch 證據。
+- **未驗實機：** 歷史 code5／code7 資料不當作現版證據。兩次現版冷 A 都沒有投放；現版互動連線的 1920×1200@60 實選、S Pen 與共同品質護欄未驗。AC11 維持未勾。
+- **效能 N/A：** PLY-002 驗收模式契約，不驗實際顯示 FPS 或延遲；沒有把該協商或離線測試算成收益。未重跑冷 A，合格 A 仍 0／2。
+
+### 2026-11-26：M3 逾時保留明設偏好（離線）
+
+同名、同模式集合換 owner 時，worker 原本不重啟，但新連線若逾時會因整份指令不等而漏用明設偏好。`SinkConnectionController.kt:327–338,394–401,587–588` 改用同一名稱／模式集合判準，仍一次讀取同一份指令與偏好；異名或異模式集合不採用，正常 freeze、prewarm、PLAY 與無可用偏好時的退回不變。
+
+`ControllerTransportLifetimeTest.kt:371–434` 用既有 RTSP 接縫送成對快照。RED 的偏好為 `2176×1812` 而非 `1920×1200`（60 Hz 模式仍在能力表），exit `1`；GREEN 在 `wfd_video_formats`／`wfdx_video_formats` 保留 `1920×1200@60`，控制器 18/18、協定 26/26，`assembleDebug` exit `0`。原件 `%TEMP%/opencode/mirax/ply002-m3-owner-fallback-20261126-01/`；獨立複核 `.slim/deepwork/ply-ac-ledger-20261123/ply002-m3-fallback-review.md`。未驗真實 owner 切換或來源 M4 選定；AC11 未勾，效能 N/A。
+
+**獨立整合候選（未套用）：** 以同一原件目錄的 `candidate.diff` 為範圍，`git apply --stat` 只列兩檔（`+50/-36`）。`:5–28` 共用名稱／模式集合判準；`:29–69` 把同一份指令＋偏好快照傳入 `serve()`，依同一判準決定 M3 逾時偏好；`:70–169` 只含 `ControllerTransportLifetimeTest` 的三例和送入快照的輔助碼。預熱行只是上下文，沒有 RTCP／預熱改碼。此差分左側是封存 baseline 路徑，不是目標分支已套用證據；整合前先核對目標 `serve()` 簽名與既有 fallback，不能帶入整份混合的 controller。沿用原版 RED／GREEN、組裝與複核，未重跑、未改 APK 或凍結 A/B；AC11 未勾。
+
+**整合基線核對（`omos/offline-ply-20261107@6e9af7c`）：** `git apply --cached --check` exit `1`，兩個封存路徑不在 index。即使改路徑，基線 `serve()`（`:534–539`）只收四參數、無預熱，且未追蹤 `ControllerTransportLifetimeTest.kt`。可獨立移植行為：讓 worker（`:383–384`）與 `sync()` 共用名稱／模式集合判準，保留 `serve()` 簽名與 fallback 的偏好集合檢查（`:1156–1157`）。不搬混合 controller 或整份測試；尚未套用或驗證移植版。
+
+**測試接縫核對（`6e9af7c`）：** `ControlDispatchFairnessTest.kt:218–252` 的假 socket、M3 請求與 wire 讀取可重用。`:179` 傳 `null` 且繞過 worker 的偏好比對；即使直接傳入偏好，也只驗 fallback 編碼，不驗換 owner 的修補。`git grep` 在該提交找不到 `BindingTcpFixture`／`BindingPlatformFixture` 或 controller 所用的 `P2pBindingResult` 定義；`P2pBindingFixtures.kt`、`P2pBindingResult.kt` 均為工作樹未追蹤檔。未對不完整基線組裝或執行；既有 18＋26 例不綁此提交。
+
+**單檔移植候選：** [來源差分](../../../.slim/deepwork/ply-ac-ledger-20261123/ply002-source-only-6e9af7c.patch) 只改 `SinkConnectionController.kt`（`+8/-6`）。`sync()` 與 worker 共用名稱／模式集合判準，從單次快照取偏好；四參數 `serve()` 與 `fallback.modes` 檢查不變。`6e9af7c` 的 controller blob 與 index 相符，嚴格 `git apply --cached --check --whitespace=error` exit `0`；未套用，index／工作樹 controller 雜湊不變。`4aa117c` 的 `serve()` 只有三參數、無偏好 fallback，不能直接套用。
+
+既有 M3 原例同驗 `wfd_video_formats`／`wfdx_video_formats` 尾欄 `11 0780 04B0`，另驗異名／異模式不借偏好（`ControllerTransportLifetimeTest.kt:371–434`）。證據仍只綁原候選；本差分通過套用預檢，未編譯、未重跑 M3，也非獨立 APK。AC11 維持未勾。
+
+**原 GREEN 基線不可由現有歸檔確認重建：** `ply002-m3-owner-fallback-20261126-01/green/inputs.sha256` 與 `assemble/inputs.sha256` 都只鎖 controller、測試與 Gradle init 三項；`baseline/` 也只留兩個來源檔。原命令直接在工作樹建置，未釘選完整來源樹。對現工作樹驗 `green/inputs.sha256`，controller 不符、另兩項相符，exit `1`。保留歷史 18＋26 例與單檔差分，不拼補基線、不重跑、不改 AC11。

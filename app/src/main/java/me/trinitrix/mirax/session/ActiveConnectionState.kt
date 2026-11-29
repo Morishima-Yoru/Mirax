@@ -90,7 +90,6 @@ internal class ActiveConnectionState {
         _phase = ConnectionPhase.OFFER_FROZEN
         connectionPreferredModeInternal = preferredMode
         connectionAdvertisedModesInternal = offeredModes
-        _selectedMode = preferredMode
     }
 
     fun onPlayStarted() {

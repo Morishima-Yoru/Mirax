@@ -2689,6 +2689,22 @@ class MainActivity : AppCompatActivity() {
 
         fun isShowing(): Boolean = showing
 
+        /**
+         * Submits one optional prewarm window from the focused dashboard task.
+         * Never reuses an existing window; the controller owns eligibility and cleanup.
+         */
+        internal fun launchPicturePrewarm(id: String, claim: () -> Boolean) {
+            val activity = instance ?: return
+            if (activity.isFinishing || activity.isDestroyed || !activity.hasWindowFocus() ||
+                PictureActivity.current() != null || !claim()
+            ) {
+                return
+            }
+            activity.startActivity(
+                Intent(activity, PictureActivity::class.java).putExtra(PictureActivity.EXTRA_PREWARM_ID, id),
+            )
+        }
+
         fun refreshIfShowing() {
             val activity = instance ?: return
             activity.runOnUiThread { activity.renderFromHost() }

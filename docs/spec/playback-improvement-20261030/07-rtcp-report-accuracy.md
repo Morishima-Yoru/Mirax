@@ -87,3 +87,11 @@ jitter 用 RFC 3550：相鄰封包的到達差換成該 RTP 時鐘的單位，�
 **範圍說明**：勾選代表協定報告位元組正確，不代表實機路由或來源位元率已改善。實機 `RTCP SR`／`RR` 實送值仍待驗（見 2026-11-21 段），該項不屬本單 7 條 AC 之一。
 
 驗證：`RtcpReporterTest` 28 項全綠；全套 57 suites／681 tests 零失敗。
+
+### 2026-11-28：保存 RTP 到達時間不再裝箱
+
+`RtcpReporter.kt:40,54–118` 用基本型別保存上一個有效到達時間。`-1` 只表示未設定，零仍有效；jitter、SSRC 重設與報告位元組不變。舊／新編譯路徑每個有效 RTP 少一次到達時間的 `Long.valueOf`；SR 路徑不變。
+
+`%TEMP%/opencode/mirax/ply007-rtp-arrival-unboxed-20261128-01/`：28/28、組裝 exit `0`，六項 pins 含 APK `4cc96631…` 回驗。[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply007-rtp-arrival-unboxed-review.md)通過離線範圍。獨立 JVM 對照未找到可直接沿用的相符 Android 替身 runtime，四輪均未執行，無 GC／耗時結果；未量實機，AC 不變。
+
+**讀取 RTCP 時鐘不再經過泛型裝箱：** `RtcpReporter.kt:19,48,296` 改用 `LongSupplier`；位元碼直接呼叫 `getAsLong:()J`。仍讀 `SystemClock.elapsedRealtimeNanos()`，換 owner 傳入同一供應者，採樣順序與報告位元組不變。`%TEMP%/opencode/mirax/ply007-primitive-clock-20261128-01/` 保存舊／新位元碼、71/71、組裝 exit `0` 與 APK `85baf6d2…`。[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply007-primitive-clock-review.md)通過離線範圍；不代表實機配置量下降或播放加速，AC 不變。

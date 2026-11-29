@@ -7,6 +7,7 @@
 - status: in-progress
 - Execution status (2026-11-02): R1 exception independently approved; its code5 device candidate passed 43 suites / 452 tests. Later behavior-neutral PLY-003 query injection passed parent 44 suites / 455 tests and unit/build with no failures, errors or skipped; only that new seam received limited review, not a reopened R1 review. The later offline code4 APK is not installed. Previous tests/review history remain preserved. Native01 passed admission but Windows Cast reported Miracast unsupported before connection. Original preferences were restored byte-identically with metadata checks while stopped; not whole CE/DE rollback. Native acceptance and qualified A (0) remain blocked; all acceptance checkboxes stay open. See [execution evidence](../../research/ply-013-execution-20261102.md).
 - Follow-up (2026-11-18, local): separated-CSD queue exception containment and public-surface reentry are verified offline: one genuine RED failure, then 16 passing focused tests with zero failures/errors/skips, Debug build and independent review. The original failure case remains unchanged. This candidate is not installed; native acceptance and latency/video-quality benefits remain unverified. Local evidence: `.slim/deepwork/tcl-native-20261116-935aa4ee/progress.md`.
+- 2026-11-26 離線回歸：`H264DecoderCodecInputSeamTest.repeatedSeparatedCsdInputFailure_surfaceRetryDeliversPendingIdr` 驗證連續兩次 CSD 送入例外時，codec 停止／釋放、相依 IDR 不誤送且仍待送一筆；重新掛接後第三世代只送一份 CSD、原 IDR，保留 PES 2。聚焦類別 10/10，原件 `%TEMP%/opencode/mirax/ply013-consecutive-csd-20261126-01/build/app/test-results/testDebugUnitTest/TEST-me.trinitrix.mirax.wfd.H264DecoderCodecInputSeamTest.xml:2–16`。只改測試，未驗真實 codec、無限期故障或效能，AC11 仍開放。
 - Dependencies: 無硬相依；必要實機驗收先 [PLY-001](01-real-cast-diagnosis.md)。
 - Start conditions: 可先用離線有效 AVC fixture 證明正確性回歸，不必等待來源真的分送設定；實作前凍結解析與配置上限。實機僅在後續執行獲授權且 001 已完成真實投放嘗試後進行，不延後 001。
 
@@ -153,3 +154,47 @@ AC11 要求四類：公開接縫回歸、build、審查、授權後的實機功�
 `acceptance.md` 對每個程式變更要求「一次聚焦獨立審查」，未執行就不能勾。
 
 **故撤回 AC11。** AC1–AC10 的測試證據不受影響（全套 681 項全紅、`assembleDebug` exit 0），但它們不能代替審查。
+
+### 2026-11-26：AC11 補齊離線原碼審查
+
+本機獨立複核 `.slim/deepwork/ply-ac-ledger-20261123/ply013-decoder-delta-review.md` 涵蓋目前 decoder 差異：CSD 排入拋錯時保留待送 IDR。替身測試重新附接 Surface 後，decoder 先送 CSD，再送同 PES 身分的 IDR。封存 `H264DecoderCodecInputSeamTest.xml:2–15` 為 10 項、0 失敗／錯誤／跳過；未重跑。持續失敗、實機 codec 恢復與來源互通未驗，AC11 不勾，不宣稱播放加速。
+
+### 2026-11-26：分送 CSD 容量不足，單例 RED → GREEN
+
+`H264SurfaceDecoder.kt:629–647`：codec 拒收 CSD 且已回報正容量小於 CSD 時，沿用 CSD 送入例外的復原：停止舊 codec、等候並依原節流請求關鍵幀，保留待送 IDR。容量未知或可能只是暫滿時仍重試，不新增丟幀規則。
+
+同一 `H264DecoderRemediationTest.undersizedSeparatedCsdInputRing_entersRecoveryWithPendingIdr`，RED 在 `isAwaitingKeyframe` 斷言失敗，GREEN 1/1（0 失敗／錯誤／跳過，Gradle exit 0）。原件 `%TEMP%/opencode/mirax/ply013-csd-capacity-{red,green}-20261126-01/`。該輪只驗單例。
+
+**同版 CSD 例外回歸：** `H264DecoderCodecInputSeamTest.repeatedSeparatedCsdInputFailure_surfaceRetryDeliversPendingIdr` 1/1，Gradle exit 0。連續兩次拋錯均保留待送 IDR；第三個 codec 先送 CSD，再送逐位元相同的原 IDR（`codecGeneration=3 pes=2 pending=0`）。修正後 decoder 的 SHA-256 與單例 GREEN 相符。原件 `%TEMP%/opencode/mirax/ply013-csd-exception-regression-20261126-01/`，JUnit XML `:2–5`。暫滿路徑未重驗；未更動產品、未驗實機或效能，AC11 不勾。
+
+**暫滿覆蓋（原碼核對）：** `H264DecoderCodecInputSeamTest.kt:53–81` 的 `TestAvcCodecInput.queueInput()` 只接受或拋錯，不回 `false`；預設容量未知（`AvcCodecInput.kt:18–25`）本身不會觸發暫滿。現行 `H264SurfaceDecoder.kt:629–634` 對 `false` 且容量未知會在移出待送 IDR 前 `break`，但本類未驗同一 codec 之後重送原 IDR。未改產品或測試，未重跑。
+
+`H264DecoderRemediationTest.kt` 也無該組合。`RecordingCodec` 可回 `false` 且容量保持 `-1`（`:18–47`），但 hard-stall 案例不解除拒收，反而驗清空待送與等待關鍵幀（`:103–122`）；兩個容量不足案例均設為 `8`（`:135–166`）。既有替身可重用，仍缺暫滿解除後同一 codec 重送原 IDR 的驗證；未重跑。
+
+**新增同 codec 暫滿回歸：** `H264DecoderRemediationTest.separatedCsdBackpressure_retriesOriginalIdrOnSameCodec`（`:172–209`）重用 `RecordingCodec`。容量 `-1` 拒收時保留一筆 IDR；解除後 codec 只建立一次，依序送 CSD、位元組相同的原 IDR，待送歸零。修正後 decoder SHA-256 回驗 `OK`；只跑此例，1/1、Gradle exit 0、無失敗／錯誤／跳過。原件 `%TEMP%/opencode/mirax/ply013-csd-transient-regression-20261126-01/` 的 JUnit XML `:2–4`。未改產品，未驗實機或效能；AC11 不勾。
+
+**容量差分獨立複核：** `.slim/deepwork/ply-ac-ledger-20261123/ply013-csd-capacity-review.md`。無可用 slot 時 adapter 不會清除上次容量；但 CSD、AU 兩條路徑收到正容量不足都會停止該 codec，下一輪不會讀到該值而誤判。容量未知時先退出，不更新配置或移出 IDR。沿用三份單例原件，未重跑。持續拒收無重建次數上限，真 codec 與來源互通未驗；AC11 不勾。
+
+**同輪 codec 歸屬修補：** `H264SurfaceDecoder.kt:598–713` 在 drain 內發現 `active` 已非當前 codec 就退出。替身輸出失敗案例 RED 預期一次 dequeue、觀察兩次；GREEN 20/20、離線 `assembleDebug` exit 0。[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply013-retired-codec-drain-review.md)核對其他分支及待送 AU；新案例不量 backlog、實機或效能。AC11 不勾。
+
+**PPS 重送減少完整解析：** `AvcParameterStore.kt:246–281` 只在相同 PPS ID、依賴、位元組及已驗 SPS 版本重用 `PpsInfo`，共用原 FMO、合併配置大小及狀態更新。有效 PPS 初次送入加 32 次重送，完整解析 **33→1 次**；CSD、版本數、保留 bytes 相符。SPS 同 ID 換版後仍重新完整解析並拒絕 FMO 不符。[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply013-duplicate-pps-review.md)通過；最終 27/27、離線組裝 exit 0。這是工作次數，不是 CPU 耗時或實機效能；AC11 不勾。
+
+**PPS 重送的 JVM 實測：** `%TEMP%/opencode/mirax/ply013-pps-host-replay-20261128-01/`。以同一 5-byte PPS／22-byte SPS，舊→新→新→舊四個 HotSpot 17 進程，各暖身 200 次、量 8×200 次，四輪 exit 0。父代理比對 17 個 classpath 前置檔，只有 `AvcParameterStore.class` 不同，並回驗原始類別、素材、共用 runtime、19 項 pins 與四輪載入雜湊。各輪配置量中位數為 **209.08→129.08→129.08→209.08 B／次**，兩組均少 **80 B／次（38.3%）**；這是含反射呼叫的重送樣本，不推論 ART 或一般串流。
+
+CPU 每塊解析度 15.625 ms，32 塊中 22 塊為零；wall time 的舊版漂移 **9.27 μs／次**，大於較小配對差值 **5.34 μs／次**。兩種時間都不判加速、不以零代真值。原始數據見 `fork1-baseline.log` 至 `fork4-baseline.log` 及同名退出收據。未重跑、未裝機，不變更 AC 或合格 A。
+
+**正常 VCL AU 只掃一次 Annex B：** `H264SurfaceDecoder.kt:409–494` 在原本走訪中檢查 VCL header 與 PPS ID，收完 SPS／PPS 才繫結。編譯前後的產品呼叫路徑為 **2→1 次 NAL 掃描**，slice header 解析點 **1→1**；未改 AU 邊界、PTS 或佇列。Malformed／mixed 兩個輸入都未送 codec，下一個有效 IDR 依序收到尾端設定組出的 CSD、原 IDR，位元組及 flags 相符。混合向量的 PPS ID 7 未繫結，拒收原因另由碼審確認。
+
+[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply013-single-avc-walk-review.md)通過。`%TEMP%/opencode/mirax/ply013-single-avc-tail-20261128-01/`：32/32、組裝 exit `0`、APK `f1f9e7ae…` 及四項輸入 pins 回驗。只證替身資料路徑與減少掃描，未驗實機解碼、播放時序或畫質；AC11 不勾。
+
+**空輸出輪詢不建清單：** `H264SurfaceDecoder.kt:985–1032` 首次取到輸出才建清單。編譯路徑的空輪詢清單建構 **1→0**；仍建立 `BufferInfo`，不改 burst 呈現或丟棄政策。替身先取一個緩衝再拋錯，驗 `render=false` 恰一次且早於 codec 停止／釋放，也驗同輪不再取用已停 codec。
+
+`%TEMP%/opencode/mirax/ply013-empty-output-drain-20261128-02/`：17/17、離線組裝 exit `0`、六項 pins（含 APK `3ba6d352…`）回驗。[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply013-empty-output-drain-review.md)通過離線範圍。未量耗時或實機播放，AC11 不勾。
+
+**已有 codec 的 `drainPending()` 不查 Surface 有效性：** `H264SurfaceDecoder.kt:610–619` 保留建立前驗證和尺寸限制，實際渲染仍查 `isValid`。替身在同一尺寸、同一 codec 下驗單次查詢 **1→0**；codec 維持啟動。`%TEMP%/opencode/mirax/ply013-active-surface-probe-20261128-01/` 保留隔離 RED／GREEN XML，22/22、組裝 exit `0`、APK `b2209bc3…` 回驗。[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply013-active-surface-probe-review.md)通過離線範圍。未量 Surface 原生耗時或實機播放，AC11 不勾。
+
+**每個 decoder 重用一個 `BufferInfo`：** `H264SurfaceDecoder.kt:99,985–1032` 的位元碼把配置移出單次 `releaseOutput()`，逐筆快照仍複製 PTS、flags、size，釋放順序與 burst 策略不變。`%TEMP%/opencode/mirax/ply013-output-bufferinfo-reuse-20261128-01/`：舊／新位元碼、22/22、組裝 exit `0`、APK `cc5d6d2b…` 回驗。[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply013-output-bufferinfo-reuse-review.md)通過離線範圍；未量實機配置量、延遲或 FPS，AC11 不勾。
+
+**非空輸出輪詢重用清單：** `H264SurfaceDecoder.kt:100,1001–1144` 取得首筆輸出才取用清單，使用中不共享，`finally` 清空歸還。有閒置清單的非空輪詢，`ArrayList` 建構 **1→0**；第一次仍配置，較大批次仍可擴容，逐筆輸出快照保留。原碼複核確認先收齊再釋放、僅呈現末筆、錯誤時先釋放再停 codec 不變。替身兩輪釋放 `11:false, 12:true`、`21:true`，未重放舊索引，原錯誤案例通過。
+
+`%TEMP%/opencode/mirax/ply013-output-batch-reuse-20261128-01/`：`gradle.log:47,51`、exit `0`、三份原始 XML 合計 **24/24**；`javap-new-H264SurfaceDecoder.txt:2679–2736,3007–3028` 回驗取得／清空／歸還與無閒置時的建構分支，對照前次 `ply013-output-bufferinfo-reuse-20261128-01/javap-new-H264SurfaceDecoder.txt:2645–2648`。來源 `1921ff87…`、測試 `ebd817d2…`、runtime JAR `5c05e8ea…`。未建 APK、未量實機記憶體／延遲／FPS；AC11 不勾。

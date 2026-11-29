@@ -46,6 +46,8 @@ IDR 與硬積壓清佇列仍是既有恢復。本單不刪除它們，也不把�
 
 演算法只走公開送入、重設與追蹤快照。`H264DecoderTraceLaneTest` 與 `H264DecoderSessionResetTest` 僅在預期政策改變時更新。合成向量只證明排序、回繞、缺值與重複，不代表實機速度。
 
+**AC3 覆蓋缺口：** [`VideoPesDemuxMetadataTest.kt`](../../../app/src/test/java/me/trinitrix/mirax/wfd/rtsp/VideoPesDemuxMetadataTest.kt) 未覆蓋單 PES 多 AU 或單 AU 跨 PES。`pesAcrossPacketsCarriesPts()` 只驗同一 PES 跨兩個 TS 封包；`newPusiFinishesPreviousWithoutAttribution()` 只驗兩個獨立 PES 各自的 PTS。這些案例不證明 AU／PTS 唯一配對；AC3 維持未勾，不改佇列或丟棄策略。
+
 實機遵守 [共同驗收](acceptance.md)。預設主指標是接收端可配對的呈現間隔，以及有效幀進入呈現而非被 burst 抑制的覆蓋率。窗口為 A1-B1-B2-A2。影片層不可觀察時，只保留接收端本地排程結論，視覺條目不勾。面板掉幀與跨端延遲維持 N/A，不填 0。
 
 主指標在第一個 B 之前寫入工單，包含方向、單位、取樣與缺失處理。覆蓋率的分母是已接受的有效 AU，不是損壞 PES。接收端本地結論與產品視覺驗收分成兩欄。只改量測工具不算本單完成。合格 A 若無法同時給出 burst 深度、來源 PTS 間距與 AU 大小，三個上限就不凍結。

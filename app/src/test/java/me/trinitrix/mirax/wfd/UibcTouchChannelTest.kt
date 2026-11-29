@@ -3,10 +3,17 @@ package me.trinitrix.mirax.wfd
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.session.PictureContactState
 import org.junit.After
+import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.io.IOException
+import java.io.OutputStream
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -14,13 +21,376 @@ import java.util.concurrent.TimeUnit
 
 class UibcTouchChannelTest {
     private var previousRunner: ((Runnable) -> Unit)? = null
+    private var previousBindSocket: ((Socket) -> P2pBindingResult)? = null
+
+    /** Keeps fixture connections independent of host NIC and Android service discovery. */
+    @Before
+    fun isolateLoopbackBinding() {
+        previousBindSocket = UibcTouchChannel.bindSocket
+        UibcTouchChannel.bindSocket = { P2pBindingResult.FallbackUnknown(emptyList()) }
+    }
+
+    /** Keeps each formed group in one task without merging later touch or pen samples. */
+    @Test
+    fun formedContactGroupsUseOneTaskEachAndPreserveOrderedSamples() {
+        val writes = LinkedBlockingQueue<Runnable>()
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { writes.add(it) }
+        loopbackServer().use { listening ->
+            listening.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
+            listening.accept().use { socket ->
+                socket.soTimeout = 2_000
+                UibcTouchChannel.setPictureSize(1920, 1080)
+                val descriptorWrite = writes.poll(2, TimeUnit.SECONDS)
+                assertThat(descriptorWrite).isNotNull()
+                assertThat(UibcTouchChannel.canForwardInput()).isTrue()
+                descriptorWrite.run()
+                while (writes.isNotEmpty()) { writes.remove().run() }
+                val input = DataInputStream(socket.getInputStream())
+                readPacket(input)
+                assertTypeTwoContactGroup(input, emptyList())
+                assertTypeTwoPenReport(input, UibcPenContact(0, 0, false, false))
+
+                val ownership = PictureContactState(UibcPackets.MAX_CONTACTS)
+                repeat(UibcPackets.MAX_CONTACTS + 1) { ownership.touchDown(it, insidePicture = true) }
+                assertThat(ownership.touchSlot(UibcPackets.MAX_CONTACTS)).isNull()
+                val contacts = List(UibcPackets.MAX_CONTACTS) { slot ->
+                    UibcContact(slot, 100 + slot, 200 + slot, tip = true)
+                }.reversed()
+                UibcTouchChannel.submit(contacts)
+                assertThat(writes.size).isEqualTo(1)
+                val move = contacts.map { it.copy(x = it.x + 1) }
+                val nextMove = contacts.map { it.copy(y = it.y + 2) }
+                val pen = UibcPenContact(30, 40, true, true, pressure = 500)
+                val hover = pen.copy(tip = false, pressure = 0)
+                UibcTouchChannel.submit(move)
+                UibcTouchChannel.submitPen(pen)
+                UibcTouchChannel.submit(nextMove)
+                UibcTouchChannel.submitPen(pen)
+                UibcTouchChannel.submitPen(hover)
+                UibcTouchChannel.submitPen(hover)
+                val up = nextMove.map { it.copy(tip = false) }
+                UibcTouchChannel.submit(up)
+                UibcTouchChannel.submitPen(hover.copy(inRange = false))
+                UibcTouchChannel.submit(emptyList())
+                assertThat(writes.size).isEqualTo(10)
+                socket.soTimeout = 200
+                assertNoDataWithinTimeout(socket)
+                socket.soTimeout = 2_000
+                while (writes.isNotEmpty()) { writes.remove().run() }
+                assertTypeTwoContactGroup(input, contacts)
+                assertTypeTwoContactGroup(input, move)
+                assertTypeTwoPenReport(input, pen)
+                assertTypeTwoContactGroup(input, nextMove)
+                assertTypeTwoPenReport(input, pen)
+                assertTypeTwoPenReport(input, hover)
+                assertTypeTwoPenReport(input, hover)
+                assertTypeTwoContactGroup(input, up)
+                assertTypeTwoPenReport(input, hover.copy(inRange = false))
+                assertTypeTwoContactGroup(input, emptyList())
+                assertNoDataWithinTimeout(socket)
+            }
+        }
+    }
+
+    /** Descriptor clears and disable releases remain separate touch and pen barriers. */
+    @Test
+    fun descriptorClearAndDisableKeepSeparateGroupAndPenTasks() {
+        val writes = LinkedBlockingQueue<Runnable>()
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { writes.add(it) }
+        loopbackServer().use { listening ->
+            listening.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
+            listening.accept().use { socket ->
+                socket.soTimeout = 2_000
+                UibcTouchChannel.setPictureSize(1920, 1080)
+                val descriptorWrite = writes.poll(2, TimeUnit.SECONDS)
+                assertThat(descriptorWrite).isNotNull()
+                assertThat(UibcTouchChannel.canForwardInput()).isTrue()
+                assertThat(writes.size + 1).isEqualTo(3)
+                descriptorWrite.run()
+                while (writes.isNotEmpty()) { writes.remove().run() }
+                val input = DataInputStream(socket.getInputStream())
+                val descriptor = UibcPackets.hidcPacket(
+                    UibcPackets.HID_SINGLE_TOUCH, UibcPackets.USAGE_REPORT_DESCRIPTOR,
+                    UibcPackets.digitizerDescriptor(1920, 1080, UibcPackets.HID_SINGLE_TOUCH),
+                )
+                assertThat(readPacket(input)).isEqualTo(descriptor)
+                assertTypeTwoContactGroup(input, emptyList())
+                assertTypeTwoPenReport(input, UibcPenContact(0, 0, false, false))
+                val contacts = listOf(UibcContact(0, 100, 200, true))
+                val pen = UibcPenContact(30, 40, true, true, pressure = 500)
+                UibcTouchChannel.submit(contacts)
+                UibcTouchChannel.submitPen(pen)
+                val generation = UibcTouchChannel.inputGeneration()
+                UibcTouchChannel.setEnabled(false)
+                UibcTouchChannel.setEnabled(true)
+                assertThat(UibcTouchChannel.inputGeneration()).isGreaterThan(generation)
+                assertThat(writes.size).isEqualTo(7)
+                while (writes.isNotEmpty()) { writes.remove().run() }
+                // The two old-epoch input tasks are discarded, not replayed before the releases.
+                assertTypeTwoContactGroup(input, contacts.map { it.copy(tip = false) })
+                assertTypeTwoPenReport(input, pen.copy(tip = false, inRange = false, pressure = 0))
+                assertThat(readPacket(input)).isEqualTo(descriptor)
+                assertTypeTwoContactGroup(input, emptyList())
+                assertTypeTwoPenReport(input, UibcPenContact(0, 0, false, false))
+                assertNoDataWithinTimeout(socket)
+            }
+        }
+    }
+
+    /** Old queued groups cannot reach a new socket after a rapid close and reopen. */
+    @Test
+    fun rapidCloseReopenDiscardsOldQueuedContactGroups() {
+        val writes = LinkedBlockingQueue<Runnable>()
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { writes.add(it) }
+        loopbackServer().use { listening ->
+            listening.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
+            listening.accept().use { oldSocket ->
+                oldSocket.soTimeout = 2_000
+                UibcTouchChannel.setPictureSize(1920, 1080)
+                val descriptorWrite = writes.poll(2, TimeUnit.SECONDS)
+                assertThat(descriptorWrite).isNotNull()
+                assertThat(UibcTouchChannel.canForwardInput()).isTrue()
+                descriptorWrite.run()
+                while (writes.isNotEmpty()) { writes.remove().run() }
+                val oldInput = DataInputStream(oldSocket.getInputStream())
+                repeat(UibcPackets.MAX_CONTACTS + 2) { readPacket(oldInput) }
+                UibcTouchChannel.submit(listOf(UibcContact(0, 10, 20, true)))
+                assertThat(writes.size).isEqualTo(1)
+                val generation = UibcTouchChannel.inputGeneration()
+                UibcTouchChannel.close()
+                val staleWrites = mutableListOf<Runnable>()
+                while (writes.isNotEmpty()) { staleWrites.add(writes.remove()) }
+                UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
+                listening.accept().use { newSocket ->
+                    newSocket.soTimeout = 2_000
+                    UibcTouchChannel.setPictureSize(1920, 1080)
+                    val newDescriptorWrite = writes.poll(2, TimeUnit.SECONDS)
+                    assertThat(newDescriptorWrite).isNotNull()
+                    assertThat(UibcTouchChannel.canForwardInput()).isTrue()
+                    staleWrites.forEach { it.run() }
+                    newDescriptorWrite.run()
+                    assertThat(UibcTouchChannel.inputGeneration()).isGreaterThan(generation)
+                    val fresh = listOf(UibcContact(1, 30, 40, true))
+                    UibcTouchChannel.submit(fresh)
+                    while (writes.isNotEmpty()) { writes.remove().run() }
+                    val input = DataInputStream(newSocket.getInputStream())
+                    assertThat(readPacket(input)).isEqualTo(
+                        UibcPackets.hidcPacket(
+                            UibcPackets.HID_SINGLE_TOUCH, UibcPackets.USAGE_REPORT_DESCRIPTOR,
+                            UibcPackets.digitizerDescriptor(1920, 1080, UibcPackets.HID_SINGLE_TOUCH),
+                        ),
+                    )
+                    assertTypeTwoContactGroup(input, emptyList())
+                    assertTypeTwoPenReport(input, UibcPenContact(0, 0, false, false))
+                    assertTypeTwoContactGroup(input, fresh)
+                    assertNoDataWithinTimeout(newSocket)
+                    assertThat(oldInput.read()).isEqualTo(-1)
+                }
+            }
+        }
+    }
+
+    /** A peer reset fails the channel and invalidates queued groups through the public runner. */
+    @Test
+    fun groupedWriteFailureEndsInputAndInvalidatesQueuedSamples() {
+        val writes = LinkedBlockingQueue<Runnable>()
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { writes.add(it) }
+        loopbackServer().use { listening ->
+            listening.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
+            listening.accept().use { socket ->
+                socket.soTimeout = 2_000
+                UibcTouchChannel.setPictureSize(1920, 1080)
+                val descriptorWrite = writes.poll(2, TimeUnit.SECONDS)
+                assertThat(descriptorWrite).isNotNull()
+                assertThat(UibcTouchChannel.canForwardInput()).isTrue()
+                descriptorWrite.run()
+                while (writes.isNotEmpty()) { writes.remove().run() }
+                val input = DataInputStream(socket.getInputStream())
+                repeat(UibcPackets.MAX_CONTACTS + 2) { readPacket(input) }
+                val generation = UibcTouchChannel.inputGeneration()
+                val ownership = PictureContactState(UibcPackets.MAX_CONTACTS, generation)
+                ownership.touchDown(0, insidePicture = true)
+                val contacts = List(UibcPackets.MAX_CONTACTS) { UibcContact(it, 10, 20, true) }
+                UibcTouchChannel.submit(contacts)
+                assertThat(writes.size).isEqualTo(1)
+                UibcTouchChannel.submit(contacts.map { it.copy(x = 30) })
+                UibcTouchChannel.submitPen(UibcPenContact(30, 40, true, true, pressure = 500))
+                socket.setSoLinger(true, 0)
+                socket.close()
+                while (writes.isNotEmpty()) { writes.remove().run() }
+                repeat(64) { index ->
+                    if (UibcTouchChannel.canForwardInput()) {
+                        UibcTouchChannel.submit(contacts.map { it.copy(x = 40 + index) })
+                        while (writes.isNotEmpty()) { writes.remove().run() }
+                    }
+                }
+                assertThat(UibcTouchChannel.canForwardInput()).isFalse()
+                assertThat(UibcTouchChannel.inputGeneration()).isGreaterThan(generation)
+                assertThat(ownership.observeInputGeneration(UibcTouchChannel.inputGeneration())).isTrue()
+                assertThat(ownership.touchMove(0, true, 10f, 20f)).isNull()
+                UibcTouchChannel.submit(contacts)
+                assertThat(writes).isEmpty()
+            }
+        }
+    }
+
+    /** Partial grouped-write prefix before IOException closes channel, ends input, and drops queued writes. */
+    @Test
+    fun partialPrefixFailureOnGroupedWriteEndsInputAndDropsQueuedSamples() {
+        val writes = LinkedBlockingQueue<Runnable>()
+        val previousSocketFactory = UibcTouchChannel.socketFactory
+        val previousOpenRunner = UibcTouchChannel.openRunner
+        val previousWriteRunner = UibcTouchChannel.writeRunner
+        val previousBind = UibcTouchChannel.bindSocket
+
+        val setupOutput = ByteArrayOutputStream()
+        val partialOutput = ByteArrayOutputStream()
+        val attemptedAfterSetup = mutableListOf<ByteArray>()
+        var failWithPartialPrefix = false
+
+        val fakeOutput = object : OutputStream() {
+            override fun write(b: Int) {
+                if (failWithPartialPrefix) {
+                    throw IOException("unexpected single-byte write")
+                }
+                setupOutput.write(b)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (!failWithPartialPrefix) {
+                    setupOutput.write(b, off, len)
+                    return
+                }
+                attemptedAfterSetup.add(b.copyOfRange(off, off + len))
+                val prefixLen = (len / 2).coerceIn(1, len - 1)
+                partialOutput.write(b, off, prefixLen)
+                throw IOException("simulated peer reset after partial prefix")
+            }
+        }
+
+        var socketBound = false
+        var socketConnected = false
+        var socketClosed = false
+        var closeCalls = 0
+        val fakeSocket = object : Socket() {
+            override fun bind(bindpoint: SocketAddress?) {
+                socketBound = true
+            }
+
+            override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                socketConnected = true
+            }
+
+            override fun setTcpNoDelay(on: Boolean) = Unit
+            override fun isBound(): Boolean = socketBound
+            override fun isConnected(): Boolean = socketConnected
+            override fun isClosed(): Boolean = socketClosed
+            override fun getOutputStream(): OutputStream = fakeOutput
+            override fun close() {
+                socketClosed = true
+                closeCalls++
+            }
+        }
+
+        try {
+            UibcTouchChannel.socketFactory = { fakeSocket }
+            UibcTouchChannel.openRunner = { it.run() }
+            UibcTouchChannel.writeRunner = { writes.add(it) }
+            UibcTouchChannel.bindSocket = { P2pBindingResult.FallbackUnknown(emptyList()) }
+
+            UibcTouchChannel.open("192.0.2.1", 50000, UibcPackets.HID_SINGLE_TOUCH)
+            UibcTouchChannel.setPictureSize(1920, 1080)
+
+            // Drain real descriptor + initial empty touch group + initial pen writes before arming failure.
+            assertThat(writes.size).isEqualTo(3)
+            while (writes.isNotEmpty()) {
+                writes.remove().run()
+            }
+            assertThat(UibcTouchChannel.canForwardInput()).isTrue()
+
+            val setupStream = DataInputStream(ByteArrayInputStream(setupOutput.toByteArray()))
+            assertThat(readPacket(setupStream)).isEqualTo(
+                UibcPackets.hidcPacket(
+                    UibcPackets.HID_SINGLE_TOUCH,
+                    UibcPackets.USAGE_REPORT_DESCRIPTOR,
+                    UibcPackets.digitizerDescriptor(1920, 1080, UibcPackets.HID_SINGLE_TOUCH),
+                ),
+            )
+            assertTypeTwoContactGroup(setupStream, emptyList())
+            assertTypeTwoPenReport(setupStream, UibcPenContact(0, 0, tip = false, inRange = false))
+            assertThat(setupStream.available()).isEqualTo(0)
+
+            val generation = UibcTouchChannel.inputGeneration()
+            val ownership = PictureContactState(UibcPackets.MAX_CONTACTS, generation)
+            ownership.touchDown(0, insidePicture = true)
+            assertThat(ownership.touchMove(0, true, 10f, 20f)).isEqualTo(0)
+
+            val contacts = List(UibcPackets.MAX_CONTACTS) { UibcContact(it, 10 + it, 20 + it, tip = true) }
+            val queuedTouch = contacts.map { it.copy(x = 30) }
+            val queuedPen = UibcPenContact(30, 40, tip = true, inRange = true, pressure = 500)
+
+            UibcTouchChannel.submit(contacts)
+            assertThat(writes.size).isEqualTo(1)
+            UibcTouchChannel.submit(queuedTouch)
+            UibcTouchChannel.submitPen(queuedPen)
+            assertThat(writes.size).isEqualTo(3)
+
+            // Arm partial-prefix failure before draining queued grouped, touch, and pen tasks.
+            failWithPartialPrefix = true
+            while (writes.isNotEmpty()) {
+                writes.remove().run()
+            }
+
+            // Exactly one grouped write was attempted; only a strictly nonempty proper prefix reached output.
+            assertThat(attemptedAfterSetup).hasSize(1)
+            val attemptedGroup = attemptedAfterSetup.single()
+            val writtenPrefix = partialOutput.toByteArray()
+            assertThat(writtenPrefix.size).isGreaterThan(0)
+            assertThat(writtenPrefix.size).isLessThan(attemptedGroup.size)
+            assertThat(writtenPrefix.toList())
+                .isEqualTo(attemptedGroup.copyOfRange(0, writtenPrefix.size).toList())
+
+            // Confirm the single attempted write carried the complete type-2 group of MAX_CONTACTS reports.
+            val attemptedStream = DataInputStream(ByteArrayInputStream(attemptedGroup))
+            assertTypeTwoContactGroup(attemptedStream, contacts)
+            assertThat(attemptedStream.available()).isEqualTo(0)
+
+            assertThat(UibcTouchChannel.canForwardInput()).isFalse()
+            assertThat(UibcTouchChannel.inputGeneration()).isGreaterThan(generation)
+            assertThat(socketClosed).isTrue()
+            assertThat(closeCalls).isGreaterThan(0)
+            assertThat(ownership.observeInputGeneration(UibcTouchChannel.inputGeneration())).isTrue()
+            assertThat(ownership.hasContacts()).isFalse()
+            assertThat(ownership.touchMove(0, true, 10f, 20f)).isNull()
+
+            // Post-failure submissions must enqueue nothing.
+            UibcTouchChannel.submit(contacts)
+            UibcTouchChannel.submitPen(queuedPen)
+            assertThat(writes).isEmpty()
+        } finally {
+            UibcTouchChannel.close()
+            fakeSocket.close()
+            UibcTouchChannel.socketFactory = previousSocketFactory
+            UibcTouchChannel.openRunner = previousOpenRunner
+            UibcTouchChannel.writeRunner = previousWriteRunner
+            UibcTouchChannel.bindSocket = previousBind
+        }
+    }
 
     /** Verifies all-slot wire shape and disable releases; Windows delivery is tested separately. */
     @Test
     fun independentTouchCollectionsKeepEveryAllocatedSlotAndDisableReleases() {
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { it.run() }
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
             listening.accept().use { socket ->
@@ -86,7 +456,7 @@ class UibcTouchChannelTest {
     fun coveredFingerAndPenReleaseWithoutEndingOtherTouch() {
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { it.run() }
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
             listening.accept().use { socket ->
@@ -138,7 +508,7 @@ class UibcTouchChannelTest {
     fun pictureExitAfterPenUpClearsTheRemainingHoverOnTheWire() {
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { it.run() }
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
             listening.accept().use { socket ->
@@ -172,19 +542,23 @@ class UibcTouchChannelTest {
         val queuedWrites = LinkedBlockingQueue<Runnable>()
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { queuedWrites.add(it) }
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
             listening.accept().use { socket ->
                 socket.soTimeout = 2_000
                 val input = DataInputStream(socket.getInputStream())
                 UibcTouchChannel.setPictureSize(1920, 1080)
-                repeat(UibcPackets.MAX_CONTACTS + 2) { queuedWrites.poll(2, TimeUnit.SECONDS).run() }
+                val descriptorWrite = queuedWrites.poll(2, TimeUnit.SECONDS)
+                assertThat(descriptorWrite).isNotNull()
+                assertThat(UibcTouchChannel.canForwardInput()).isTrue()
+                descriptorWrite.run()
+                while (queuedWrites.isNotEmpty()) { queuedWrites.remove().run() }
                 readPacket(input)
                 repeat(UibcPackets.MAX_CONTACTS + 1) { readPacket(input) }
 
                 UibcTouchChannel.submit(listOf(UibcContact(0, 100, 200, tip = true)))
-                repeat(UibcPackets.MAX_CONTACTS) { queuedWrites.poll(2, TimeUnit.SECONDS).run() }
+                while (queuedWrites.isNotEmpty()) { queuedWrites.remove().run() }
                 repeat(UibcPackets.MAX_CONTACTS) { readPacket(input) }
                 UibcTouchChannel.submitPen(UibcPenContact(100, 200, tip = true, inRange = true, pressure = 800))
                 queuedWrites.poll(2, TimeUnit.SECONDS).run()
@@ -211,7 +585,7 @@ class UibcTouchChannelTest {
     @Test
     fun inputGenerationChangesAcrossEnableCyclesAndNewSockets() {
         val before = UibcTouchChannel.inputGeneration()
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
             listening.accept().use {
@@ -238,7 +612,7 @@ class UibcTouchChannelTest {
 
     @Test
     fun rejectedDialReportsFailureAndNextSessionCanOpenOneNewSocket() {
-        val port = ServerSocket(0).use { it.localPort }
+        val port = loopbackServer().use { it.localPort }
         val failed = CountDownLatch(1)
         val statuses = LinkedBlockingQueue<String>()
         UibcTouchChannel.onStatus = { line ->
@@ -252,7 +626,7 @@ class UibcTouchChannelTest {
             assertThat(failed.await(3, TimeUnit.SECONDS)).isTrue()
             assertThat(UibcTouchChannel.canForwardInput()).isFalse()
             assertThat(statuses).doesNotContain("UIBC connected to 127.0.0.1:$port")
-            ServerSocket(0).use { listening ->
+            loopbackServer().use { listening ->
                 listening.soTimeout = 3_000
                 UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
                 listening.accept().use { socket ->
@@ -274,7 +648,7 @@ class UibcTouchChannelTest {
         val writes = LinkedBlockingQueue<Runnable>()
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { writes.add(it) }
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_MULTI_TOUCH)
             assertThat(UibcTouchChannel.touchSlotLimit()).isEqualTo(2)
@@ -316,11 +690,12 @@ class UibcTouchChannelTest {
     fun restoreWriter() {
         previousRunner?.let { UibcTouchChannel.writeRunner = it }
         UibcTouchChannel.close()
+        previousBindSocket?.let { UibcTouchChannel.bindSocket = it }
     }
 
     @Test
     fun contactReportIsWrittenOffTheCallerThread() {
-        val server = ServerSocket(0)
+        val server = loopbackServer()
         server.soTimeout = 3_000
         val caller = Thread.currentThread()
         val writers = mutableListOf<Thread>()
@@ -357,7 +732,7 @@ class UibcTouchChannelTest {
 
     @Test
     fun penReportIsWrittenOffTheCallerThread() {
-        val server = ServerSocket(0)
+        val server = loopbackServer()
         server.soTimeout = 3_000
         val caller = Thread.currentThread()
         val writers = mutableListOf<Thread>()
@@ -396,7 +771,7 @@ class UibcTouchChannelTest {
     fun typeTwoPreservesRepeatedPenSamplesAndKeepsFirstFingerWorking() {
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
             listening.accept().use { socket ->
@@ -440,7 +815,7 @@ class UibcTouchChannelTest {
     fun disablingActiveChannelLiftsTouchAndPenBeforeStoppingWrites() {
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_MULTI_TOUCH)
             listening.accept().use { socket ->
@@ -487,7 +862,7 @@ class UibcTouchChannelTest {
     fun liftAll_liftsBothTouchAndPen() {
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_MULTI_TOUCH)
             listening.accept().use { socket ->
@@ -556,7 +931,7 @@ class UibcTouchChannelTest {
     fun newTcpConnectionResendsDescriptorBeforeTouchReport() {
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             repeat(2) { connection ->
                 UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_MULTI_TOUCH)
@@ -584,7 +959,7 @@ class UibcTouchChannelTest {
 
     @Test
     fun disabledOpenWritesNothingUntilEnabledAndReusesOneTcpConnection() {
-        val server = ServerSocket(0)
+        val server = loopbackServer()
         server.soTimeout = 3_000
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
@@ -663,7 +1038,7 @@ class UibcTouchChannelTest {
     fun reportWriteFailureEndsInputOnTheSameConnection() {
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
-        ServerSocket(0).use { listening ->
+        loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_MULTI_TOUCH)
             listening.accept().use { socket ->
@@ -697,7 +1072,7 @@ class UibcTouchChannelTest {
 
     @Test
     fun descriptorWriteFailureInvalidatesDescriptorSent() {
-        val server = ServerSocket(0)
+        val server = loopbackServer()
         server.soTimeout = 3_000
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
@@ -744,7 +1119,7 @@ class UibcTouchChannelTest {
 
     @Test
     fun setHidTypePropagatesAndResendsDescriptor() {
-        val server = ServerSocket(0)
+        val server = loopbackServer()
         server.soTimeout = 3_000
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
@@ -781,6 +1156,28 @@ class UibcTouchChannelTest {
                 assertNoDataWithinTimeout(socket)
             }
         }
+    }
+
+    /** Binds only a numeric IPv4 loopback address and an ephemeral fixture-owned port. */
+    private fun loopbackServer(): ServerSocket =
+        ServerSocket(0, 0, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+
+    /** Compares every HIDC byte with the builders using the group's transmitted scan time. */
+    private fun assertTypeTwoContactGroup(input: DataInputStream, contacts: List<UibcContact>) {
+        val packets = List(UibcPackets.MAX_CONTACTS) { readPacket(input) }
+        val scanTime = (packets[0][16].toInt() and 0xFF) or ((packets[0][17].toInt() and 0xFF) shl 8)
+        val expected = UibcPackets.touchReports(contacts, UibcPackets.HID_SINGLE_TOUCH, scanTime).map {
+            UibcPackets.hidcPacket(UibcPackets.HID_SINGLE_TOUCH, UibcPackets.USAGE_INPUT_REPORT, it)
+        }
+        // Literal type-2 framing: 9-byte HIDC header "00 01 00 14 01 02 00 00 0A",
+        // 11-byte report body, and zero pad byte 19 for the 20-byte frame.
+        val first = packets[0]
+        val header = byteArrayOf(0x00, 0x01, 0x00, 0x14, 0x01, 0x02, 0x00, 0x00, 0x0A.toByte())
+        assertThat(first.size).isEqualTo(20)
+        assertThat(first.copyOfRange(0, 9)).isEqualTo(header)
+        assertThat(first.size).isEqualTo(expected[0].size)
+        assertThat(first[19]).isEqualTo(0)
+        assertThat(packets.flatMap { it.toList() }).isEqualTo(expected.flatMap { it.toList() })
     }
 
     /** Checks each independent touch report using the transmitted frame timestamp. */

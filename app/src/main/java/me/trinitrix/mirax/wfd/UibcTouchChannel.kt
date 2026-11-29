@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.wfd
 
 import android.util.Log
+import java.io.Closeable
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.Executors
@@ -16,6 +17,7 @@ import java.util.concurrent.atomic.AtomicReference
 object UibcTouchChannel {
     private const val TAG = "MiraxUibc"
     private val state = AtomicReference(Channel())
+    private val stateMonitor = Any()
     private val epoch = AtomicLong(0L)
     private val inputGeneration = AtomicLong(0L)
 
@@ -52,28 +54,45 @@ object UibcTouchChannel {
      */
     internal var writeRunner: (Runnable) -> Unit = { runnable -> writer.execute(runnable) }
 
+    /** Socket routing hook; tests bypass host network discovery for owned loopback sockets. */
+    internal var bindSocket: (Socket) -> P2pBindingResult = { socket -> P2pNetworkBinder.bind(context, socket) }
+    internal var socketFactory: () -> Socket = { Socket() }
+    internal var openRunner: (Runnable) -> Unit = { task ->
+        Thread(task, "mirax-uibc").apply { isDaemon = true }.start()
+    }
+
     var context: android.content.Context? = null
 
     /** Optional English status line, for the connection log. */
     var onStatus: ((String) -> Unit)? = null
 
     /** Open a UIBC channel to [host]:[port] with the negotiated [hidType]. */
-    fun open(host: String, port: Int, hidType: Int, enabled: Boolean = true) {
+    fun open(host: String, port: Int, hidType: Int, enabled: Boolean = true): Closeable {
         Log.d(TAG, "open: host=$host port=$port hidType=$hidType enabled=$enabled")
         close()
-        val next = Channel(hidType = hidType, enabled = enabled)
-        state.set(next)
-        Thread({
-            val socket = Socket()
+        val next: Channel
+        synchronized(stateMonitor) {
+            next = Channel(hidType = hidType, enabled = enabled, bindingEpoch = epoch.get())
+            state.set(next)
+        }
+        openRunner {
+            val socket = socketFactory()
             try {
                 socket.bind(null)
-                P2pNetworkBinder.bind(context, socket)
+                val binding = bindSocket(socket)
+                val stale = state.get() !== next || next.closed
+                status("${if (stale) "old-history " else ""}binding UIBC epoch=${next.bindingEpoch}: ${binding.diagnostic()}")
+                if (state.get() !== next || next.closed) {
+                    socket.close()
+                    return@openRunner
+                }
+                binding.requireUsable()
                 socket.tcpNoDelay = true
                 socket.connect(InetSocketAddress(host, port), 3_000)
                 synchronized(next) {
                     if (next.closed) {
                         socket.close()
-                        return@Thread
+                        return@openRunner
                     }
                     next.socket = socket
                     status("UIBC connected to $host:$port")
@@ -82,14 +101,27 @@ object UibcTouchChannel {
                 }
             } catch (err: Exception) {
                 Log.w(TAG, "UIBC dial $host:$port failed", err)
-                status("UIBC dial $host:$port failed: ${err.message}")
+                synchronized(next) {
+                    next.closed = true
+                    next.enabled = false
+                    next.descriptorSent = false
+                    next.pending = null
+                    next.pendingPen = null
+                    next.last = emptyList()
+                    next.lastPen = null
+                    if (state.get() === next && epoch.compareAndSet(next.bindingEpoch, next.bindingEpoch + 1)) {
+                        inputGeneration.incrementAndGet()
+                    }
+                }
                 try {
                     socket.close()
                 } catch (closeErr: Exception) {
                     Log.w(TAG, "failed to close UIBC socket after dial failure", closeErr)
                 }
+                status("${if (state.get() !== next) "old-history " else ""}UIBC dial $host:$port failed: ${err.message} (epoch=${next.bindingEpoch}, display-only)")
             }
-        }, "mirax-uibc").apply { isDaemon = true }.start()
+        }
+        return Closeable { closeCurrent(next) }
     }
 
     /** Change input availability, releasing live contacts before disabling. */
@@ -293,10 +325,17 @@ object UibcTouchChannel {
         }
     }
 
-    fun close() {
-        epoch.incrementAndGet()
-        inputGeneration.incrementAndGet()
-        val current = state.getAndSet(Channel())
+    fun close() = closeCurrent(null)
+
+    private fun closeCurrent(expected: Channel?) {
+        val current: Channel
+        synchronized(stateMonitor) {
+            current = state.get()
+            if (expected != null && current !== expected) return
+            epoch.incrementAndGet()
+            inputGeneration.incrementAndGet()
+            state.getAndSet(Channel())
+        }
         synchronized(current) {
             current.closed = true
             try {
@@ -372,9 +411,8 @@ object UibcTouchChannel {
     private fun writeContacts(current: Channel, contacts: List<UibcContact>) {
         val socket = current.socket ?: return
         Log.i(TAG, "writeContacts: ${contacts.size} contacts")
-        for (report in UibcPackets.touchReports(contacts, current.hidType)) {
-            write(current, socket, UibcPackets.hidcPacket(current.hidType, UibcPackets.USAGE_INPUT_REPORT, report))
-        }
+        val reports = UibcPackets.touchReports(contacts, current.hidType)
+        write(current, socket, UibcPackets.hidcContactGroup(reports, current.hidType))
     }
 
     private fun writePen(current: Channel, pen: UibcPenContact) {
@@ -427,6 +465,7 @@ object UibcTouchChannel {
     private class Channel(
         var hidType: Int = UibcPackets.HID_MULTI_TOUCH,
         var enabled: Boolean = true,
+        val bindingEpoch: Long = 0L,
     ) {
         var socket: Socket? = null
         var pictureWidth: Int = 0

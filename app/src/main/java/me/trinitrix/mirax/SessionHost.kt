@@ -1,21 +1,17 @@
 package me.trinitrix.mirax
 
 import android.content.Context
-import android.content.Intent
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Display
 import android.view.Surface
-import android.widget.Toast
 import java.net.InetAddress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import me.trinitrix.mirax.broadcast.BroadcastAutoStop
-import me.trinitrix.mirax.broadcast.EndConnectionConfirm
 import me.trinitrix.mirax.host.OverlayPermission
 import me.trinitrix.mirax.host.PrivilegeProbe
 import me.trinitrix.mirax.host.RootHelper
@@ -27,10 +23,6 @@ import me.trinitrix.mirax.session.SessionEffect
 import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.session.TileState
 import me.trinitrix.mirax.session.WfdOwner
-import me.trinitrix.mirax.tile.BroadcastTileService
-import me.trinitrix.mirax.wfd.SinkConnectionController
-import me.trinitrix.mirax.wfd.WfdOwnerBridge
-import me.trinitrix.mirax.widget.BroadcastStatusWidget
 import me.trinitrix.mirax.wifi.WifiRadio
 import me.trinitrix.mirax.wm.WmSize
 
@@ -107,47 +99,15 @@ object SessionHost {
     /**
      * Persist settings, sync keep-alive / status surfaces, apply effects.
      */
-    fun commit(context: Context): SessionSnapshot {
-        val appContext = context.applicationContext
-        val session = MiraxApp.instance.session
-        WfdOwnerBridge.syncOwner(appContext, session.snapshot().wfdOwner)
-        maybeApplyProvisioningWmSize(appContext, session)
-        val snapshot = session.snapshot()
-        SessionPreferences.saveAdvertising(appContext, snapshot.advertisingEnabled)
-        SessionPreferences.saveResolutionSettings(appContext, session.exportSettings())
-        WifiRadio.sync(appContext, snapshot.advertisingEnabled)
-        BroadcastAutoStop.sync(snapshot)
-        AdvertisingKeepAliveService.sync(appContext, snapshot)
-        BroadcastStatusWidget.updateAll(appContext, snapshot)
-        BroadcastTileService.requestListening(appContext)
-        FloatingBallService.sync(appContext, snapshot)
-        applyEffects(appContext, snapshot)
-        // Apply one-shot effects before the owner receives the advertise command.
-        val afterEffects = MiraxApp.instance.session.snapshot()
-        WfdOwnerBridge.syncOwner(appContext, afterEffects.wfdOwner)
-        val advertiseOk = WfdOwnerBridge.sync(appContext, afterEffects.wfdAdvertise)
-        if (afterEffects.wfdAdvertise != null && !advertiseOk) {
-            session.handle(SessionAction.BeaconFailed)
-            applyEffects(appContext, session.snapshot())
-        }
-        SinkConnectionController.sync(appContext, afterEffects.wfdAdvertise)
-        return MiraxApp.instance.session.snapshot()
-    }
+    fun commit(context: Context): SessionSnapshot =
+        SessionHostImplementation(MiraxApp.instance.session, AndroidSessionHostEffects(context.applicationContext)).commit()
 
     /**
      * Forward a connection event from the RTSP/RTP host into the session.
      * Views must not interpret RTSP themselves.
      */
-    fun dispatchConnectionEvent(context: Context, action: SessionAction): SessionSnapshot {
-        val session = MiraxApp.instance.session
-        session.handle(action)
-        val snapshot = commit(context)
-        MainActivity.refreshIfShowing()
-        if (action is SessionAction.BeginConnectionRun && action.remoteHost.isNotBlank()) {
-            resolveSourceDeviceName(context.applicationContext, session, action.remoteHost, session.sourceNameGeneration)
-        }
-        return snapshot
-    }
+    fun dispatchConnectionEvent(context: Context, action: SessionAction): SessionSnapshot =
+        SessionHostImplementation(MiraxApp.instance.session, AndroidSessionHostEffects(context)).dispatchConnectionEvent(action)
 
     /**
      * Resolve the source's hostname off the main thread and ignore stale connection results.
@@ -157,7 +117,7 @@ object SessionHost {
      * @param host source IP address
      * @param generation connection generation used to reject stale lookups
      */
-    private fun resolveSourceDeviceName(
+    internal fun resolveSourceDeviceName(
         context: Context,
         session: me.trinitrix.mirax.session.MiraxSession,
         host: String,
@@ -352,24 +312,6 @@ object SessionHost {
         return commit(appContext)
     }
 
-    private fun maybeApplyProvisioningWmSize(
-        context: Context,
-        session: me.trinitrix.mirax.session.MiraxSession,
-    ) {
-        val snapshot = session.snapshot()
-        if (SessionEffect.ReadPlainWmSizeForProvisioning !in snapshot.effects) {
-            return
-        }
-        if (!snapshot.canReadWmSize) {
-            return
-        }
-        val reading = WmSize.readPlain() ?: return
-        session.report(
-            PictureRotationReport(degrees = pictureRotationDegrees(context, displayId = null)),
-        )
-        session.handle(SessionAction.ApplyProvisioningWmSize(reading))
-    }
-
     /**
      * Map [Display.getRotation] to degrees the session understands.
      *
@@ -393,61 +335,111 @@ object SessionHost {
         }
     }
 
-    private fun applyEffects(context: Context, snapshot: SessionSnapshot) {
+}
+
+/**
+ * Shared dispatch and commit sequence, with only native operations replaceable.
+ *
+ * @param session real product session receiving actions and native facts
+ * @param native native operations performed in the original host order
+ */
+internal class SessionHostImplementation(
+    private val session: me.trinitrix.mirax.session.MiraxSession,
+    private val native: SessionHostEffects,
+) {
+    /** @return the post-action snapshot after synchronization and refresh */
+    fun dispatchConnectionEvent(action: SessionAction): SessionSnapshot {
+        session.handle(action)
+        val snapshot = if (action is SessionAction.AppendConnectionLog) {
+            val local = session.snapshot()
+            if (local.effects.isEmpty()) local else commit()
+        } else {
+            commit()
+        }
+        native.refresh()
+        if (action is SessionAction.BeginConnectionRun && action.remoteHost.isNotBlank()) {
+            native.resolveSourceDeviceName(session, action.remoteHost, session.sourceNameGeneration)
+        }
+        return snapshot
+    }
+
+    /** @return the final snapshot after the original complete synchronization */
+    fun commit(): SessionSnapshot {
+        native.syncOwner(session.snapshot().wfdOwner)
+        maybeApplyProvisioningWmSize()
+        val snapshot = session.snapshot()
+        native.saveAdvertising(snapshot.advertisingEnabled)
+        native.saveResolutionSettings(session.exportSettings())
+        native.syncWifi(snapshot.advertisingEnabled)
+        native.syncAutoStop(snapshot)
+        native.syncKeepAlive(snapshot)
+        native.updateWidget(snapshot)
+        native.requestTileListening()
+        native.syncFloatingBall(snapshot)
+        applyEffects(snapshot)
+        // Apply one-shot effects before the owner receives the advertise command.
+        val afterEffects = session.snapshot()
+        native.syncOwner(afterEffects.wfdOwner)
+        val advertiseOk = native.syncAdvertise(afterEffects.wfdAdvertise)
+        if (afterEffects.wfdAdvertise != null && !advertiseOk) {
+            session.handle(SessionAction.BeaconFailed)
+            applyEffects(session.snapshot())
+        }
+        native.syncReceiver(afterEffects.wfdAdvertise, afterEffects.preferredMode)
+        return session.snapshot()
+    }
+
+    /** Feed provisioning facts only when the real session permits the pending read. */
+    private fun maybeApplyProvisioningWmSize() {
+        val snapshot = session.snapshot()
+        if (SessionEffect.ReadPlainWmSizeForProvisioning !in snapshot.effects) {
+            return
+        }
+        if (!snapshot.canReadWmSize) {
+            return
+        }
+        val reading = native.readPlainWmSize() ?: return
+        session.report(PictureRotationReport(degrees = native.pictureRotationDegrees()))
+        session.handle(SessionAction.ApplyProvisioningWmSize(reading))
+    }
+
+    /** Apply one-shot effects in host order, then acknowledge them in the real session. */
+    private fun applyEffects(snapshot: SessionSnapshot) {
         var consumed = false
         if (SessionEffect.ShowShizukuNotOpenToast in snapshot.effects) {
-            Toast.makeText(
-                context.applicationContext,
-                context.getString(R.string.shizuku_not_open),
-                Toast.LENGTH_SHORT,
-            ).show()
+            native.showShizukuNotOpenToast()
             consumed = true
         }
         if (SessionEffect.ShowAdvertiseFailedToast in snapshot.effects) {
-            Toast.makeText(
-                context.applicationContext,
-                context.getString(R.string.advertise_failed_toast),
-                Toast.LENGTH_LONG,
-            ).show()
+            native.showAdvertiseFailedToast()
             consumed = true
         }
         if (SessionEffect.ConfirmEndConnection in snapshot.effects) {
-            EndConnectionConfirm.show(context) {
-                confirmEndConnection(context.applicationContext)
-            }
+            native.confirmEndConnection()
             consumed = true
         }
         if (SessionEffect.DropActiveConnection in snapshot.effects) {
-            SinkConnectionController.dropActiveConnection()
+            native.dropActiveConnection()
             consumed = true
         }
         if (SessionEffect.RequestOverlayPermission in snapshot.effects) {
-            OverlayPermission.request(context)
+            native.requestOverlayPermission()
             consumed = true
         }
         if (SessionEffect.OpenOverlaySettings in snapshot.effects) {
-            OverlayPermission.openSettings(context)
+            native.openOverlaySettings()
             consumed = true
         }
         if (SessionEffect.BringProjectionToFront in snapshot.effects) {
-            context.applicationContext.startActivity(
-                Intent(
-                    context.applicationContext,
-                    PictureActivity::class.java,
-                ).addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
-                ),
-            )
+            native.bringProjectionToFront()
             consumed = true
         }
         if (SessionEffect.PromptEnableWifi in snapshot.effects) {
-            WifiRadio.prompt(context)
+            native.promptEnableWifi()
             consumed = true
         }
         if (consumed) {
-            MiraxApp.instance.session.handle(SessionAction.AcknowledgeEffects)
+            session.handle(SessionAction.AcknowledgeEffects)
         }
     }
 }

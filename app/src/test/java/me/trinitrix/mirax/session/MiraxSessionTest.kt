@@ -1095,6 +1095,20 @@ class MiraxSessionTest {
     }
 
     @Test
+    fun prePlayProgress_doesNotPrewarmPictureSurface_beforePlay() {
+        val session = sessionWithBroadcast()
+
+        session.handle(SessionAction.BecameDiscoverable)
+        session.handle(SessionAction.PrePlayProgress)
+
+        val snap = session.snapshot()
+        assertThat(snap.phase).isEqualTo(ScreenPhase.CONNECTING)
+        assertThat(snap.showPicture).isFalse()
+        assertThat(snap.connectionOfferModes).isNotNull()
+        assertThat(snap.effects).doesNotContain(SessionEffect.BringProjectionToFront)
+    }
+
+    @Test
     fun sourceSelectedMode_alwaysAcceptsNegotiatedMode_andLatchesOffer() {
         val session = sessionWithBroadcast()
         session.handle(SessionAction.CommitPreferredModeText("2176×1812@60"))
@@ -1128,6 +1142,7 @@ class MiraxSessionTest {
         assertThat(snap.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
         assertThat(snap.currentResolutionText).isEqualTo("1920×1080@60")
         assertThat(snap.showPicture).isTrue()
+        assertThat(snap.effects).contains(SessionEffect.BringProjectionToFront)
     }
 
     @Test
@@ -1579,12 +1594,96 @@ class MiraxSessionTest {
 
         val snap = session.snapshot()
         assertThat(snap.phase).isEqualTo(ScreenPhase.CONNECTING)
-        // Touch on → wm inject prefers 30 Hz (keeps panel axes).
-        assertThat(snap.connectionPreferredMode).isEqualTo(VideoMode(720, 1280, 30))
-        assertThat(snap.connectionOfferModes).contains(VideoMode(720, 1280, 30))
+        // Touch on with no prior preference → wm inject retains non-touch 60 Hz.
+        assertThat(snap.connectionPreferredMode).isEqualTo(VideoMode(720, 1280, 60))
+        assertThat(snap.connectionOfferModes).contains(VideoMode(720, 1280, 60))
         assertThat(snap.preferredMode).isNull()
         assertThat(snap.customModes).isEmpty()
-        assertThat(snap.nextAdvertisementModes).doesNotContain(VideoMode(720, 1280, 30))
+        assertThat(snap.nextAdvertisementModes).doesNotContain(VideoMode(720, 1280, 60))
+    }
+
+    @Test
+    fun touchEnabled_withUserPreferred1920x1200At60_preservesUserPreferenceAndDoesNotOverrideWithWmSize() {
+        val preferred = VideoMode(1920, 1200, 60)
+        val session = MiraxSession(
+            SessionSettings(
+                advertisingEnabled = true,
+                preferredMode = preferred,
+                touchEnabled = true,
+                autoAddWmSizeOnConnect = true,
+            ),
+            TestConnectionHistory(),
+        )
+        session.report(PrivilegeReport(helperRunning = true))
+        session.report(PictureRotationReport(0))
+        session.handle(
+            SessionAction.FreezeConnectionOffer(
+                WmSizeReading(physicalWidth = 1280, physicalHeight = 720),
+            ),
+        )
+
+        val snap = session.snapshot()
+        assertThat(snap.phase).isEqualTo(ScreenPhase.CONNECTING)
+        assertThat(snap.connectionPreferredMode).isEqualTo(preferred)
+        assertThat(snap.connectionOfferModes).contains(preferred)
+        assertThat(snap.connectionOfferModes).contains(VideoMode(1280, 720, 60))
+    }
+
+    @Test
+    fun touchEnabled_withOtherFps_preservesExplicitFps() {
+        val preferred = VideoMode(1280, 720, 50)
+        val session = MiraxSession(
+            SessionSettings(
+                advertisingEnabled = true,
+                preferredMode = preferred,
+                touchEnabled = true,
+                autoAddWmSizeOnConnect = true,
+            ),
+            TestConnectionHistory(),
+        )
+        session.report(PrivilegeReport(helperRunning = true))
+        session.report(PictureRotationReport(0))
+        session.handle(
+            SessionAction.FreezeConnectionOffer(
+                WmSizeReading(physicalWidth = 1920, physicalHeight = 1080),
+            ),
+        )
+
+        val snap = session.snapshot()
+        assertThat(snap.connectionPreferredMode).isEqualTo(preferred)
+        assertThat(snap.connectionOfferModes).contains(preferred)
+        assertThat(snap.connectionOfferModes).contains(VideoMode(1920, 1080, 50))
+    }
+
+    @Test
+    fun sourceSelectedModeMismatch_preservesRequestedPreferredMode() {
+        val preferred = VideoMode(1920, 1200, 60)
+        val session = MiraxSession(
+            SessionSettings(
+                advertisingEnabled = true,
+                preferredMode = preferred,
+                touchEnabled = true,
+            ),
+            TestConnectionHistory(),
+        )
+        session.report(PrivilegeReport(helperRunning = true))
+        session.handle(SessionAction.FreezeConnectionOffer(null))
+        assertThat(session.snapshot().connectionPreferredMode).isEqualTo(preferred)
+
+        val selected30 = VideoMode(1920, 1080, 30)
+        session.handle(SessionAction.SourceSelectedMode(selected30))
+        val snap = session.snapshot()
+        assertThat(snap.selectedMode).isEqualTo(selected30)
+        assertThat(snap.connectionPreferredMode).isEqualTo(preferred)
+    }
+
+    @Test
+    fun level51Exceeded_isRejectedExplicitly_withoutSilentFallbackTo30() {
+        val session = sessionWithBroadcast()
+        val oversized = VideoMode(3840, 2160, 60)
+        session.handle(SessionAction.SourceSelectedMode(oversized))
+        val snap = session.snapshot()
+        assertThat(snap.selectedMode).isNull()
     }
 
     @Test
@@ -1815,6 +1914,76 @@ class MiraxSessionTest {
 
         assertThat(session.snapshot().sourceDeviceName).isNull()
         assertThat(session.sourceNameGeneration).isGreaterThan(previousGeneration)
+    }
+
+    @Test
+    fun enteredPlay_withoutSourceSelectedMode_keepsFrozenPreferenceOutOfNegotiatedFields() {
+        val preferred = VideoMode(1920, 1200, 60)
+        val session = sessionWithBroadcast(
+            SessionSettings(
+                advertisingEnabled = true,
+                preferredMode = preferred,
+                touchEnabled = true,
+                autoAddWmSizeOnConnect = true,
+            ),
+        )
+        session.report(PictureRotationReport(0))
+        assertThat(session.snapshot().pictureGeometryMode).isNull()
+        assertThat(session.snapshot().selectedMode).isNull()
+
+        session.handle(
+            SessionAction.FreezeConnectionOffer(
+                WmSizeReading(physicalWidth = 1280, physicalHeight = 720),
+            ),
+        )
+
+        val frozenSnap = session.snapshot()
+        assertThat(frozenSnap.connectionPreferredMode).isEqualTo(preferred)
+        assertThat(frozenSnap.connectionOfferModes).contains(preferred)
+        assertThat(frozenSnap.selectedMode).isNull()
+        assertThat(frozenSnap.pictureGeometryMode).isEqualTo(preferred)
+
+        session.handle(SessionAction.EnteredPlay)
+
+        val connectedWithoutSelection = session.snapshot()
+        assertThat(connectedWithoutSelection.phase).isEqualTo(ScreenPhase.CONNECTED)
+        assertThat(connectedWithoutSelection.showPicture).isTrue()
+        assertThat(connectedWithoutSelection.preferredMode).isEqualTo(preferred)
+        assertThat(connectedWithoutSelection.selectedMode).isNull()
+        assertThat(connectedWithoutSelection.pictureGeometryMode).isEqualTo(preferred)
+        assertThat(connectedWithoutSelection.currentResolutionText).isEmpty()
+        assertThat(connectedWithoutSelection.handleResolutionText).isEmpty()
+        assertThat(connectedWithoutSelection.handleRefreshRateHz).isNull()
+
+        val actualSelected = VideoMode(1920, 1080, 30)
+        session.handle(SessionAction.SourceSelectedMode(actualSelected))
+
+        val selectedSnap = session.snapshot()
+        assertThat(selectedSnap.selectedMode).isEqualTo(actualSelected)
+        assertThat(selectedSnap.pictureGeometryMode).isEqualTo(actualSelected)
+        assertThat(selectedSnap.currentResolutionText).isEqualTo("1920×1080@30")
+        assertThat(selectedSnap.handleResolutionText).isEqualTo("1920×1080")
+        assertThat(selectedSnap.handleRefreshRateHz).isEqualTo(30)
+
+        session.handle(SessionAction.ConnectionEnded)
+
+        val endedSnap = session.snapshot()
+        assertThat(endedSnap.phase).isEqualTo(ScreenPhase.ADVERTISING)
+        assertThat(endedSnap.selectedMode).isNull()
+        assertThat(endedSnap.pictureGeometryMode).isNull()
+        assertThat(endedSnap.handleResolutionText).isEmpty()
+        assertThat(endedSnap.handleRefreshRateHz).isNull()
+        assertThat(endedSnap.currentResolutionText).isEqualTo("1920×1200@60")
+
+        // Without freezeOffer or SourceSelectedMode, connected state keeps both negotiated and geometry null.
+        session.handle(SessionAction.EnteredPlay)
+        val unofferedConnected = session.snapshot()
+        assertThat(unofferedConnected.phase).isEqualTo(ScreenPhase.CONNECTED)
+        assertThat(unofferedConnected.selectedMode).isNull()
+        assertThat(unofferedConnected.pictureGeometryMode).isNull()
+        assertThat(unofferedConnected.currentResolutionText).isEmpty()
+        assertThat(unofferedConnected.handleResolutionText).isEmpty()
+        assertThat(unofferedConnected.handleRefreshRateHz).isNull()
     }
 
     private fun connectedSession(): MiraxSession {

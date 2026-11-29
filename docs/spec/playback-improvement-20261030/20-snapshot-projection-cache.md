@@ -4,7 +4,7 @@
 - priority: P2
 - type: 效能
 - triage: ready-for-agent（LOCAL ONLY）
-- status: blocked（缺同負載 allocation／主執行緒 self-time）
+- status: blocked（已知合成配置差值，缺實機主執行緒 self-time 與合格 A）
 - Dependencies: 無硬依賴；實機效能驗收先完成 [PLY-001](01-real-cast-diagnosis.md)，本單不是 001 的前置。
 - Start conditions: 先在空歷程／500 筆歷程及同一輸入負載量出 snapshot 配置與主執行緒 self-time 成本；資料不足則 blocked，成本不顯著則 not-applicable，不先加快取。
 
@@ -82,7 +82,7 @@ PictureActivity 的 touch、hover 與游標位置路徑會要求完整 snapshot�
 
 - 依據：[追加機會研究](../../research/mirax-additional-opportunities-20261031.md)、[ADR 0004](../../adr/0004-session-decomposition.md)、[領域詞彙](../../CONTEXT.md)。
 - [PLY-006](06-uibc-lossless-batching.md) 不涵蓋本成本；本單不以新快取或工具作為 001、006 的前置。
-- 目前只有靜態成本線索，尚無配置、self-time 或延遲量測，全部維持 N/A；清除／接觸安全不能為收益讓步。
+- 原盤點只有靜態成本線索。下方另記離線配置探查；清除／接觸安全不能為收益讓步。
 
 ## 2026-11-21：封存資料不支持快取開工
 
@@ -112,3 +112,9 @@ PictureActivity 的 touch、hover 與游標位置路徑會要求完整 snapshot�
   本單沒有快取，因此它們不存在可断言的函式。本節不偽造通過。
 
 本輪未改產品碼、未操作裝置、未宣稱輸入延遲下降。
+
+### 2026-11-28：離線配置探查，暫不加快取
+
+- 同一 JDK 17.0.14 進程，以相同的 1920×1080@60 模擬連線與消費函式，交錯測 12 組，各組每條件呼叫 `MiraxSession.snapshot()` 300 次。空歷程平均 **8,246.1 B／次**、500 筆 **10,284.2 B／次**，差 **2,038.1 B／次**；無快照的計數開銷 72 B／組。使用 `TestConnectionHistory`，其 `runs.toList()` 與產品複製路徑同形，未執行 DataStore、觸控事件或裝置。
+- 原件 `%TEMP%/opencode/mirax/ply020-snapshot-cost-20261128-01/`：`TEST-me.trinitrix.mirax.session.SnapshotCostProbeTest.xml:2–46`、`probe-copy.kt:16–38,40–77,79–136`、`command.txt:7`、`exit.txt` 為 `0`，五項 pin 相符。CPU 全為 `-1`；反射探查失敗也會回 `false`，不能據此判平台沒有 CPU 計時能力。
+- **決定：不加快取，AC1 不勾。** 缺真實事件率、主執行緒 self-time 與合格 A。每次配置差值不是 ART、GC、實機延遲或投放收益，也不足以判成 not-applicable。未改產品，不重跑 probe。

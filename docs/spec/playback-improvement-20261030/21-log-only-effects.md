@@ -107,3 +107,9 @@ exact `AppendConnectionLog` 且 handle 後 pending effects 為空時，才略過
 未勾（1）：AC12 需本單獨立 A-B-B-A 實機效能，目前 N/A；呼叫數不換算為磁碟寫入、服務重啟或耗時。
 
 驗證命令：`:app:testDebugUnitTest --tests me.trinitrix.mirax.SessionHostDispatchTest --tests me.trinitrix.mirax.SessionHostHistoryPersistenceTest --offline` exit 0，17＋2 項 0 失敗／錯誤／跳過。
+
+### 2026-11-28：純日誌少做一次投影
+
+`SessionHost.kt:351–363` 用同一份 `snapshot()` 檢查效果並回傳，不重新投影；有待處理效果及非日誌事件仍走原 `commit()`，刷新仍一次。可重現工作量：dispatch 內 **2→1 次**。`SessionHostDispatchTest.kt:65–97` 計入替身 refresh 的一次投影後，RED 預期兩次歷程讀取、觀察三次；GREEN 兩次，公開日誌與刷新值相同。
+
+原件 `%TEMP%/opencode/mirax/ply021-log-single-snapshot-20261128-01/`：`red/`、`green/` JUnit XML、退出碼 1／0，GREEN 18＋2＋122 項零失敗／錯誤／跳過；組裝指令成功，封裝 UP-TO-DATE。[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply021-log-single-snapshot-review.md)通過。未改 AC、未裝機；本單實機耗時與效能仍 N/A，呼叫數不換算成播放速度。

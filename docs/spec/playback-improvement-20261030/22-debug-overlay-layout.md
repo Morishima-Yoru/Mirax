@@ -81,6 +81,14 @@
 
 原證 `%TEMP%/opencode/mirax/tcl-panel-layout-green-20261121-02/run-01/native-green-02/instrument.out:7–43,63`。同批第四案只驗收合面板啟播與首次 Back；不算本單。Gradle 退出碼 0、663 項單元測試通過。產品與測試 APK 均已恢復原版，兩份資料不變。轉向、各縮放、無障礙、真投放遮擋及效能仍未驗，不結案、不宣稱 FPS 或延遲收益。
 
+**AC4 複核（2026-11-26）：幾何與捲動已有實機證據，輸入遮擋未驗。** `instrument.out:7–15,30–43` 兩案皆 status `0`；`DebugOverlayLayoutDeviceTest.kt:55–131` 斷言增列後實際排版增高、父層 400→800 dp 後同列更新的 bounds 與大尺寸參考一致，且先滑動改變像素，再確認放大後與未捲動參考逐像素一致。`inputs.before.sha256` 的 View 與測試雜湊仍吻合，`PictureActivity.kt` 不吻合。這兩案只操作 `FrameLayout` 與疊層，沒有驗證 `PictureActivity.kt:210–211,1224–1238,1258` 的輸入遮擋與既有接觸釋放；第四案也不涵蓋。AC4 保留未勾，未重跑。
+
+**遮擋路徑差分：** 未取得與 11/21 pin 一致的 `.kt`，改用該批原建置及 11/26 本地建置的 `PictureActivity.class`。`javap -p -c` 將常數池索引、`ldc` 寬度及跳轉位址正規化後，`debugControlBounds`（95 條）、`isInsideVisiblePicture`（74 條）、`endCoveredContacts`（32 條）的指令與分支目標相同。相鄰的 `canForwardPictureInput` 改用 `pictureGeometryMode` 判斷非空，不能據此推定現版接觸准入與當時相同。這是建置產物比對，未驗遮擋後的實際輸入／釋放，AC4 不勾。
+
+**既有測試不能驗收疊層擴張後的接觸釋放。** `PictureStartupDeviceTest.kt:37–64,106–140` 只建立 mock 連線、等待有效 Surface、驗證首次 Back；`enterMockConnected` 不建立已送 descriptor 的 HIDC socket，測試也未建立接觸或擴張疊層。`UibcTouchChannelTest.kt:455–502` 的 loopback 測試以手工遮擋條件呼叫 `releaseCovered`，讀回被遮手指與筆的釋放、另一指仍按下；封存 XML 22/22，但未經 `PictureActivity` 的 bounds 或 layout 回呼。AC4 保持未勾；不新增擷取工具、不重跑冷 A。
+
+**純版面整合候選（未套用）：** 對 `6e9af7c` 只取 `DebugOverlayView.kt` 的 `+20/-9`：同幾何更新仍 `invalidate()`，內容高度或父層視窗上限改變才 `requestLayout()`，並用新量測高度限制捲動。搭配 `DebugOverlayLayoutDeviceTest.kt` 原三例；兩檔 SHA-256 均符合 `inputs.before.sha256`，三例原 `instrument.out:7–43` 各 status `0`。不帶 `PictureActivity.kt`、`UibcTouchChannel.kt` 或輸入遮擋改碼；疊層捲動 fixture 不能驗證真投放接觸釋放。未重跑、未套用，AC4 不勾，無效能結論。
+
 ## Out of Scope
 - 不改用 TextureView，不重建 Surface，不調 codec、影片品質、queue 或來源 FPS。
 - 不提高輪詢頻率，也不降低既有 500ms 更新頻率來展示收益。
@@ -125,3 +133,15 @@
 
 **診斷限制仍成立**：本單的 View 級測試是 `app/src/androidTest/.../DebugOverlayLayoutDeviceTest.kt`（instrumented），**不在** 681 項 JVM 套件內；本輪未重跑 instrumented 測試，引用的是已存在的 2026-11-21 實機結果。
 未操作裝置。本節未改產品碼。
+
+### 2026-11-28：AC5 既有測試覆蓋核對
+
+`DebugOverlayLayoutDeviceTest.kt:26–131` 三案只直接呼叫 `updateFrameTree()`，觀察像素、排版及捲動。沿用原 `instrument.out:15,29,43` 的三個 status `0`；未經 `PictureActivity` 的更新排程，未測圖表、錯誤或舊值標示。現行 723 項 JVM 回歸也不含此測試。
+
+`PictureActivity.kt:1626–1632` 在投放且疊層開啟時以 `postDelayed(..., 500)` 安排下一次更新，只證排程設定。`H264SurfaceDecoder.kt:244–261,1130–1133` 沒有新延遲樣本時仍可回傳上次值；`DebugOverlayView.kt:172–176,224–230` 將其再次加入圖表並顯示毫秒數，未標示樣本時間或陳舊。AC5 不勾。未改產品、未重跑、未新增框架或量測實機間隔。
+
+**AC5 補測僅編譯：** `DebugOverlayLayoutDeviceTest.kt:142–169,199–216` 沿用既有 View 繪圖接縫，核對新樣本不標 `stale`，無新樣本時保留原延遲值並標 `stale`。`%TEMP%/opencode/mirax/ply022-stale-latency-test-20261128-02/` 的 `:app:compileDebugAndroidTestKotlin` exit `0`（`gradle.log:51,57`），測試 SHA-256 `3060a35f…`；500 ms 排程、產品來源、Gradle 設定與 init pins 未變。未執行裝置測試，預期 RED 未觀察；AC5 不勾，無實機效能結論。
+
+**AC5 解碼端樣本身分：** `H264SurfaceDecoder.kt:244–275,598–599,1145–1155` 只在算出新延遲時遞增 ID，重設後回傳 `0` 代表無樣本，下一次有效 ID 不重用。`%TEMP%/opencode/mirax/ply022-latency-sample-id-20261128-01/`：RED exit `1`，`H264DecoderRemediationTest` XML 第 2–7 行重現兩筆 `10 ms` 樣本在舊欄位下無法區分；GREEN exit `0`，`H264DecoderRemediationTest` 與 `H264DecoderSessionResetTest` XML 合計 **10/10**，`green/gradle.log:62,68` 確認 Android 測試僅編譯。未單獨演練無對應時間戳的輸出；該早退分支由原碼核對。500 ms、View、codec 釋放策略未改。此結果不代表 View 繪圖通過或實機效能改善，AC5 不勾。
+
+**AC5 疊層候選（離線）：** `DebugOverlayView.kt:174–193,223–232,355–459` 對重複 ID 保留數值並標 `stale`，有效新 ID 即使毫秒數相同仍顯示為新值，ID `0` 標 `no sample`。缺樣本留圖表空槽而不連線，孤立有效點仍呼叫 `drawPoint`；修正版不建立過濾清單。`PictureActivity.kt:1631` 保留 500 ms 排程，未改 FPS／頻寬取樣及疊層排版。`%TEMP%/opencode/mirax/ply022-stale-overlay-20261128-02/compile.log:51,57–59`：`:app:compileDebugAndroidTestKotlin` exit `0`；View `daae891c…`、試例 `3d1e7028…`。`DebugOverlayLayoutDeviceTest.kt:142–213` 的文字和單點繪圖呼叫斷言只編譯，未執行，未驗畫素、更新間隔或效能。AC5 不勾。

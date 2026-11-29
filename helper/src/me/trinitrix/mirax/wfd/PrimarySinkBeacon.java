@@ -32,9 +32,10 @@ import java.util.Set;
  * Calls {@link WifiP2pManager#setWfdInfo} and {@link WifiP2pManager#startListening}
  * so stock Windows Win+K can list this phone, keeps listening while no group is
  * formed, accepts the source's P2P connection request, and exposes the formed
- * group's source address. Implements WPS Push Button Configuration for trust
- * pairing with Windows. Persistent groups are preserved across sessions so
- * reinvocation works without re-pairing. Must run as shell (UID 2000) or root
+ * group's source address. Advertises WPS Push Button Configuration support;
+ * the Wi-Fi P2P framework handles pairing during group negotiation.
+ * Persistent groups survive sessions so reinvocation works without re-pairing.
+ * Must run as shell (UID 2000) or root
  * — never from the Mirax app process. Does not touch Samsung SmartMirroring
  * or SecondScreenPlayer.
  */
@@ -46,9 +47,6 @@ public final class PrimarySinkBeacon {
     private static final long POLL_INTERVAL_MS = 1000;
     /** Android shuts an idle P2P interface down after 150 s; re-arm well before that. */
     private static final long RELISTEN_INTERVAL_MS = 30_000;
-    /** WPS pairing timeout. */
-    private static final long WPS_TIMEOUT_MS = 120_000;
-
     /** No P2P group is formed. */
     public static final String GROUP_DOWN = "DOWN";
     /** A group is formed but the source address is not known yet. */
@@ -58,9 +56,9 @@ public final class PrimarySinkBeacon {
 
     /** Pairing state for trust management. */
     public enum PairingState {
-        UNPAIRED,      // No persistent group, first connection will trigger WPS
-        PAIRING,       // WPS in progress
-        PAIRED         // Persistent group exists, reinvocation allowed
+        UNPAIRED,      // No persistent group
+        PAIRING,       // Retained for callers that recognize this state
+        PAIRED         // Persistent group exists or a group has formed
     }
 
     private final Handler handler;
@@ -76,8 +74,6 @@ public final class PrimarySinkBeacon {
     private boolean forgetSavedGroups;
     private long lastArmedAt;
     private volatile PairingState pairingState = PairingState.UNPAIRED;
-    private String pendingPairingMac = null;
-    private Runnable wpsTimeoutRunnable = null;
 
     private final Runnable poll = new Runnable() {
         @Override
@@ -226,7 +222,7 @@ public final class PrimarySinkBeacon {
 
     /**
      * Forget all paired devices by deleting all persistent groups.
-     * The next connection will require WPS pairing again.
+     * The next connection must negotiate a new group.
      */
     public void forgetAllPairings() {
         handler.post(() -> {
@@ -337,11 +333,6 @@ public final class PrimarySinkBeacon {
             if (pairingState != PairingState.PAIRED) {
                 PairingState previousPairingState = pairingState;
                 pairingState = PairingState.PAIRED;
-                if (wpsTimeoutRunnable != null) {
-                    handler.removeCallbacks(wpsTimeoutRunnable);
-                    wpsTimeoutRunnable = null;
-                }
-                pendingPairingMac = null;
                 Log.i(TAG, "P2P group formed; pairing state " + previousPairingState + " -> PAIRED");
             }
         }
@@ -480,7 +471,7 @@ public final class PrimarySinkBeacon {
     /**
      * Check for existing persistent groups to determine pairing state.
      * If persistent groups exist, we're PAIRED and can reinvoke.
-     * If no persistent groups, we're UNPAIRED and need WPS for first connection.
+     * Otherwise we're UNPAIRED until a group forms.
      */
     private void checkPersistentGroups() {
         if (manager == null || channel == null) {
@@ -521,7 +512,7 @@ public final class PrimarySinkBeacon {
     }
 
     /**
-     * Arm the broadcast ExternalApprover (GO intent 0 + WPS on first pair), then
+     * Arm the broadcast ExternalApprover (GO intent 0), then
      * listen. Persistent-group reinvoke still keeps prior GO role until the user
      * forgets pairings — intent only applies on fresh negotiation.
      */
@@ -585,8 +576,7 @@ public final class PrimarySinkBeacon {
      * Always register the broadcast ExternalApprover while advertising so we can
      * force {@code groupOwnerIntent=0} (prefer Windows as GO). Requires API 33+.
      * On HA1CSQTM (API 30) this is a no-op; MTK WifiP2pService still rewrites
-     * AUTO (-1) → 14 and the phone stays GO. UNPAIRED still runs WPS PBC from
-     * {@link #onConnectionRequested} when the approver path is live.
+     * AUTO (-1) → 14 and the phone stays GO.
      */
     private void armApproverForPairedDevices() {
         armBroadcastApprover();
@@ -607,75 +597,6 @@ public final class PrimarySinkBeacon {
         } catch (Throwable err) {
             approverMacs.remove(mac);
             Log.w(TAG, "addExternalApprover failed for " + mac, err);
-        }
-    }
-
-    /**
-        * Issue WPS Push Button Configuration before group formation for an
-        * external-approver flow. Pairing state changes only after the group forms.
-     */
-    private void startWpsPbc(String deviceAddress) {
-        if (manager == null || channel == null) {
-            return;
-        }
-        final String pairingMac = deviceAddress;
-        try {
-            // Cancel any existing timeout
-            if (wpsTimeoutRunnable != null) {
-                handler.removeCallbacks(wpsTimeoutRunnable);
-            }
-            
-            pairingState = PairingState.PAIRING;
-            pendingPairingMac = pairingMac;
-            
-            // Set timeout for WPS pairing (120s)
-            wpsTimeoutRunnable = () -> {
-                Log.w(TAG, "WPS pairing timed out for " + pairingMac);
-                pairingState = PairingState.UNPAIRED;
-                pendingPairingMac = null;
-            };
-            handler.postDelayed(wpsTimeoutRunnable, WPS_TIMEOUT_MS);
-
-            // Use reflection for startWps with WPS_PBC
-            Class<?> wpsInfoClass = Class.forName("android.net.wifi.WpsInfo");
-            Object wpsConfig = wpsInfoClass.getDeclaredConstructor().newInstance();
-            Field setupField = wpsInfoClass.getField("setup");
-            setupField.setInt(wpsConfig, 0); // 0 = WPS_PBC
-
-            Method startWps = WifiP2pManager.class.getMethod(
-                    "startWps",
-                    WifiP2pManager.Channel.class,
-                    wpsInfoClass,
-                    WifiP2pManager.ActionListener.class);
-
-            WifiP2pManager.ActionListener wpsListener = new WifiP2pManager.ActionListener() {
-                @Override
-                public void onSuccess() {
-                    Log.i(TAG, "WPS PBC request accepted for " + pairingMac);
-                }
-
-                @Override
-                public void onFailure(int reason) {
-                    Log.w(TAG, "WPS PBC failed reason=" + reason + " for " + pairingMac);
-                    if (wpsTimeoutRunnable != null) {
-                        handler.removeCallbacks(wpsTimeoutRunnable);
-                        wpsTimeoutRunnable = null;
-                    }
-                    pairingState = PairingState.UNPAIRED;
-                    pendingPairingMac = null;
-                    setConnectionResult(pairingMac, WifiP2pManager.CONNECTION_REQUEST_REJECT);
-                }
-            };
-
-            startWps.invoke(manager, channel, wpsConfig, wpsListener);
-            Log.i(TAG, "WPS PBC initiated for " + deviceAddress);
-        } catch (Throwable err) {
-            Log.w(TAG, "startWps failed", err);
-            if (wpsTimeoutRunnable != null) {
-                handler.removeCallbacks(wpsTimeoutRunnable);
-            }
-            pairingState = PairingState.UNPAIRED;
-            pendingPairingMac = null;
         }
     }
 
@@ -857,7 +778,6 @@ public final class PrimarySinkBeacon {
 
     /**
      * Check if a peer MAC address is in one of our persistent groups.
-     * Since we delete persistent groups on startup, this will typically be false.
      */
     private boolean isPeerInPersistentGroup(String macAddress) {
         return persistentGroupMacs.contains(macAddress);
@@ -933,16 +853,8 @@ public final class PrimarySinkBeacon {
                         return;
                     }
 
-                    // For first-time pairing (UNPAIRED state), accept connection AND start WPS PBC
-                    if (pairingState == PairingState.UNPAIRED) {
-                        Log.i(TAG, "First-time connection: accepting + starting WPS PBC for " + address);
-                        setConnectionResult(address, config, WifiP2pManager.CONNECTION_REQUEST_ACCEPT);
-                        startWpsPbc(address);
-                    } else {
-                        // Already paired or reinvoking: accept directly
-                        Log.i(TAG, "Reinvoking or paired connection: accepting directly");
-                        setConnectionResult(address, config, WifiP2pManager.CONNECTION_REQUEST_ACCEPT);
-                    }
+                    Log.i(TAG, "Accepting P2P connection from " + address);
+                    setConnectionResult(address, config, WifiP2pManager.CONNECTION_REQUEST_ACCEPT);
                 }
 
                 @Override

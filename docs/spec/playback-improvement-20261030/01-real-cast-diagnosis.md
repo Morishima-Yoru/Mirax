@@ -86,7 +86,7 @@ Parent 自行完成唯一原生 Connect；P2P／RTSP／M4 與 MTK AVC decoder �
 
 ### 2026-11-21：`-16` 在點選目標前拒絕
 
-`tcl-reservation-source-d3d12-ffa80746-16/run/{invocation.json,result.json}`：單次 Observer OFF 診斷，廣播已確認；固定 OFF 樣板未通過核對，未送出 Cast 點選。無派送回執、未授權擷取、`source=null`，接收端無 FIN。`cleanup.out` 回報主機 Setup 清理 `CleanExit=True`、`Outcome=alreadyexited`，不是正常投放斷線。此輪未測到 D3D12 播放，不計入合格基線或下方對照。
+`tcl-reservation-source-d3d12-ffa80746-16/run-16-blocked/{invocation.json,result.json}`：單次 Observer OFF 診斷，廣播已確認；固定 OFF 樣板未通過核對，未送出 Cast 點選。無派送回執、未授權擷取、`source=null`，接收端無 FIN。`cleanup.out` 回報主機 Setup 清理 `CleanExit=True`、`Outcome=alreadyexited`，不是正常投放斷線。此輪未測到 D3D12 播放，不計入合格基線或下方對照。
 
 ### 2026-11-21：Windows D3D12 真實投放對照
 
@@ -121,6 +121,32 @@ Parent 自行完成唯一原生 Connect；P2P／RTSP／M4 與 MTK AVC decoder �
 `e172eef880bd44829ce76390d359bd7a` 保留同版 Chrome、素材、幾何與 overlay-off。只在播放前後讀計數，實選 1920×1200@60，45 秒自然結束：2,700 幀、4 掉幀、5 次等待，零腐損／停滯。同一播放器初次 D3D12 解碼出錯後退至 `FFmpegVideoDecoder`，因此不能把差值歸因於移除輪詢，也不是有效的同一硬解路徑對照。停止這組 Chrome 旗標與輪詢試驗，合格 A 仍為 0／2。
 
 接收 trace 54,215 筆、session／generation 4／3、FIN／EOF，PES 到 codec input p95 7.965 ms。首次 PES 到 Surface 就緒 367.640 ms，到首筆 codec input 414.799 ms；解碼器初始化本身 14.082 ms。這些是接收端局部時間，不是畫面或跨端延遲。正常斷線；APK／設定不變，歷程 20→21，主機與 TCL 無本輪殘留。原始資料：`tcl-d3d12-end-only-20261121-01/run/` 和同輪 `playback-7cb7fadf/tcl-d3d12-end-only-<run>/`。
+
+### 接收端 Surface 預熱：效能判定先凍結
+
+- 主指標固定為 `trace_summary.py` 的 `first_pes_to_first_codec_input_ms`，越小越好。同一 session／generation 取首筆 PES 到首筆 codec input，每次投放一筆；不是同一 AU 的停留時間或面板呈現。缺任一事件、FIN 或身分不符，該輪無效，不補 0。輔助記錄 `first_codec_started_after_first_pes_ms`；Surface 早於 PES 或未擷取時，`first_surface_ready_after_first_pes_ms` 保持 null。
+- 沿用 1920×1200@60 原素材，從開始播放到 45 秒自然結束，Observer OFF。A 無預熱，B 只增加當前已配對連線在 Mirax 自有前景的預熱，兩者均保留 `PLAY` 啟動畫面。指定裝置先取兩個合格 A 凍結 `delta=max(v,r)`，再按 A1-B1-B2-A2 比較；兩組改善均超過門檻且品質不退步，才做至少 10 分鐘整合。TCL 單次診斷及不同 APK 的舊數字不算 A。
+- 如何判讀未改善：`tcl-prewarm-reservation-20261125-01/capture/run-once.py:1614–1626,1693–1711` 分別檢查廣播畫面與稍後的 `PictureActivity`。兩次觀察都不能證明 RTSP 准入當刻主畫面有焦點；預熱版本的 `PictureActivity` 也可能早於 `PLAY`。無法區分實際預熱與 `PLAY` 備援時，不把無差異解讀成預熱無效。
+
+**離線候選（2026-11-26）**：`dial()` 回傳成功的 socket 與嘗試次數。只有首次撥接成功、配對結果為 `Paired` 且 socket 仍屬當前連線，才可要求預熱。第二次起即使連線成功，或配對等待期間觀察到群組已換，都不開預熱視窗，仍走 `serve()` 與原有 `PLAY` 路徑。撥接成功後不再同步重查配對。
+
+`%TEMP%/opencode/mirax/prewarm-paired-product-20261125-01/final-retry-unit-build-01/` 的 `gradle.log`、`validation.txt` 與測試報告記錄：`:app:testDebugUnitTest :app:assembleDebug` 退出 0，692 項、0 失敗、0 略過；復原 APK 雜湊未變。新 debug APK 的 SHA-256 為 `5636ff35fde26d172ab922e2ff1205bb43a28bf252ad647cdf076487071f84dc`。這是功能回歸與建置，不是實機畫面或延遲證據；合格 A 仍為 0/2。
+
+**同源對照版 A 已建置**：同一目錄基底下的 `matched-cold-A-01/` 隔離了 9 個 debug 建置輸入路徑；套用 `matched-cold-A.patch` 前均與工作樹一致。唯一原碼差異是將 `prewarm` 固定為 `null`；`serve()` 仍檢查 socket 與 generation，`PLAY` 與 trace 程式不變。離線 `:app:assembleDebug` 退出 0；A 的 SHA-256 為 `3d35d598b897aa004b209703babe813dc0e7afffc225a769c1c1af69e47ba8e2`，B 及復原檔雜湊不變。兩者同包、同版、同簽；882 個 APK 條目的解壓內容只有 `classes3.dex` 不同。原件：`effective-A.diff`、`gradle.log`、`signer-A.txt`、`signer-B.txt`、`apk-entry-comparison.json`。未安裝或投放，對照 APK 不等於合格 A 窗口。
+
+**封存的 TCL reservation 入口不相容，未試跑。** `tcl-prewarm-reservation-20261125-01/capture/run-once.py:41,227` 只接受舊預熱 APK 的 SHA-256，並非上述 A 或 B。另有獨立的型態差異：同目錄 `fixed_adb.py:425` 固定選 reservation，`tools/bench/device_trace_smoke.py:1194–1200,1468–1470` 把 `files/trace_next_session` 建為目錄；A/B 的 `TraceControl.kt:52–68` 只接受 32 位元組普通檔，遇目錄回傳 `-1`，在 `TraceBridge.arm` 和匯出之前停止。這條入口無法為 A/B 提供有效 FIN，不代表播放失敗。
+
+不改舊 APK pin，不切換至該工具的普通檔分支：`device_trace_smoke.py:1443` 將 `require_grant` 綁在 reservation 模式，僅改模式不會保留同輪 Cast 授權要求。保留現有 A/B；實測需可正確綁定新 APK、普通檔及同輪授權的參考裝置入口。未證實有此入口前，不計任何合格窗口。
+
+**2026-11-26 首次冷 A 僅完成裝機與回退，未投放。** 指定 TCL 在 18 項輸入持續讀鎖下實裝雜湊 `3d35d598…`。Observer OFF 入口 exit 1；collector 啟動，但擷取前置 shell 回傳非零，在 `capture-ready` 與廣播點選前退出。`source=null`、無 Cast／同輪 grant／FIN，原 45 秒素材未播放。確切失敗的 shell 尚未辨明；不是播放或預熱的效能結果。
+
+原件位於 `%TEMP%/opencode/mirax/`：`tcl-cold-a-first-20261126-01/parent.jsonl:1–9`、`tcl-cold-a-live-20261126-01/run/result.json:2–21`、`mirax_smoke_af8338e95381467993c050b808b9973a/summary.json:8–11`。原 APK `f0cb41a1…` 回退驗證成功，歷程雜湊相同，無 trace reverse／sentinel 殘留。設定前後原件均保留；`prefs-reconcile.json` 只差 `advertising_enabled=true→false`，符合 `MiraxApp.kt:41–50` 新程序不恢復廣播、`SessionHost.kt:366–373` 寫回閒置狀態，不重設為廣播。合格 A **0/2**；不重跑這個入口，也不計入參考機驗收。
+
+**第二次冷 A 定位至 `sentinel_publish`，仍未投放。** 只換獨立複核過的失敗標籤與隔離入口，冷 A APK／素材／同輪 grant 不變；18 項輸入持續讀鎖。`mirax_smoke_d5c0d3ceaf8f46c8a44a9a14a07a9d01/summary.json:8–11`：`pre-ready[sentinel_publish]: ADB shell returned nonzero exit`，對應 `tcl-cold-a-labeled-20261126-02/tools/bench/device_trace_smoke.py:1495–1500` 的檔案檢查與 `ln -T`，尚未分辨哪一條失敗。事後無運算元探針回 `ln: Needs 1 argument (see "ln --help")`，不證明硬連結可用。`tcl-cold-a-labeled-20261126-02/run/result.json` 無廣播點選、投放、grant 或來源播放；`tcl-cold-a-second-20261126-02/parent.jsonl:7–9` 驗得原 APK、設定及歷程回復至本輪前狀態，無 trace reverse／sentinel 殘留。合格 A 仍 **0/2**，無效能數據。
+
+**獨立驗證：指定 TCL 的 `run-as` 硬連結被拒。** 核對原 APK `f0cb41a1…`、固定 transport 1、UID 10246 及接收器閒置後，在自有暫存目錄對 32 位元組檔案執行一次 `ln -T --`：exit 1，`Permission denied`。暫存目錄已刪除並另行唯讀確認不存在。原件 `%TEMP%/opencode/mirax/tcl-ln-probe-20261126-01/native-ln.log:1–11`。此結果排除直接重試硬連結路徑，不回填冷 A 的精確 stderr，也不判定是哪項系統政策拒絕。未換裝、未寫實際 sentinel、未投放；A 仍 **0/2**。
+
+**既有 `RENAME_NOREPLACE` helper 無已驗證的安全交付入口。** `%TEMP%/opencode/mirax/tcl-cold-a-labeled-20261126-02/fixed_adb.py:112–151` 不開放 `push`；私用 stdin 僅收最多 32 個十六進位字元。`parent-once.py:199–225` 的二進位流只用於鎖定的 APK 安裝／回退。舊 `tcl-noreplace-parent-ffa80746-01/run/steps.jsonl:29–30` 顯示 helper 雜湊相符但 mode 為 `0666`，`run/result.json` 記錄拒絕及 `cases=[]`，未執行 syscall。已核對的 helper `b64ea046…` 僅接受測試目錄內固定假資料，不發布實際 sentinel。此路徑仍 blocked，不推論 TCL 不支援 syscall；不放寬權限、不新增傳輸工具、不重跑冷 A。
 
 ### Windows Media Player Legacy 不採用
 

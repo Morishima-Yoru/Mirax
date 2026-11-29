@@ -15,7 +15,8 @@ class LpcmAudioPlayerDeviceTest {
     fun submittedPcmStartsDevicePlaybackAndStopReleasesIt() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val audioManager = context.getSystemService(AudioManager::class.java)
-        val player = LpcmAudioPlayer()
+        // Use the public no-arg API to avoid Kotlin synthetic default-argument constructor ABI.
+        val player = LpcmAudioPlayer::class.java.getConstructor().newInstance()
         val initialPlaybackCount = audioManager.activePlaybackConfigurations.size
         try {
             player.start()

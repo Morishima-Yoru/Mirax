@@ -1,6 +1,7 @@
 package me.trinitrix.mirax
 
 import android.util.Log
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -41,7 +42,6 @@ import me.trinitrix.mirax.session.PictureTouchMap
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionSnapshot
-import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.DebugOverlayView
 import me.trinitrix.mirax.wfd.H264SurfaceDecoder
 import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
@@ -95,23 +95,14 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var currentFixedW: Int = 0
     private var currentFixedH: Int = 0
     private val pictureContacts = PictureContactState(UibcPackets.MAX_CONTACTS, UibcTouchChannel.inputGeneration())
-    private var lastPictureFrame: PictureFrame? = null
+    private var lastPictureFrame: PictureTouchMap.AppliedFrame? = null
+    private val lastPictureViewport = Rect()
+    private val pictureInputFrames = PictureTouchMap.AppliedFrameState()
     private val visiblePictureBounds = Rect()
     private var lastInputAllowed = false
+    private var prewarmId: String? = null
+    private var hasDecoderSurface = false
 
-    /** Pixel and visible-viewport geometry for the current picture. */
-    private data class PictureFrame(
-        val pictureWidth: Int,
-        val pictureHeight: Int,
-        val left: Int,
-        val top: Int,
-        val width: Int,
-        val height: Int,
-        val visibleLeft: Int,
-        val visibleTop: Int,
-        val visibleRight: Int,
-        val visibleBottom: Int,
-    )
     private var cursorPictureX: Int = 0
     private var cursorPictureY: Int = 0
     private var cursorHotspotX: Int = 0
@@ -124,6 +115,16 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent.hasExtra(EXTRA_PREWARM_ID)) {
+            val id = intent.getStringExtra(EXTRA_PREWARM_ID)
+            val bound = id != null && current() == null &&
+                SinkConnectionController.bindPicturePrewarm(id, Runnable { onPrewarmExpired() })
+            if (!bound) {
+                finish()
+                return
+            }
+            prewarmId = id
+        }
         showing = WeakReference(this)
         lockedDirectionIsLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -152,6 +153,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 forwardPictureHover(event)
                 true
             }
+            addOnLayoutChangeListener { _, left, _, right, bottom, _, _, _, _ ->
+                pictureInputFrames.layoutApplied(width = right - left, height = bottom - top)
+            }
         }
         stage.addView(surfaceView)
         cursorView = ImageView(this).apply {
@@ -164,11 +168,15 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         stage.addView(cursorView)
         stage.setOnClickListener {
-            applySession(SessionHost.toggleControlPanel(this@PictureActivity))
+            if (MiraxApp.instance.session.snapshot().showPicture) {
+                applySession(SessionHost.toggleControlPanel(this@PictureActivity))
+            }
         }
         stage.setOnLongClickListener { true }
 
-        buildControlPanel()
+        controlPanelRoot = FrameLayout(this).apply {
+            visibility = View.GONE
+        }
         stage.addView(
             controlPanelRoot,
             FrameLayout.LayoutParams(
@@ -224,6 +232,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (!MiraxApp.instance.session.snapshot().showPicture) return
                     if (showingSettingsPage) {
                         showSettingsPage(false)
                     } else {
@@ -250,6 +259,17 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             hideSystemBars()
+        } else if (!hasFocus) {
+            finishPrewarmBeforePlay()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.hasExtra(EXTRA_PREWARM_ID)) return
+        setIntent(intent)
+        if (prewarmId == null && MiraxApp.instance.session.snapshot().showPicture) {
+            applySession(MiraxApp.instance.session.snapshot())
         }
     }
 
@@ -271,6 +291,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        if (finishPrewarmBeforePlay()) return
         // Home / Recents leave. Opening Mirax's own dashboard is reported from MainActivity.
         if (!isChangingConfigurations && !MainActivity.isShowing()) {
             SessionHost.leftProjectionToHome(this)
@@ -282,7 +303,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         pictureContacts.cancelAll()
         super.onStop()
         stopDebugOverlayUpdates()
-        if (isChangingConfigurations || isFinishing) {
+        if (finishPrewarmBeforePlay()) return
+        if (isChangingConfigurations) {
             return
         }
         // Fallback when onUserLeaveHint did not run (some OEM home gestures).
@@ -305,8 +327,14 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             PictureRotationReport(SessionHost.pictureRotationDegrees(this, displayId = null)),
         )
         layoutPicture()
+        val rebuildPanelContents = controlPanelRoot.childCount > 0
         stage.removeView(controlPanelRoot)
-        buildControlPanel()
+        controlPanelRoot = FrameLayout(this).apply {
+            visibility = View.GONE
+        }
+        if (rebuildPanelContents) {
+            buildControlPanel()
+        }
         stage.addView(
             controlPanelRoot,
             FrameLayout.LayoutParams(
@@ -320,51 +348,110 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         endPictureContacts()
-        debugOverlay.onPositionChanged = null
+        if (::debugOverlay.isInitialized) debugOverlay.onPositionChanged = null
         stopDebugOverlayUpdates()
         endConnectionDialog?.dismiss()
         endConnectionDialog = null
-        if (showing?.get() === this) {
+        prewarmId?.let { SinkConnectionController.releasePicturePrewarm(it) }
+        if (current() === this) {
+            hasDecoderSurface = false
+            SinkConnectionController.decoder.attachSurface(null)
+            SinkConnectionController.decoder.onFormat = null
+            if (WfdCapabilityTable.ADVERTISE_HARDWARE_CURSOR) {
+                MicrosoftCursorChannel.onPosition = null
+                MicrosoftCursorChannel.onBitmap = null
+            }
             showing = null
         }
-        if (WfdCapabilityTable.ADVERTISE_HARDWARE_CURSOR) {
-            MicrosoftCursorChannel.onPosition = null
-            MicrosoftCursorChannel.onBitmap = null
-        }
-        SinkConnectionController.decoder.attachSurface(null)
-        SinkConnectionController.decoder.onFormat = null
         super.onDestroy()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        if (!ownsPictureWindow()) return
+        hasDecoderSurface = true
         SinkConnectionController.decoder.attachSurface(holder.surface)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (!ownsPictureWindow()) return
+        hasDecoderSurface = true
         SinkConnectionController.decoder.attachSurface(holder.surface)
         layoutPicture()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         endPictureContacts()
-        SinkConnectionController.decoder.attachSurface(null)
+        hasDecoderSurface = false
+        if (current() === this) SinkConnectionController.decoder.attachSurface(null)
+    }
+
+    private fun ownsPictureWindow(): Boolean = current() === this && !isFinishing &&
+        (prewarmId?.let(SinkConnectionController::isPicturePrewarmLive) ?: true)
+
+    private fun detachDecoderSurfaceIfExpired() {
+        val id = prewarmId ?: return
+        if (SinkConnectionController.isPicturePrewarmLive(id)) return
+        hasDecoderSurface = false
+        if (current() === this) SinkConnectionController.decoder.attachSurface(null)
+    }
+
+    private fun onPrewarmExpired() {
+        if (current() !== this) return
+        detachDecoderSurfaceIfExpired()
+        if (prewarmId != null && !isFinishing && !isDestroyed) finish()
+    }
+
+    private fun canUsePictureWindow(): Boolean {
+        detachDecoderSurfaceIfExpired()
+        if (ownsPictureWindow()) return true
+        if (current() === this) finishPrewarm()
+        return false
+    }
+
+    private fun finishPrewarmBeforePlay(): Boolean {
+        val id = prewarmId ?: return false
+        if (!SinkConnectionController.markPicturePrewarmLeaving(id)) return false
+        detachDecoderSurfaceIfExpired()
+        if (!isFinishing && !isDestroyed) finish()
+        return true
+    }
+
+    private fun finishPrewarm() {
+        prewarmId?.let { SinkConnectionController.closePicturePrewarm(it) }
+    }
+
+    /** Ends this regular projection window, not a separately owned prewarm window. */
+    internal fun finishPlayback() {
+        detachDecoderSurfaceIfExpired()
+        if (prewarmId == null && current() === this && !isFinishing) finish()
+    }
+
+    /** Prevents the normal PLAY intent from reusing a retired window. */
+    internal fun finishExpiredPrewarm() {
+        detachDecoderSurfaceIfExpired()
+        if (prewarmId != null) canUsePictureWindow()
     }
 
     private fun applySession(snapshot: SessionSnapshot) {
+        if (prewarmId != null) detachDecoderSurfaceIfExpired()
         val inputAllowed = canForwardPictureInput(snapshot)
         if (!inputAllowed) {
             endPictureContacts()
         }
         lastInputAllowed = inputAllowed
-        if (!snapshot.showPicture) {
+        if (!snapshot.showPicture && prewarmId == null) {
             finish()
             return
         }
-        renderControlPanel(snapshot)
+        if (snapshot.showPicture) {
+            renderControlPanel(snapshot)
+        } else {
+            applyOrientationLock(snapshot.orientationLockEnabled)
+        }
         ViewCompat.requestApplyInsets(stage)
         layoutPicture()
 
-        val showDebugOverlay = snapshot.showDebugOverlay
+        val showDebugOverlay = snapshot.showPicture && snapshot.showDebugOverlay
         debugOverlay.visibility = if (showDebugOverlay) View.VISIBLE else View.GONE
         if (showDebugOverlay) {
             endCoveredContacts()
@@ -413,10 +500,6 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     /** Build the projection controls for the current screen orientation. */
     private fun buildControlPanel() {
         fun dp(value: Int): Int = MiraxUi.dp(this, value)
-
-        controlPanelRoot = FrameLayout(this).apply {
-            visibility = View.GONE
-        }
 
         controlPanelScrim = View(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -946,12 +1029,17 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun renderControlPanel(snapshot: SessionSnapshot) {
         applyOrientationLock(snapshot.orientationLockEnabled)
         if (!snapshot.controlPanelExpanded) {
-            showSettingsPage(false)
+            if (controlPanelRoot.childCount > 0) {
+                showSettingsPage(false)
+            }
             controlPanelRoot.visibility = View.GONE
             return
         }
         if (controlPanelRoot.visibility != View.VISIBLE) {
             endPictureContacts()
+        }
+        if (controlPanelRoot.childCount == 0) {
+            buildControlPanel()
         }
         val sourceName = snapshot.sourceDeviceName ?: getString(R.string.control_panel_unknown_source)
         controlPanelSourceName.text = sourceName
@@ -1017,12 +1105,14 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (stage.width <= 0 || stage.height <= 0) {
             endPictureContacts()
             lastPictureFrame = null
+            pictureInputFrames.clear()
             return
         }
         val snapshot = MiraxApp.instance.session.snapshot()
-        val picture = snapshot.selectedMode ?: run {
+        val picture = snapshot.pictureGeometryMode ?: run {
             endPictureContacts()
             lastPictureFrame = null
+            pictureInputFrames.clear()
             return
         }
         val pictureW = picture.width
@@ -1030,33 +1120,40 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (pictureW <= 0 || pictureH <= 0) {
             endPictureContacts()
             lastPictureFrame = null
+            pictureInputFrames.clear()
             return
         }
+        val panelWidth = stage.width - stage.paddingLeft - stage.paddingRight
+        val panelHeight = stage.height - stage.paddingTop - stage.paddingBottom
+        val viewport = visiblePictureBounds
+        viewport.set(
+            stage.paddingLeft,
+            stage.paddingTop,
+            stage.paddingLeft + panelWidth,
+            stage.paddingTop + panelHeight,
+        )
         val rect = PicturePlacement.place(
             pictureWidth = pictureW,
             pictureHeight = pictureH,
-            panelWidth = stage.width - stage.paddingLeft - stage.paddingRight,
-            panelHeight = stage.height - stage.paddingTop - stage.paddingBottom,
+            panelWidth = panelWidth,
+            panelHeight = panelHeight,
             scale = snapshot.pictureScale,
         )
         val targetW = maxOf(1, rect.width)
         val targetH = maxOf(1, rect.height)
-        val frame = PictureFrame(
-            pictureWidth = pictureW,
-            pictureHeight = pictureH,
+        val frame = PictureTouchMap.AppliedFrame(
+            mode = picture,
             left = rect.left,
             top = rect.top,
             width = targetW,
             height = targetH,
-            visibleLeft = stage.paddingLeft,
-            visibleTop = stage.paddingTop,
-            visibleRight = stage.width - stage.paddingRight,
-            visibleBottom = stage.height - stage.paddingBottom,
         )
-        if (lastPictureFrame != null && lastPictureFrame != frame) {
+        if (lastPictureFrame != null && (lastPictureFrame != frame || lastPictureViewport != viewport)) {
             endPictureContacts()
         }
         lastPictureFrame = frame
+        lastPictureViewport.set(viewport)
+        val newLayout = pictureInputFrames.publish(frame)
         val currentParams = surfaceView.layoutParams as? FrameLayout.LayoutParams
         if (currentParams == null ||
             currentParams.width != targetW ||
@@ -1072,6 +1169,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             params.leftMargin = rect.left
             params.topMargin = rect.top
             surfaceView.layoutParams = params
+        } else if (newLayout) {
+            // Same-size placement changes still need a real layout callback before input resumes.
+            surfaceView.requestLayout()
         }
         val fixedW = if (bufferW > 0) bufferW else pictureW
         val fixedH = if (bufferH > 0) bufferH else pictureH
@@ -1120,7 +1220,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
      * @return true when new input can reach the current UIBC channel
      */
     private fun canForwardPictureInput(snapshot: SessionSnapshot): Boolean =
-        snapshot.touchEnabled && snapshot.showPicture && snapshot.selectedMode != null &&
+        snapshot.touchEnabled && snapshot.showPicture && snapshot.pictureGeometryMode != null &&
             UibcTouchChannel.canForwardInput()
 
     /** @return movable phone control bounds in picture-view coordinates, if visible. */
@@ -1189,7 +1289,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (cursorView.visibility != View.VISIBLE || cursorBitmapW <= 0 || cursorBitmapH <= 0) {
             return
         }
-        val mode = MiraxApp.instance.session.snapshot().selectedMode ?: return
+        val mode = MiraxApp.instance.session.snapshot().pictureGeometryMode ?: return
         val pictureW = mode.width
         val pictureH = mode.height
         val surfaceW = surfaceView.width
@@ -1224,13 +1324,13 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun forwardPictureHover(event: MotionEvent) {
         observeInputGeneration()
         val snapshot = MiraxApp.instance.session.snapshot()
-        val mode = snapshot.selectedMode
+        val frame = pictureInputFrames.admit(snapshot.pictureGeometryMode)
         val inputAllowed = canForwardPictureInput(snapshot)
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
         }
         lastInputAllowed = inputAllowed
-        if (!inputAllowed || mode == null || controlPanelRoot.visibility == View.VISIBLE) {
+        if (!inputAllowed || frame == null || controlPanelRoot.visibility == View.VISIBLE) {
             endPictureContacts()
             return
         }
@@ -1244,6 +1344,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         Log.v("PictureHover", "hover: action=${event.actionMasked} barrel=$barrel eraser=$isEraser")
         when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                val x = frame.pixelX(event.getX(index)) ?: return
+                val y = frame.pixelY(event.getY(index)) ?: return
                 if (!pictureContacts.penHover(
                         isInsideVisiblePicture(event.getX(index), event.getY(index)),
                         event.getX(index), event.getY(index),
@@ -1252,8 +1354,6 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     releaseOutsideContacts()
                     return
                 }
-                val x = PictureTouchMap.clampedPixel(event.getX(index), surfaceView.width, mode.width) ?: return
-                val y = PictureTouchMap.clampedPixel(event.getY(index), surfaceView.height, mode.height) ?: return
                 UibcTouchChannel.submitPen(
                     UibcPenContact(
                         x = x,
@@ -1271,8 +1371,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (!wasHovering) {
                     return
                 }
-                val x = PictureTouchMap.clampedPixel(event.getX(index), surfaceView.width, mode.width) ?: 0
-                val y = PictureTouchMap.clampedPixel(event.getY(index), surfaceView.height, mode.height) ?: 0
+                val x = frame.pixelX(event.getX(index)) ?: 0
+                val y = frame.pixelY(event.getY(index)) ?: 0
                 UibcTouchChannel.submitPen(
                     UibcPenContact(
                         x = x,
@@ -1291,14 +1391,14 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun forwardPictureTouch(event: MotionEvent) {
         observeInputGeneration()
         val snapshot = MiraxApp.instance.session.snapshot()
-        val mode = snapshot.selectedMode
+        val frame = pictureInputFrames.admit(snapshot.pictureGeometryMode)
         val inputAllowed = canForwardPictureInput(snapshot)
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
         }
         lastInputAllowed = inputAllowed
-        Log.d("MiraxTouch", "forwardPictureTouch: action=${event.actionMasked} inputAllowed=$inputAllowed mode=$mode")
-        if (!inputAllowed || mode == null || controlPanelRoot.visibility == View.VISIBLE) {
+        Log.d("MiraxTouch", "forwardPictureTouch: action=${event.actionMasked} inputAllowed=$inputAllowed mode=${snapshot.pictureGeometryMode}")
+        if (!inputAllowed || frame == null || controlPanelRoot.visibility == View.VISIBLE) {
             endPictureContacts()
             finishPictureGesture(event)
             return
@@ -1317,12 +1417,16 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val pointerId = event.getPointerId(index)
                 val isTarget = event.actionIndex == index
                 val insidePicture = isInsideVisiblePicture(event.getX(index), event.getY(index))
-                if (isTarget && (event.actionMasked == MotionEvent.ACTION_DOWN ||
-                        event.actionMasked == MotionEvent.ACTION_POINTER_DOWN)) {
-                    pictureContacts.penDown(pointerId, insidePicture)
-                }
-                if (pictureContacts.penMove(pointerId, insidePicture, event.getX(index), event.getY(index))) {
-                    forwardStylusTouch(event, mode, index)
+                val x = frame.pixelX(event.getX(index))
+                val y = frame.pixelY(event.getY(index))
+                if (x != null && y != null) {
+                    if (isTarget && (event.actionMasked == MotionEvent.ACTION_DOWN ||
+                            event.actionMasked == MotionEvent.ACTION_POINTER_DOWN)) {
+                        pictureContacts.penDown(pointerId, insidePicture)
+                    }
+                    if (pictureContacts.penMove(pointerId, insidePicture, event.getX(index), event.getY(index))) {
+                        forwardStylusTouch(event, index, x, y)
+                    }
                 }
                 if (isTarget && (event.actionMasked == MotionEvent.ACTION_UP ||
                         event.actionMasked == MotionEvent.ACTION_POINTER_UP)) {
@@ -1346,25 +1450,28 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         UibcTouchChannel.touchSlotLimit(),
                     )
                 }
-                submitContacts(event, mode, liftingPointerId = null)
+                submitContacts(event, frame, liftingPointerId = null)
             }
-            MotionEvent.ACTION_MOVE -> submitContacts(event, mode, liftingPointerId = null)
+            MotionEvent.ACTION_MOVE -> submitContacts(event, frame, liftingPointerId = null)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val pointerId = event.getPointerId(event.actionIndex)
-                submitContacts(event, mode, liftingPointerId = pointerId)
+                submitContacts(event, frame, liftingPointerId = pointerId)
                 pictureContacts.touchUp(pointerId)
                 finishPictureGesture(event)
             }
         }
     }
 
-    private fun forwardStylusTouch(event: MotionEvent, mode: VideoMode, index: Int) {
+    private fun forwardStylusTouch(
+        event: MotionEvent,
+        index: Int,
+        x: Int,
+        y: Int,
+    ) {
         val tool = event.getToolType(index)
         val isEraser = tool == MotionEvent.TOOL_TYPE_ERASER
         val barrel = (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
             (event.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
-        val x = PictureTouchMap.clampedPixel(event.getX(index), surfaceView.width, mode.width)
-        val y = PictureTouchMap.clampedPixel(event.getY(index), surfaceView.height, mode.height)
 
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
             UibcTouchChannel.submitPen(
@@ -1386,75 +1493,47 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             (event.actionMasked == MotionEvent.ACTION_POINTER_UP && isTarget)
 
         if (isUp) {
-            if (x != null && y != null) {
-                UibcTouchChannel.submitPen(
-                    UibcPenContact(
-                        x = x,
-                        y = y,
-                        tip = false,
-                        inRange = true,
-                        barrel = barrel,
-                        eraser = isEraser,
-                        pressure = 0,
-                    ),
-                )
-            } else {
-                UibcTouchChannel.submitPen(
-                    UibcPenContact(
-                        x = 0,
-                        y = 0,
-                        tip = false,
-                        inRange = false,
-                        barrel = false,
-                        eraser = false,
-                        pressure = 0,
-                    ),
-                )
-            }
+            UibcTouchChannel.submitPen(
+                UibcPenContact(
+                    x = x,
+                    y = y,
+                    tip = false,
+                    inRange = true,
+                    barrel = barrel,
+                    eraser = isEraser,
+                    pressure = 0,
+                ),
+            )
         } else {
             // Down or Move
-            if (x != null && y != null) {
-                val raw = event.getPressure(index)
-                val pressure = (raw * UibcPackets.MAX_PEN_PRESSURE).toInt().coerceIn(1, UibcPackets.MAX_PEN_PRESSURE)
-                UibcTouchChannel.submitPen(
-                    UibcPenContact(
-                        x = x,
-                        y = y,
-                        tip = true,
-                        inRange = true,
-                        barrel = barrel,
-                        eraser = isEraser,
-                        pressure = pressure,
-                    ),
-                )
-            } else {
-                UibcTouchChannel.submitPen(
-                    UibcPenContact(
-                        x = 0,
-                        y = 0,
-                        tip = false,
-                        inRange = false,
-                        barrel = false,
-                        eraser = false,
-                        pressure = 0,
-                    ),
-                )
-            }
+            val raw = event.getPressure(index)
+            val pressure = (raw * UibcPackets.MAX_PEN_PRESSURE).toInt().coerceIn(1, UibcPackets.MAX_PEN_PRESSURE)
+            UibcTouchChannel.submitPen(
+                UibcPenContact(
+                    x = x,
+                    y = y,
+                    tip = true,
+                    inRange = true,
+                    barrel = barrel,
+                    eraser = isEraser,
+                    pressure = pressure,
+                ),
+            )
         }
     }
 
-    private fun submitContacts(event: MotionEvent, mode: VideoMode, liftingPointerId: Int?) {
+    private fun submitContacts(event: MotionEvent, frame: PictureTouchMap.AppliedFrame, liftingPointerId: Int?) {
         val contacts = ArrayList<UibcContact>()
         for (index in 0 until event.pointerCount) {
             if (isStylus(event, index)) {
                 continue
             }
             val pointerId = event.getPointerId(index)
+            val x = frame.pixelX(event.getX(index)) ?: continue
+            val y = frame.pixelY(event.getY(index)) ?: continue
             val insidePicture = isInsideVisiblePicture(event.getX(index), event.getY(index))
             val slot = pictureContacts.touchMove(pointerId, insidePicture, event.getX(index), event.getY(index))
                 ?: continue
-            val x = PictureTouchMap.clampedPixel(event.getX(index), surfaceView.width, mode.width) ?: continue
-            val y = PictureTouchMap.clampedPixel(event.getY(index), surfaceView.height, mode.height) ?: continue
             contacts.add(
                 UibcContact(
                     id = slot,
@@ -1531,7 +1610,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         debugOverlay.updateLayout(stage.width, stage.height, snapshot.pictureScale.name)
 
         // Crop rect from picture placement
-        val picture = snapshot.selectedMode
+        val picture = snapshot.pictureGeometryMode
         if (picture != null) {
             val rect = PicturePlacement.place(
                 pictureWidth = picture.width,
@@ -1563,27 +1642,30 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     companion object {
+        internal const val EXTRA_PREWARM_ID = "me.trinitrix.mirax.extra.PICTURE_PREWARM_ID"
+
         @Volatile
         private var showing: WeakReference<PictureActivity>? = null
 
         fun current(): PictureActivity? = showing?.get()
 
         fun finishIfShowing() {
-            showing?.get()?.finish()
-            showing = null
+            current()?.finish()
         }
 
         /** Re-apply placement after the session picture scale changes. */
         fun relayoutIfShowing() {
-            showing?.get()?.runOnUiThread {
-                showing?.get()?.layoutPicture()
+            val activity = current() ?: return
+            activity.runOnUiThread {
+                if (activity.canUsePictureWindow()) activity.layoutPicture()
             }
         }
 
         /** Refresh the panel after an asynchronous source-name lookup. */
         fun refreshIfShowing() {
-            showing?.get()?.runOnUiThread {
-                showing?.get()?.applySession(MiraxApp.instance.session.snapshot())
+            val activity = current() ?: return
+            activity.runOnUiThread {
+                activity.applySession(MiraxApp.instance.session.snapshot())
             }
         }
     }

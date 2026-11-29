@@ -149,3 +149,13 @@ GREEN：`app/build/test-results/testDebugUnitTest/TEST-me.trinitrix.mirax.wfd.rt
 - **實機來源互通：未做。** 本檔自己寫「未執行：實機互通（交錯控制、late reply、TEARDOWN／重連）」。
 
 **故撤回 AC11。** AC12（不誇大的結論措辞）仍成立且保留。
+
+### 2026-11-26：獨立審查發現交易覆寫，撤回 AC3／AC4
+
+本機獨立複核 `.slim/deepwork/ply-ac-ledger-20261123/ply014-rtsp-ownership-review.md` 發現 `RtspSinkSession.kt:267–283,504–508,523–527` 在 `SETUP` 或 `PLAY` 成功後先送下一筆 `PLAY` 或 IDR，再立即重放延後的 `PAUSE`。同次產生兩筆 outgoing，後者覆寫前者的 CSeq 與期限。封存 5/5、26/26 未覆蓋這條交錯路徑。沿用公開 wire 測試補 RED；修補、實機互通與 AC11 仍未驗，不宣稱效能收益。
+
+### 2026-11-26：修正延後重放，恢復 AC3／AC4
+
+`RtspSinkSession.kt:505` 在 outgoing 槽仍有交易時保留延後的 trigger。`Ply014WireRedTest.kt:143–189` 修正前重現 `SETUP` 回覆多送 1 筆 `PAUSE`；修正後依序只送 `PLAY`、IDR、`PAUSE`，後者收到匹配 2xx 才提交 `PAUSED`。離線回歸 40/40（6＋26＋8）、隔離 `:app:assembleDebug` 成功；原件路徑與獨立複核見同一審查報告的修正後段落。AC3／AC4 僅對修正後原碼恢復；凍結 A/B 未更動。AC11 的 Windows 實機互通仍未驗，不宣稱效能收益。
+
+**獨立整合範圍（`6e9af7c`，未套用）：** 封存 `ply014-green-20261123/RtspSinkSession.preimage.kt` 忽略行尾 CR 後與基線相同。完整單槽交易修補含 `replayDeferredTrigger()` 的占用檢查，產品僅 `RtspSinkSession.kt` 一檔 `+100/-20`；以 LF 產生差分後 `git apply --cached --check` exit `0`。搭配原 `Ply014WireRedTest.kt`，不帶 controller、RTCP、預熱或 `WfdProtocolTest.kt` 的 PLY-002 改動。兩檔雜湊符合原 40/40 與組裝證據；該證據不等於目標已整合，或通過 AC11。

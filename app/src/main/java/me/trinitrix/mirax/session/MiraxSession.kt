@@ -308,8 +308,11 @@ fun snapshot(): SessionSnapshot {
         val standardRows = StandardVideoModes.catalog(caps.maxVideoBitrateBps).map { mode ->
             StandardModeRow(mode = mode, checked = mode in caps.checkedStandardModes)
         }
-        val resolutionText = (if (activeConnection.isConnected) activeConnection.selectedMode else null)
-            ?.format() ?: caps.preferredMode?.format().orEmpty()
+        val resolutionText = if (activeConnection.isConnected) {
+            activeConnection.selectedMode?.format().orEmpty()
+        } else {
+            caps.preferredMode?.format().orEmpty()
+        }
         val handleResolution = activeConnection.selectedMode?.let { "${it.width}×${it.height}" }.orEmpty()
         val handleRefresh = activeConnection.selectedMode?.refreshHz
         val showBall =
@@ -345,6 +348,7 @@ fun snapshot(): SessionSnapshot {
             maxVideoBitrateBps = caps.maxVideoBitrateBps,
             wfdAdvertise = resolveWfdAdvertise(owner, effectiveName, nextModes),
             selectedMode = activeConnection.selectedMode,
+            pictureGeometryMode = activeConnection.selectedMode ?: activeConnection.connectionPreferredMode,
             showPicture = phase == ScreenPhase.CONNECTED,
             handleResolutionText = if (activeConnection.isConnected && activeConnection.selectedMode != null) handleResolution else "",
             handleRefreshRateHz = if (activeConnection.isConnected && activeConnection.selectedMode != null) handleRefresh else null,
@@ -521,8 +525,10 @@ fun snapshot(): SessionSnapshot {
         if (resolveOwner(privilege) == WfdOwner.NONE || !advertisingState.advertisingEnabledState || !wifiEnabled) {
             return
         }
+        val configuredPreferred = caps.preferredMode ?: caps.customModes.firstOrNull()
+        val requestedRefresh = configuredPreferred?.refreshHz ?: 60
         val injectedMode = if (caps.autoAddWmSizeOnConnect) {
-            modeFromWmSize(reading, display.touchEnabled, pictureRotationDegrees)
+            modeFromWmSize(reading, requestedRefresh, pictureRotationDegrees)
         } else {
             null
         }
@@ -531,7 +537,7 @@ fun snapshot(): SessionSnapshot {
         } else {
             caps.resolveNextAdvertisementModes()
         }
-        val preferredMode = injectedMode ?: caps.customModes.firstOrNull() ?: caps.preferredMode
+        val preferredMode = configuredPreferred ?: injectedMode
         activeConnection.freezeOffer(
             offeredModes = finalOfferedModes,
             preferredMode = preferredMode,
@@ -540,17 +546,20 @@ fun snapshot(): SessionSnapshot {
         )
     }
 
-    private fun modeFromWmSize(reading: WmSizeReading?, touchEnabled: Boolean, pictureRotationDegrees: Int): VideoMode? {
+    private fun modeFromWmSize(
+        reading: WmSizeReading?,
+        requestedRefreshHz: Int,
+        pictureRotationDegrees: Int,
+    ): VideoMode? {
         if (reading == null) return null
         val (width, height) = CapsAndProvisioning.visiblePictureAxes(
             reading.chosenWidth,
             reading.chosenHeight,
             pictureRotationDegrees,
         )
-        val refreshHz = if (touchEnabled) 30 else 60
-        return PreferredModeCorrection.correct(width, height, refreshHz)
+        return PreferredModeCorrection.correct(width, height, requestedRefreshHz)
             ?: run {
-                Log.w(TAG, "wm size $width×$height@$refreshHz exceeds Level 5.1, dropping")
+                Log.w(TAG, "wm size $width×$height@$requestedRefreshHz exceeds Level 5.1, dropping")
                 null
             }
     }

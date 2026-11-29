@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Mirax Playback Source Observer (Developer-Only)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #aaa;
+      font-family: monospace;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .boundary-notice {
+      background: #181818;
+      border-bottom: 1px solid #333;
+      padding: 6px 12px;
+      font-size: 11px;
+      line-height: 1.35;
+      color: #ccc;
+      flex-shrink: 0;
+    }
+    .boundary-notice strong { color: #f59e0b; }
+    .video-viewport {
+      flex: 1;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <div class="boundary-notice">
+    <strong>BOUNDARY DISCLAIMER:</strong> submitted-to-compositor &amp; browser-internal diagnostics only.
+    NOT actual physical screen presentation, panel scanout/refresh, Miracast WFD virtual display capture, H.264 encode, or network transmission.
+    Missing rVFC callbacks do NOT constitute video frame drops unless <code>droppedVideoFrames</code> increments.
+  </div>
+
+  <div class="video-viewport">
+    <video id="video-player" playsinline muted preload="auto"></video>
+  </div>
+
+  <script>
+    (function(global) {
+      'use strict';
+
+      const MAX_CALLBACK_EVENTS = 4500;
+      const BOUNDARY_LABEL = 'DEVELOPER_ONLY submitted-to-compositor / browser-internal media pipeline; NOT actual screen, panel scanout, WFD encode, or Wi-Fi scanout truth';
+      const DISCLAIMER = 'requestVideoFrameCallback records frames submitted to the compositor. A gap in callbacks is NOT a dropped video frame unless droppedVideoFrames increments. Missing callbacks and presentedFrames progression are reported separately. Does NOT claim physical panel refresh or scanout truth.';
+
+      let status = 'idle'; // idle | running | completed | rejected
+      let everHidden = false;
+      let visibilityChangeCount = 0;
+      let initialVisibility = 'unknown';
+      let startTimeMs = 0;
+      let capped = false;
+      let rVFC_handle = null;
+      let prevPresentedFrames = -1;
+      let missingCallbacksCount = 0;
+      let maxPresentedGap = 0;
+      let stalledCount = 0;
+      let waitingCount = 0;
+
+      let rvfcSupported = false;
+      let qualitySupported = false;
+      let initialQuality = null;
+
+      const callbackEvents = [];
+
+      function getVideo() {
+        return document.getElementById('video-player');
+      }
+
+      function resolveVideoSource() {
+        if (typeof window !== 'undefined' && window.location && window.location.search) {
+          const params = new URLSearchParams(window.location.search);
+          const customSrc = params.get('src');
+          if (customSrc) return customSrc;
+        }
+        return 'workload_v1.mp4';
+      }
+
+      function readQuality(v) {
+        if (v && typeof v.getVideoPlaybackQuality === 'function') {
+          const q = v.getVideoPlaybackQuality();
+          if (q && typeof q.totalVideoFrames === 'number') {
+            return {
+              totalVideoFrames: q.totalVideoFrames,
+              droppedVideoFrames: q.droppedVideoFrames,
+              corruptedVideoFrames: q.corruptedVideoFrames
+            };
+          }
+        }
+        return null;
+      }
+
+      function onFrame(now, meta) {
+        if (status !== 'running') return;
+        const v = getVideo();
+        const currentQ = readQuality(v);
+
+        if (prevPresentedFrames >= 0) {
+          const delta = meta.presentedFrames - prevPresentedFrames;
+          if (delta > 1) {
+            missingCallbacksCount += (delta - 1);
+            if (delta > maxPresentedGap) maxPresentedGap = delta;
+          }
+        }
+        prevPresentedFrames = meta.presentedFrames;
+
+        if (callbackEvents.length < MAX_CALLBACK_EVENTS) {
+          callbackEvents.push({
+            now: Number(now.toFixed(3)),
+            presentationTime: Number(meta.presentationTime.toFixed(3)),
+            expectedDisplayTime: Number(meta.expectedDisplayTime.toFixed(3)),
+            presentedFrames: meta.presentedFrames,
+            mediaTime: Number(meta.mediaTime.toFixed(6)),
+            width: meta.width,
+            height: meta.height,
+            quality: currentQ ? {
+              total: currentQ.totalVideoFrames,
+              dropped: currentQ.droppedVideoFrames
+            } : null
+          });
+        } else {
+          capped = true;
+        }
+
+        // Bounded pure in-memory execution: zero DOM writes during playback
+        if (v && !v.ended && !v.paused && typeof v.requestVideoFrameCallback === 'function') {
+          rVFC_handle = v.requestVideoFrameCallback(onFrame);
+        }
+      }
+
+      function setupListeners(v) {
+        if (!v) return;
+
+        v.addEventListener('ended', function() {
+          status = 'completed';
+        });
+
+        v.addEventListener('stalled', function() {
+          stalledCount++;
+        });
+
+        v.addEventListener('waiting', function() {
+          waitingCount++;
+        });
+
+        v.addEventListener('error', function() {
+          status = 'rejected';
+        });
+
+        if (typeof document !== 'undefined' && document.addEventListener) {
+          document.addEventListener('visibilitychange', function() {
+            visibilityChangeCount++;
+            if (document.hidden || document.visibilityState !== 'visible') {
+              everHidden = true;
+            }
+          });
+        }
+      }
+
+      function start() {
+        const v = getVideo();
+        if (!v) throw new Error('video element not found');
+
+        status = 'running';
+        callbackEvents.length = 0;
+        prevPresentedFrames = -1;
+        missingCallbacksCount = 0;
+        maxPresentedGap = 0;
+        stalledCount = 0;
+        waitingCount = 0;
+        capped = false;
+
+        rvfcSupported = (typeof v.requestVideoFrameCallback === 'function');
+        qualitySupported = (typeof v.getVideoPlaybackQuality === 'function');
+
+        initialVisibility = (typeof document !== 'undefined' && document.visibilityState) || 'unknown';
+        everHidden = (initialVisibility !== 'visible');
+        visibilityChangeCount = 0;
+
+        if (!v.src) {
+          v.src = resolveVideoSource();
+        }
+
+        initialQuality = readQuality(v);
+        startTimeMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+
+        setupListeners(v);
+
+        if (rvfcSupported) {
+          rVFC_handle = v.requestVideoFrameCallback(onFrame);
+        } else {
+          status = 'rejected';
+        }
+
+        return v.play().catch(function(err) {
+          status = 'rejected';
+          throw err;
+        });
+      }
+
+      function snapshot() {
+        const v = getVideo() || {};
+        const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        const currentQ = readQuality(v);
+
+        let deltaQ = null;
+        if (initialQuality && currentQ) {
+          deltaQ = {
+            totalVideoFrames: currentQ.totalVideoFrames - initialQuality.totalVideoFrames,
+            droppedVideoFrames: currentQ.droppedVideoFrames - initialQuality.droppedVideoFrames,
+            corruptedVideoFrames: currentQ.corruptedVideoFrames - initialQuality.corruptedVideoFrames
+          };
+        }
+
+        const isComplete = (status === 'completed' || !!v.ended);
+
+        const rejectionReasons = [];
+        if (!rvfcSupported) {
+          rejectionReasons.push('rvfc_unsupported');
+        }
+        if (everHidden) {
+          rejectionReasons.push('document_was_hidden');
+        }
+        if (v.error) {
+          rejectionReasons.push('video_element_error');
+        }
+        if (status === 'rejected') {
+          rejectionReasons.push('playback_rejected');
+        }
+        if (capped) {
+          rejectionReasons.push('callbacks_capped');
+        }
+
+        // Final admission evaluation
+        let admissible = false;
+        if (isComplete) {
+          if (callbackEvents.length === 0) {
+            rejectionReasons.push('no_callbacks_recorded');
+          }
+          if (!qualitySupported || currentQ === null || initialQuality === null) {
+            rejectionReasons.push('quality_metrics_unavailable');
+          }
+          admissible = (rejectionReasons.length === 0);
+        }
+
+        const finalStatus = (rejectionReasons.length > 0)
+          ? 'rejected'
+          : (isComplete ? 'completed' : status);
+
+        return {
+          schema_version: 2,
+          boundary_label: BOUNDARY_LABEL,
+          disclaimer: DISCLAIMER,
+          status: finalStatus,
+          complete: isComplete,
+          admissible: admissible,
+          rejected: (rejectionReasons.length > 0),
+          rejection_reasons: rejectionReasons,
+          timing: {
+            started_at_perf_ms: startTimeMs,
+            snapshot_at_perf_ms: nowMs,
+            duration_ms: Number((nowMs - startTimeMs).toFixed(3))
+          },
+          quality_supported: qualitySupported,
+          quality_initial: initialQuality,
+          quality_current: currentQ,
+          quality_delta: deltaQ,
+          geometry: {
+            videoWidth: v.videoWidth || 0,
+            videoHeight: v.videoHeight || 0,
+            clientWidth: v.clientWidth || 0,
+            clientHeight: v.clientHeight || 0
+          },
+          visibility: {
+            initial: initialVisibility,
+            ever_hidden: everHidden,
+            visibility_change_count: visibilityChangeCount
+          },
+          events: {
+            ended: !!v.ended,
+            stalled_count: stalledCount,
+            waiting_count: waitingCount,
+            error: v.error ? { code: v.error.code, message: v.error.message } : null
+          },
+          callbacks_summary: {
+            recorded_count: callbackEvents.length,
+            is_capped: capped,
+            max_cap: MAX_CALLBACK_EVENTS,
+            missing_callback_intervals: missingCallbacksCount,
+            max_presented_frames_gap: maxPresentedGap
+          },
+          callbacks: callbackEvents
+        };
+      }
+
+      const api = {
+        start: start,
+        snapshot: snapshot,
+        getState: function() { return status; },
+        MAX_EVENTS: MAX_CALLBACK_EVENTS
+      };
+
+      global.__playbackObserver = api;
+    })(typeof window !== 'undefined' ? window : this);
+  </script>
+</body>
+</html>

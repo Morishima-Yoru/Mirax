@@ -64,6 +64,23 @@ class PicturePlacementTest {
             scale = PictureScale.ACTUAL,
         )
         assertThat(rect).isEqualTo(PicturePlacement.Rect(left = 0, top = 0, width = 1812, height = 2176))
+
+        val fullRect = PicturePlacement.place(
+            pictureWidth = 1920,
+            pictureHeight = 1200,
+            panelWidth = 1920,
+            panelHeight = 1200,
+            scale = PictureScale.ACTUAL,
+        )
+        val clippedRect = PicturePlacement.place(
+            pictureWidth = 1920,
+            pictureHeight = 1200,
+            panelWidth = 1000,
+            panelHeight = 800,
+            scale = PictureScale.ACTUAL,
+        )
+        assertThat(clippedRect).isEqualTo(fullRect)
+        assertThat(clippedRect).isEqualTo(PicturePlacement.Rect(left = 0, top = 0, width = 1920, height = 1200))
     }
 
     @Test
@@ -99,5 +116,79 @@ class PicturePlacementTest {
             scale = PictureScale.MATCH_EDGES,
         )
         assertThat(rect).isEqualTo(PicturePlacement.Rect(left = 0, top = 0, width = 2176, height = 1812))
+    }
+
+    @Test
+    fun inputFrame_rejectsSnapshotAndOldLayoutUntilNewGeometryIsApplied() {
+        val frames = PictureTouchMap.AppliedFrameState()
+        val oldMode = VideoMode(width = 1812, height = 2176, refreshHz = 60)
+        val centered = PicturePlacement.place(
+            pictureWidth = oldMode.width,
+            pictureHeight = oldMode.height,
+            panelWidth = 2176,
+            panelHeight = 1812,
+            scale = PictureScale.PROPORTIONAL,
+        )
+        frames.publish(
+            PictureTouchMap.AppliedFrame(oldMode, centered.left, centered.top, centered.width, centered.height),
+        )
+        frames.layoutApplied(width = centered.width, height = centered.height)
+
+        // A fully visible centered child has local right 1509, not stage right 2176.
+        assertThat(frames.admit(oldMode)).isNotNull()
+
+        val cropped = PicturePlacement.place(
+            pictureWidth = oldMode.width,
+            pictureHeight = oldMode.height,
+            panelWidth = 2176,
+            panelHeight = 1812,
+            scale = PictureScale.CENTER_CROP,
+        )
+        frames.publish(
+            PictureTouchMap.AppliedFrame(oldMode, cropped.left, cropped.top, cropped.width, cropped.height),
+        )
+        assertThat(frames.admit(oldMode)).isNull()
+        frames.layoutApplied(width = cropped.width, height = cropped.height)
+        assertThat(frames.admit(oldMode)).isNotNull()
+
+        // The session can publish a new mode before layoutPicture() runs.
+        val newMode = VideoMode(width = 2000, height = 2000, refreshHz = 60)
+        assertThat(frames.admit(newMode)).isNull()
+        assertThat(frames.publish(
+            PictureTouchMap.AppliedFrame(newMode, left = 0, top = 0, width = 2000, height = 2000),
+        )).isTrue()
+        assertThat(frames.admit(newMode)).isNull()
+
+        // The old actual size cannot complete the newly published frame.
+        frames.layoutApplied(width = cropped.width, height = cropped.height)
+        assertThat(frames.admit(newMode)).isNull()
+        assertThat(frames.admit(newMode)?.pixelX(500f)).isNull()
+
+        frames.layoutApplied(width = 2000, height = 2000)
+        val applied = checkNotNull(frames.admit(newMode))
+        assertThat(applied.pixelX(500f)).isEqualTo(500)
+        assertThat(applied.pixelY(500f)).isEqualTo(500)
+        assertThat(frames.admit(oldMode)).isNull()
+    }
+
+    @Test
+    fun inputFrame_sameSizeShiftStaysPendingUntilActualLayoutCommits() {
+        val frames = PictureTouchMap.AppliedFrameState()
+        val mode = VideoMode(width = 2000, height = 2000, refreshHz = 60)
+        frames.publish(
+            PictureTouchMap.AppliedFrame(mode, left = 0, top = 0, width = 2000, height = 2000),
+        )
+        frames.layoutApplied(width = 2000, height = 2000)
+        assertThat(frames.admit(mode)).isNotNull()
+
+        assertThat(frames.publish(
+            PictureTouchMap.AppliedFrame(mode, left = 100, top = 50, width = 2000, height = 2000),
+        )).isTrue()
+        assertThat(frames.admit(mode)).isNull()
+
+        // The actual layout callback commits the shift even though the size is unchanged.
+        frames.layoutApplied(width = 2000, height = 2000)
+        val applied = checkNotNull(frames.admit(mode))
+        assertThat(applied.pixelX(500f)).isEqualTo(500)
     }
 }

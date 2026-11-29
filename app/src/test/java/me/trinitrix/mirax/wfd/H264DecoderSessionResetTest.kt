@@ -1,0 +1,136 @@
+package me.trinitrix.mirax.wfd
+
+import com.google.common.truth.Truth.assertThat
+import org.junit.Test
+
+/** JVM regressions for session-owned decoder state across a real reset. */
+class H264DecoderSessionResetTest {
+    private val inter = byteArrayOf(0, 0, 0, 1, 0x41, 0)
+
+    @Test
+    fun spsDiagnostics_reportsChangesAndFirstSpsAfterReset() {
+        val decoder = H264SurfaceDecoder { 10_000L }
+        val statuses = mutableListOf<String>()
+        decoder.onStatus = { if (it.startsWith("stream sps ")) statuses.add(it) }
+        val changedLevel = AvcTestBytes.sps(0, levelIdc = 11)
+
+        decoder.submitAccessUnit(AvcTestBytes.sps(0))
+        decoder.submitAccessUnit(AvcTestBytes.sps(0, widthMbs = 2))
+        repeat(2) { decoder.submitAccessUnit(changedLevel) }
+        val expected = listOf("stream sps profile_idc=66 level_idc=10", "stream sps profile_idc=66 level_idc=11")
+        assertThat(statuses).containsExactlyElementsIn(expected).inOrder()
+
+        decoder.reset()
+        decoder.submitAccessUnit(changedLevel)
+        assertThat(statuses).containsExactlyElementsIn(expected + expected.last()).inOrder()
+    }
+
+    @Test
+    fun reset_allowsNewSessionIdrWhilePreservingIntraSessionCooldownAndCallbacks() {
+        var uptimeMs = 10_000L
+        var requests = 0
+        var formats = 0
+        val decoder = H264SurfaceDecoder { uptimeMs }
+        decoder.onNeedKeyframe = { requests++ }
+        decoder.onFormat = { _, _, _ -> formats++ }
+
+        decoder.setFormat(1920, 1080, 60)
+        decoder.submitAccessUnit(inter)
+        assertThat(requests).isEqualTo(1)
+        uptimeMs += 499L
+        decoder.submitAccessUnit(inter)
+        assertThat(requests).isEqualTo(1)
+
+        decoder.reset()
+        decoder.setFormat(1920, 1080, 60)
+        decoder.submitAccessUnit(inter)
+        assertThat(requests).isEqualTo(2)
+        assertThat(formats).isEqualTo(2)
+        decoder.submitAccessUnit(inter)
+        assertThat(requests).isEqualTo(2)
+        uptimeMs += 4_000L
+        decoder.submitAccessUnit(inter)
+        assertThat(requests).isEqualTo(3)
+    }
+
+    @Test
+    fun reset_clearsSessionMetricsWithoutDroppingConfigurationOrGeneration() {
+        val decoder = H264SurfaceDecoder { 10_000L }
+        val onFormat: (Int, Int, Int) -> Unit = { _, _, _ -> }
+        val onNeedKeyframe: () -> Unit = { }
+        decoder.onFormat = onFormat
+        decoder.onNeedKeyframe = onNeedKeyframe
+        decoder.setFormat(1920, 1080, 30)
+        decoder.lastTouchElapsedRealtimeMs = 123L
+        setLong(decoder, "codecGeneration", 7L)
+        for (field in listOf(
+            "lastIdrRequestElapsedMs", "lastFrameElapsedRealtimeMs", "lastSubmitToFrameMs",
+            "lastStatsMs", "lastTouchLagLogMs", "lastSubmitLagLogMs", "lastPresentGapLogMs",
+            "rateWindowStartMs", "rateWindowFrames", "rateWindowBytes", "lastNonZeroRateElapsedMs",
+        )) {
+            setLong(decoder, field, 123L)
+        }
+        setInt(decoder, "currentFps", 45)
+        setLong(decoder, "currentBitrateKbps", 8_000L)
+        setFloat(decoder, "smoothedFps", 45f)
+        setFloat(decoder, "smoothedBitrateKbps", 8_000f)
+        setInt(decoder, "submitTimesHead", 119)
+        setInt(decoder, "submitTimesCount", 120)
+
+        repeat(2) {
+            decoder.reset()
+            assertThat(intField(decoder, "submitTimesHead")).isEqualTo(0)
+            assertThat(intField(decoder, "submitTimesCount")).isEqualTo(0)
+            val stats = decoder.getDebugStats()
+            assertThat(stats.currentFps).isEqualTo(0)
+            assertThat(stats.currentBitrateKbps).isEqualTo(0L)
+            assertThat(stats.submitToFrameMs).isEqualTo(0L)
+            assertThat(decoder.lastFrameElapsedRealtimeMs).isEqualTo(0L)
+            assertThat(decoder.lastTouchElapsedRealtimeMs).isEqualTo(0L)
+            for (field in listOf(
+                "lastIdrRequestElapsedMs", "lastStatsMs", "lastTouchLagLogMs",
+                "lastSubmitLagLogMs", "lastPresentGapLogMs", "rateWindowStartMs",
+                "rateWindowFrames", "rateWindowBytes", "lastNonZeroRateElapsedMs",
+            )) {
+                assertThat(longField(decoder, field)).isEqualTo(0L)
+            }
+            assertThat(intField(decoder, "currentFps")).isEqualTo(0)
+            assertThat(floatField(decoder, "smoothedFps")).isEqualTo(0f)
+            assertThat(floatField(decoder, "smoothedBitrateKbps")).isEqualTo(0f)
+            assertThat(longField(decoder, "codecGeneration")).isEqualTo(7L)
+            assertThat(decoder.inputFps).isEqualTo(30)
+            assertThat(decoder.onFormat).isSameInstanceAs(onFormat)
+            assertThat(decoder.onNeedKeyframe).isSameInstanceAs(onNeedKeyframe)
+        }
+    }
+
+    private fun setLong(decoder: H264SurfaceDecoder, name: String, value: Long) {
+        H264SurfaceDecoder::class.java.getDeclaredField(name).apply {
+            isAccessible = true
+            setLong(decoder, value)
+        }
+    }
+
+    private fun setInt(decoder: H264SurfaceDecoder, name: String, value: Int) {
+        H264SurfaceDecoder::class.java.getDeclaredField(name).apply {
+            isAccessible = true
+            setInt(decoder, value)
+        }
+    }
+
+    private fun setFloat(decoder: H264SurfaceDecoder, name: String, value: Float) {
+        H264SurfaceDecoder::class.java.getDeclaredField(name).apply {
+            isAccessible = true
+            setFloat(decoder, value)
+        }
+    }
+
+    private fun longField(decoder: H264SurfaceDecoder, name: String): Long =
+        H264SurfaceDecoder::class.java.getDeclaredField(name).apply { isAccessible = true }.getLong(decoder)
+
+    private fun intField(decoder: H264SurfaceDecoder, name: String): Int =
+        H264SurfaceDecoder::class.java.getDeclaredField(name).apply { isAccessible = true }.getInt(decoder)
+
+    private fun floatField(decoder: H264SurfaceDecoder, name: String): Float =
+        H264SurfaceDecoder::class.java.getDeclaredField(name).apply { isAccessible = true }.getFloat(decoder)
+}

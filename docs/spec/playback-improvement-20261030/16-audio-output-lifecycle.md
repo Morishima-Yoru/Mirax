@@ -133,3 +133,9 @@ Gradle 8.13 執行 `:app:testDebugUnitTest --tests me.trinitrix.mirax.wfd.Contro
 **另有一個我自己寫出來的矛盾**：同一張表格第 122 行寫「`LpcmAudioPlayerTest` 30 項**全紅**」，第 114 行寫「exit 0，JUnit 30 項0 失敗／錯誤／跳過」。後者才是正確的；「全紅」在本檔其他地方指的是測試通過，但在那一行讀起來像 30 項失敗。已正正為「30 項全部通過」。
 
 **故撤回 AC12。** AC1–AC11、AC13 的測試證據不受影響。
+
+### 2026-11-26：AC12 補齊離線停止／重啟審查
+
+本機獨立複核 `.slim/deepwork/ply-ac-ledger-20261123/ply016-audio-restart-review.md` 核對舊 writer 退出且輸出關閉後才建立替代輸出。封存 `LpcmAudioPlayerTest` 30/30、`ControllerTransportLifetimeTest` 17/17；重連替身案例驗得 `A.close` 恰一次且早於 `B.factory`，未重跑。120 ms 是背景觀察預算，不是原生關閉期限。真實 `AudioTrack` 停止、快速重啟與音質未驗，AC12 不勾，不宣稱延遲改善。
+
+**不含 PLY-017 的獨立差分：** 取 [原 30 例 GREEN 核對紀錄](../../../.slim/deepwork/offline-ply-20261107-361502a0/ply016-parent-verification.json) 同目錄的 `ply016-before-*.snapshot` → `ply016-final-*.snapshot`，三份 final SHA-256 均相符。`LpcmAudioPlayer.kt` `+288/-85`（單一輸出、writer 結束後才關閉、partial／zero 寫入），`LpcmAudioPlayerTest.kt` `+917/-0`；`SinkConnectionController.kt` 只一個 `+3/-1` 的 `onFailure`，沿既有 `noteWarn` 保留錯誤原因。保留必需的錯誤通報，不帶 `AudioDiagnostics.kt`、`observeClock()` 或佇列年齡觀察。`6e9af7c` 已有 RTP 音訊 stop／start 提交排序，勿整份搬 controller。新版 30＋17 另綁混合來源，未驗在目標分支套用或組裝。

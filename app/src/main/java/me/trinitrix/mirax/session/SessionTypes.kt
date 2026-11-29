@@ -454,6 +454,12 @@ data class SessionSnapshot(
     val maxVideoBitrateBps: Long = StandardVideoModes.BITRATE_CAP_BPS,
     val wfdAdvertise: WfdAdvertiseCommand? = null,
     val selectedMode: VideoMode? = null,
+    /**
+     * Mode used for picture geometry, input scaling, cursor placement, and debug crop.
+     * Equals [selectedMode] when negotiated, or falls back to the connection's already-frozen
+     * preferred mode while selection is absent.
+     */
+    val pictureGeometryMode: VideoMode? = selectedMode,
     val showPicture: Boolean = false,
     val handleResolutionText: String = "",
     val handleRefreshRateHz: Int? = null,

@@ -46,4 +46,62 @@ object PictureTouchMap {
         }
         return (picturePixel.toFloat() / pictureSpan.toFloat()) * viewSpan.toFloat()
     }
+
+    /** Requested placement identity and mode; spans map input only after layout commits. */
+    internal data class AppliedFrame(
+        val mode: VideoMode,
+        val left: Int,
+        val top: Int,
+        val width: Int,
+        val height: Int,
+    ) {
+        /** Map a local X through this applied frame, or reject an invalid span. */
+        fun pixelX(local: Float): Int? = clampedPixel(local, width, mode.width)
+
+        /** Map a local Y through this applied frame, or reject an invalid span. */
+        fun pixelY(local: Float): Int? = clampedPixel(local, height, mode.height)
+    }
+
+    /** Fence input between frame publication and the matching View layout. */
+    internal class AppliedFrameState {
+        private var pending: AppliedFrame? = null
+        private var applied: AppliedFrame? = null
+
+        /**
+         * Publish the frame requested by the current session snapshot.
+         *
+         * @return true when a new layout generation must complete
+         */
+        fun publish(frame: AppliedFrame): Boolean {
+            if (pending == frame) {
+                return false
+            }
+            pending = frame
+            applied = null
+            return true
+        }
+
+        /** Clear readiness when no picture frame can be laid out. */
+        fun clear() {
+            pending = null
+            applied = null
+        }
+
+        /**
+         * Commit the pending frame after Android lays out the matching actual size.
+         *
+         * Position is not compared because `Gravity.START` resolves physically under RTL.
+         * Clipping remains the live input hit test's responsibility.
+         *
+         * @param width actual View width
+         * @param height actual View height
+         */
+        fun layoutApplied(width: Int, height: Int) {
+            val frame = pending ?: return
+            applied = if (frame.width == width && frame.height == height) frame else null
+        }
+
+        /** @return the applied frame only when it still matches the current mode. */
+        fun admit(mode: VideoMode?): AppliedFrame? = applied?.takeIf { it.mode == mode }
+    }
 }

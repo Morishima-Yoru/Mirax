@@ -120,3 +120,13 @@ ADR 0001 的後續增補已允許同一 UIBC socket 上的獨立筆報告；本�
 本輪另確認 `UibcTouchChannelTest` 六項舎全套 681 項全紅。
 
 **仍未勾 1 條**：AC5（第十一指、畫面外、控制項覆蓋、快速關開、hover、括筆語義需實機）。
+
+### 2026-11-27：跨寫入任務的順序
+
+`UibcTouchChannelTest.formedContactGroupsUseOneTaskEachAndPreserveOrderedSamples`（`:35–93`）在同一輸入世代排入 10 個任務，逐序比對 loopback 位元組：觸控、兩個 MOVE、重複筆壓／hover、UP、離開範圍與清空。每個觸控群讀滿十個槽（`:1166–1172`），最後檢查無額外位元組。`descriptorClearAndDisableKeepSeparateGroupAndPenTasks`（`:123–139`）另驗換世代時舊任務刻意丟棄，釋放先於新描述元。這是可控 FIFO 下的正常世代位元組／順序證據，不是實機負載或 Windows 實收證據。未重跑或改產品；AC5 維持未勾。
+
+### 2026-11-28：移除成組寫入的中繼陣列
+
+觸控群的 HIDC 標頭與報告直接寫入同一目的陣列。Type 2 每組明示陣列 **21→11**，少複製 **200 B** 完整框架；不改共用 scan time、單一寫入任務、筆報告或 epoch。既有 loopback 驗全部位元組及順序，首框另驗固定標頭、20 B 長度及零補位。
+
+`%TEMP%/opencode/mirax/ply006-uibc-single-group-copy-20261128-01/`：48/48，組裝 exit `0`，APK `04b55d79…` 與輸入雜湊回驗。[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply006-uibc-single-group-copy-review.md)通過離線範圍。未驗 Windows 實收、觸控延遲或播放收益；AC5 不勾。

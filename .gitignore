@@ -39,8 +39,10 @@ google-services.json
 .scratch*
 receiver/
 .omo/
+.slim/deepwork/
 
 # Compiled leftovers
+__pycache__/
 *.class
 *.dex
 helper/classes/

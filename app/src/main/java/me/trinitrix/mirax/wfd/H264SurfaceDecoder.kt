@@ -5,11 +5,17 @@ package me.trinitrix.mirax.wfd
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
+import me.trinitrix.mirax.wfd.rtsp.SpsParser
+import me.trinitrix.mirax.wfd.trace.TraceBridge
+import me.trinitrix.mirax.wfd.trace.TraceReason
+import me.trinitrix.mirax.wfd.trace.TraceStage
 
 
 
@@ -19,10 +25,97 @@ import java.util.ArrayDeque
  *
  * Output is drained on a dedicated thread so sparse RTP (static desktop) cannot
  * leave decoded frames stuck undequeued for seconds.
+ *
+ * @param requestUptimeMillis Uptime clock for IDR request throttling.
+ * @param createCodecInput Factory creating codec wrapper from component name or null for MIME fallback.
+ * @param elapsedRealtimeMillis Clock for RTT elapsed time calculation.
+ * @param candidateQuery Query providing OS-reported AVC decoder candidates for a given mode.
  */
-class H264SurfaceDecoder {
-    private val pending = ArrayDeque<ByteArray>()
-    private var codec: MediaCodec? = null
+class H264SurfaceDecoder internal constructor(
+    private val requestUptimeMillis: () -> Long,
+    private val createCodecInput: (name: String?) -> AvcCodecInput,
+    private val elapsedRealtimeMillis: java.util.function.LongSupplier = java.util.function.LongSupplier { SystemClock.elapsedRealtime() },
+    candidateQuery: (width: Int, height: Int, fps: Int) -> List<H264CodecSelector.Candidate> = H264CodecSelector::query,
+) {
+    constructor(requestUptimeMillis: () -> Long = SystemClock::uptimeMillis) : this(
+        requestUptimeMillis = requestUptimeMillis,
+        createCodecInput = { name -> AndroidAvcCodecInput.create(name) },
+    )
+    /**
+     * Single pending item carrying bytes plus demux PES trace identity.
+     *
+     * One queue holds both so bytes and identity can never drift apart.
+     *
+     * @param bytes Raw H.264 access unit.
+     * @param traceSessionId Demux session owning the sample, or -1L when unknown.
+     * @param traceGeneration Session generation held by the controller.
+     * @param pesSequence PES assembly ordinal, or -1L when unknown.
+     * @param enqueuedNanos `System.nanoTime` at submit, for queue-age context.
+     * @param sourcePts90k PES source PTS in 90 kHz ticks, null when unknown.
+     */
+    private data class PendingUnit(
+        val bytes: ByteArray,
+        val traceSessionId: Long,
+        val traceGeneration: Long,
+        val pesSequence: Long,
+        val enqueuedNanos: Long,
+        val activeConfig: AvcParameterStore.ActiveConfig? = null,
+        /**
+         * NAL facts read once at admission.
+         *
+         * Later stages (config inlining, keyframe flag, await-IDR) need the same
+         * answers, so they read them here instead of rescanning the access unit.
+         */
+        val idrNal: Boolean = false,
+        val spsOffset: Int = -1,
+        val spsLength: Int = -1,
+        val ppsOffset: Int = -1,
+        val ppsLength: Int = -1,
+        val sourcePts90k: Long? = null,
+    )
+
+    /**
+     * Single dequeued output with copied BufferInfo fields.
+     *
+     * Codec BufferInfo is reused across dequeues, so flags/size/PTS are
+     * copied at dequeue time. Output PTS is synthetic and may repeat;
+     * it never auto-pairs to a PES sample.
+     *
+     * @param index Codec output index.
+     * @param ptsUs Copied presentation timestamp in microseconds.
+     * @param flags Copied BufferInfo flags.
+     * @param size Copied BufferInfo size.
+     * @param dequeuedNanos `System.nanoTime` at dequeue.
+     */
+    private data class DequeuedOutput(
+        val index: Int,
+        val ptsUs: Long,
+        val flags: Int,
+        val size: Int,
+        val dequeuedNanos: Long,
+    ) {
+        val isCodecConfig: Boolean
+            get() = (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+    }
+
+    private val pending = ArrayDeque<PendingUnit>()
+    private val parameterStore = AvcParameterStore()
+    // The scan result is consumed before callbacks can reenter submitAccessUnit.
+    private val nalBounds = IntArray(3)
+    private val inFlightConfigs = ArrayDeque<AvcParameterStore.ActiveConfig>()
+    private val outputBufferInfo = MediaCodec.BufferInfo()
+    private var idleOutputBatch: ArrayList<DequeuedOutput>? = null
+    private var lastConfiguredGeneration: Long = TRACE_UNKNOWN
+    private var lastConfiguredSpsVersion: Long = TRACE_UNKNOWN
+    private var lastConfiguredPpsVersion: Long = TRACE_UNKNOWN
+    private var traceSessionId: Long = TRACE_UNKNOWN
+    private var traceGeneration: Long = TRACE_UNKNOWN
+    private var codecGeneration: Long = 0L
+    private var renderCodecGeneration: Long = TRACE_UNKNOWN
+    private var renderSessionId: Long = TRACE_UNKNOWN
+    private var renderSessionGeneration: Long = TRACE_UNKNOWN
+    private var renderThread: HandlerThread? = null
+    private var codec: AvcCodecInput? = null
     private var surface: Surface? = null
     private var videoW: Int = 0
     private var videoH: Int = 0
@@ -36,7 +129,9 @@ class H264SurfaceDecoder {
     private var lastSubmitLagLogMs: Long = 0
     private var lastPresentGapLogMs: Long = 0
     private var drainThread: Thread? = null
-    private val submitTimesMs = ArrayDeque<Long>()
+    private val submitTimesMs = LongArray(120)
+    private var submitTimesHead: Int = 0
+    private var submitTimesCount: Int = 0
 
 
 
@@ -76,10 +171,35 @@ class H264SurfaceDecoder {
     val pendingFrames: Int get() = pending.size
     val isAwaitingKeyframe: Boolean get() = awaitingKeyframe
 
+    /** Retained parameter-store bytes; test-visible resource counter, read-only. */
+    internal val parameterStoreBytes: Long get() = parameterStore.memoryBytes
+
+    /** Full SPS syntax parses the store has performed; test-visible work counter. */
+    internal val parameterStoreSpsParses: Int get() = parameterStore.spsParseCount
+
+    /** Full PPS syntax parses the store has performed; test-visible work counter. */
+    internal val parameterStorePpsParses: Int get() = parameterStore.ppsParseCount
+
+    /** Retained parameter-store version count; test-visible resource counter. */
+    internal val parameterStoreVersions: Int get() = parameterStore.versionCount
+
 
 
     @Volatile
     var onFormat: ((width: Int, height: Int, fps: Int) -> Unit)? = null
+
+    /** Receives decoder selection and stream SPS diagnostics; must not re-enter this decoder. */
+    @Volatile
+    var onStatus: ((String) -> Unit)? = null
+
+    private var lastSpsProfileIdc = -1
+    private var lastSpsLevelIdc = -1
+
+    /** One mode's AVC candidates; re-enumerated only after a mode or session change. */
+    private val modeCandidates = H264CodecSelector.ModeCandidates(
+        onQueried = { candidates -> noteCandidates(candidates) },
+        query = candidateQuery,
+    )
 
 
 
@@ -87,7 +207,7 @@ class H264SurfaceDecoder {
     fun markIdrRequested() {
         // Keep the earliest outstanding request so RTT is not reset by retries.
         if (lastIdrRequestElapsedMs == 0L) {
-            lastIdrRequestElapsedMs = SystemClock.elapsedRealtime()
+            lastIdrRequestElapsedMs = elapsedRealtimeMillis.asLong
         }
     }
 
@@ -111,6 +231,8 @@ class H264SurfaceDecoder {
     private var lastNonZeroRateElapsedMs: Long = 0
     @Volatile
     private var lastSubmitToFrameMs: Long = 0
+    private var submitToFrameSequence: Long = 0L
+    private var resetSubmitToFrameSequence: Long = 0L
     private var rateWindowBytes: Long = 0
     private var rateWindowFrames: Long = 0
     private var rateWindowStartMs: Long = 0
@@ -130,6 +252,13 @@ class H264SurfaceDecoder {
         val currentFps: Int,
         /** Decoder queue latency: input submit → output release, ms. */
         val submitToFrameMs: Long,
+        /**
+         * Identity of the sample backing [submitToFrameMs].
+         *
+         * 0 means no sample since the full session reset; a positive ID strictly
+         * advances only when a real sample is computed.
+         */
+        val submitToFrameSampleId: Long,
     )
 
     fun getDebugStats(outputWidth: Int = 0, outputHeight: Int = 0): DebugStats {
@@ -149,6 +278,11 @@ class H264SurfaceDecoder {
                 currentBitrateKbps = currentBitrateKbps,
                 currentFps = currentFps,
                 submitToFrameMs = lastSubmitToFrameMs,
+                submitToFrameSampleId = if (submitToFrameSequence == resetSubmitToFrameSequence) {
+                    0L
+                } else {
+                    submitToFrameSequence
+                },
             )
         }
     }
@@ -161,7 +295,7 @@ class H264SurfaceDecoder {
 
     /** Caller must hold the decoder monitor. */
     private fun refreshRateWindowLocked() {
-        val now = SystemClock.elapsedRealtime()
+        val now = elapsedRealtimeMillis.asLong
         if (rateWindowStartMs == 0L) {
             rateWindowStartMs = now
             return
@@ -219,6 +353,7 @@ class H264SurfaceDecoder {
                 drainPending()
                 return
             }
+            traceMilestone(TraceStage.SURFACE_READY)
             if (codec != null) {
                 try {
                     codec?.setOutputSurface(next)
@@ -242,12 +377,13 @@ class H264SurfaceDecoder {
 
     fun setFormat(width: Int, height: Int, fps: Int) {
         synchronized(this) {
-            val changed = videoW != 0 && (width != videoW || height != videoH)
+            val changed = videoW != 0 && (width != videoW || height != videoH || (fps > 0 && fps != videoFps))
             videoW = width
             videoH = height
             videoFps = if (fps > 0) fps else 60
             onFormat?.invoke(videoW, videoH, videoFps)
             if (changed) {
+                modeCandidates.invalidate()
                 stopCodec()
                 awaitingKeyframe = true
                 requestKeyframeSoon()
@@ -259,28 +395,159 @@ class H264SurfaceDecoder {
 
 
     fun submitAccessUnit(au: ByteArray) {
+        submitAccessUnit(au, TRACE_UNKNOWN, TRACE_UNKNOWN, TRACE_UNKNOWN)
+    }
+
+    /**
+     * Queues one access unit with demux PES trace identity.
+     *
+     * Identity travels with bytes in one queue item and is never armed here;
+     * unknown stays -1L. Dropping here emits an explicit reason and never
+     * changes scheduling, PTS, or IDR policy.
+     *
+     * @param au Raw H.264 access unit.
+     * @param traceSessionId Demux session owning the sample, or -1L.
+     * @param traceGeneration Session generation held by the controller.
+     * @param pesSequence PES assembly ordinal, or -1L.
+     * @param sourcePts90k PES source PTS in 90 kHz ticks, null when unknown.
+     */
+    fun submitAccessUnit(au: ByteArray, traceSessionId: Long, traceGeneration: Long, pesSequence: Long, sourcePts90k: Long? = null) {
         synchronized(this) {
-            val isIdr = hasNal(au, 5)
+            val eventNanos = if (TraceBridge.isEnabled()) System.nanoTime() else 0L
+            if (traceSessionId != TRACE_UNKNOWN && traceGeneration != TRACE_UNKNOWN) {
+                this.traceSessionId = traceSessionId
+                this.traceGeneration = traceGeneration
+            }
+            if (au.size > SpsParser.MAX_NAL_SIZE) {
+                traceDrop(TraceStage.DECODER_QUEUED, TraceReason.CORRUPT_AU, traceSessionId, traceGeneration, pesSequence, eventNanos)
+                return
+            }
+            val bounds = nalBounds
+            var pos = 0
+            var hasVcl = false
+            var isIdr = false
+            var spsOffset = -1
+            var spsLength = -1
+            var ppsOffset = -1
+            var ppsLength = -1
+            var configRejected = false
+            var expectedPpsId = -1
+            var vclCorrupt = false
+            while (pos < au.size) {
+                pos = SpsParser.findNextNal(au, pos, au.size - pos, bounds)
+                if (pos < 0) break
+                val nalType = bounds[2]
+                if (nalType == 7) {
+                    if (spsOffset < 0) {
+                        spsOffset = bounds[0]
+                        spsLength = bounds[1]
+                    }
+                    // The store already validated this SPS; reuse its metadata instead of
+                    // parsing the same NAL a second time on the callback path.
+                    val spsInfo = parameterStore.onSps(au, bounds[0], bounds[1])
+                    if (spsInfo == null) {
+                        configRejected = true
+                        traceDrop(
+                            TraceStage.DECODER_QUEUED,
+                            TraceReason.INVALID_CONFIG,
+                            traceSessionId,
+                            traceGeneration,
+                            pesSequence,
+                            eventNanos,
+                        )
+                    } else {
+                        noteSps(spsInfo)
+                    }
+                } else if (nalType == 8) {
+                    if (ppsOffset < 0) {
+                        ppsOffset = bounds[0]
+                        ppsLength = bounds[1]
+                    }
+                    if (!parameterStore.onPps(au, bounds[0], bounds[1])) {
+                        configRejected = true
+                        traceDrop(
+                            TraceStage.DECODER_QUEUED,
+                            TraceReason.INVALID_CONFIG,
+                            traceSessionId,
+                            traceGeneration,
+                            pesSequence,
+                            eventNanos,
+                        )
+                    }
+                } else if (nalType in 1..5) {
+                    hasVcl = true
+                    if (nalType == 5) isIdr = true
+                    if (!vclCorrupt) {
+                        val sliceHeader = SpsParser.parseSliceHeader(au, bounds[0], bounds[1])
+                        if (sliceHeader == null) {
+                            vclCorrupt = true
+                        } else if (expectedPpsId < 0) {
+                            expectedPpsId = sliceHeader.ppsId
+                        } else if (sliceHeader.ppsId != expectedPpsId) {
+                            vclCorrupt = true
+                        }
+                    }
+                }
+            }
+            if (!hasVcl && au.size > 8) {
+                // Standalone parameter sets: parsed and stored, do not enter picture queue.
+                // A rejected set is reported once here; it never becomes a frame, never
+                // advances PTS, and never triggers an IDR request on its own.
+                if (configRejected) {
+                    Log.w(TAG, "standalone parameter set rejected size=${au.size}")
+                }
+                return
+            }
+
+            var config: AvcParameterStore.ActiveConfig? = null
+            if (hasVcl) {
+                when (val resolved = parameterStore.bindValidatedPpsId(expectedPpsId, vclCorrupt)) {
+                    is AvcParameterStore.ResolveResult.Pinned -> config = resolved.config
+                    else -> if (au.size > 8) {
+                        // A corrupt access unit is a bitstream fault; missing, tombstoned,
+                        // or mismatched parameters are a configuration fault.
+                        val corrupt = resolved is AvcParameterStore.ResolveResult.CorruptAu
+                        if (!corrupt) requestKeyframeSoon()
+                        traceDrop(
+                            TraceStage.DECODER_QUEUED,
+                            if (corrupt) TraceReason.CORRUPT_AU else TraceReason.INVALID_CONFIG,
+                            traceSessionId,
+                            traceGeneration,
+                            pesSequence,
+                            eventNanos,
+                        )
+                        return
+                    }
+                }
+            }
+
             if (awaitingKeyframe && !isIdr) {
                 // Need an IDR before any later P/B frame is decodable.
+                config?.unpin(parameterStore)
                 requestKeyframeSoon()
                 maybeLogStats("await-idr")
+                traceDrop(TraceStage.DECODER_QUEUED, TraceReason.AWAIT_IDR, traceSessionId, traceGeneration, pesSequence, eventNanos)
                 return
             }
             if (isIdr) {
                 // IDR is a clean catch-up point: drop backlog without a freeze-wait.
-                pending.clear()
-                submitTimesMs.clear()
+                traceClearLocked(TraceReason.IDR_BACKLOG_CLEARED, eventNanos)
+                clearPendingBacklogLocked()
                 awaitingKeyframe = false
                 val idrAt = lastIdrRequestElapsedMs
                 if (idrAt > 0L) {
-                    val rtt = SystemClock.elapsedRealtime() - idrAt
+                    val rtt = elapsedRealtimeMillis.asLong - idrAt
                     lastIdrRequestElapsedMs = 0L
                     Log.i(TAG, "keyframe queued ${au.size} idr_to_keyframe_ms=$rtt")
                 } else {
                     Log.i(TAG, "keyframe queued ${au.size}")
                 }
-                pending.addLast(au)
+                val unit = PendingUnit(
+                    au, traceSessionId, traceGeneration, pesSequence, eventNanos, config,
+                    isIdr, spsOffset, spsLength, ppsOffset, ppsLength, sourcePts90k,
+                )
+                pending.addLast(unit)
+                traceQueued(unit)
                 drainPending()
                 return
             }
@@ -289,18 +556,25 @@ class H264SurfaceDecoder {
             // (static desktop often <5 fps) as an output stall - that path was
             // flooding wfd_idr_request every ~1s and inflating encode lag.
             if (pending.size >= HARD_PENDING_FRAMES) {
-                pending.clear()
-                submitTimesMs.clear()
+                config?.unpin(parameterStore)
+                traceClearLocked(TraceReason.HARD_BACKLOG_CLEARED, eventNanos)
+                clearPendingBacklogLocked()
                 awaitingKeyframe = true
                 Log.w(TAG, "hard backlog; wait for IDR")
                 requestKeyframeSoon(force = true)
+                traceDrop(TraceStage.DECODER_QUEUED, TraceReason.HARD_BACKLOG_CLEARED, traceSessionId, traceGeneration, pesSequence, eventNanos)
                 drainPending()
                 return
             }
             // Soft backlog alone must not request IDR: at 60 fps a brief spike
             // to SOFT_PENDING_FRAMES is normal and was flooding Windows every
             // KEYFRAME_REQUEST_MIN_MS. Soft-stall covers true output freezes.
-            pending.addLast(au)
+            val unit = PendingUnit(
+                au, traceSessionId, traceGeneration, pesSequence, eventNanos, config,
+                isIdr, spsOffset, spsLength, ppsOffset, ppsLength, sourcePts90k,
+            )
+            pending.addLast(unit)
+            traceQueued(unit)
             drainPending()
             maybeLogStats("submit")
         }
@@ -310,45 +584,195 @@ class H264SurfaceDecoder {
 
     fun reset() {
         synchronized(this) {
-            pending.clear()
+            traceClearLocked(TraceReason.BACKLOG_CLEARED, System.nanoTime())
+            clearPendingBacklogLocked()
+            while (inFlightConfigs.isNotEmpty()) {
+                inFlightConfigs.removeFirst().unpin(parameterStore)
+            }
+            parameterStore.clear()
+            lastConfiguredGeneration = TRACE_UNKNOWN
+            lastConfiguredSpsVersion = TRACE_UNKNOWN
+            lastConfiguredPpsVersion = TRACE_UNKNOWN
             stopCodec()
+            traceSessionId = TRACE_UNKNOWN
+            traceGeneration = TRACE_UNKNOWN
+            lastSpsProfileIdc = -1
+            lastSpsLevelIdc = -1
+            modeCandidates.invalidate()
             videoW = 0
             videoH = 0
             awaitingKeyframe = true
             frames = 0
             submitted = 0
-            submitTimesMs.clear()
+            submitTimesHead = 0
+            submitTimesCount = 0
+            lastKeyframeRequestMs = 0L
+            lastIdrRequestElapsedMs = 0L
+            lastFrameElapsedRealtimeMs = 0L
+            lastSubmitToFrameMs = 0L
+            resetSubmitToFrameSequence = submitToFrameSequence
+            lastTouchElapsedRealtimeMs = 0L
+            lastStatsMs = 0L
+            lastTouchLagLogMs = 0L
+            lastSubmitLagLogMs = 0L
+            lastPresentGapLogMs = 0L
+            rateWindowStartMs = 0L
+            rateWindowFrames = 0L
+            rateWindowBytes = 0L
+            lastNonZeroRateElapsedMs = 0L
+            currentFps = 0
+            currentBitrateKbps = 0L
+            smoothedFps = 0f
+            smoothedBitrateKbps = 0f
         }
+    }
+
+    private fun clearPendingBacklogLocked() {
+        while (pending.isNotEmpty()) {
+            val u = pending.removeFirst()
+            u.activeConfig?.unpin(parameterStore)
+        }
+        submitTimesHead = 0
+        submitTimesCount = 0
     }
 
 
 
     private fun drainPending() {
-        val surfaceReady = surface?.isValid == true
         if (videoW <= 0 || videoH <= 0) {
             return
         }
-        if (codec == null && !surfaceReady) {
+        if (codec == null && surface?.isValid != true) {
             return
         }
         ensureCodec()
         val active = codec ?: return
+        ensureRenderListenerLocked(active)
         while (true) {
-            val au = pending.pollFirst() ?: break
-            if (awaitingKeyframe && !hasNal(au, 5) && !hasNal(au, 7) && !hasNal(au, 8)) {
+            if (codec !== active) {
+                return
+            }
+            val unit = pending.firstOrNull() ?: break
+            val config = unit.activeConfig
+            if (config != null) {
+                val needsConfig = lastConfiguredGeneration != codecGeneration ||
+                    lastConfiguredSpsVersion != config.sps.versionId ||
+                    lastConfiguredPpsVersion != config.pps.versionId
+                if (needsConfig) {
+                    if (!hasInlinedConfig(unit, config)) {
+                        val csd = config.consolidatedCsd()
+                        val ok = try {
+                            val queued = active.queueInput(
+                                bytes = csd,
+                                ptsUs = 0L,
+                                flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
+                                traceSessionId = unit.traceSessionId,
+                                traceGeneration = unit.traceGeneration,
+                                pesSequence = TRACE_UNKNOWN,
+                                codecGeneration = codecGeneration,
+                            )
+                            if (!queued) {
+                                val capacity = active.lastInputCapacityBytes
+                                if (capacity !in 1 until csd.size) {
+                                    // Leave the pending unit in place when the ring may just be busy.
+                                    break
+                                }
+                                Log.e(TAG, "input capacity $capacity < CSD ${csd.size}; rebuilding codec")
+                            }
+                            queued
+                        } catch (err: Exception) {
+                            Log.e(TAG, "CSD queue failed", err)
+                            false
+                        }
+                        if (!ok) {
+                            stopCodec()
+                            awaitingKeyframe = true
+                            requestKeyframeSoon()
+                            return
+                        }
+                    }
+                    lastConfiguredGeneration = codecGeneration
+                    lastConfiguredSpsVersion = config.sps.versionId
+                    lastConfiguredPpsVersion = config.pps.versionId
+                }
+            }
+            pending.removeFirst()
+            val bytes = unit.bytes
+            if (awaitingKeyframe && !unit.idrNal && unit.spsLength < 0 && unit.ppsLength < 0) {
+                unit.activeConfig?.unpin(parameterStore)
+                traceDrop(
+                    TraceStage.CODEC_INPUT,
+                    TraceReason.AWAIT_IDR,
+                    unit.traceSessionId,
+                    unit.traceGeneration,
+                    unit.pesSequence,
+                    System.nanoTime(),
+                )
                 continue
             }
-            if (hasNal(au, 5)) {
+            if (unit.idrNal) {
                 awaitingKeyframe = false
             }
-            if (!queue(active, au)) {
+            if (!queue(active, unit)) {
+                val capacity = active.lastInputCapacityBytes
+                if (capacity in 1 until bytes.size) {
+                    // A ring this small never grows: retrying the same unit spins forever.
+                    // Drop it visibly and rebuild the codec instead.
+                    unit.activeConfig?.unpin(parameterStore)
+                    traceDrop(
+                        TraceStage.CODEC_INPUT,
+                        TraceReason.CODEC_ERROR,
+                        unit.traceSessionId,
+                        unit.traceGeneration,
+                        unit.pesSequence,
+                        System.nanoTime(),
+                    )
+                    Log.e(TAG, "input capacity $capacity < sample ${bytes.size}; rebuilding codec")
+                    stopCodec()
+                    awaitingKeyframe = true
+                    requestKeyframeSoon()
+                    return
+                }
                 // Input full: put the AU back and stop; do not skip mid-GOP.
-                pending.addFirst(au)
+                pending.addFirst(unit)
                 break
+            }
+            if (config != null) {
+                inFlightConfigs.addLast(config)
+                while (inFlightConfigs.size > 24) {
+                    inFlightConfigs.removeFirst().unpin(parameterStore)
+                }
+            }
+            if (codec !== active) {
+                return
             }
             releaseOutput(active)
         }
+        if (codec !== active) {
+            return
+        }
         releaseOutput(active)
+    }
+
+    /**
+     * Whether this unit already carries the exact parameter sets it was bound to.
+     *
+     * Admission recorded where those NALs sit, so this comparison needs no rescan.
+     */
+    private fun hasInlinedConfig(unit: PendingUnit, config: AvcParameterStore.ActiveConfig): Boolean {
+        val hasSps = unit.spsLength >= 0 && unit.spsLength == config.sps.rawNal.size &&
+            rangeEquals(unit.bytes, unit.spsOffset, config.sps.rawNal)
+        val hasPps = unit.ppsLength >= 0 && unit.ppsLength == config.pps.rawNal.size &&
+            rangeEquals(unit.bytes, unit.ppsOffset, config.pps.rawNal)
+        return hasSps && hasPps
+    }
+
+    private fun rangeEquals(data: ByteArray, offset: Int, target: ByteArray): Boolean {
+        if (offset + target.size > data.size) return false
+        for (i in target.indices) {
+            if (data[offset + i] != target[i]) return false
+        }
+        return true
     }
 
 
@@ -358,15 +782,52 @@ class H264SurfaceDecoder {
         if (codec != null || output == null) {
             return
         }
+        val candidates = modeCandidates.forMode(videoW, videoH, videoFps)
+        val attempt = H264CodecSelector.firstCreated(
+            order = H264CodecSelector.attemptOrder(candidates),
+            create = { name -> createCodecInput(name) },
+            onFail = { name, err ->
+                Log.w(TAG, "decoder create failed name=${name ?: "mime-fallback"}", err)
+            },
+        )
+        if (attempt == null) {
+            // Not even the existing MIME fallback could be created.
+            stopCodec()
+            return
+        }
+        val (created, componentName) = attempt
+        if (!startCreatedCodec(created, componentName, output, candidates)) {
+            stopCodec()
+        }
+    }
+
+    /**
+     * Walks the low-latency ladder on one already-created codec.
+     *
+     * The ladder never switches component: a rejected phase retries the same
+     * codec, and the codec is released before the next phase.
+     *
+     * @param created Codec to configure; released on failure.
+     * @param componentName Component name requested, or null for the MIME fallback.
+     * @param output Output surface.
+     * @param candidates OS-reported facts for this mode, for diagnostics.
+     * @return true when the codec started and is now [codec].
+     */
+    private fun startCreatedCodec(
+        created: AvcCodecInput,
+        componentName: String?,
+        output: Surface,
+        candidates: List<H264CodecSelector.Candidate>,
+    ): Boolean {
         var phase = H264LowLatencyConfigurePolicy.initialPhase()
+        var pending: AvcCodecInput? = created
         while (true) {
-            var created: MediaCodec? = null
             try {
                 val format = MediaFormat.createVideoFormat(
                     MediaFormat.MIMETYPE_VIDEO_AVC,
                     videoW,
                     videoH,
-                )
+                ) ?: MediaFormat()
                 // Cap near the MTK default; 6_000_000 is rejected and logged as unused.
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2_000_000)
                 if (H264LowLatencyConfigurePolicy.usesAndroidLowLatency(phase)) {
@@ -380,36 +841,37 @@ class H264SurfaceDecoder {
                     format.setInteger(MediaFormat.KEY_PRIORITY, 0)
                 }
                 format.setInteger(MediaFormat.KEY_FRAME_RATE, videoFps)
-                created = try {
-                    MediaCodec.createByCodecName(PREFERRED_MTK_AVC)
-                } catch (err: Exception) {
-                    Log.w(TAG, "preferred decoder unavailable; falling back", err)
-                    MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                }
-                created.configure(format, output, null, 0)
-                created.start()
-                codec = created
+                val active = pending
+                    ?: createCodecForRetry(componentName)?.also { pending = it } ?: return false
+                traceMilestone(TraceStage.CODEC_STARTING)
+                active.configure(format, output)
+                active.start()
+                codec = active
+                codecGeneration++
+                traceMilestone(TraceStage.CODEC_STARTED)
                 frames = 0
                 submitted = 0
                 startDrainThread()
                 Log.i(
                     TAG,
-                    "decoder started ${created.name} ${videoW}x${videoH}@$videoFps " +
+                    "decoder started ${active.name} ${videoW}x${videoH}@$videoFps " +
                         "lowLatency=${H264LowLatencyConfigurePolicy.lowLatencyLabel(phase)} " +
                         "priority=realtime",
                 )
-                return
+                noteSelection(active.name, componentName, candidates, phase)
+                return true
             } catch (err: Exception) {
                 try {
-                    created?.stop()
+                    pending?.stop()
                 } catch (stopErr: Exception) {
                     Log.w(TAG, "failed to stop decoder after configure failure", stopErr)
                 }
                 try {
-                    created?.release()
+                    pending?.release()
                 } catch (releaseErr: Exception) {
                     Log.w(TAG, "failed to release decoder after configure failure", releaseErr)
                 }
+                pending = null
                 val codecErr = err as? MediaCodec.CodecException
                 val next = H264LowLatencyConfigurePolicy.nextPhaseAfterFailure(
                     phase = phase,
@@ -422,46 +884,79 @@ class H264SurfaceDecoder {
                     phase = next
                     continue
                 }
-                Log.e(TAG, "decoder configure failed", err)
-                stopCodec()
-                return
+                Log.e(TAG, "decoder configure failed name=${componentName ?: "mime-fallback"}", err)
+                return false
             }
         }
     }
 
+    /**
+     * Re-creates the same component for the next ladder phase.
+     *
+     * @param componentName Component name, or null for the MIME fallback.
+     * @return Re-created codec, or null when the platform now refuses it.
+     */
+    private fun createCodecForRetry(componentName: String?): AvcCodecInput? =
+        try {
+            createCodecInput(componentName)
+        } catch (err: Exception) {
+            Log.w(TAG, "decoder recreate failed name=${componentName ?: "mime-fallback"}", err)
+            null
+        }
+
+
 
 
     /**
-     * @return false when the codec has no free input buffer; caller must keep [au].
+     * Feeds one pending unit into the codec input.
+     *
+     * Input PTS stays synthetic (`frames * 1_000L`); it is recorded as-is and
+     * never used to pair output to a PES sample.
+     *
+     * @param codec Active codec.
+     * @param unit Pending unit carrying bytes plus trace identity.
+     * @return false when the codec has no free input buffer; caller must keep [unit].
      */
-    private fun queue(codec: MediaCodec, au: ByteArray): Boolean {
+    private fun queue(codec: AvcCodecInput, unit: PendingUnit): Boolean {
+        val au = unit.bytes
+        val queueDepth = pending.size
+        val attemptCodecGeneration = codecGeneration
         try {
-            var index = codec.dequeueInputBuffer(0)
-            if (index < 0) {
-                releaseOutput(codec)
-                // Brief wait only; a long block stalls RTP and grows socket latency.
-                index = codec.dequeueInputBuffer(2_000)
+            val flags = if (unit.idrNal || unit.spsLength >= 0) {
+                MediaCodec.BUFFER_FLAG_KEY_FRAME
+            } else {
+                0
             }
-            if (index < 0) {
-                return false
-            }
-            val buffer: ByteBuffer = codec.getInputBuffer(index) ?: return false
-            buffer.clear()
-            buffer.put(au)
-            val flags = if (isKeyframe(au)) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             // Tight PTS spacing (1 ms/frame). Wall-clock PTS and PTS=0 both
             // correlated with MTK WAIT-timeout stalls on this device.
-            val ptsUs = frames * 1_000L
-            codec.queueInputBuffer(index, 0, au.size, ptsUs, flags)
+            val ptsUs = submitted * 1_000L
+            val ok = codec.queueInput(
+                bytes = au,
+                ptsUs = ptsUs,
+                flags = flags,
+                traceSessionId = unit.traceSessionId,
+                traceGeneration = unit.traceGeneration,
+                pesSequence = unit.pesSequence,
+                codecGeneration = attemptCodecGeneration,
+            )
+            if (!ok) {
+                traceInput(unit, 0L, queueDepth, TraceReason.INPUT_STARVED, attemptCodecGeneration)
+                return false
+            }
+            traceInput(unit, ptsUs, queueDepth, TraceReason.NONE, attemptCodecGeneration)
             submitted++
             rateWindowBytes += au.size.toLong()
-            submitTimesMs.addLast(SystemClock.elapsedRealtime())
-            while (submitTimesMs.size > 120) {
-                submitTimesMs.removeFirst()
+            val submitAt = elapsedRealtimeMillis.asLong
+            submitTimesMs[(submitTimesHead + submitTimesCount) % submitTimesMs.size] = submitAt
+            if (submitTimesCount == submitTimesMs.size) {
+                submitTimesHead = (submitTimesHead + 1) % submitTimesMs.size
+            } else {
+                submitTimesCount++
             }
             return true
         } catch (err: Exception) {
             Log.e(TAG, "queue failed", err)
+            traceInput(unit, 0L, queueDepth, TraceReason.CODEC_ERROR, attemptCodecGeneration)
             stopCodec()
             awaitingKeyframe = true
             requestKeyframeSoon()
@@ -471,49 +966,171 @@ class H264SurfaceDecoder {
 
 
 
-    private fun releaseOutput(codec: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
+    /**
+     * Records the OS facts of the codec actually created.
+     *
+     * Configure acceptance only means the low-latency keys were not rejected;
+     * it never proves a vendor key took effect.
+     *
+     * @param actualName Name reported by the created codec.
+     * @param requestedName Component we asked the platform for, or null for the MIME fallback.
+     * @param candidates OS-reported AVC decoder facts for the negotiated mode.
+     * @param phase Accepted low-latency configure phase.
+     */
+    private fun noteSelection(
+        actualName: String,
+        requestedName: String?,
+        candidates: List<H264CodecSelector.Candidate>,
+        phase: H264LowLatencyConfigurePolicy.Phase,
+    ) {
+        val actual = candidates.firstOrNull { it.name == actualName }
+        val line = "decoder selected actual=$actualName " +
+            "source=${if (requestedName != null) "capability" else "mime-fallback"} " +
+            "hardware=${H264CodecSelector.label(actual?.hardware)} " +
+            "mode=${videoW}x${videoH}@$videoFps supported=${H264CodecSelector.label(actual?.modeSupported)} " +
+            "performancePoint=${H264CodecSelector.label(actual?.performancePointCovered)} " +
+            "lowLatencyKeysAccepted=${H264LowLatencyConfigurePolicy.lowLatencyLabel(phase)} vendorEffect=unknown"
+        Log.i(TAG, line)
+        onStatus?.invoke(line)
+    }
+
+
+    /** Logs OS facts for every AVC candidate once per fresh mode query. */
+    private fun noteCandidates(candidates: List<H264CodecSelector.Candidate>) {
+        val detail = if (candidates.isEmpty()) "none" else H264CodecSelector.summarize(candidates)
+        val line = "avc candidates mode=${videoW}x${videoH}@$videoFps $detail"
+        Log.i(TAG, line)
+        onStatus?.invoke(line)
+    }
+
+    /** Logs stream SPS profile/level when it changes; the store already parsed it. */
+    private fun noteSps(sps: SpsParser.SpsInfo) {
+        if (sps.profileIdc == lastSpsProfileIdc && sps.levelIdc == lastSpsLevelIdc) {
+            return
+        }
+        lastSpsProfileIdc = sps.profileIdc
+        lastSpsLevelIdc = sps.levelIdc
+        val line = "stream sps profile_idc=${sps.profileIdc} level_idc=${sps.levelIdc}"
+        Log.i(TAG, line)
+        onStatus?.invoke(line)
+    }
+
+
+    private fun releaseOutput(codec: AvcCodecInput) {
+        val info = outputBufferInfo
         // Gather every ready output first. MTK often dumps a burst in one go;
         // rendering only the last of a large burst made visual FPS swing
         // (e.g. one present / many decoded) even while content kept changing.
-        val indices = ArrayList<Int>(8)
-        while (true) {
-            val index = try {
-                codec.dequeueOutputBuffer(info, 0)
-            } catch (err: Exception) {
-                Log.e(TAG, "dequeue output failed", err)
-                releaseGathered(codec, indices)
-                stopCodec()
-                awaitingKeyframe = true
-                requestKeyframeSoon()
-                return
+        // Deferred until the first real output so idle passes need no list.
+        var outputs: ArrayList<DequeuedOutput>? = null
+        var checkedOut: ArrayList<DequeuedOutput>? = null
+        try {
+            while (true) {
+                val index = try {
+                    codec.dequeueOutputBuffer(info, 0)
+                } catch (err: Exception) {
+                    Log.e(TAG, "dequeue output failed", err)
+                    traceDrop(
+                        TraceStage.CODEC_OUTPUT,
+                        TraceReason.CODEC_ERROR,
+                        traceSessionId,
+                        traceGeneration,
+                        TRACE_UNKNOWN,
+                        System.nanoTime(),
+                    )
+                    val gathered = outputs
+                    if (gathered != null) {
+                        releaseGathered(codec, gathered)
+                    }
+                    stopCodec()
+                    awaitingKeyframe = true
+                    requestKeyframeSoon()
+                    return
+                }
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    continue
+                }
+                if (index < 0) {
+                    break
+                }
+                // Copy BufferInfo now: MediaCodec reuses it on the next dequeue.
+                // Output PTS is synthetic and may repeat, so it never pairs to PES.
+                val output = DequeuedOutput(
+                    index = index,
+                    ptsUs = info.presentationTimeUs,
+                    flags = info.flags,
+                    size = info.size,
+                    dequeuedNanos = System.nanoTime(),
+                )
+                val batch = outputs ?: takeIdleOutputBatch().also { outputs = it }
+                batch.add(output)
+                traceOutput(output)
             }
-            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                continue
+            val ready = outputs ?: return
+            checkedOut = ready
+            outputs = null
+            releaseBatch(codec, ready)
+        } finally {
+            val batch = checkedOut ?: outputs
+            if (batch != null) {
+                batch.clear()
+                if (idleOutputBatch == null) {
+                    idleOutputBatch = batch
+                }
             }
-            if (index < 0) {
-                break
-            }
-            indices.add(index)
         }
-        if (indices.isEmpty()) {
-            return
-        }
+    }
+
+    /** Caller holds the decoder monitor and owns [ready] until this returns. */
+    private fun releaseBatch(codec: AvcCodecInput, ready: ArrayList<DequeuedOutput>) {
         val canShow = surface?.isValid == true
-        // Always show the newest ready buffer — never queue decoded frames for
+        // Always show the newest decoded frame — never queue decoded frames for
         // smoothness; that traded the 1s hitch for constant hundreds of ms lag.
-        val renderFrom = indices.size - 1
-        for (i in indices.indices) {
-            val show = canShow && i >= renderFrom
+        // A trailing CSD slot is not a frame: it never becomes the render pick.
+        var renderIndex = ready.size - 1
+        while (renderIndex >= 0 && ready[renderIndex].isCodecConfig) {
+            renderIndex--
+        }
+        for (i in ready.indices) {
+            val output = ready[i]
+            val isConfig = output.isCodecConfig
+            if (!isConfig) {
+                inFlightConfigs.pollFirst()?.unpin(parameterStore)
+            }
+            val show = canShow && i == renderIndex
             try {
-                codec.releaseOutputBuffer(indices[i], show)
+                codec.releaseOutputBuffer(output.index, show)
+                val reason = when {
+                    isConfig -> TraceReason.NONE
+                    show -> TraceReason.NONE
+                    !canShow -> TraceReason.SURFACE_INVALID
+                    else -> TraceReason.BURST_SUPPRESSED
+                }
+                traceRelease(output, show, reason)
             } catch (err: Exception) {
                 Log.e(TAG, "release output failed", err)
-                for (j in (i + 1) until indices.size) {
+                traceDrop(
+                    TraceStage.OUTPUT_RELEASED,
+                    TraceReason.CODEC_ERROR,
+                    traceSessionId,
+                    traceGeneration,
+                    TRACE_UNKNOWN,
+                    System.nanoTime(),
+                )
+                for (j in (i + 1) until ready.size) {
                     try {
-                        codec.releaseOutputBuffer(indices[j], false)
+                        codec.releaseOutputBuffer(ready[j].index, false)
+                        traceRelease(ready[j], false, TraceReason.CODEC_ERROR)
                     } catch (releaseErr: Exception) {
                         Log.w(TAG, "failed to release pending output buffer", releaseErr)
+                        traceDrop(
+                            TraceStage.OUTPUT_RELEASED,
+                            TraceReason.CODEC_ERROR,
+                            traceSessionId,
+                            traceGeneration,
+                            TRACE_UNKNOWN,
+                            System.nanoTime(),
+                        )
                     }
                 }
                 stopCodec()
@@ -521,9 +1138,12 @@ class H264SurfaceDecoder {
                 requestKeyframeSoon()
                 return
             }
+            if (isConfig) {
+                continue
+            }
             frames++
             if (show) {
-                val nowElapsed = SystemClock.elapsedRealtime()
+                val nowElapsed = elapsedRealtimeMillis.asLong
                 val gap = if (lastFrameElapsedRealtimeMs > 0L) {
                     nowElapsed - lastFrameElapsedRealtimeMs
                 } else {
@@ -537,7 +1157,7 @@ class H264SurfaceDecoder {
                         lastPresentGapLogMs = nowUp
                         Log.w(
                             TAG,
-                            "present hitch gap_ms=$gap ready=${indices.size} " +
+                            "present hitch gap_ms=$gap ready=${ready.size} " +
                                 "pending=${pending.size} in=$submitted out=$frames",
                         )
                     }
@@ -548,13 +1168,29 @@ class H264SurfaceDecoder {
         }
     }
 
-    /** Release any already-dequeued indices without rendering (error path). */
-    private fun releaseGathered(codec: MediaCodec, indices: List<Int>) {
-        for (index in indices) {
+    /** Takes the idle batch once; caller holds the decoder monitor. */
+    private fun takeIdleOutputBatch(): ArrayList<DequeuedOutput> =
+        idleOutputBatch?.also { idleOutputBatch = null } ?: ArrayList(8)
+
+    /** Release any already-dequeued outputs without rendering (error path). */
+    private fun releaseGathered(codec: AvcCodecInput, outputs: List<DequeuedOutput>) {
+        for (output in outputs) {
+            if (!output.isCodecConfig) {
+                inFlightConfigs.pollFirst()?.unpin(parameterStore)
+            }
             try {
-                codec.releaseOutputBuffer(index, false)
+                codec.releaseOutputBuffer(output.index, false)
+                traceRelease(output, false, TraceReason.CODEC_ERROR)
             } catch (err: Exception) {
                 Log.w(TAG, "failed to release gathered output buffer", err)
+                traceDrop(
+                    TraceStage.OUTPUT_RELEASED,
+                    TraceReason.CODEC_ERROR,
+                    traceSessionId,
+                    traceGeneration,
+                    TRACE_UNKNOWN,
+                    System.nanoTime(),
+                )
             }
         }
     }
@@ -562,9 +1198,15 @@ class H264SurfaceDecoder {
 
 
     private fun maybeLogSubmitToFrameLag() {
-        val submittedAt = submitTimesMs.pollFirst() ?: return
-        val lagMs = SystemClock.elapsedRealtime() - submittedAt
+        if (submitTimesCount == 0) {
+            return
+        }
+        val submittedAt = submitTimesMs[submitTimesHead]
+        submitTimesHead = (submitTimesHead + 1) % submitTimesMs.size
+        submitTimesCount--
+        val lagMs = elapsedRealtimeMillis.asLong - submittedAt
         lastSubmitToFrameMs = lagMs
+        submitToFrameSequence++
         val now = SystemClock.uptimeMillis()
         if (now - lastSubmitLagLogMs < SUBMIT_LAG_LOG_INTERVAL_MS) {
             return
@@ -580,7 +1222,7 @@ class H264SurfaceDecoder {
         if (touchAt <= 0L) {
             return
         }
-        val lagMs = SystemClock.elapsedRealtime() - touchAt
+        val lagMs = elapsedRealtimeMillis.asLong - touchAt
         // Stale stamps from gaps between gestures (adb / finger lift) are not
         // interaction latency. Keep the stamp so a fresher touch can overwrite.
         if (lagMs < 0L || lagMs > 250L) {
@@ -600,6 +1242,17 @@ class H264SurfaceDecoder {
 
 
 
+    /**
+     * Wait before the next output-drain pass.
+     *
+     * Returns 0 when the pass produced output or moved parked AUs, so a busy stream
+     * drains back-to-back instead of pausing a fixed 2 ms between batches. That gap
+     * was pure added latency on every decoded frame. An idle pass still waits
+     * [DRAIN_SLEEP_MS], so an empty decoder polls at the same rate as before and
+     * does not spin on the decoder monitor.
+     */
+    internal fun drainSleepMs(progressed: Boolean): Long =
+        if (progressed) 0L else DRAIN_SLEEP_MS
     private fun startDrainThread() {
         if (drainAlive) {
             return
@@ -607,19 +1260,27 @@ class H264SurfaceDecoder {
         drainAlive = true
         drainThread = Thread({
             while (drainAlive) {
+                var progressed = false
                 synchronized(this@H264SurfaceDecoder) {
                     val active = codec
                     if (active != null) {
+                        val framesBefore = frames
+                        val pendingBefore = pending.size
                         releaseOutput(active)
                         // Sparse Windows encode can leave AUs parked in pending while
                         // input buffers are full; keep trying to feed after each drain.
                         drainPending()
                         maybeNudgeStalledPipeline()
                         maybeLogStats("drain")
+                        // Only re-poll immediately when this pass actually moved
+                        // something. An idle pass then sleeps the full interval instead
+                        // of re-taking this monitor at 500 Hz, which is what contended
+                        // with the receive path on every submitted frame.
+                        progressed = frames != framesBefore || pending.size != pendingBefore
                     }
                 }
                 try {
-                    Thread.sleep(DRAIN_SLEEP_MS)
+                    Thread.sleep(drainSleepMs(progressed))
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -670,7 +1331,7 @@ class H264SurfaceDecoder {
      * when the pending RTP queue is growing, or in-flight is badly wedged for
      * a long idle.
      */
-    private fun maybeNudgeStalledPipeline() {
+    internal fun maybeNudgeStalledPipeline() {
         if (videoW <= 0 || awaitingKeyframe) {
             return
         }
@@ -678,7 +1339,7 @@ class H264SurfaceDecoder {
         if (lastFrame <= 0L) {
             return
         }
-        val idleMs = SystemClock.elapsedRealtime() - lastFrame
+        val idleMs = elapsedRealtimeMillis.asLong - lastFrame
         if (idleMs < OUTPUT_SOFT_STALL_MS) {
             return
         }
@@ -695,8 +1356,8 @@ class H264SurfaceDecoder {
         if (idleMs >= OUTPUT_HARD_STALL_MS && codecWedged) {
             // MTK can park several AUs forever; drop the wedged GOP and wait.
             val pendingBefore = pending.size
-            pending.clear()
-            submitTimesMs.clear()
+            traceClearLocked(TraceReason.HARD_BACKLOG_CLEARED, System.nanoTime())
+            clearPendingBacklogLocked()
             awaitingKeyframe = true
             Log.w(
                 TAG,
@@ -723,7 +1384,7 @@ class H264SurfaceDecoder {
         if (videoW <= 0) {
             return
         }
-        val now = SystemClock.uptimeMillis()
+        val now = requestUptimeMillis()
         val minIntervalMs = if (force) 500L else KEYFRAME_REQUEST_MIN_MS
         if (now - lastKeyframeRequestMs < minIntervalMs) {
             return
@@ -735,7 +1396,12 @@ class H264SurfaceDecoder {
 
 
     private fun stopCodec() {
+        stopRenderListenerLocked()
         stopDrainThread()
+        while (inFlightConfigs.isNotEmpty()) {
+            inFlightConfigs.removeFirst().unpin(parameterStore)
+        }
+        val hadCodec = codec != null
         try {
             codec?.stop()
         } catch (err: Exception) {
@@ -749,10 +1415,296 @@ class H264SurfaceDecoder {
         codec = null
     }
 
+    /**
+     * Registers the async render callback on a dedicated thread when traced.
+     *
+     * Only created when tracing is enabled and an actual codec runs; torn
+     * down on reset/stop. The callback timestamp is the callback-provided
+     * nanoTime, and codec-stale callbacks are dropped by generation guard.
+     * Caller must hold the decoder monitor.
+     *
+     * @param active Active codec to observe.
+     */
+    private fun ensureRenderListenerLocked(active: AvcCodecInput) {
+        if (!TraceBridge.isEnabled() || traceSessionId == TRACE_UNKNOWN ||
+            traceGeneration == TRACE_UNKNOWN
+        ) {
+            if (renderThread != null) {
+                stopRenderListenerLocked()
+            }
+            return
+        }
+        if (renderThread != null && renderCodecGeneration == codecGeneration &&
+            renderSessionId == traceSessionId && renderSessionGeneration == traceGeneration
+        ) {
+            return
+        }
+        stopRenderListenerLocked()
+        val thread = HandlerThread("mirax-h264-render")
+        thread.start()
+        renderThread = thread
+        renderCodecGeneration = codecGeneration
+        renderSessionId = traceSessionId
+        renderSessionGeneration = traceGeneration
+        val capturedCodecGeneration = codecGeneration
+        val capturedSessionId = traceSessionId
+        val capturedGeneration = traceGeneration
+        try {
+            active.setOnFrameRenderedListener(
+                MediaCodec.OnFrameRenderedListener { _, presentationTimeUs, nanoTime ->
+                    onRenderCallback(
+                        capturedSessionId,
+                        capturedGeneration,
+                        capturedCodecGeneration,
+                        presentationTimeUs,
+                        nanoTime,
+                    )
+                },
+                Handler(thread.looper),
+            )
+        } catch (err: Exception) {
+            Log.w(TAG, "render callback unavailable", err)
+            stopRenderListenerLocked()
+        }
+    }
+
+    /**
+     * Handles one async surface-render callback.
+     *
+     * Codec-stale callbacks are dropped by generation guard; session
+     * staleness is filtered by the bridge. Request (release with
+     * render=true) and callback are distinct stages.
+     *
+     * @param sessionId Session captured at callback registration.
+     * @param generation Session generation captured at registration.
+     * @param callbackCodecGeneration Codec generation captured at registration.
+     * @param presentationTimeUs Callback-provided PTS in microseconds.
+     * @param nanoTime Callback-provided time in the `System.nanoTime` domain.
+     */
+    private fun onRenderCallback(
+        sessionId: Long,
+        generation: Long,
+        callbackCodecGeneration: Long,
+        presentationTimeUs: Long,
+        nanoTime: Long,
+    ) {
+        val shouldRecord = synchronized(this) {
+            codec != null && callbackCodecGeneration == codecGeneration &&
+                callbackCodecGeneration == renderCodecGeneration &&
+                sessionId == traceSessionId && generation == traceGeneration &&
+                TraceBridge.isEnabled()
+        }
+        if (!shouldRecord) {
+            return
+        }
+        // Some device codecs echo the frame PTS back through this callback's
+        // nanoTime argument instead of a System.nanoTime reading (field evidence:
+        // 4,091/4,091 rows had monoNanos == outputPtsUs * 1000). Recording that
+        // value makes the trace's monotonic clock a PTS label and permanently
+        // defeats presentation-interval measurement, so take our own reading at
+        // callback arrival. The PTS keeps its own field, unchanged.
+        TraceBridge.onSurfaceRendered(
+            sessionId,
+            generation,
+            System.nanoTime(),
+            TRACE_UNKNOWN,
+            presentationTimeUs,
+            callbackCodecGeneration,
+        )
+    }
+
+    /** Tears down the render callback thread. Caller must hold the monitor. */
+    private fun stopRenderListenerLocked() {
+        renderCodecGeneration = TRACE_UNKNOWN
+        renderSessionId = TRACE_UNKNOWN
+        renderSessionGeneration = TRACE_UNKNOWN
+        val thread = renderThread
+        renderThread = null
+        if (thread == null) {
+            return
+        }
+        try {
+            codec?.setOnFrameRenderedListener(null, null)
+        } catch (err: Exception) {
+            Log.w(TAG, "render listener detach failed", err)
+        }
+        try {
+            thread.quitSafely()
+        } catch (err: Exception) {
+            Log.w(TAG, "render callback thread quit failed", err)
+        }
+    }
+
+    /**
+     * Emits one queued event with queue context. Debug-only numeric trace.
+     *
+     * @param unit Pending unit just queued.
+     */
+    private fun traceQueued(unit: PendingUnit) {
+        if (!TraceBridge.isEnabled()) {
+            return
+        }
+        val eventNanos = System.nanoTime()
+        TraceBridge.onDecoderQueued(
+            unit.traceSessionId,
+            unit.traceGeneration,
+            eventNanos,
+            unit.pesSequence,
+            pending.size,
+            if (unit.enqueuedNanos == 0L) 0L else
+                (eventNanos - unit.enqueuedNanos).coerceAtLeast(0L),
+        )
+    }
+
+    /** Record a local startup milestone only for the currently armed session. */
+    private fun traceMilestone(stage: TraceStage) {
+        if (!TraceBridge.isEnabled() || traceSessionId == TRACE_UNKNOWN ||
+            traceGeneration == TRACE_UNKNOWN
+        ) return
+        TraceBridge.onDecoderMilestone(
+            traceSessionId,
+            traceGeneration,
+            System.nanoTime(),
+            stage,
+            pending.size,
+        )
+    }
+
+    /**
+     * Emits one explicit drop with its exact reason. Debug-only numeric trace.
+     *
+     * @param stage Stage where the drop was observed.
+     * @param reason Exact drop reason, never NONE.
+     * @param sessionId Owning session, or -1L when unknown.
+     * @param generation Session generation, or -1L when unknown.
+     * @param pesSequence PES assembly ordinal, or -1L when unknown.
+     * @param monoNanos `System.nanoTime` taken at the event.
+     */
+    private fun traceDrop(
+        stage: TraceStage,
+        reason: TraceReason,
+        sessionId: Long,
+        generation: Long,
+        pesSequence: Long,
+        monoNanos: Long,
+    ) {
+        if (!TraceBridge.isEnabled()) {
+            return
+        }
+        TraceBridge.onDrop(sessionId, generation, monoNanos, stage, reason, pesSequence)
+    }
+
+    /**
+     * Emits one drop per queued item before a backlog clear. Caller holds
+     * the monitor and clears the queue right after. Debug-only numeric trace.
+     *
+     * @param reason Either IDR_BACKLOG_CLEARED or HARD_BACKLOG_CLEARED.
+     * @param monoNanos `System.nanoTime` taken at the clear event.
+     */
+    private fun traceClearLocked(reason: TraceReason, monoNanos: Long) {
+        if (!TraceBridge.isEnabled()) {
+            return
+        }
+        for (unit in pending) {
+            TraceBridge.onDrop(
+                unit.traceSessionId,
+                unit.traceGeneration,
+                monoNanos,
+                TraceStage.DECODER_QUEUED,
+                reason,
+                unit.pesSequence,
+            )
+        }
+    }
+
+    /**
+     * Emits one codec input attempt. Debug-only numeric trace.
+     *
+     * @param unit Pending unit attempted.
+     * @param inputPtsUs Synthetic input PTS, used only on success.
+     * @param queueDepth Pending depth observed at the attempt.
+     * @param reason Exact reason, or NONE on success.
+     * @param codecGeneration Codec generation of this attempt, same value passed to queueInput.
+     */
+    private fun traceInput(
+        unit: PendingUnit,
+        inputPtsUs: Long,
+        queueDepth: Int,
+        reason: TraceReason,
+        codecGeneration: Long,
+    ) {
+        if (!TraceBridge.isEnabled()) {
+            return
+        }
+        TraceBridge.onDecoderInput(
+            unit.traceSessionId,
+            unit.traceGeneration,
+            System.nanoTime(),
+            unit.pesSequence,
+            if (reason == TraceReason.NONE) inputPtsUs else null,
+            queueDepth,
+            reason,
+            unit.sourcePts90k,
+            codecGeneration,
+        )
+    }
+
+    /**
+     * Emits one codec output dequeue with copied BufferInfo fields.
+     *
+     * Output PTS is synthetic and may repeat, so pesSequence stays unknown:
+     * output never auto-pairs to a PES sample.
+     *
+     * @param output Dequeued output with copied fields.
+     */
+    private fun traceOutput(output: DequeuedOutput) {
+        if (!TraceBridge.isEnabled()) {
+            return
+        }
+        TraceBridge.onCodecOutput(
+            traceSessionId,
+            traceGeneration,
+            output.dequeuedNanos,
+            TRACE_UNKNOWN,
+            output.ptsUs,
+            output.flags,
+            output.size,
+            codecGeneration,
+        )
+    }
+
+    /**
+     * Emits one output release with render intent and explicit reason.
+     *
+     * Request (release) and callback (render) are distinct stages. Suppressed
+     * renders distinguish burst catch-up from an invalid surface.
+     *
+     * @param output Dequeued output being released.
+     * @param show Release render intent.
+     * @param reason Exact decision reason captured at release.
+     */
+    private fun traceRelease(output: DequeuedOutput, show: Boolean, reason: TraceReason) {
+        if (!TraceBridge.isEnabled()) {
+            return
+        }
+        TraceBridge.onOutputReleased(
+            traceSessionId,
+            traceGeneration,
+            System.nanoTime(),
+            show,
+            reason,
+            TRACE_UNKNOWN,
+            output.ptsUs,
+            codecGeneration,
+        )
+    }
+
 
 
     companion object {
         private const val TAG = "MiraxH264"
+        /** Sentinel for unknown trace identity; never armed, never changes behavior. */
+        internal const val TRACE_UNKNOWN: Long = -1L
         /** Soft catch-up nudge (~200 ms at 60 fps) without freezing decode. */
         private const val SOFT_PENDING_FRAMES = 12
 
@@ -785,35 +1737,7 @@ class H264SurfaceDecoder {
         private const val RATE_EMA_ALPHA = 0.2f
         /** Hold last non-zero overlay rate across brief gaps (not multi-second stalls). */
         private const val RATE_HOLD_MS = 1500L
-        private const val PREFERRED_MTK_AVC = "OMX.MTK.VIDEO.DECODER.AVC"
 
-
-
-        private fun isKeyframe(au: ByteArray): Boolean = hasNal(au, 5) || hasNal(au, 7)
-
-
-
-        private fun hasNal(au: ByteArray, type: Int): Boolean {
-            var i = 0
-            while (i + 4 < au.size) {
-                val start = when {
-                    au[i] == 0.toByte() && au[i + 1] == 0.toByte() && au[i + 2] == 1.toByte() -> i + 3
-                    i + 4 < au.size &&
-                        au[i] == 0.toByte() && au[i + 1] == 0.toByte() &&
-                        au[i + 2] == 0.toByte() && au[i + 3] == 1.toByte() -> i + 4
-                    else -> -1
-                }
-                if (start < 0) {
-                    i++
-                    continue
-                }
-                if ((au[start].toInt() and 0x1F) == type) {
-                    return true
-                }
-                i = start + 1
-            }
-            return false
-        }
     }
 }
 

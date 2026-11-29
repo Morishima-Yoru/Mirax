@@ -4,7 +4,7 @@
 - priority: P2
 - type: 互通
 - triage: ready-for-agent
-- status: blocked（實機動態格式未觀察；能力廣告未修改）
+- status: blocked（格式變更、診斷與延遲廣告已離線驗證；動態切換與實機互通未驗）
 - Dependencies: [PLY-001](01-real-cast-diagnosis.md)、[PLY-002](02-60hz-contract.md)、[PLY-003](03-hardware-avc-selection.md)
 - Start conditions: 001 已有真實投放嘗試與協商模式或失敗紀錄；002 的 60Hz 契約已定，本單不得用改尺寸掩蓋 30Hz；003 已給出實際解碼器限制與已廣告 AVC 模式的對照。三者任一 blocked，本單 blocked，不依假說改產品。不與 004、005 同時改同一工作樹。
 
@@ -48,11 +48,11 @@ SSR 黑閃保護的執行期未知，本樹未找到可引用的實作。禁止�
 
 ## Acceptance Criteria
 
-- [ ] 若完整動態格式無法安全完成，已依 [偏離門檻](kickoff-decisions.md) 確認是否縮減本輪交付；能力誠實與動態格式功能分別記錄。
+- [x] 若完整動態格式無法安全完成，已依 [偏離門檻](kickoff-decisions.md) 確認是否縮減本輪交付；能力誠實與動態格式功能分別記錄。
 
-- [x] 格式變更為 supported 時：限制內 AVC 新尺寸只經一個世代進入活動連線、擺放與 UIBC；超限變更不套用，且不廣告成支援。
+- [ ] 格式變更為 supported 時：限制內 AVC 新尺寸只經一個世代進入活動連線、擺放與 UIBC；超限變更不套用，且不廣告成支援。
 - [x] 做不到整條行為時，格式變更廣告為 none；RTSP 接受參數不算通過。
-- [x] 矩形改變會結束全部未結束接觸；之後只有新世代座標。轉向鎖定與縮放偏好不變。
+- [ ] 矩形改變會結束全部未結束接觸；之後只有新世代座標。轉向鎖定與縮放偏好不變。
 - [x] 診斷廣告為 none，直到另有已實作的診斷義務；沒有新診斷伺服器。
 - [x] 延遲廣告為 none，除非角色義務已實作且已驗證；文件不承諾 Windows 低延遲。
 - [x] 1920×1200@60 驗收窗不變。功能、實機互通、品質分開勾選；本單不宣稱延遲下降。
@@ -105,3 +105,62 @@ HEVC、色度重建、MS-MICE、新渲染器、驅動或 Windows 設定、自動
 - 合成綠燈不算完整互通：本檔已明寫「合成夾具只證明接收端契約」與「合成綠燈不算完整互通」，且本節並未把 `bitmapDecodeSelectsAdvertisedStandardMode` 等測試當成實機完成。
 
 **仍未勾 1 條**：AC1（需依偏離門檻確認是否縮減本輪交付，決策項）。
+
+### 2026-11-26：撤回 AC3
+
+`WfdCapabilityTable.kt:45–48` 對 `microsoft_format_change_capability` 回 `supported`；M3 依 `RtspSinkSession.kt:325` 將表值寫入回覆。舊勾選引用的 `WfdProtocolTest.kt:24–32,163–166` 分別只斷言 48 kHz LPCM 與 `wfd_uibc_capability=none`，均未驗格式變更廣告。AC3 撤勾；AC1 仍待確認。未改產品廣告，未重跑測試或投放。
+
+### 2026-11-26：撤回 AC5、AC6
+
+- **AC5 診斷：** `WfdCapabilityTable.kt:45–48` 查詢 `microsoft_diagnostics_capability` 回 `supported`，`WfdProtocolTest` 無此欄位斷言，也未見對應診斷義務的驗證證據。
+- **AC6 互動：** `WfdCapabilityTable.kt:53–54` 在 `touchEnabled=true` 回 `none`。`WfdProtocolTest.kt:180–200` 同時斷言表值與 M3 回包；封存 B 的該用例通過（`TEST-me.trinitrix.mirax.wfd.rtsp.WfdProtocolTest.xml:2,18`，26 項、零失敗）。只證明互動廣告，不證明 Windows 低延遲。
+- **AC6 非互動：** `touchEnabled=false` 時被詢問仍回 `supported`（`RtspSinkSession.kt:325`）；既有測試未覆蓋此分支，接收端記錄來源宣告（`:407–409`）也不證明角色義務已實作且驗證。AC6 整條撤勾，保留互動分支證據。未改產品廣告，未重跑測試或投放。
+
+### 2026-11-26：撤回 AC2
+
+- `H264SurfaceDecoder.kt:981–983` 遇到 `INFO_OUTPUT_FORMAT_CHANGED` 直接 `continue`，未讀取或發佈新尺寸。現版有 SPS 解析，但 `noteSps()`（`:944–953`）只回報 profile／level，不傳幾何。
+- `SinkConnectionController.kt:713–725,755–760` 以 RTSP 實選更新活動連線與 UIBC，並在進入 PLAY 時餵給 `setFormat()`；`onFormat` 來自該設定（`H264SurfaceDecoder.kt:352–358`），不是 codec 輸出事件。`MiraxSession.kt:350–351` 與 `PictureActivity.kt:1119–1138` 的擺放仍用實選或暫用偏好。
+- `H264DecoderSessionResetTest.kt:11–35,39–81` 驗 reset、同尺寸回呼與世代保留，未注入輸出格式變更，不能支持單一新尺寸世代或超限處置。AC2 撤勾；未改產品、未重跑測試或投放。
+
+### 2026-11-26：AC4 接觸終止有證據，座標世代未驗
+
+- **普通擺放：** `PictureActivity.kt:1153–1171,1184–1188` 在換入新 `PictureFrame` 前結束接觸，有本地接觸或筆懸浮時要求 UIBC `liftAll()`，且不改轉向鎖定或縮放偏好。`UibcTouchChannel.kt:249–256,298–320` 在有效通道上送出或暫存觸控抬起、筆離開感應範圍。這不是來源實收證據。
+- **本地回歸：** `PictureContactStateTest.kt:24–45` 直接呼叫 `endAll()`，驗觸控與筆在原指標抬起前不重入，抬起後可新建接觸。封存 B 的 `PictureContactStateTest` 16/16，該用例通過（XML `:2,5`）。
+- **AC4 撤勾：** 該測試沒有套用實際矩形或檢查新座標。`PictureActivity.kt:1390–1392,1463–1464,1553–1554` 從 session 取模式，另讀 View 實際寬高；未驗佈局套用前後兩者同世代。未觀察到實際錯位；證據也不涵蓋 codec 改尺寸或 PLY-022 AC4 選擇性釋放。未改產品、未重跑測試或投放。
+
+### 2026-11-26：AC7 僅保留窗口契約與分列紀錄
+
+- **窗口契約：** 依 [共同驗收](acceptance.md#L7)，維持 1920×1200@60、同一原素材、完整 45 秒，不降規。AC7 保留勾選，只表示此契約未變且結果分列。
+- **功能未完成：** [PLY-002 離線證據](02-60hz-contract.md#L134) 只支持偏好與 RTSP 契約，不驗動態格式、能力廣告或新座標世代。AC1–AC6 維持未勾。
+- **實機互通 blocked：** 上述 code7 只驗初始協商，未見 PLAY 後的格式切換。現版兩輪 A 皆未投放，未驗現版格式互通；協商 60Hz 不證明實際呈現 60Hz（`acceptance.md:16,38–40`）。
+- **品質 blocked；效能 N/A：** 未驗現版影片層、音訊、觸控與 S Pen 不退步（`acceptance.md:54–57`）。合格 A 0/2，未做 A1-B1-B2-A2 或 10 分鐘整合；不宣稱 FPS 或延遲收益。未重跑或改產品。
+
+### 2026-11-27：AC1 範圍確認、AC3 格式變更廣告通過
+
+- **AC1：** 使用者核准本輪只將格式變更廣告改為 `none`。這不交付動態切換，也不更動 `1920×1200@60` 驗收窗或其他廣告。
+- **AC3：** `WfdCapabilityTable.kt:45` 回 `none`；`RtspSinkSession.kt:325` 原樣帶入 M3 回包。`WfdProtocolTest.formatChangeCapabilityIsNoneInBothTouchModes` 驗觸控開關兩態的表值與 M3，診斷／RTCP 值不變。離線 Gradle exit `0`、27/27，四項雜湊相符。原件 `%TEMP%/opencode/mirax/ply009-format-advertisement-20261127-01/`，`exit.txt` 與 `green/build/app/test-results/testDebugUnitTest/TEST-me.trinitrix.mirax.wfd.rtsp.WfdProtocolTest.xml:2,29`。獨立複核見 `.slim/deepwork/ply-ac-ledger-20261123/ply009-format-advertisement-review.md`。
+- **仍待驗：** 動態尺寸、座標世代、來源互通與品質；AC2、AC4–AC6 不勾。未組裝、未操作裝置，合格 A 0/2，無效能結論。
+
+### 2026-11-27：AC5 診斷廣告通過
+
+- **AC5：** `WfdCapabilityTable.kt:45–48` 單獨修正診斷為 `none`，無新增診斷伺服器。`WfdProtocolTest.formatChangeCapabilityIsNoneInBothTouchModes` 驗觸控開關兩態的表值與 M3 回包：診斷、格式變更為 `none`，RTCP 為 `supported`；延遲廣告未改。
+- **證據：** `%TEMP%/opencode/mirax/ply009-diagnostics-advertisement-20261127-01/exit.txt` = `0`、`green/build/app/test-results/testDebugUnitTest/TEST-me.trinitrix.mirax.wfd.rtsp.WfdProtocolTest.xml:2,29` 為 27/27，四項雜湊相符。獨立複核見 `.slim/deepwork/ply-ac-ledger-20261123/ply009-diagnostics-advertisement-review.md`。
+- **仍待驗：** AC2、AC4、AC6；未驗來源互通、診斷義務或效能。未組裝、未操作裝置，合格 A 0/2。
+
+### AC6：延遲廣告通過（2026-11-27 離線輪次）
+
+- **AC6：** `WfdCapabilityTable.kt:49–50` 在觸控開關兩態均回 `none`。M3 明問時恰回一行；互動模式省略時沿用補欄。格式與診斷仍為 `none`，RTCP 為 `supported`；未新增角色義務，不承諾 Windows 低延遲。
+- **證據：** `%TEMP%/opencode/mirax/ply009-latency-advertisement-20261127-01/exit.txt` = `0`；`green/build/app/test-results/testDebugUnitTest/TEST-me.trinitrix.mirax.wfd.rtsp.WfdProtocolTest.xml:2,18,29` 為 27/27，無失敗、錯誤或跳過，四項輸入雜湊相符。獨立複核見 `.slim/deepwork/ply-ac-ledger-20261123/ply009-latency-advertisement-review.md`。未重跑或組裝。
+- **仍待驗：** AC2 動態尺寸、AC4 座標世代、來源互通與品質。合格 A 0/2，無效能結論。
+
+### AC4：修正前的布局世代反例
+
+- `PictureActivity.kt:1153–1171` 解除既有接觸、發布新 `lastPictureFrame`，再設定 `layoutParams`；此時 View 實際寬高仍待更新。新手指 `DOWN` 讀當前模式（`:1390–1392`），以舊 View 寬高換算後送 UIBC（`:1438–1446,1553–1565`）。新 S Pen `HOVER_ENTER` 或筆尖按下亦走同樣的分開讀值（`:1321–1364,1414–1423,1463–1464`）。
+- `canForwardPictureInput` 只驗連線與通道（`:1219–1221`），`UibcTouchChannel.kt:211–251,433–446` 不驗布局世代。依 `PictureTouchMap.kt:31–37`，畫面寬 2000、局部 x=500 時，舊 View 寬 1000 算出 1000；新 View 寬 2000 應算出 500。這是公式反例，不是實測封包。
+- 既有接觸終止測試不覆蓋新輸入落在這個窗口。詳見 `.slim/deepwork/ply-ac-ledger-20261123/ply009-ac4-layout-generation-review.md`。未重跑測試、未改產品、未驗實機時序或來源實收；AC4 仍開放。
+
+### AC4：布局閘門與接觸釋放已離線驗證
+
+- **布局閘門：** `PictureActivity.kt:155–158,1327–1336,1394–1404` 的觸控與 S Pen 共用已套用 frame。布局未套用或模式不符時不送新座標；匹配後沿用 `PictureTouchMap.kt:50–105` 換算。JVM 夾具驗證舊寬高與同尺寸位移等待期間不准入，布局完成後局部 `x=500` 換成 `500`。
+- **接觸釋放：** `PictureActivity.kt:1126–1156` 分別比對 frame 與舞台可視範圍，任一改變即結束舊接觸。`ACTUAL` 縮窗時子矩形不變，仍釋放接觸，但不要求額外布局；未恢復舞台與子 View 可見界線的錯誤比對。已核對 [複核發現](../../../.slim/deepwork/ply-ac-ledger-20261123/ply009-ac4-viewport-review.md) 對應的補丁。
+- **證據界線：** `%TEMP%/opencode/mirax/ply009-ac4-input-layout-20261127-03/exit.txt` = `0`，`green/build/app/test-results/testDebugUnitTest/` 原始 XML：`PicturePlacementTest` 8/8、`PictureContactStateTest` 16/16，零失敗、錯誤或跳過；五項輸入雜湊相符。JVM 只驗布局判斷、換算與接觸狀態；Activity 的釋放呼叫已核對原始碼，未驗 Android 時序或 Windows 實收。AC4 仍開放；未組裝或上機，無實測效能結論。

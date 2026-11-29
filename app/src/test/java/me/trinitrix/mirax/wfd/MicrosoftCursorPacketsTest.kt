@@ -60,4 +60,96 @@ class MicrosoftCursorPacketsTest {
         assertThat(MicrosoftCursorChannel.capabilityValue())
             .isEqualTo("full 0x0040 0x0040 4a3a")
     }
+
+    @Test
+    fun invalidLengthIsRejectedWithoutThrowing() {
+        val packet = positionPacket()
+        assertRejected(packet, -1)
+        assertRejected(packet, packet.size + 1)
+        assertRejected(packet, Int.MAX_VALUE)
+    }
+
+    @Test
+    fun selectedEnvelopeRequiresExactSizeAndCompleteHeaders() {
+        val packet = positionPacket()
+        assertRejected(packet.copyOf(packet.size + 1))
+        val shortSize = packet.copyOf().also { it[14] = 6 }
+        assertRejected(shortSize)
+        val longSize = packet.copyOf().also { it[14] = 8 }
+        assertRejected(longSize)
+        for (size in 0 until packet.size) assertRejected(packet.copyOf(size))
+    }
+
+    @Test
+    fun recognizedMalformedShapeIsNotRescuedByPositionHeuristic() {
+        for (size in listOf(48, 60)) {
+            for (offset in listOf(0, 12)) {
+                val packet = ByteArray(size)
+                packet[offset] = MicrosoftCursorPackets.MSG_SHAPE_START.toByte()
+                assertRejected(packet)
+            }
+        }
+    }
+
+    @Test
+    fun bareAndKnownPositionCompatibilityAreRetained() {
+        val packet = positionPacket()
+        val bare = MicrosoftCursorPackets.parse(packet.copyOfRange(12, packet.size), 7)
+        assertThat(bare).isEqualTo(MicrosoftCursorPackets.Message.Position(-20, -10))
+        for (size in listOf(48, 60)) {
+            assertThat(MicrosoftCursorPackets.parse(ByteArray(size), size))
+                .isEqualTo(MicrosoftCursorPackets.Message.Position(0, 0))
+        }
+    }
+
+    @Test
+    fun unsignedTotalOffsetAndOversizedChunksAreRejected() {
+        for (total in listOf(0, 65_537, Int.MAX_VALUE, Int.MIN_VALUE, -1)) {
+            val packet = envelope(2, 16).apply {
+                putInt(total); putShort(1); putShort(0); putShort(0); put(3)
+                putShort(0); putShort(0); put(1)
+            }.array()
+            assertRejected(packet)
+        }
+        for (offset in listOf(-1, Int.MIN_VALUE, Int.MAX_VALUE, 9)) {
+            assertRejected(envelope(3, 11).apply { putInt(9); putShort(1); putInt(offset); put(1) }.array())
+        }
+        assertRejected(envelope(3, 10).apply { putInt(9); putShort(1); putInt(0) }.array())
+    }
+
+    @Test
+    fun bareShapeWithHeaderLikeCoordinateAndUnsignedOffsetIsAccepted() {
+        val prefixed = envelope(2, 16).apply {
+            putInt(65_536); putShort(1); putShort(0); putShort(2); put(3)
+            putShort(0); putShort(0); put(1)
+        }.array()
+        val bare = prefixed.copyOfRange(12, prefixed.size)
+        val shape = MicrosoftCursorPackets.parse(bare, bare.size)
+        assertThat(shape).isInstanceOf(MicrosoftCursorPackets.Message.ShapeStart::class.java)
+        val continuation = envelope(3, 11).apply { putInt(65_536); putShort(1); putInt(65_535); put(1) }.array()
+        val message = MicrosoftCursorPackets.parse(continuation, continuation.size)
+        assertThat(message).isInstanceOf(MicrosoftCursorPackets.Message.ShapeContinue::class.java)
+        assertThat((message as MicrosoftCursorPackets.Message.ShapeContinue).payloadOffset).isEqualTo(65_535)
+    }
+
+    /** Converts unexpected parser exceptions into a real assertion failure with cause. */
+    private fun assertRejected(packet: ByteArray, length: Int = packet.size) {
+        val result = try {
+            MicrosoftCursorPackets.parse(packet, length)
+        } catch (err: Exception) {
+            throw AssertionError("Malformed public parser input must return null, not throw", err)
+        }
+        assertThat(result).isNull()
+    }
+
+    /** Builds the existing zero-RTP-header envelope without native networking. */
+    private fun envelope(type: Int, payload: Int): ByteBuffer =
+        ByteBuffer.allocate(12 + 3 + payload).order(ByteOrder.BIG_ENDIAN).apply {
+            position(12); put(type.toByte()); putShort((3 + payload).toShort())
+        }
+
+    /** Signed coordinate fixture shared by framing and bare compatibility checks. */
+    private fun positionPacket(): ByteArray = envelope(1, 4).apply {
+        putShort(-20); putShort(-10)
+    }.array()
 }

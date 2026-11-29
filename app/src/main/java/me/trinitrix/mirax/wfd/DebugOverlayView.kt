@@ -82,8 +82,11 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
     private val fpsHistory = mutableListOf<Float>()
     private val latencyHistory = mutableListOf<Float>()
     private val bandwidthHistory = mutableListOf<Float>()
+    private var lastLatencySampleId: Long = 0L
+    private var latencyStale = false
 
     private var contentHeightPx = 0
+    private var lastMeasuredViewportCapPx = 0
     private var scrollY = 0f
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var downRawX = 0f
@@ -105,15 +108,20 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val desiredWidth = padding * 2 + axisLabelWidth + plotWidth + (8f * density).toInt()
         contentHeightPx = estimateContentHeight() + padding
-        val parentH = (parent as? android.view.View)?.height?.takeIf { it > 0 }
-            ?: resources.displayMetrics.heightPixels
-        val maxViewport = (parentH * 0.88f).toInt().coerceAtLeast(lineHeight * 12)
-        val viewportH = contentHeightPx.coerceAtMost(maxViewport)
+        lastMeasuredViewportCapPx = viewportCapPx()
+        val viewportH = contentHeightPx.coerceAtMost(lastMeasuredViewportCapPx)
         setMeasuredDimension(
             resolveSize(desiredWidth, widthMeasureSpec),
             resolveSize(viewportH, heightMeasureSpec),
         )
-        scrollY = scrollY.coerceIn(0f, maxScroll())
+        scrollY = scrollY.coerceIn(0f, maxScroll(measuredHeight))
+    }
+
+    /** @return the viewport cap based on the laid-out parent or the display fallback. */
+    private fun viewportCapPx(): Int {
+        val parentH = (parent as? android.view.View)?.height?.takeIf { it > 0 }
+            ?: resources.displayMetrics.heightPixels
+        return (parentH * 0.88f).toInt().coerceAtLeast(lineHeight * 12)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -166,7 +174,19 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
     fun updateDecoderStats(stats: H264SurfaceDecoder.DebugStats) {
         decoderStats = stats
         push(fpsHistory, stats.currentFps.toFloat())
-        push(latencyHistory, stats.submitToFrameMs.toFloat().coerceAtLeast(0f))
+        val sampleId = stats.submitToFrameSampleId
+        if (sampleId <= 0L) {
+            latencyStale = false
+            lastLatencySampleId = 0L
+            push(latencyHistory, Float.NaN)
+        } else if (sampleId != lastLatencySampleId) {
+            lastLatencySampleId = sampleId
+            latencyStale = false
+            push(latencyHistory, stats.submitToFrameMs.toFloat().coerceAtLeast(0f))
+        } else {
+            latencyStale = true
+            push(latencyHistory, Float.NaN)
+        }
         push(bandwidthHistory, stats.currentBitrateKbps.toFloat().coerceAtLeast(0f))
         val nextContent = estimateContentHeight() + padding
         if (nextContent != contentHeightPx) {
@@ -178,8 +198,12 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
 
     fun updateFrameTree(tree: List<FrameNode>) {
         frameTree = tree
-        contentHeightPx = estimateContentHeight() + padding
-        requestLayout()
+        val nextContent = estimateContentHeight() + padding
+        // A parent resize can complete after onMeasure read its previous height.
+        if (nextContent != contentHeightPx || viewportCapPx() != lastMeasuredViewportCapPx) {
+            contentHeightPx = nextContent
+            requestLayout()
+        }
         invalidate()
     }
 
@@ -193,6 +217,19 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
     fun updateCrop(rect: PicturePlacement.Rect?) {
         cropRect = rect
         invalidate()
+    }
+
+    /** @return drawn Latency row value: fresh ms, retained ms + stale, or no sample. */
+    private fun latencyRowValue(s: H264SurfaceDecoder.DebugStats): String {
+        if (s.submitToFrameSampleId <= 0L || lastLatencySampleId <= 0L) return "no sample"
+        return if (latencyStale) "${s.submitToFrameMs} ms stale" else "${s.submitToFrameMs} ms"
+    }
+
+    /** @return drawn latency plot title override; null when fresh so plot shows its value. */
+    private fun latencyPlotTitle(s: H264SurfaceDecoder.DebugStats): String? {
+        if (s.submitToFrameSampleId <= 0L || lastLatencySampleId <= 0L) return "LATENCY  no sample"
+        if (latencyStale) return "LATENCY  ${formatAxis(s.submitToFrameMs.toFloat())} ms stale"
+        return null
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -217,7 +254,7 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
             drawKV(canvas, "Input", "${s.inputWidth}x${s.inputHeight}@${s.inputFps}", yArr)
             drawKV(canvas, "Output", "${s.outputWidth}x${s.outputHeight}", yArr)
             drawKV(canvas, "FPS", "${s.currentFps} / ${s.inputFps}", yArr)
-            drawKV(canvas, "Latency", "${s.submitToFrameMs} ms", yArr)
+            drawKV(canvas, "Latency", latencyRowValue(s), yArr)
             drawKV(canvas, "Bitrate", formatBitrate(s.currentBitrateKbps), yArr)
             drawKV(canvas, "Frames", "${s.framesDecoded} dec, ${s.pendingFrames} q", yArr)
             drawKV(canvas, "Keyframe", if (s.awaitingKeyframe) "WAITING" else "OK", yArr)
@@ -237,6 +274,7 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
             canvas, y, "LATENCY", latencyHistory, latencyPlotPaint,
             yMaxHint = 50f,
             unit = "ms",
+            titleOverride = decoderStats?.let { latencyPlotTitle(it) },
         )
         y += sectionGap / 2
         y = drawSeriesPlot(
@@ -278,8 +316,9 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
         }
     }
 
-    private fun maxScroll(): Float =
-        (contentHeightPx - height).toFloat().coerceAtLeast(0f)
+    /** @return the scroll range for [viewportHeight], even before it is laid out. */
+    private fun maxScroll(viewportHeight: Int = height): Float =
+        (contentHeightPx - viewportHeight).toFloat().coerceAtLeast(0f)
 
     private fun drawScrollChrome(canvas: Canvas) {
         val trackH = height - padding * 2f
@@ -321,11 +360,18 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
         linePaint: Paint,
         yMaxHint: Float,
         unit: String,
+        titleOverride: String? = null,
     ): Int {
-        val current = history.lastOrNull() ?: 0f
-        val histMax = history.maxOrNull() ?: 0f
+        var current = 0f
+        var histMax = 0f
+        history.forEach { v ->
+            if (!v.isNaN()) {
+                current = v
+                if (v > histMax) histMax = v
+            }
+        }
         val yMax = maxOf(yMaxHint, histMax * 1.15f, 1f)
-        val titleText = if (unit.isEmpty()) {
+        val titleText = titleOverride ?: if (unit.isEmpty()) {
             "$title  ${current.toInt()}"
         } else {
             "$title  ${formatAxis(current)} $unit"
@@ -353,7 +399,8 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
             canvas.drawText(unit, padding.toFloat(), plotTop - 2f, axisPaint)
         }
 
-        drawPlotLine(canvas, history, plotLeft, plotTop, plotRight, plotBottom, 0f, yMax, linePaint)
+        drawPlotLine(canvas, history, plotLeft, plotTop, plotRight, plotBottom, 0f, yMax, linePaint,
+            drawIsolatedPoint = (title == "LATENCY"))
 
         // X axis ticks: left / mid / now
         val windowSec = (history.size.coerceAtLeast(1) * sampleIntervalMs) / 1000f
@@ -383,17 +430,30 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
         minVal: Float,
         maxVal: Float,
         paint: Paint,
+        drawIsolatedPoint: Boolean = false,
     ) {
-        if (history.size < 2) return
         val range = maxVal - minVal
         if (range <= 0f) return
         val stepX = (right - left) / (maxHistoryPoints - 1).toFloat()
         val path = Path()
+        // Break the line at missing samples so retention never bridges gaps.
+        var started = false
         history.forEachIndexed { i, value ->
+            if (value.isNaN()) {
+                started = false
+                return@forEachIndexed
+            }
             val x = left + i * stepX
             val normalized = ((value - minVal) / range).coerceIn(0f, 1f)
             val y = bottom - normalized * (bottom - top)
-            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            if (!started) {
+                path.moveTo(x, y)
+                // A single fresh point has no segment; keep it visible at its slot.
+                if (drawIsolatedPoint) canvas.drawPoint(x, y, paint)
+                started = true
+            } else {
+                path.lineTo(x, y)
+            }
         }
         canvas.drawPath(path, paint)
     }

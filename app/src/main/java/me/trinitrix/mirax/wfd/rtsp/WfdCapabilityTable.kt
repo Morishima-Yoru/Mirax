@@ -44,14 +44,10 @@ class WfdCapabilityTable(
             "wfd_idr_request_capability" -> "1"
             "microsoft_format_change_capability",
             "microsoft_diagnostics_capability",
-            "microsoft_rtcp_capability",
-            -> "supported"
-            // Interactive: advertise none so Win11 does not pick a buffered
-            // high/normal role that batches ~30 AU then ~550 ms silence on this
-            // Phh link. Mid-session role switches still stall encode — do not
-            // fight after PLAY. Resolution stays Settings-owned.
-            "microsoft_latency_management_capability" ->
-                if (touchEnabled) "none" else "supported"
+            -> "none"
+            "microsoft_rtcp_capability" -> "supported"
+            // The sink has no verified latency management role.
+            "microsoft_latency_management_capability" -> "none"
             "microsoft_max_bitrate" -> maxBitrateBps.coerceAtLeast(1L).toString()
             "microsoft_audio_mute" -> "supported"
             // MS-WDHCE: "none" or "xor-support x-max y-max port" — not the bare token "supported".

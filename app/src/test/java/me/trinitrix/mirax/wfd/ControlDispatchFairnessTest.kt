@@ -1,5 +1,7 @@
 package me.trinitrix.mirax.wfd
 
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.session.WfdAdvertiseCommand
@@ -8,9 +10,14 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.Reader
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * PLY-015: bounded control service and owner wait.
@@ -181,6 +188,210 @@ class ControlDispatchFairnessTest {
         assertThat(replyCseqs(second)).hasSize(3)
     }
 
+    /**
+     * Stale owner completion must not clear the replacement pump output.
+     * Old serve parks synchronously inside the first owner poll; the
+     * replacement dial+serve publishes [SinkConnectionController.playOutput]
+     * while old is still parked, then old resumes with its late UP reply and
+     * exits on the next tick. Only the old finally is expected RED: the exact
+     * replacement output must remain published after old cleanup.
+     */
+    @Test
+    fun lateOwnerReplyAfterReplacementDoesNotClearPlayOutput() {
+        var now = 0L
+        sink.rtspSessionClockMs = { now }
+        sink.pumpElapsedMs = { now }
+        var ownerPolls = 0
+        val oldEnteredOwner = CountDownLatch(1)
+        val releaseOldOwner = CountDownLatch(1)
+        val replacementEnteredRead = CountDownLatch(1)
+        val releaseReplacementEof = CountDownLatch(1)
+        sink.ownerGroupState = {
+            ownerPolls++
+            if (ownerPolls == 1) {
+                oldEnteredOwner.countDown()
+                check(releaseOldOwner.await(5, TimeUnit.SECONDS)) { "old owner poll did not release" }
+            }
+            "UP 192.0.2.1"
+        }
+        var oldWorker: Thread? = null
+        var replacementWorker: Thread? = null
+        val oldDone = CountDownLatch(1)
+        val replacementDone = CountDownLatch(1)
+        try {
+            val old = tcp()
+            old.input = ScriptedInbound(
+                listOf(TIMEOUT),
+                onTimeout = { now += 50L },
+            )
+            assertThat(sink.dialAttempt("192.0.2.1", gen, 1, old)).isSameInstanceAs(old)
+            oldWorker = Thread({
+                try {
+                    sink.serve(old, command, gen, null)
+                } finally {
+                    oldDone.countDown()
+                }
+            }, "mirax-stale-owner-old").apply { isDaemon = true; start() }
+            check(oldEnteredOwner.await(10, TimeUnit.SECONDS)) { "old serve did not reach owner poll" }
+
+            sink.transportLifetime.cancel {}
+            val replacementGen = sink.transportLifetime.beginGeneration()
+            val replacement = tcp()
+            val replacementOutput: OutputStream = replacement.getOutputStream()
+            replacement.input = object : InputStream() {
+                override fun read(): Int {
+                    val one = ByteArray(1)
+                    return read(one, 0, 1)
+                }
+
+                override fun read(buf: ByteArray, off: Int, len: Int): Int {
+                    if (currentPlayOutput() === replacementOutput) {
+                        replacementEnteredRead.countDown()
+                    }
+                    releaseReplacementEof.await(10, TimeUnit.SECONDS)
+                    return -1
+                }
+            }
+            assertThat(sink.dialAttempt("192.0.2.1", replacementGen, 1, replacement)).isSameInstanceAs(replacement)
+            replacementWorker = Thread({
+                try {
+                    sink.serve(replacement, command, replacementGen, null)
+                } finally {
+                    replacementDone.countDown()
+                }
+            }, "mirax-stale-owner-replacement").apply { isDaemon = true; start() }
+            check(replacementEnteredRead.await(10, TimeUnit.SECONDS)) { "replacement serve did not park after publication" }
+            assertThat(currentPlayOutput()).isSameInstanceAs(replacementOutput)
+            releaseOldOwner.countDown()
+            check(oldDone.await(5, TimeUnit.SECONDS)) { "old serve did not finish" }
+            assertThat(currentPlayOutput()).isSameInstanceAs(replacementOutput)
+        } finally {
+            releaseOldOwner.countDown()
+            releaseReplacementEof.countDown()
+            oldWorker?.join(5_000)
+            replacementWorker?.join(5_000)
+        }
+    }
+
+    /** A blocked helper connection must not bypass the total request budget. */
+    @Test
+    fun helperBlockedConnect_exitsWithinRequestDeadline() {
+        val connectEntered = CountDownLatch(1)
+        val releaseConnect = CountDownLatch(1)
+        val callerDone = CountDownLatch(1)
+        val result = AtomicReference<String?>()
+        val failure = AtomicReference<Throwable>()
+        val connectTimeout = AtomicInteger()
+        val socket = object : LocalSocket() {
+            private var allocated = false
+            private var closed = false
+
+            override fun getOutputStream(): OutputStream {
+                allocated = true
+                return object : OutputStream() {
+                    override fun write(value: Int): Unit = throw AssertionError("native write forbidden")
+                    override fun write(buffer: ByteArray, offset: Int, length: Int): Unit =
+                        throw AssertionError("native write forbidden")
+                    override fun flush(): Unit = throw AssertionError("flush forbidden")
+                }
+            }
+
+            override fun setSoTimeout(timeout: Int) {
+                check(allocated) { "setSoTimeout preceded descriptor allocation" }
+                connectTimeout.set(timeout)
+            }
+
+            override fun connect(address: LocalSocketAddress?) {
+                connectEntered.countDown()
+                val installed = connectTimeout.get()
+                assertThat(installed).isGreaterThan(0)
+                assertThat(installed).isAtMost(250)
+                releaseConnect.await(installed.toLong(), TimeUnit.MILLISECONDS)
+                throw SocketTimeoutException("fixture connect timeout")
+            }
+
+            override fun close() {
+                closed = true
+            }
+
+            fun isClosedForTest(): Boolean = closed
+        }
+        var worker: Thread? = null
+        // Test-only scheduling allowance; this is not a measured latency guarantee.
+        val testWatchdogMs = 1_500L
+        try {
+            worker = Thread({
+                try {
+                    result.set(
+                        WfdOwnerBridge.exchangeHelper(
+                            "GROUP",
+                            readAll = false,
+                            socketFactory = { socket },
+                        ),
+                    )
+                } catch (error: Throwable) {
+                    failure.set(error)
+                } finally {
+                    callerDone.countDown()
+                }
+            }, "mirax-helper-blocked-connect").apply { isDaemon = true; start() }
+            check(connectEntered.await(5, TimeUnit.SECONDS)) {
+                "helper exchange did not enter connect"
+            }
+            assertThat(callerDone.await(testWatchdogMs, TimeUnit.MILLISECONDS)).isTrue()
+            assertThat(failure.get()).isNull()
+            assertThat(result.get()).isNull()
+            assertThat(releaseConnect.count).isEqualTo(1L)
+            assertThat(socket.isClosedForTest()).isTrue()
+        } finally {
+            releaseConnect.countDown()
+            worker?.join(5_000)
+            assertThat(worker?.isAlive).isNotEqualTo(true)
+        }
+    }
+
+    /** The real helper request must exit even when one logical socket read never returns. */
+    @Test(timeout = 10_000)
+    fun helperSingleLineRequest_withNeverReturningReadExitsAndCloses() {
+        val scenario = HelperBlockedReply(readAll = false)
+        val result = WfdOwnerBridge.exchangeHelper(
+            "GROUP",
+            readAll = false,
+            socketFactory = scenario.socketFactory(),
+            requestClockNanos = scenario.requestClock(),
+        )
+
+        assertThat(result).isNull()
+        assertThat(scenario.readCalls).isEqualTo(1)
+        assertThat(scenario.timeouts).containsExactly(250).inOrder()
+        assertThat(scenario.closed).isTrue()
+        assertThat(scenario.requestNanosCalls).isAtLeast(1)
+    }
+
+    /** The real multi-line request must exit even when one logical socket read never returns. */
+    @Test(timeout = 10_000)
+    fun helperMultilineRequest_withNeverReturningReadExitsAndCloses() {
+        val scenario = HelperBlockedReply(readAll = true)
+        val result = WfdOwnerBridge.exchangeHelper(
+            "WM_SIZE",
+            readAll = true,
+            socketFactory = scenario.socketFactory(),
+            requestClockNanos = scenario.requestClock(),
+        )
+
+        assertThat(result).isNull()
+        assertThat(scenario.readCalls).isEqualTo(1)
+        assertThat(scenario.timeouts).containsExactly(250).inOrder()
+        assertThat(scenario.closed).isTrue()
+        assertThat(scenario.requestNanosCalls).isAtLeast(1)
+    }
+
+    private fun currentPlayOutput(): OutputStream? {
+        val field = SinkConnectionController::class.java.getDeclaredField("playOutput").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        return (field.get(sink) as AtomicReference<OutputStream?>).get()
+    }
+
     /** Helper that never replies: bounded exit, no permanently blocked caller. */
     @Test
     fun helperWithoutReply_exitsWithinReplyDeadline() {
@@ -205,6 +416,35 @@ class ControlDispatchFairnessTest {
         assertThat(reader.reads).isAtMost(5)
     }
 
+    /** Reject a single-line GROUP reply completed after the reply deadline. */
+    @Test
+    fun helperGroupSingleLineReplyAfterDeadline_isRejected() {
+        var now = 0L
+        val reader = DeadlineReader(payload = "owner reply\n", charsPerRead = 2, advance = { now += 200L })
+
+        val reply = WfdOwnerBridge.readHelperReply(reader, readAll = false) { now }
+
+        assertThat(reply).isNull()
+    }
+
+    /** Preserve the first line and EOF behavior for timely GROUP replies. */
+    @Test
+    fun helperGroupTimelySingleLineReply_preservesTerminatorsAndEof() {
+        val cases = listOf(
+            "owner\rignored" to "owner",
+            "owner\nignored" to "owner",
+            "owner\r\nignored" to "owner",
+            "owner" to "owner",
+            "" to null,
+        )
+        for ((payload, expected) in cases) {
+            var now = 0L
+            val reader = DeadlineReader(payload, charsPerRead = 2, advance = { now += 10L })
+            val reply = WfdOwnerBridge.readHelperReply(reader, readAll = false) { now }
+            assertThat(reply).isEqualTo(expected)
+        }
+    }
+
     /** A complete helper reply still returns its text. */
     @Test
     fun helperCompleteReply_returnsText() {
@@ -213,6 +453,66 @@ class ControlDispatchFairnessTest {
         val reply = WfdOwnerBridge.readHelperReply(reader) { 0L }
 
         assertThat(reply).isEqualTo("WM_SIZE 1920x1200 60Hz")
+    }
+
+    @Test
+    fun lateOwnerDownAfterSameWorkerHandoff_keepsServingNextCseq() {
+        val previousOwner = WfdOwnerBridge.replaceOwner(WfdOwner.HELPER)
+        val ownerReplies = mutableListOf<String?>()
+        val socket = tcp()
+        try {
+            var now = 0L
+            sink.rtspSessionClockMs = { now }
+            sink.pumpElapsedMs = { now }
+            sink.ownerGroupState = {
+                assertThat(sink.transportLifetime.currentGeneration).isEqualTo(gen)
+                assertThat(sink.handoffRtsp(socket, gen)).isTrue()
+                WfdOwnerBridge.replaceOwner(WfdOwner.SHIZUKU)
+                WfdOwnerBridge.replaceOwner(WfdOwner.HELPER)
+                ownerReplies.add("DOWN")
+                "DOWN"
+            }
+            socket.input = ScriptedInbound(
+                listOf(utf8(getParameter(1)), TIMEOUT, utf8(getParameter(2))),
+                onTimeout = { now += 50L },
+            )
+
+            serveAttempt(socket)
+
+            assertThat(sink.transportLifetime.currentGeneration).isEqualTo(gen)
+            assertThat(ownerReplies).containsExactly("DOWN")
+            assertThat(replyCseqs(socket)).containsExactly(1, 2).inOrder()
+            assertThat(socket.closes).isEqualTo(1)
+        } finally {
+            WfdOwnerBridge.replaceOwner(previousOwner)
+        }
+    }
+
+    @Test
+    fun currentOwnerDownOrNull_stopsBeforeNextCseq() {
+        for (ownerState in listOf("DOWN", null)) {
+            var now = 0L
+            val ownerReplies = mutableListOf<String?>()
+            sink.rtspSessionClockMs = { now }
+            sink.pumpElapsedMs = { now }
+            sink.ownerGroupState = {
+                ownerReplies.add(ownerState)
+                ownerState
+            }
+            gen = sink.transportLifetime.beginGeneration()
+            val socket = tcp()
+            socket.input = ScriptedInbound(
+                listOf(utf8(getParameter(1)), TIMEOUT, utf8(getParameter(2))),
+                onTimeout = { now += 50L },
+            )
+
+            serveAttempt(socket)
+
+            assertThat(sink.transportLifetime.currentGeneration).isEqualTo(gen)
+            assertThat(ownerReplies).containsExactly(ownerState)
+            assertThat(replyCseqs(socket)).containsExactly(1)
+            assertThat(socket.closes).isEqualTo(1)
+        }
     }
 
     private fun serveAttempt(socket: BindingTcpFixture) = run {
@@ -319,6 +619,62 @@ class ControlDispatchFairnessTest {
             payload.toCharArray(cbuf, off, offset, offset + take)
             offset += take
             return take
+        }
+    }
+
+    /** One socket read consumes its configured wait; the request clock advances without real sleeps. */
+    private class HelperBlockedReply(readAll: Boolean) {
+        var requestNanosCalls = 0
+            private set
+        private var nowNanos = 0L
+        val timeouts = mutableListOf<Int>()
+        var readCalls = 0
+            private set
+        var closed = false
+            private set
+        val socket = object : LocalSocket() {
+            override fun getOutputStream(): OutputStream = object : OutputStream() {
+                override fun write(value: Int): Unit = throw AssertionError("native write forbidden")
+                override fun write(buffer: ByteArray, offset: Int, length: Int): Unit =
+                    throw AssertionError("native write forbidden")
+            }
+
+            override fun getInputStream(): InputStream = object : InputStream() {
+                override fun read(): Int {
+                    readCalls++
+                    return -1
+                }
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    readCalls++
+                    if (readAll) {
+                        nowNanos += TimeUnit.MILLISECONDS.toNanos(1_000L)
+                        throw SocketTimeoutException("fixture read timeout")
+                    }
+                    return -1
+                }
+            }
+
+            override fun getFileDescriptor(): java.io.FileDescriptor = java.io.FileDescriptor()
+
+            override fun setSoTimeout(timeout: Int) {
+                timeouts.add(timeout)
+            }
+
+            override fun connect(address: LocalSocketAddress?) {
+                check(timeouts.isNotEmpty()) { "connect preceded send timeout" }
+            }
+
+            override fun close() {
+                closed = true
+            }
+        }
+
+        fun socketFactory(): () -> LocalSocket = { socket }
+
+        fun requestClock(): () -> Long = {
+            requestNanosCalls++
+            nowNanos
         }
     }
 

@@ -1,0 +1,377 @@
+test_adb_targets_only_requested_serial (test_device_trace_smoke.ControlTests.test_adb_targets_only_requested_serial)
+Ensure all device calls carry an explicit -s serial. ... ok
+test_cast_reason_is_static_and_only_from_powershell_stderr (test_device_trace_smoke.ControlTests.test_cast_reason_is_static_and_only_from_powershell_stderr)
+Expose exact approved guard lines, never arbitrary output. ... ok
+test_child_text_uses_unique_enabled_clickable_parent (test_device_trace_smoke.ControlTests.test_child_text_uses_unique_enabled_clickable_parent)
+Resolve text nodes only through a valid clickable parent. ... ok
+test_cleanup_targets_only_active_picture_and_home (test_device_trace_smoke.ControlTests.test_cleanup_targets_only_active_picture_and_home)
+Do not touch an unrelated foreground app during UI cleanup. ... ok
+test_command_decodes_utf8_xml_and_invalid_bytes (test_device_trace_smoke.ControlTests.test_command_decodes_utf8_xml_and_invalid_bytes)
+Decode real subprocess bytes without locale-dependent cp950. ... ok
+test_command_never_uses_shell (test_device_trace_smoke.ControlTests.test_command_never_uses_shell)
+Pass argument vectors, including the guard script, unchanged. ... ok
+test_cross_package_parent_is_refused (test_device_trace_smoke.ControlTests.test_cross_package_parent_is_refused)
+Never traverse a foreign clickable parent for app text. ... ok
+test_default_dry_run_never_calls_device (test_device_trace_smoke.ControlTests.test_default_dry_run_never_calls_device)
+Default CLI is entirely offline. ... ok
+test_failed_cast_cancels_collector_before_reverse (test_device_trace_smoke.ControlTests.test_failed_cast_cancels_collector_before_reverse)
+A pre-connection guard failure is not a FIN timeout. ... ok
+test_failed_control_removes_only_its_remote_dump (test_device_trace_smoke.ControlTests.test_failed_control_removes_only_its_remote_dump)
+A failed UI match still removes the just-created remote XML. ... ok
+test_fin_precedes_reverse_removal_and_needs_final_csv (test_device_trace_smoke.ControlTests.test_fin_precedes_reverse_removal_and_needs_final_csv)
+Only verified FIN promotes; a failed exit records a safe reason. ... ok
+test_foreground_accepts_short_and_full_app_components (test_device_trace_smoke.ControlTests.test_foreground_accepts_short_and_full_app_components)
+Recognize actual dumpsys components without accepting other apps. ... ok
+test_only_unique_clickable_enabled_exact_control (test_device_trace_smoke.ControlTests.test_only_unique_clickable_enabled_exact_control)
+Select one target without prefix or duplicate matches. ... ok
+test_other_authorized_devices_are_refused (test_device_trace_smoke.ControlTests.test_other_authorized_devices_are_refused)
+A selected serial does not authorize a second online device. ... ok
+test_private_shell_is_one_quoted_non_pty_command (test_device_trace_smoke.ControlTests.test_private_shell_is_one_quoted_non_pty_command)
+Preserve redirects and semicolons inside run-as sh -c. ... ok
+test_reverse_conflict_is_refused (test_device_trace_smoke.ControlTests.test_reverse_conflict_is_refused)
+Never replace a pre-existing mapping on the selected device. ... ok
+test_token_must_be_exact_lowercase_128_bit_hex (test_device_trace_smoke.ControlTests.test_token_must_be_exact_lowercase_128_bit_hex)
+Reject truncated, extended, uppercase, and nonhex credentials. ... ok
+test_transient_foreign_focus_does_not_abort_observation (test_device_trace_smoke.ControlTests.test_transient_foreign_focus_does_not_abort_observation)
+A system overlay may temporarily cover the app during PLAY. ... ok
+test_unexpected_ui_cleanup_releases_resources (test_device_trace_smoke.ControlTests.test_unexpected_ui_cleanup_releases_resources)
+UI failure cannot skip sentinel, collector, or reverse cleanup. ... ok
+test_unrecognized_focus_failure_remains_fatal (test_device_trace_smoke.ControlTests.test_unrecognized_focus_failure_remains_fatal)
+Only the known transient-other-app focus is retryable. ... ok
+test_wrong_settings_name_is_refused (test_device_trace_smoke.ControlTests.test_wrong_settings_name_is_refused)
+Reject a requested target different from device settings. ... ok
+test_ambiguous_pre_ready_tokens_are_preserved (test_device_trace_smoke.PassiveTests.test_ambiguous_pre_ready_tokens_are_preserved)
+A namespace with two candidates proves ownership of neither. ... ok
+test_attach_rejects_missing_wrong_or_revoked_lease (test_device_trace_smoke.PassiveTests.test_attach_rejects_missing_wrong_or_revoked_lease)
+An explicit ID never creates or reselects a transport lease. ... ok
+test_attached_cli_leaves_parent_lease_valid (test_device_trace_smoke.PassiveTests.test_attached_cli_leaves_parent_lease_valid)
+The child closes its handle, not the owner's postflight lease. ... FAIL
+test_checked_fin_cannot_disappear_or_be_replaced (test_device_trace_smoke.PassiveTests.test_checked_fin_cannot_disappear_or_be_replaced)
+Commit only the same checked data and reject late incompletes. ... ok
+test_collector_bind_failure_does_not_arm (test_device_trace_smoke.PassiveTests.test_collector_bind_failure_does_not_arm)
+An occupied listener fails without claiming a device resource. ... ok
+test_foreign_sentinel_at_publish_is_not_replaced (test_device_trace_smoke.PassiveTests.test_foreign_sentinel_at_publish_is_not_replaced)
+A foreign entry blocks the atomic link and survives cleanup. ... FAIL
+test_get_serialno_mismatch_revokes_parent_and_child (test_device_trace_smoke.PassiveTests.test_get_serialno_mismatch_revokes_parent_and_child)
+A valid listing cannot substitute for the addressed identity. ... ok
+test_identity_idle_and_conflicts_refused_prewrite (test_device_trace_smoke.PassiveTests.test_identity_idle_and_conflicts_refused_prewrite)
+Reject split/foreign APKs, unmatched UIDs and pre-owned state. ... ok
+test_identity_loss_stops_remote_cleanup_even_after_recovery (test_device_trace_smoke.PassiveTests.test_identity_loss_stops_remote_cleanup_even_after_recovery)
+No alternative dispatch before launch, during arm, or in finally. ... 
+  test_identity_loss_stops_remote_cleanup_even_after_recovery (test_device_trace_smoke.PassiveTests.test_identity_loss_stops_remote_cleanup_even_after_recovery) (phase='before ready')
+No alternative dispatch before launch, during arm, or in finally. ... FAIL
+  test_identity_loss_stops_remote_cleanup_even_after_recovery (test_device_trace_smoke.PassiveTests.test_identity_loss_stops_remote_cleanup_even_after_recovery) (phase='before cleanup')
+No alternative dispatch before launch, during arm, or in finally. ... FAIL
+test_idle_guard_accepts_only_known_empty_service_dumps (test_device_trace_smoke.PassiveTests.test_idle_guard_accepts_only_known_empty_service_dumps)
+Exercise the guard directly with the recorded TCL idle output. ... ok
+test_interrupted_sentinel_write_leaves_no_short_sentinel (test_device_trace_smoke.PassiveTests.test_interrupted_sentinel_write_leaves_no_short_sentinel)
+Partial bytes may reach staging, never the one-shot pathname. ... ok
+test_lost_reverse_ack_reconciles_without_adopting_row (test_device_trace_smoke.PassiveTests.test_lost_reverse_ack_reconciles_without_adopting_row)
+A remote timeout need not invalidate a corroborated transport. ... ok
+test_missing_empty_and_unverified_fin_are_incomplete (test_device_trace_smoke.PassiveTests.test_missing_empty_and_unverified_fin_are_incomplete)
+Even a clean child exit cannot substitute for a nonempty FIN. ... 
+  test_missing_empty_and_unverified_fin_are_incomplete (test_device_trace_smoke.PassiveTests.test_missing_empty_and_unverified_fin_are_incomplete) (artifact='incomplete')
+Even a clean child exit cannot substitute for a nonempty FIN. ... FAIL
+test_no_fallible_staging_unlink_after_receipt_commit (test_device_trace_smoke.PassiveTests.test_no_fallible_staging_unlink_after_receipt_commit)
+A published ready or summary cannot report staging failure. ... FAIL
+test_observation_error_disarms_before_live_collector_cleanup (test_device_trace_smoke.PassiveTests.test_observation_error_disarms_before_live_collector_cleanup)
+A post-ready probe error disarms, not revokes, before teardown. ... FAIL
+test_passive_cli_arms_before_parent_and_never_runs_controls (test_device_trace_smoke.PassiveTests.test_passive_cli_arms_before_parent_and_never_runs_controls)
+Require actual CLI routing, ordered readiness and real evidence. ... FAIL
+test_passive_concurrent_reverse_create_refusal (test_device_trace_smoke.PassiveTests.test_passive_concurrent_reverse_create_refusal)
+A racing --no-rebind conflict is never cleanup-owned. ... ok
+test_passive_deadline_caps_wait_and_only_cleans_capture (test_device_trace_smoke.PassiveTests.test_passive_deadline_caps_wait_and_only_cleans_capture)
+The 240s budget includes preflight; cleanup gets <=45s more. ... FAIL
+test_passive_opt_in_and_ambiguous_flags (test_device_trace_smoke.PassiveTests.test_passive_opt_in_and_ambiguous_flags)
+No device or filesystem effects for dry-run or malformed CLI. ... ok
+test_passive_raw_failure_precedes_changed_owner_cleanup_failures (test_device_trace_smoke.PassiveTests.test_passive_raw_failure_precedes_changed_owner_cleanup_failures)
+Retain the original child exit and refuse foreign cleanup. ... FAIL
+test_passive_run_dir_rejects_reuse_escape_and_reparse (test_device_trace_smoke.PassiveTests.test_passive_run_dir_rejects_reuse_escape_and_reparse)
+Never write evidence outside the requested exclusive child. ... ok
+test_reaped_child_token_before_readiness_is_removed (test_device_trace_smoke.PassiveTests.test_reaped_child_token_before_readiness_is_removed)
+An exclusive child can create its token before the handshake. ... ok
+test_reservation_abort_releases_owned_root (test_device_trace_smoke.PassiveTests.test_reservation_abort_releases_owned_root) ... FAIL
+test_reservation_accepts_crlf_stat_with_exact_token (test_device_trace_smoke.PassiveTests.test_reservation_accepts_crlf_stat_with_exact_token)
+Parse the metadata separator without normalizing the token. ... FAIL
+test_reservation_candidate_arms_only_by_directory_publication (test_device_trace_smoke.PassiveTests.test_reservation_candidate_arms_only_by_directory_publication)
+The hardlink path cannot satisfy the new readiness contract. ... FAIL
+test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) ... 
+  test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='race file') ... FAIL
+  test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='race dir') ... FAIL
+  test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='race link') ... FAIL
+  test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='lost token') ... FAIL
+  test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='lost ready') ... FAIL
+  test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='replaced') ... FAIL
+test_reservation_preserves_prior_root_entries (test_device_trace_smoke.PassiveTests.test_reservation_preserves_prior_root_entries) ... ok
+test_reservation_refuses_short_write_and_cleans_owned_entries (test_device_trace_smoke.PassiveTests.test_reservation_refuses_short_write_and_cleans_owned_entries) ... FAIL
+test_reverse_remove_ack_requires_verified_absence (test_device_trace_smoke.PassiveTests.test_reverse_remove_ack_requires_verified_absence)
+A successful remove return does not prove that the row cleared. ... FAIL
+test_revocation_during_probes_blocks_next_dispatch (test_device_trace_smoke.PassiveTests.test_revocation_during_probes_blocks_next_dispatch)
+Honor a peer's flag after both kinds of blocking host command. ... ok
+test_same_serial_replacement_never_receives_passive_commands (test_device_trace_smoke.PassiveTests.test_same_serial_replacement_never_receives_passive_commands)
+A replacement at child startup must not inherit this capture. ... ok
+test_transport_revocation_visible_in_both_directions (test_device_trace_smoke.PassiveTests.test_transport_revocation_visible_in_both_directions)
+Independent real handles share a sticky flag, not process state. ... ok
+test_transport_selector_refuses_ambiguous_or_noncanonical_list (test_device_trace_smoke.PassiveTests.test_transport_selector_refuses_ambiguous_or_noncanonical_list)
+Reject invalid binding even with plausible unrelated online rows. ... ok
+test_unconfirmed_disarm_keeps_capture_resources (test_device_trace_smoke.PassiveTests.test_unconfirmed_disarm_keeps_capture_resources)
+An expired cleanup deadline must not dismantle an armed run. ... FAIL
+test_collector_token_requires_expected_run_root (test_device_trace_smoke.PatternTests.test_collector_token_requires_expected_run_root)
+Never read a collector token outside the selected run root. ... ok
+test_initial_topology_failure_observes_once_without_baseline (test_device_trace_smoke.PatternTests.test_initial_topology_failure_observes_once_without_baseline)
+Preserve the exact guard error and all owned cleanup on failure. ... topology diagnostic failed: RuntimeError
+ok
+test_owned_pattern_process_mapping_and_timeout (test_device_trace_smoke.PatternTests.test_owned_pattern_process_mapping_and_timeout)
+Run only our child; require reported actual numeric placement. ... ok
+test_pattern_requires_explicit_live_opt_in (test_device_trace_smoke.PatternTests.test_pattern_requires_explicit_live_opt_in)
+A pattern-only invocation must not touch ADB or the GUI. ... usage: python.exe -m unittest [-h] [--run] [--pattern] [--serial SERIAL]
+                              [--expected-name EXPECTED_NAME]
+                              [--cast-reference CAST_REFERENCE] [--passive]
+                              [--expected-apk-sha256 EXPECTED_APK_SHA256]
+                              [--run-dir RUN_DIR]
+                              [--transport-id TRANSPORT_ID] [--reservation]
+python.exe -m unittest: error: --pattern requires --run
+ok
+test_pattern_topology_change_marks_trace_incomplete (test_device_trace_smoke.PatternTests.test_pattern_topology_change_marks_trace_incomplete)
+Keep FIN cleanup but never report a changed display as complete. ... ok
+test_probe_and_fail_closed_topology (test_device_trace_smoke.PatternTests.test_probe_and_fail_closed_topology)
+Probe twice, reject malformed, ambiguous and changing bounds. ... ok
+test_readiness_failure_removes_owned_token (test_device_trace_smoke.PatternTests.test_readiness_failure_removes_owned_token)
+A failed collector handshake cannot retain a secret in run dir. ... ok
+test_reparse_root_rejected_before_collector (test_device_trace_smoke.PatternTests.test_reparse_root_rejected_before_collector)
+Fail before starting owned processes if run root is redirected. ... ok
+test_topology_diagnostic_write_failure_is_secondary (test_device_trace_smoke.PatternTests.test_topology_diagnostic_write_failure_is_secondary)
+File errors are visible but cannot replace the original guard. ... ok
+test_partial_child_is_rejected_without_erasing_rows (test_device_trace_smoke.RejectedPatternTests.test_partial_child_is_rejected_without_erasing_rows)
+A failed process retains rows/sidecar but never passes placement. ... ok
+test_valid_missing_and_tampered_metadata (test_device_trace_smoke.WorkloadTests.test_valid_missing_and_tampered_metadata)
+Recompute cadence from all numeric rows and compare identities. ... ok
+
+======================================================================
+FAIL: test_attached_cli_leaves_parent_lease_valid (test_device_trace_smoke.PassiveTests.test_attached_cli_leaves_parent_lease_valid)
+The child closes its handle, not the owner's postflight lease.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1540, in test_attached_cli_leaves_parent_lease_valid
+    self.assertEqual(smoke.main(argv), 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0
+
+======================================================================
+FAIL: test_foreign_sentinel_at_publish_is_not_replaced (test_device_trace_smoke.PassiveTests.test_foreign_sentinel_at_publish_is_not_replaced)
+A foreign entry blocks the atomic link and survives cleanup.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1877, in test_foreign_sentinel_at_publish_is_not_replaced
+    self.assertEqual(self.sentinel, "foreign")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: None != 'foreign'
+
+======================================================================
+FAIL: test_identity_loss_stops_remote_cleanup_even_after_recovery (test_device_trace_smoke.PassiveTests.test_identity_loss_stops_remote_cleanup_even_after_recovery) (phase='before ready')
+No alternative dispatch before launch, during arm, or in finally.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1702, in test_identity_loss_stops_remote_cleanup_even_after_recovery
+    self.assertNotIn("reverse remove", self.events)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'reverse remove' unexpectedly found in ['collector launched', 'reverse create', 'sentinel cleanup check', 'reverse remove']
+
+======================================================================
+FAIL: test_identity_loss_stops_remote_cleanup_even_after_recovery (test_device_trace_smoke.PassiveTests.test_identity_loss_stops_remote_cleanup_even_after_recovery) (phase='before cleanup')
+No alternative dispatch before launch, during arm, or in finally.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1702, in test_identity_loss_stops_remote_cleanup_even_after_recovery
+    self.assertNotIn("reverse remove", self.events)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'reverse remove' unexpectedly found in ['collector launched', 'reverse create', 'sentinel cleanup check', 'reverse remove']
+
+======================================================================
+FAIL: test_missing_empty_and_unverified_fin_are_incomplete (test_device_trace_smoke.PassiveTests.test_missing_empty_and_unverified_fin_are_incomplete) (artifact='incomplete')
+Even a clean child exit cannot substitute for a nonempty FIN.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1949, in test_missing_empty_and_unverified_fin_are_incomplete
+    self.assertTrue((self.run_dir / "trace.incomplete.csv")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                    .is_file())
+                    ^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_no_fallible_staging_unlink_after_receipt_commit (test_device_trace_smoke.PassiveTests.test_no_fallible_staging_unlink_after_receipt_commit)
+A published ready or summary cannot report staging failure.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1935, in test_no_fallible_staging_unlink_after_receipt_commit
+    self.assertEqual(smoke.main(self.argv), 0, self.stderr.getvalue())
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0 : INCOMPLETE: incomplete passive capture; sanitized summary: C:\Users\User\AppData\Local\Temp\tmpqw0igneg\mirax\mirax_smoke_test\summary.json
+
+
+======================================================================
+FAIL: test_observation_error_disarms_before_live_collector_cleanup (test_device_trace_smoke.PassiveTests.test_observation_error_disarms_before_live_collector_cleanup)
+A post-ready probe error disarms, not revokes, before teardown.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1555, in test_observation_error_disarms_before_live_collector_cleanup
+    self.assertEqual(self.report()["errors"][0], "ambiguous foreground")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'AssertionError' != 'ambiguous foreground'
+- AssertionError
++ ambiguous foreground
+
+
+======================================================================
+FAIL: test_passive_cli_arms_before_parent_and_never_runs_controls (test_device_trace_smoke.PassiveTests.test_passive_cli_arms_before_parent_and_never_runs_controls)
+Require actual CLI routing, ordered readiness and real evidence.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1386, in test_passive_cli_arms_before_parent_and_never_runs_controls
+    self.assertEqual(smoke.main(self.argv), 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0
+
+======================================================================
+FAIL: test_passive_deadline_caps_wait_and_only_cleans_capture (test_device_trace_smoke.PassiveTests.test_passive_deadline_caps_wait_and_only_cleans_capture)
+The 240s budget includes preflight; cleanup gets <=45s more.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1991, in test_passive_deadline_caps_wait_and_only_cleans_capture
+    self.assertIn("deadline", self.report()["errors"][0])
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'deadline' not found in 'AssertionError'
+
+======================================================================
+FAIL: test_passive_raw_failure_precedes_changed_owner_cleanup_failures (test_device_trace_smoke.PassiveTests.test_passive_raw_failure_precedes_changed_owner_cleanup_failures)
+Retain the original child exit and refuse foreign cleanup.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1971, in test_passive_raw_failure_precedes_changed_owner_cleanup_failures
+    self.assertEqual(report["collector_exit_code"], 3)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: -9 != 3
+
+======================================================================
+FAIL: test_reservation_abort_releases_owned_root (test_device_trace_smoke.PassiveTests.test_reservation_abort_releases_owned_root)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1505, in test_reservation_abort_releases_owned_root
+    self.assertTrue(self.ready.is_file())
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_reservation_accepts_crlf_stat_with_exact_token (test_device_trace_smoke.PassiveTests.test_reservation_accepts_crlf_stat_with_exact_token)
+Parse the metadata separator without normalizing the token.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1437, in test_reservation_accepts_crlf_stat_with_exact_token
+    self.assertEqual(smoke.main(argv), 0, self.stderr.getvalue())
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0 : INCOMPLETE: incomplete passive capture; sanitized summary: C:\Users\User\AppData\Local\Temp\tmp9g38rtat\mirax\mirax_smoke_test\summary.json
+
+
+======================================================================
+FAIL: test_reservation_candidate_arms_only_by_directory_publication (test_device_trace_smoke.PassiveTests.test_reservation_candidate_arms_only_by_directory_publication)
+The hardlink path cannot satisfy the new readiness contract.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1422, in test_reservation_candidate_arms_only_by_directory_publication
+    self.assertEqual(smoke.main(argv), 0, self.stderr.getvalue())
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0 : INCOMPLETE: incomplete passive capture; sanitized summary: C:\Users\User\AppData\Local\Temp\tmpqsbfopwh\mirax\mirax_smoke_test\summary.json
+
+
+======================================================================
+FAIL: test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='race file')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1481, in test_reservation_preserves_conflicts_and_unknowns
+    self.assertIsNotNone(self.reservation_root)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None
+
+======================================================================
+FAIL: test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='race dir')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1481, in test_reservation_preserves_conflicts_and_unknowns
+    self.assertIsNotNone(self.reservation_root)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None
+
+======================================================================
+FAIL: test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='race link')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1481, in test_reservation_preserves_conflicts_and_unknowns
+    self.assertIsNotNone(self.reservation_root)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None
+
+======================================================================
+FAIL: test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='lost token')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1481, in test_reservation_preserves_conflicts_and_unknowns
+    self.assertIsNotNone(self.reservation_root)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None
+
+======================================================================
+FAIL: test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='lost ready')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1481, in test_reservation_preserves_conflicts_and_unknowns
+    self.assertIsNotNone(self.reservation_root)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None
+
+======================================================================
+FAIL: test_reservation_preserves_conflicts_and_unknowns (test_device_trace_smoke.PassiveTests.test_reservation_preserves_conflicts_and_unknowns) (case='replaced')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1481, in test_reservation_preserves_conflicts_and_unknowns
+    self.assertIsNotNone(self.reservation_root)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None
+
+======================================================================
+FAIL: test_reservation_refuses_short_write_and_cleans_owned_entries (test_device_trace_smoke.PassiveTests.test_reservation_refuses_short_write_and_cleans_owned_entries)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1447, in test_reservation_refuses_short_write_and_cleans_owned_entries
+    self.assertIn("short reservation token write", self.report()["errors"])
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'short reservation token write' not found in ['AssertionError', 'reservation cleanup unverified; possible residue at files/trace_next_session: reservation root creation unacknowledged']
+
+======================================================================
+FAIL: test_reverse_remove_ack_requires_verified_absence (test_device_trace_smoke.PassiveTests.test_reverse_remove_ack_requires_verified_absence)
+A successful remove return does not prove that the row cleared.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1858, in test_reverse_remove_ack_requires_verified_absence
+    self.assertEqual(self.reverse_lists_after_create, 4)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 3 != 4
+
+======================================================================
+FAIL: test_unconfirmed_disarm_keeps_capture_resources (test_device_trace_smoke.PassiveTests.test_unconfirmed_disarm_keeps_capture_resources)
+An expired cleanup deadline must not dismantle an armed run.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\User\.local\share\opencode\worktree\c3519b\silent-comet\tools\bench\test_device_trace_smoke.py", line 1575, in test_unconfirmed_disarm_keeps_capture_resources
+    self.assertEqual(errors[0], "ambiguous foreground")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'AssertionError' != 'ambiguous foreground'
+- AssertionError
++ ambiguous foreground
+
+
+----------------------------------------------------------------------
+Ran 66 tests in 4.961s
+
+FAILED (failures=22)
+DRY RUN: no device or GUI; uncontrolled-source diagnostic only

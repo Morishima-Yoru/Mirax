@@ -1,6 +1,5 @@
 package me.trinitrix.mirax
 
-import android.app.Instrumentation
 import android.graphics.Rect
 import android.os.SystemClock
 import android.util.Log
@@ -21,11 +20,14 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.ScreenPhase
+import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.P2pNetworkBinder
 import me.trinitrix.mirax.wfd.UibcContact
 import me.trinitrix.mirax.wfd.UibcPackets
 import me.trinitrix.mirax.wfd.UibcPenContact
 import me.trinitrix.mirax.wfd.UibcTouchChannel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -39,10 +41,10 @@ import java.util.concurrent.FutureTask
 class MiraxMultiTouchInjectionTest {
     @Test
     fun injectTwoFingers_throughPictureActivitySurface() {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
         val activity = awaitConnectedActivity()
         Log.i(TAG, "READY: PictureActivity is foreground and CONNECTED")
         SystemClock.sleep(injectionDelayMs())
+        val stream = onMain { captureSurfaceStream(activity) }
 
         val downTime = SystemClock.uptimeMillis()
         val active = ArrayList<Int>(2)
@@ -50,37 +52,34 @@ class MiraxMultiTouchInjectionTest {
         val second = Pointer(1, 0f, 0f)
         var completed = false
         try {
-            val bounds = onMain {
-                assertTrue("Projection lost focus before injection", focusedVisibleConnectedActivity() === activity)
-                surfaceBounds(activity)
-            }
+            val bounds = stream.visibleBounds
             first.x = bounds.exactCenterX()
             first.y = bounds.exactCenterY()
             second.x = bounds.exactCenterX() + bounds.width() / 3f
             second.y = bounds.exactCenterY() + bounds.height() / 3f
 
-            inject(instrumentation, downTime, ACTION_DOWN, first.id, listOf(first))
+            inject(stream, downTime, ACTION_DOWN, first.id, listOf(first))
             active.add(first.id)
             SystemClock.sleep(STEP_MS)
-            inject(instrumentation, downTime, ACTION_POINTER_DOWN, second.id, listOf(first, second))
+            inject(stream, downTime, ACTION_POINTER_DOWN, second.id, listOf(first, second))
             active.add(second.id)
             SystemClock.sleep(STEP_MS)
             val holdSteps = 160
             repeat(holdSteps) {
                 first.x += bounds.width() * 0.1f / holdSteps
                 second.x -= bounds.width() * 0.1f / holdSteps
-                inject(instrumentation, downTime, ACTION_MOVE, second.id, listOf(first, second))
+                inject(stream, downTime, ACTION_MOVE, second.id, listOf(first, second))
                 SystemClock.sleep(STEP_MS)
             }
-            inject(instrumentation, downTime, ACTION_POINTER_UP, first.id, listOf(first, second))
+            inject(stream, downTime, ACTION_POINTER_UP, first.id, listOf(first, second))
             active.remove(first.id)
             SystemClock.sleep(STEP_MS)
             repeat(SECOND_MOVE_STEPS) {
                 second.x += bounds.width() * 0.05f / SECOND_MOVE_STEPS
-                inject(instrumentation, downTime, ACTION_MOVE, second.id, listOf(second))
+                inject(stream, downTime, ACTION_MOVE, second.id, listOf(second))
                 SystemClock.sleep(STEP_MS)
             }
-            inject(instrumentation, downTime, ACTION_UP, second.id, listOf(second))
+            inject(stream, downTime, ACTION_UP, second.id, listOf(second))
             active.remove(second.id)
             completed = true
             Log.i(TAG, "injected two-finger stream, completed")
@@ -88,7 +87,7 @@ class MiraxMultiTouchInjectionTest {
             if (!completed && active.isNotEmpty()) {
                 try {
                     val left = listOf(first, second).filter { it.id in active }
-                    inject(instrumentation, downTime, ACTION_CANCEL, left.first().id, left)
+                    inject(stream, downTime, ACTION_CANCEL, left.first().id, left)
                 } catch (error: Throwable) {
                     Log.e(TAG, "cancellation failed", error)
                 }
@@ -98,14 +97,11 @@ class MiraxMultiTouchInjectionTest {
 
     @Test
     fun injectStylus_throughPictureActivitySurface() {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
         val activity = awaitConnectedActivity()
         Log.i(TAG, "READY: stylus injection into CONNECTED PictureActivity")
         SystemClock.sleep(injectionDelayMs())
-        val bounds = onMain {
-            assertTrue("Projection lost focus before injection", focusedVisibleConnectedActivity() === activity)
-            surfaceBounds(activity)
-        }
+        val stream = onMain { captureSurfaceStream(activity) }
+        val bounds = stream.visibleBounds
         val pen = Pointer(
             0, bounds.left + bounds.width() * 0.95f, bounds.top + bounds.height() * 0.75f,
             MotionEvent.TOOL_TYPE_STYLUS, 0.6f,
@@ -113,21 +109,21 @@ class MiraxMultiTouchInjectionTest {
         val downTime = SystemClock.uptimeMillis()
         var down = false
         try {
-            inject(instrumentation, downTime, ACTION_DOWN, pen.id, listOf(pen))
+            inject(stream, downTime, ACTION_DOWN, pen.id, listOf(pen))
             down = true
             repeat(MOVE_STEPS) {
                 pen.x += bounds.width() * 0.02f / MOVE_STEPS
-                inject(instrumentation, downTime, ACTION_MOVE, pen.id, listOf(pen))
+                inject(stream, downTime, ACTION_MOVE, pen.id, listOf(pen))
                 SystemClock.sleep(STEP_MS)
             }
             pen.pressure = 0f
-            inject(instrumentation, downTime, ACTION_UP, pen.id, listOf(pen))
+            inject(stream, downTime, ACTION_UP, pen.id, listOf(pen))
             down = false
             Log.i(TAG, "injected stylus stream, completed")
         } finally {
             if (down) {
                 try {
-                    inject(instrumentation, downTime, ACTION_CANCEL, pen.id, listOf(pen))
+                    inject(stream, downTime, ACTION_CANCEL, pen.id, listOf(pen))
                 } catch (error: Throwable) {
                     Log.e(TAG, "stylus cancellation failed", error)
                 }
@@ -154,7 +150,7 @@ class MiraxMultiTouchInjectionTest {
                 SystemClock.sleep(STEP_MS)
             }
             onMain { logSurfaceGeometry(activity, "after-fit") }
-            injectSeparatedFingerAndStylus(instrumentation, activity)
+            injectSeparatedFingerAndStylus(activity)
         } finally {
             onMain { SessionHost.setPictureScale(activity, previousScale) }
             Log.i(TAG, "SURFACE_SCALE_RESTORED $previousScale")
@@ -164,14 +160,11 @@ class MiraxMultiTouchInjectionTest {
     /**
      * Injects far-separated UI contacts only after the full picture surface is visible.
      *
-     * @param instrumentation Android input injection owner
      * @param activity connected projection window
      */
-    private fun injectSeparatedFingerAndStylus(instrumentation: Instrumentation, activity: PictureActivity) {
-        val bounds = onMain {
-            assertTrue("Projection lost focus before injection", focusedVisibleConnectedActivity() === activity)
-            surfaceBounds(activity)
-        }
+    private fun injectSeparatedFingerAndStylus(activity: PictureActivity) {
+        val stream = onMain { captureSurfaceStream(activity) }
+        val bounds = stream.visibleBounds
         val finger = Pointer(0, bounds.left + bounds.width() * 0.05f, bounds.top + bounds.height() * 0.35f)
         val pen = Pointer(
             1, bounds.left + bounds.width() * 0.95f,
@@ -182,35 +175,84 @@ class MiraxMultiTouchInjectionTest {
         val downTime = SystemClock.uptimeMillis()
         val active = ArrayList<Int>(2)
         try {
-            inject(instrumentation, downTime, ACTION_DOWN, finger.id, listOf(finger))
+            inject(stream, downTime, ACTION_DOWN, finger.id, listOf(finger))
             active.add(finger.id)
             SystemClock.sleep(STEP_MS)
-            inject(instrumentation, downTime, ACTION_POINTER_DOWN, pen.id, listOf(finger, pen))
+            inject(stream, downTime, ACTION_POINTER_DOWN, pen.id, listOf(finger, pen))
             active.add(pen.id)
             SystemClock.sleep(STEP_MS)
             val holdSteps = 160
             repeat(holdSteps) {
                 finger.x += bounds.width() * 0.01f / holdSteps
                 pen.x -= bounds.width() * 0.01f / holdSteps
-                inject(instrumentation, downTime, ACTION_MOVE, pen.id, listOf(finger, pen))
+                inject(stream, downTime, ACTION_MOVE, pen.id, listOf(finger, pen))
                 SystemClock.sleep(STEP_MS)
             }
-            inject(instrumentation, downTime, ACTION_POINTER_UP, finger.id, listOf(finger, pen))
+            inject(stream, downTime, ACTION_POINTER_UP, finger.id, listOf(finger, pen))
             active.remove(finger.id)
             SystemClock.sleep(STEP_MS)
             pen.pressure = 0f
-            inject(instrumentation, downTime, ACTION_UP, pen.id, listOf(pen))
+            inject(stream, downTime, ACTION_UP, pen.id, listOf(pen))
             active.remove(pen.id)
             Log.i(TAG, "injected finger and stylus stream, completed")
         } finally {
             if (active.isNotEmpty()) {
                 try {
                     val left = listOf(finger, pen).filter { it.id in active }
-                    inject(instrumentation, downTime, ACTION_CANCEL, left.first().id, left)
+                    inject(stream, downTime, ACTION_CANCEL, left.first().id, left)
                 } catch (error: Throwable) {
                     Log.e(TAG, "finger and stylus cancellation failed", error)
                 }
             }
+        }
+    }
+
+    /** Checks the action-independent guard without attaching an activity or dispatching input. */
+    @Test
+    fun surfaceStreamGuard_refusesOwnerSurfaceGenerationAndGeometryLoss() {
+        onMain {
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val original = SurfaceStream(
+                PictureActivity(), SurfaceView(context), Rect(100, 200, 500, 600), Rect(120, 220, 480, 580),
+                7L, VideoMode(1920, 1080, 60),
+            )
+            validateSurfaceStream(original, original)
+            val replacements = listOf(
+                original.copy(activity = PictureActivity()),
+                original.copy(surface = SurfaceView(context)),
+                original.copy(generation = 8L),
+                original.copy(screenBounds = Rect(101, 200, 501, 600)),
+                original.copy(screenBounds = Rect(100, 200, 501, 600)),
+                original.copy(visibleBounds = Rect(121, 220, 480, 580)),
+                original.copy(mode = VideoMode(1280, 720, 60)),
+            )
+            replacements.forEach { current ->
+                val stream = original.copy()
+                assertThrows(AssertionError::class.java) { validateSurfaceStream(stream, current) }
+                assertTrue("Refusal must stay latched for cancellation", stream.refused)
+                assertThrows(AssertionError::class.java) { validateSurfaceStream(stream, original) }
+            }
+        }
+    }
+
+    /** Checks cropped screen-to-local translation and half-open bounds without input or session state. */
+    @Test
+    fun surfaceCoordinates_preserveFractionsAndRefuseOutsideViewport() {
+        val screen = Rect(-40, 80, 360, 480)
+        val visible = Rect(0, 100, 300, 450)
+        val pointer = Pointer(0, 15.5f, 120.25f, MotionEvent.TOOL_TYPE_STYLUS, 0.6f)
+        val local = localPointerCoords(screen, visible, pointer)
+        assertEquals(55.5f, local.x, 0f)
+        assertEquals(40.25f, local.y, 0f)
+        assertEquals(0.6f, local.pressure, 0f)
+        val edge = localPointerCoords(screen, visible, pointer.copy(x = 0f, y = 100f))
+        assertEquals(40f, edge.x, 0f)
+        assertEquals(20f, edge.y, 0f)
+        listOf(
+            pointer.copy(x = -1f), pointer.copy(x = 300f), pointer.copy(y = 450f),
+            pointer.copy(x = Float.NaN), pointer.copy(y = Float.POSITIVE_INFINITY),
+        ).forEach { outside ->
+            assertThrows(IllegalArgumentException::class.java) { localPointerCoords(screen, visible, outside) }
         }
     }
 
@@ -327,7 +369,8 @@ class MiraxMultiTouchInjectionTest {
         Socket().use { socket ->
             assertTrue(
                 "Second socket must bind to P2P",
-                P2pNetworkBinder.bind(InstrumentationRegistry.getInstrumentation().targetContext, socket),
+                P2pNetworkBinder.bind(InstrumentationRegistry.getInstrumentation().targetContext, socket) is
+                    me.trinitrix.mirax.wfd.P2pBindingResult.KnownLocalSuccess,
             )
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(host, port), 3_000)
@@ -448,31 +491,137 @@ class MiraxMultiTouchInjectionTest {
         return null
     }
 
-    private fun inject(instrumentation: Instrumentation, downTime: Long, action: Int, changedId: Int, pointers: List<Pointer>) {
-        val properties = pointers.map { pointer ->
-            PointerProperties().apply { id = pointer.id; toolType = pointer.toolType }
-        }.toTypedArray()
-        val coords = pointers.map { pointer ->
-            PointerCoords().apply { x = pointer.x; y = pointer.y; pressure = pointer.pressure; size = 1f }
-        }.toTypedArray()
-        val actionIndex = if (action == ACTION_POINTER_DOWN || action == ACTION_POINTER_UP) {
-            pointers.indexOfFirst { it.id == changedId }.also { require(it >= 0) }
-        } else {
-            0
-        }
-        val event = MotionEvent.obtain(
-            downTime, SystemClock.uptimeMillis(),
-            action or (actionIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-            pointers.size, properties, coords, 0, 0, 1f, 1f, 0, 0,
-            InputDevice.SOURCE_TOUCHSCREEN, 0,
+    /** Captured ownership and screen geometry; refusal permanently closes this stream, including cleanup. */
+    private data class SurfaceStream(
+        val activity: PictureActivity,
+        val surface: SurfaceView,
+        val screenBounds: Rect,
+        val visibleBounds: Rect,
+        val generation: Long,
+        val mode: VideoMode,
+    ) {
+        var refused: Boolean = false
+    }
+
+    /**
+     * Captures only the requested foreground owner on the existing main-thread seam.
+     *
+     * @param activity original connected projection window, never a replacement
+     * @return attached, visible surface identity and its current screen geometry
+     */
+    private fun captureSurfaceStream(activity: PictureActivity): SurfaceStream {
+        assertTrue("Projection owner changed", PictureActivity.current() === activity)
+        val decor = activity.window?.decorView ?: throw AssertionError("Projection decor missing")
+        assertTrue(
+            "Projection lost focus or visibility",
+            !activity.isFinishing && !activity.isDestroyed && activity.hasWindowFocus() &&
+                decor.isAttachedToWindow && decor.isShown && decor.windowVisibility == View.VISIBLE,
         )
-        try {
-            assertTrue(
-                "injectInputEvent rejected action=${event.actionMasked} pointers=${event.pointerCount}",
-                instrumentation.uiAutomation.injectInputEvent(event, true),
-            )
-        } finally {
-            event.recycle()
+        val snapshot = MiraxApp.instance.session.snapshot()
+        val mode = snapshot.selectedMode ?: throw AssertionError("Projection mode missing")
+        assertTrue(
+            "Projection no longer accepts picture input",
+            snapshot.phase == ScreenPhase.CONNECTED && snapshot.showPicture && snapshot.touchEnabled,
+        )
+        val surface = surfaceViewOf(decor) ?: throw AssertionError("Projection surface missing")
+        assertTrue(
+            "Projection surface detached, hidden or transformed",
+            surface.isAttachedToWindow && surface.isShown && surface.windowVisibility == View.VISIBLE &&
+                surface.width > 0 && surface.height > 0 &&
+                generateSequence<View>(surface) { it.parent as? View }.all { it.matrix.isIdentity },
+        )
+        val origin = IntArray(2)
+        surface.getLocationOnScreen(origin)
+        val visible = Rect()
+        assertTrue("Projection surface has no visible viewport", surface.getLocalVisibleRect(visible) && !visible.isEmpty)
+        visible.offset(origin[0], origin[1])
+        return SurfaceStream(
+            activity, surface,
+            Rect(origin[0], origin[1], origin[0] + surface.width, origin[1] + surface.height),
+            visible, UibcTouchChannel.inputGeneration(), mode,
+        )
+    }
+
+    /**
+     * Refuses identity or geometry drift before any dispatch, with no cancellation bypass.
+     *
+     * @param stream original stream whose refusal is latched
+     * @param current main-thread observation, never adopted as a new owner
+     */
+    private fun validateSurfaceStream(stream: SurfaceStream, current: SurfaceStream) {
+        val unchanged = !stream.refused && stream.activity === current.activity && stream.surface === current.surface &&
+            stream.generation == current.generation && stream.screenBounds == current.screenBounds &&
+            stream.visibleBounds == current.visibleBounds && stream.mode == current.mode
+        if (!unchanged) stream.refused = true
+        assertTrue("Surface stream owner, generation or geometry changed; dispatch refused", unchanged)
+    }
+
+    /**
+     * Preserves fractional coordinates while enforcing the captured visible, half-open viewport.
+     *
+     * @param screenBounds full surface extent in screen coordinates
+     * @param visibleBounds visible viewport in screen coordinates
+     * @param pointer screen-space contact
+     * @return surface-local coordinates for normal view dispatch
+     */
+    private fun localPointerCoords(screenBounds: Rect, visibleBounds: Rect, pointer: Pointer): PointerCoords {
+        require(
+            pointer.x >= visibleBounds.left && pointer.x < visibleBounds.right &&
+                pointer.y >= visibleBounds.top && pointer.y < visibleBounds.bottom &&
+                pointer.x >= screenBounds.left && pointer.x < screenBounds.right &&
+                pointer.y >= screenBounds.top && pointer.y < screenBounds.bottom,
+        ) { "Pointer ${pointer.id} outside captured surface viewport" }
+        return PointerCoords().apply {
+            x = pointer.x - screenBounds.left
+            y = pointer.y - screenBounds.top
+            pressure = pointer.pressure
+            size = 1f
+        }
+    }
+
+    /**
+     * Validates and dispatches atomically to the captured surface's real touch listener.
+     *
+     * @param stream original surface owner for every event, including cancellation
+     * @param downTime original gesture start time
+     * @param action Android touch action
+     * @param changedId pointer whose contact state changes
+     * @param pointers screen-space contacts restricted to the captured viewport
+     */
+    private fun inject(stream: SurfaceStream, downTime: Long, action: Int, changedId: Int, pointers: List<Pointer>) {
+        onMain {
+            try {
+                validateSurfaceStream(stream, captureSurfaceStream(stream.activity))
+                val properties = pointers.map { pointer ->
+                    PointerProperties().apply { id = pointer.id; toolType = pointer.toolType }
+                }.toTypedArray()
+                val coords = pointers.map { pointer ->
+                    localPointerCoords(stream.screenBounds, stream.visibleBounds, pointer)
+                }.toTypedArray()
+                val actionIndex = if (action == ACTION_POINTER_DOWN || action == ACTION_POINTER_UP) {
+                    pointers.indexOfFirst { it.id == changedId }.also { require(it >= 0) }
+                } else {
+                    0
+                }
+                val event = MotionEvent.obtain(
+                    downTime, SystemClock.uptimeMillis(),
+                    action or (actionIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                    pointers.size, properties, coords, 0, 0, 1f, 1f, 0, 0,
+                    InputDevice.SOURCE_TOUCHSCREEN, 0,
+                )
+                try {
+                    assertTrue(
+                        "dispatchTouchEvent rejected action=${event.actionMasked} pointers=${event.pointerCount}",
+                        stream.surface.dispatchTouchEvent(event),
+                    )
+                } finally {
+                    event.recycle()
+                }
+            } catch (error: Throwable) {
+                stream.refused = true
+                Log.e(TAG, "Surface input refused or failed action=$action generation=${stream.generation}", error)
+                throw error
+            }
         }
     }
 

@@ -3,10 +3,14 @@ package me.trinitrix.mirax.wfd
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.AudioTimestamp
+import java.util.ArrayDeque
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -14,104 +18,376 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 
 /**
- * Sends stereo 48 kHz PCM16 to an output without blocking video reception.
+ * Sends stereo 48 kHz PCM16 through one physical owner and one latest requested session.
  *
- * @param createOutput factory for the Android audio output.
+ * @param onFailure background diagnostic observer; never invoked under the lifecycle lock.
+ * @param nowNanos monotonic clock for elapsed no-progress time.
+ * @param waitForRetry cancellable backpressure wait, normally one millisecond.
+ * @param createOutput factory invoked only after confirmed retirement of the previous owner.
  */
 internal class LpcmAudioPlayer(
+    private val onFailure: (Failure) -> Unit = {},
+    private val nowNanos: () -> Long = System::nanoTime,
+    private val waitForRetry: suspend () -> Unit = { delay(1) },
     private val createOutput: () -> PcmOutput = { AndroidPcmOutput() },
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    @Volatile private var pending: Channel<ByteArray>? = null
-    private var playbackJob: Job? = null
+    /** Identifies a rejected operation without changing any connection state. */
+    data class Failure(
+        val sessionId: Long,
+        val reason: FailureReason,
+        val detail: String,
+        val cause: Exception? = null,
+        val ownerSessionId: Long = sessionId,
+    )
 
-    /** Starts playback for one connection. */
-    @Synchronized
+    /** Distinguishes data errors, native failures and unconfirmed ownership. */
+    enum class FailureReason {
+        INVALID_INPUT, FACTORY_FAILED, START_REJECTED, START_FAILED,
+        INVALID_WRITE, WRITE_FAILED, NO_PROGRESS,
+        INIT_TIMEOUT, WRITER_TIMEOUT, CLOSE_TIMEOUT, CLOSE_FAILED, OWNER_UNAVAILABLE,
+    }
+
+    /** Holds only this request's queue; a rejected request cannot be revived by late cleanup. */
+    private class Session(val id: Long, val blockedBy: Long?) {
+        val frames = ArrayDeque<AudioBlock>()
+        val ready = Channel<Unit>(Channel.CONFLATED)
+        val diagnostics = AudioDiagnosticState(id)
+
+        /** Discards the actual queue, not just its notification. */
+        fun cancel() = synchronized(this) {
+            frames.clear()
+            ready.cancel()
+        }
+    }
+
+    /** Retains separately supervised native workers until their actual completion. */
+    private class Owner(val session: Session) {
+        var initialization: Deferred<Initialization>? = null
+        var writer: Job? = null
+        var closing: Deferred<Exception?>? = null
+        var initialized: Initialization? = null
+        var initObserved = false
+        var writerObserved = false
+        var closeObserved = false
+        var closeFailed = false
+        var quarantined = false
+    }
+
+    /** Keeps a known output even when start fails, so it still has one cleanup owner. */
+    private data class Initialization(val output: PcmOutput?, val failure: Failure?)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val wakeup = Channel<Unit>(Channel.CONFLATED)
+    @Volatile private var desired: Session? = null
+    private var owner: Owner? = null
+    private var nextSessionId = 0L
+
+    init {
+        scope.launch {
+            for (signal in wakeup) {
+                while (reconcile()) { /* Drain only the latest desired state. */ }
+            }
+        }
+    }
+
+    /** Requests playback and publishes its bounded queue before asynchronous initialization. */
     fun start() {
-        stop()
-        val output = createOutput()
-        if (!output.start()) return
-        val frames = Channel<ByteArray>(MAX_BUFFERED_FRAMES)
-        pending = frames
-        // Enter try/finally before stop() can cancel the playback coroutine.
-        playbackJob = scope.launch(start = CoroutineStart.UNDISPATCHED) { play(output, frames) }
+        synchronized(this) {
+            desired?.cancel()
+            desired = Session(++nextSessionId, owner?.takeIf { it.quarantined }?.session?.id)
+            owner?.writer?.cancel()
+            wakeup.trySend(Unit)
+        }
     }
 
     /**
-     * Queues PCM in 10 ms blocks, dropping stale audio after 120 ms rather than stalling video.
+     * Queues aligned PCM in 10 ms blocks with the existing 12-block overflow policy.
      *
      * @param pcm 48 kHz stereo PCM16 in little-endian byte order.
      */
-    fun submit(pcm: ByteArray) {
-        val frames = pending ?: return
+    fun submit(
+        pcm: ByteArray,
+        sourcePts90k: Long? = null,
+        expectedSessionId: Long? = null,
+        source: String? = null,
+    ) {
+        if (pcm.isEmpty()) return
+        val session = desired ?: return
+        if (pcm.size % PCM_FRAME_BYTES != 0) {
+            scope.launch { report(Failure(session.id, FailureReason.INVALID_INPUT, "Unaligned PCM: ${pcm.size} bytes")) }
+            return
+        }
+        if (expectedSessionId != null && expectedSessionId != session.id) return
         var dropped = false
         for (offset in pcm.indices step PCM_BLOCK_BYTES) {
-            val block = if (pcm.size <= PCM_BLOCK_BYTES) pcm else
+            val bytes = if (pcm.size <= PCM_BLOCK_BYTES) pcm else
                 pcm.copyOfRange(offset, minOf(offset + PCM_BLOCK_BYTES, pcm.size))
-            if (frames.trySend(block).isFailure && frames.tryReceive().isSuccess) {
-                if (frames.trySend(block).isSuccess) dropped = true
+            synchronized(session) {
+                if (desired !== session) return
+                if (session.frames.size == MAX_BUFFERED_FRAMES) {
+                    session.frames.removeFirst()
+                    session.diagnostics.dropped()
+                    dropped = true
+                }
+                val pts = sourcePts90k?.takeIf { it in 0 until (1L shl 33) }
+                session.frames.addLast(AudioBlock(bytes, nowNanos(), pts, offset / PCM_FRAME_BYTES, source))
+                session.diagnostics.enqueued(pts, source)
+                session.ready.trySend(Unit)
             }
         }
         if (dropped) Log.w(TAG, "Audio queue overflow; dropping stale samples")
     }
 
-    /** Stops playback and discards all queued PCM from this connection. */
-    @Synchronized
+    /** @return current real-queue accounting and cached observations, with no native I/O. */
+    fun snapshot(): AudioDiagnosticSnapshot? {
+        val session = desired ?: return null
+        return synchronized(session) {
+            if (desired !== session) null else session.diagnostics.snapshot(session.frames, nowNanos())
+        }
+    }
+
+    /** Cancels this request without waiting for initialization, writing or native cleanup. */
     fun stop() {
-        pending?.cancel()
-        pending = null
-        playbackJob?.cancel()
-        playbackJob = null
+        synchronized(this) {
+            desired?.cancel()
+            desired = null
+            owner?.writer?.cancel()
+            wakeup.trySend(Unit)
+        }
+    }
+
+    /** @return true when the serialized lifecycle can immediately advance again. */
+    private suspend fun reconcile(): Boolean {
+        val blocked = synchronized(this) {
+            desired?.takeIf { it.blockedBy != null || owner?.quarantined == true }?.also {
+                it.cancel()
+                desired = null
+            }
+        }
+        if (blocked != null) {
+            report(Failure(blocked.id, FailureReason.OWNER_UNAVAILABLE, "Previous output is unconfirmed",
+                ownerSessionId = blocked.blockedBy ?: owner?.session?.id ?: blocked.id))
+            return true
+        }
+        val current = synchronized(this) {
+            owner ?: desired?.let { Owner(it).also { next -> owner = next } }
+        } ?: return false
+        val init = current.initialization ?: scope.async { initialize(current.session) }.also {
+            current.initialization = it
+            it.invokeOnCompletion { wakeup.trySend(Unit) }
+        }
+        val initDone = observe(current, init, FailureReason.INIT_TIMEOUT, current.initObserved)
+        current.initObserved = true
+        if (!initDone) return false
+        val initialized = current.initialized ?: init.await().also {
+            current.initialized = it
+            it.failure?.let { failure ->
+                discard(current.session)
+                report(failure)
+                if (it.output == null) quarantine(current)
+            }
+        }
+        val output = initialized.output ?: return false
+        synchronized(current.session) {
+            if (desired === current.session) current.session.diagnostics.outputInitialized()
+        }
+        if (initialized.failure == null && !current.quarantined && desired === current.session && current.writer == null) {
+            val writer = scope.launch(start = CoroutineStart.LAZY) { play(output, current.session) }
+            synchronized(this) {
+                current.writer = writer
+                if (desired !== current.session) writer.cancel()
+            }
+            writer.invokeOnCompletion { wakeup.trySend(Unit) }
+            writer.start()
+        }
+        val writer = current.writer
+        if (writer != null && !writer.isCompleted && desired === current.session && !current.quarantined) return false
+        discard(current.session)
+        writer?.cancel()
+        if (writer != null) {
+            val writerDone = observe(current, writer, FailureReason.WRITER_TIMEOUT, current.writerObserved)
+            current.writerObserved = true
+            if (!writerDone) return false
+        }
+        if (current.closeFailed) return false
+        val close = current.closing ?: scope.async {
+            try {
+                output.close()
+                null
+            } catch (err: Exception) {
+                err
+            }
+        }.also {
+            current.closing = it
+            it.invokeOnCompletion { wakeup.trySend(Unit) }
+        }
+        val closeDone = observe(current, close, FailureReason.CLOSE_TIMEOUT, current.closeObserved)
+        current.closeObserved = true
+        if (!closeDone) return false
+        val closeFailure = close.await()
+        if (closeFailure != null) {
+            current.closeFailed = true
+            quarantine(current)
+            report(Failure(current.session.id, FailureReason.CLOSE_FAILED, "Output close failed", closeFailure))
+            return true
+        }
+        synchronized(this) { if (owner === current) owner = null }
+        return true
+    }
+
+    /** @return initialization result, retaining the original failure and any known output. */
+    private fun initialize(session: Session): Initialization {
+        val output = try {
+            createOutput()
+        } catch (err: Exception) {
+            return Initialization(null, Failure(session.id, FailureReason.FACTORY_FAILED, "Output factory failed", err))
+        }
+        return try {
+            if (output.start()) Initialization(output, null) else
+                Initialization(output, Failure(session.id, FailureReason.START_REJECTED, "Output start returned false"))
+        } catch (err: Exception) {
+            Initialization(output, Failure(session.id, FailureReason.START_FAILED, "Output start failed", err))
+        }
     }
 
     /**
-     * Writes PCM on a coroutine worker; cancellation always releases the audio output.
+     * Bounds observation, not the separately supervised native operation itself.
      *
-     * @param output the playback device for this connection.
-     * @param frames bounded PCM queue for this connection.
+     * @return true only after the retained worker has fully exited.
      */
-    private suspend fun play(output: PcmOutput, frames: Channel<ByteArray>) {
-        var firstPcm = true
+    private suspend fun observe(current: Owner, worker: Job, reason: FailureReason, observed: Boolean): Boolean {
+        if (worker.isCompleted) return true
+        if (observed) return false
+        if (withTimeoutOrNull(STAGE_WAIT_MS) { worker.join(); true } == true) return true
+        quarantine(current)
+        report(Failure(current.session.id, reason, "${reason.name}: completion unconfirmed after $STAGE_WAIT_MS ms"))
+        return false
+    }
+
+    /** Rejects the waiting request; late completion may clean only the retained owner. */
+    private fun quarantine(current: Owner) {
+        val rejected = synchronized(this) {
+            current.quarantined = true
+            desired?.also {
+                it.cancel()
+                desired = null
+                current.writer?.cancel()
+            }
+        }
+        if (rejected != null && rejected !== current.session) {
+            report(Failure(rejected.id, FailureReason.OWNER_UNAVAILABLE, "Previous output is unconfirmed",
+                ownerSessionId = current.session.id))
+        }
+    }
+
+    /** Discards only this session, never a replacement's pending PCM. */
+    private fun discard(session: Session) {
+        synchronized(this) {
+            session.cancel()
+            if (desired === session) desired = null
+        }
+    }
+
+    /** Writes exact positive prefixes; the lifecycle alone owns close after writer completion. */
+    private suspend fun play(output: PcmOutput, session: Session) {
         try {
-            for (pcm in frames) {
-                var offset = 0
-                while (offset < pcm.size) {
-                    currentCoroutineContext().ensureActive()
-                    val written = output.write(pcm, offset, pcm.size - offset)
-                    if (written <= 0) {
-                        Log.e(TAG, "AudioTrack write failed: $written")
-                        return
+            for (signal in session.ready) {
+                while (true) {
+                    val block = synchronized(session) {
+                        if (desired !== session) null else session.frames.pollFirst()?.also {
+                            session.diagnostics.inFlightBytes = it.pcm.size
+                        }
+                    } ?: break
+                    val pcm = block.pcm
+                    var offset = 0
+                    var zeros = 0
+                    var zeroSince: Long? = null
+                    while (offset < pcm.size) {
+                        currentCoroutineContext().ensureActive()
+                        val remaining = pcm.size - offset
+                        val startedAt = nowNanos()
+                        val written = output.write(pcm, offset, remaining)
+                        val returnedAt = nowNanos()
+                        if (written < 0 || written > remaining || written % PCM_FRAME_BYTES != 0) {
+                            discard(session)
+                            report(Failure(session.id, FailureReason.INVALID_WRITE, "Invalid write result: $written for $remaining bytes"))
+                            return
+                        }
+                        synchronized(session) {
+                            if (desired === session) session.diagnostics.written(block, offset + written, written, startedAt, returnedAt)
+                        }
+                        observeClock(output, session, returnedAt)
+                        if (written == 0) {
+                            val now = nowNanos()
+                            val since = zeroSince ?: now.also { zeroSince = it }
+                            zeros++
+                            if (zeros >= MAX_ZERO_WRITES || now - since >= NO_PROGRESS_NANOS) {
+                                discard(session)
+                                report(Failure(session.id, FailureReason.NO_PROGRESS, "PCM output made no progress"))
+                                return
+                            }
+                            waitForRetry()
+                        } else {
+                            offset += written
+                            zeros = 0
+                            zeroSince = null
+                            yield()
+                        }
                     }
-                    offset += written
-                }
-                if (firstPcm) {
-                    firstPcm = false
-                    Log.i(TAG, "First PCM delivered to AudioTrack")
                 }
             }
         } catch (err: CancellationException) {
             throw err
-        } catch (err: RuntimeException) {
-            Log.e(TAG, "Audio playback stopped unexpectedly", err)
-        } finally {
-            output.close()
-            synchronized(this) {
-                if (pending === frames) {
-                    pending = null
-                    playbackJob = null
-                    frames.cancel()
-                }
+        } catch (err: Exception) {
+            discard(session)
+            report(Failure(session.id, FailureReason.WRITE_FAILED, "PCM write failed", err))
+        }
+    }
+
+    /** Observes only on the retained writer, so close cannot race a clock call. */
+    private fun observeClock(output: PcmOutput, session: Session, now: Long) {
+        val revision = synchronized(session) {
+            if (desired !== session) return
+            session.diagnostics.prepareObservation(now) ?: return
+        }
+        val observation = try {
+            output.observeClock()
+        } catch (err: Exception) {
+            Log.w(TAG, "Audio clock observation failed", err)
+            PcmClockObservation.Unavailable(AudioObservationReason.OBSERVATION_FAILED)
+        }
+        val observedAt = nowNanos()
+        synchronized(session) {
+            if (desired === session && session.diagnostics.revision == revision) {
+                session.diagnostics.observed(observation, observedAt)
             }
+        }
+    }
+
+    /** Logs and forwards diagnostics outside lifecycle locks on a background worker. */
+    private fun report(failure: Failure) {
+        Log.w(TAG, "Audio session=${failure.sessionId} owner=${failure.ownerSessionId} ${failure.reason}: ${failure.detail}", failure.cause)
+        try {
+            onFailure(failure)
+        } catch (err: Exception) {
+            Log.e(TAG, "Audio failure observer failed", err)
         }
     }
 
     private companion object {
         const val TAG = "MiraxAudio"
+        const val PCM_FRAME_BYTES = 4
         // Keep each PCM block at most 10 ms so the bounded queue cannot exceed 120 ms.
         const val PCM_BLOCK_BYTES = 1_920
         const val MAX_BUFFERED_FRAMES = 12
+        const val STAGE_WAIT_MS = 120L
+        const val MAX_ZERO_WRITES = 120
+        const val NO_PROGRESS_NANOS = 120_000_000L
     }
 }
 
@@ -121,7 +397,7 @@ internal interface PcmOutput {
     fun start(): Boolean
 
     /**
-     * Writes PCM to the output.
+     * Writes PCM cooperatively without blocking; zero indicates temporary backpressure.
      *
      * @param pcm 48 kHz stereo PCM16 samples.
      * @param offset first byte to play.
@@ -130,6 +406,9 @@ internal interface PcmOutput {
      */
     fun write(pcm: ByteArray, offset: Int, length: Int): Int
 
+    /** @return optional estimated presented/committed pair; legacy outputs remain unavailable. */
+    fun observeClock(): PcmClockObservation = PcmClockObservation.Unavailable(AudioObservationReason.UNSUPPORTED)
+
     /** Releases the output after playback or cancellation. */
     fun close()
 }
@@ -137,44 +416,37 @@ internal interface PcmOutput {
 /** Streams PCM to the device's media audio track. */
 private class AndroidPcmOutput : PcmOutput {
     private var track: AudioTrack? = null
+    private var localReleaseFailure: Exception? = null
 
     /** @return true if the device's audio track is playing. */
     override fun start(): Boolean {
         val minBufferSize = AudioTrack.getMinBufferSize(
             48_000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT,
         )
-        if (minBufferSize <= 0) {
-            Log.e(TAG, "AudioTrack buffer size unavailable: $minBufferSize")
-            return false
-        }
-        val next = try {
-            AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(48_000)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                        .build(),
-                )
-                .setBufferSizeInBytes(minBufferSize)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-        } catch (err: RuntimeException) {
-            Log.e(TAG, "AudioTrack creation failed", err)
-            return false
-        }
-        if (next.state != AudioTrack.STATE_INITIALIZED) {
-            Log.e(TAG, "AudioTrack failed to initialize")
-            next.release()
-            return false
-        }
+        check(minBufferSize > 0) { "AudioTrack buffer size unavailable: $minBufferSize" }
+        val next = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(48_000)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build(),
+            )
+            .setBufferSizeInBytes(minBufferSize)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
         try {
+            check(next.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack failed to initialize" }
             next.play()
-        } catch (err: IllegalStateException) {
-            Log.e(TAG, "AudioTrack could not play", err)
-            next.release()
-            return false
+        } catch (err: Exception) {
+            try {
+                next.release()
+            } catch (cleanup: Exception) {
+                localReleaseFailure = cleanup
+                err.addSuppressed(cleanup)
+            }
+            throw err
         }
         track = next
         return true
@@ -189,23 +461,43 @@ private class AndroidPcmOutput : PcmOutput {
      * @return number of bytes accepted by Android, or an AudioTrack error code.
      */
     override fun write(pcm: ByteArray, offset: Int, length: Int): Int =
-        track?.write(pcm, offset, length, AudioTrack.WRITE_BLOCKING) ?: AudioTrack.ERROR_INVALID_OPERATION
+        track?.write(pcm, offset, length, AudioTrack.WRITE_NON_BLOCKING) ?: AudioTrack.ERROR_INVALID_OPERATION
+
+    /** @return an optional sampled route and MONOTONIC estimated presented/committed pair. */
+    override fun observeClock(): PcmClockObservation {
+        val current = track ?: return PcmClockObservation.Unavailable(AudioObservationReason.TIMESTAMP_UNAVAILABLE)
+        val beforeRoute = current.routedDevice?.id
+        val timestamp = AudioTimestamp()
+        if (!current.getTimestamp(timestamp)) {
+            return PcmClockObservation.Unavailable(AudioObservationReason.TIMESTAMP_UNAVAILABLE)
+        }
+        val afterRoute = current.routedDevice?.id
+        if (beforeRoute != afterRoute) return PcmClockObservation.Unavailable(AudioObservationReason.ROUTE_CHANGED)
+        return PcmClockObservation.Sample(
+            framePosition32 = timestamp.framePosition,
+            nanoTime = timestamp.nanoTime,
+            route = afterRoute?.let { "AudioDeviceInfo.id=$it" },
+        )
+    }
 
     /** Pauses, discards buffered audio, and releases the track. */
     override fun close() {
+        localReleaseFailure?.let { throw it }
         val current = track ?: return
         track = null
+        var failure: Exception? = null
         try {
             current.pause()
             current.flush()
-        } catch (err: IllegalStateException) {
-            Log.w(TAG, "AudioTrack could not flush on stop", err)
-        } finally {
-            current.release()
+        } catch (err: Exception) {
+            failure = err
         }
-    }
-
-    private companion object {
-        const val TAG = "MiraxAudio"
+        try {
+            current.release()
+        } catch (err: Exception) {
+            val previous = failure
+            if (previous == null) failure = err else previous.addSuppressed(err)
+        }
+        failure?.let { throw it }
     }
 }

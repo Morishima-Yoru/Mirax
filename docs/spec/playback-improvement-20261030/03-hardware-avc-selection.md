@@ -53,7 +53,7 @@ SPS 沿用現有 `SpsParser`／parameter path；「只回傳可見寬高且沒�
 
 ## Acceptance Criteria
 
-- [ ] 若查證後需要改變無可用硬解時的軟解後備／拒絕模式行為，已取得 [偏離門檻](kickoff-decisions.md) 的對應確認；不適用時附現況證據。
+- [x] 若查證後需要改變無可用硬解時的軟解後備／拒絕模式行為，已取得 [偏離門檻](kickoff-decisions.md) 的對應確認；本輪不改既有 MIME 後備政策，確認門檻 **N/A**，現況證據見下。
 
 - [x] OS 硬體標記 true 且協商模式支援 true 的 component 一律平等；MTK 仍可行但沒有廠牌或名稱優先權。
 - [x] 可行硬體依平台提供的列舉順序嘗試；輸入反轉時順序也反轉，建立失敗才試下一個，全部失敗才到既有 MIME 後備。
@@ -64,7 +64,7 @@ SPS 沿用現有 `SpsParser`／parameter path；「只回傳可見寬高且沒�
 - [x] 低延遲階梯與 session reset 的既有測試通過。
 - [x] configure 成功沒有被寫成 vendor 低延遲鍵已生效。
 - [x] 實機 component 來自裝置日誌或同等 OS 回報，不是 JVM。（code7 原始紀錄見下。）
-- [ ] 001 嘗試前 blocked 時，本單為 blocked。
+- [x] 001 嘗試前 blocked 時，本單為 blocked。既有真實投放與診斷已成立，本單開工不受此條阻擋；不等於當前實機驗收。
 - [x] 對照 [共同驗收](acceptance.md)：可宣稱選擇行為，效能欄為 not-applicable。
 
 ## Out of Scope
@@ -74,6 +74,10 @@ SPS 沿用現有 `SpsParser`／parameter path；「只回傳可見寬高且沒�
 ## Further Notes
 
 選型事實查明後，若要改變「沒有可用硬解時繼續軟解或拒絕模式」的既有行為，依 [偏離門檻](kickoff-decisions.md) 另行確認；本單不把任一選擇默認為已批准。
+
+**AC1（2026-11-26）：N/A。** pre-003 封存 `platform-red03/patch/original-neutral.patch:29–40` 顯示指定 MTK 建立失敗後呼叫 `MediaCodec.createDecoderByType(video/avc)`。現版 `H264SurfaceDecoder.kt:721–742` 與 `H264CodecSelector.kt:69–95` 先試可行硬體，無候選或全數建立失敗仍走同一 MIME 後備（`AvcCodecInput.kt:135–142`）。若連 MIME 都無法建立，建立階段會清理並返回；沒有新增「無硬解就拒絕模式」或強制指定軟解的政策。現版建立／configure 階梯／重試區段及平台 factory 與 pre-seam `4032900b…` 逐位元組相同；此判定不涵蓋早期版每次 configure 重試的候選順序。封存 `H264DecoderPlatformFailureTest` XML 4/4，包含全硬體建立失敗後走 MIME、全數失敗仍保留待送資料。未驗實機 MIME 選到哪個 component 或能否達到 60Hz，未觸發政策變更確認。
+
+**AC11（2026-11-26）：開工條件成立。** [PLY-001](01-real-cast-diagnosis.md#2026-11-01-診斷結案) 記錄 11/01 原生 Connect、RTSP／M4、decoder 啟動並以診斷結案；本輪未取得該報告所列原始目錄。另核對同票 11/21 保留原件 `tcl-d3d12-end-only-20261121-01/run/result.json:2–19,25–27`：Cast 有回執、grant 已發布、擷取 exit 0 且正常斷線。`trace-summary-absolute.json:11–34` 有 54,215 筆接收端事件及 codec 啟動。此輪 `source=1`、實際畫面未驗，不算合格 A，也不替代參考機。兩次新冷 A 在投放前退出，不計為投放，但不撤銷既有診斷。此判定只處置開工門檻，不更新本單實機或效能 verdict。
 
 原始規格時 `SpsParser` 沒有產品呼叫端，當時 001 不保證已有 profile／level；此句保留為歷史背景，現況沿用已存在的 parser／parameter path。level 5 滿足上述兩項界限，仍受其他 level 限制；本單不宣稱因此更快。
 
@@ -97,6 +101,10 @@ SPS 沿用現有 `SpsParser`／parameter path；「只回傳可見寬高且沒�
 | `9ebc7ce062d64248b71bdaceb1210a86` | 0 | 18／39／46 |
 
 保留選型及後備政策。OS 的尺寸／幀率支援不是持續 WFD 60 fps 保證，也不是整張廣告模式表的實解證據。兩輪都不是合格 A，不主張效能收益或完整互通。
+
+**code7 選型證據重用界線（2026-11-26）：** `tcl-reservation-code7-ffa80746-01/attempt-02/apk-identity.json:1–9` 對應上述 APK；`android-inputs.before.csv:52` 與 `android-inputs.after.csv:52` 的 `H264CodecSelector.kt` SHA-256 均為 `02919be27a29bac55f8409dbc390d0b564037c76dc3563d48422e7fc88c126b3`。現版 `sha256sum --check --strict` 回 `OK`。可沿用 code7 在相同 selector 下的 `c2.mtk.avc.decoder` 歷史選型紀錄；直接呼叫者 `H264SurfaceDecoder.kt` 的整檔雜湊不同（code7 `33da12ea…`，現版 `4fb0b6ab…`），單一 selector pin 不足以證明現版 APK 的選型結果或當前實機驗收。未重跑。
+
+**`ensureCodec` 比對補充：** 以既有 code7 與現版 `H264SurfaceDecoder.class` 執行 `javap -p -c -v`。正規化常數池索引與分支目標後，入口 52／52 條、綁定的建立 lambda 6／6 條及失敗回呼 16／16 條一致：`forMode` → `attemptOrder` → `firstCreated` → `stopCodec` 或 `startCreatedCodec`。舊實選紀錄可沿用於這段未變的選型入口；未比對整個 decoder、未驗現版 APK 實機選型、60Hz 或效能。未重建、未重跑。
 
 2026-11-23：離線驗收逐條核對（10／12）
 

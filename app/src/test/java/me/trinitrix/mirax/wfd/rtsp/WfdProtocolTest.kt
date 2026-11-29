@@ -3,6 +3,7 @@ package me.trinitrix.mirax.wfd.rtsp
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.session.VideoMode
 import org.junit.Test
+import java.nio.charset.StandardCharsets
 import java.util.Arrays
 
 /**
@@ -166,6 +167,34 @@ class WfdProtocolTest {
     }
 
     @Test
+    fun formatChangeCapabilityIsNoneInBothTouchModes() {
+        val body = "microsoft_format_change_capability\r\n" +
+            "microsoft_diagnostics_capability\r\n" +
+            "microsoft_rtcp_capability\r\n" +
+            "microsoft_latency_management_capability\r\n"
+        val contentLength = body.toByteArray(StandardCharsets.US_ASCII).size
+        for (touchEnabled in listOf(false, true)) {
+            val caps = WfdCapabilityTable(defaults, foldPreferred, "Mirax", touchEnabled = touchEnabled)
+            assertThat(caps.valueFor("microsoft_format_change_capability")).isEqualTo("none")
+            assertThat(caps.valueFor("microsoft_diagnostics_capability")).isEqualTo("none")
+            assertThat(caps.valueFor("microsoft_rtcp_capability")).isEqualTo("supported")
+            assertThat(caps.valueFor("microsoft_latency_management_capability")).isEqualTo("none")
+            val replies = RtspSinkSession(caps).handle(
+                "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\n" +
+                    "CSeq: 2\r\nContent-Type: text/parameters\r\n" +
+                    "Content-Length: $contentLength\r\n\r\n" + body,
+            )
+            val reply = replies.single()
+            assertThat(reply).contains("microsoft_format_change_capability: none\r\n")
+            assertThat(reply).contains("microsoft_diagnostics_capability: none\r\n")
+            assertThat(reply).contains("microsoft_rtcp_capability: supported\r\n")
+            assertThat(
+                reply.lines().filter { it.startsWith("microsoft_latency_management_capability:") },
+            ).containsExactly("microsoft_latency_management_capability: none")
+        }
+    }
+
+    @Test
     fun microsoftMaxBitrate_usesConfiguredCap() {
         val caps = WfdCapabilityTable(
             defaults,
@@ -213,6 +242,21 @@ class WfdProtocolTest {
                 "RTP/AVP/UDP;unicast;client_port=19000;server_port=5000",
             ),
         ).isEqualTo(-1)
+    }
+
+    @Test
+    fun touchEnabled_preserves60HzPreferredModeInRtspCapabilities() {
+        val vesa60 = VideoMode(1920, 1200, 60)
+        val modes = setOf(VideoMode(1920, 1080, 60), VideoMode(1920, 1080, 30), vesa60, foldPreferred)
+        val caps = WfdCapabilityTable(modes, vesa60, "Mirax", touchEnabled = true)
+        val session = RtspSinkSession(caps)
+        val replies = session.handle(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 1\r\nContent-Type: text/parameters\r\n\r\n" +
+                "wfd_video_formats\r\nmicrosoft_custom_video_formats\r\n",
+        )
+        val reply = replies.single()
+        assertThat(reply).contains("11 0780 04B0")
+        assertThat(reply).contains("microsoft_custom_video_formats: 0880 0714 003C")
     }
 
     @Test

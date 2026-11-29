@@ -10,6 +10,8 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
 import android.util.Log
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.helper.Helper
@@ -20,10 +22,13 @@ import me.trinitrix.mirax.session.WfdOwner
 import me.trinitrix.mirax.shell.IMiraxShellService
 import me.trinitrix.mirax.shell.MiraxShellUserService
 import rikka.shizuku.Shizuku
-import java.io.BufferedReader
+import java.io.FilterInputStream
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.Reader
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -51,19 +56,37 @@ object WfdOwnerBridge {
      * exchange deadline, so one unresponsive owner query cannot consume them.
      */
     private const val OWNER_READ_TIMEOUT_MS = 250
-    /** PLY-015 budget: whole multi-line helper reply, not just a single read. */
+    /** PLY-015 budget: whole helper request, not just a single read. */
     internal const val OWNER_REPLY_DEADLINE_MS = 1_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     /** PLY-015 clock seam for the bounded helper reply deadline; production unchanged. */
     internal var ownerClockMs: () -> Long = { SystemClock.elapsedRealtime() }
+    private data class OwnerBinding(
+        val owner: WfdOwner,
+        val service: IMiraxShellService?,
+        val readGeneration: Long,
+    )
+
     private val lastCommand = AtomicReference<WfdAdvertiseCommand?>(null)
-    private val shellService = AtomicReference<IMiraxShellService?>(null)
-    private val activeOwner = AtomicReference(WfdOwner.NONE)
+    private val ownerBinding = AtomicReference(OwnerBinding(WfdOwner.NONE, null, 0L))
     private val armWatchGeneration = AtomicInteger(0)
     private var boundArgs: Shizuku.UserServiceArgs? = null
     private var pendingShizukuCommand: WfdAdvertiseCommand? = null
     private var appContext: Context? = null
+
+    private fun updateService(service: IMiraxShellService?) {
+        ownerBinding.updateAndGet {
+            it.copy(service = service, readGeneration = it.readGeneration + 1)
+        }
+    }
+
+    internal fun replaceOwner(owner: WfdOwner): WfdOwner = ownerBinding.getAndUpdate {
+        if (it.owner == owner) it
+        else it.copy(owner = owner, readGeneration = it.readGeneration + 1)
+    }.owner
+
+    internal fun groupReadGeneration(): Long = ownerBinding.get().readGeneration
 
     private val userServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -72,7 +95,7 @@ object WfdOwnerBridge {
                 return
             }
             val service = IMiraxShellService.Stub.asInterface(binder)
-            shellService.set(service)
+            updateService(service)
             Log.i(TAG, "Shizuku user-service connected")
             val pending = pendingShizukuCommand
             pendingShizukuCommand = null
@@ -91,7 +114,7 @@ object WfdOwnerBridge {
 
         override fun onServiceDisconnected(name: ComponentName?) {
             Log.w(TAG, "Shizuku user-service disconnected")
-            shellService.set(null)
+            updateService(null)
             boundArgs = null
             // The new service process has not advertised anything yet.
             lastCommand.set(null)
@@ -109,7 +132,7 @@ object WfdOwnerBridge {
      */
     fun syncOwner(context: Context, owner: WfdOwner) {
         appContext = context.applicationContext
-        val previous = activeOwner.getAndSet(owner)
+        val previous = replaceOwner(owner)
         if (owner == WfdOwner.SHIZUKU) {
             ensureShizukuBound(context.applicationContext)
         } else if (previous == WfdOwner.SHIZUKU || boundArgs != null) {
@@ -165,9 +188,10 @@ object WfdOwnerBridge {
      * Safe to call off the main thread.
      */
     fun groupState(): String? {
-        return when (activeOwner.get()) {
+        val binding = ownerBinding.get()
+        return when (binding.owner) {
             WfdOwner.SHIZUKU -> try {
-                shellService.get()?.groupState()
+                binding.service?.groupState()
             } catch (err: Exception) {
                 Log.d(TAG, "groupState via Shizuku failed", err)
                 null
@@ -179,9 +203,10 @@ object WfdOwnerBridge {
 
     /** End the current connection's P2P group; the owner keeps advertising. */
     fun endSession() {
-        when (activeOwner.get()) {
+        val binding = ownerBinding.get()
+        when (binding.owner) {
             WfdOwner.SHIZUKU -> try {
-                shellService.get()?.endSession()
+                binding.service?.endSession()
             } catch (err: Exception) {
                 Log.w(TAG, "endSession via Shizuku failed", err)
             }
@@ -195,9 +220,10 @@ object WfdOwnerBridge {
      * The next connection will require WPS pairing again.
      */
     fun forgetAllPairings() {
-        when (activeOwner.get()) {
+        val binding = ownerBinding.get()
+        when (binding.owner) {
             WfdOwner.SHIZUKU -> try {
-                shellService.get()?.forgetAllPairings()
+                binding.service?.forgetAllPairings()
             } catch (err: Exception) {
                 Log.w(TAG, "forgetAllPairings via Shizuku failed", err)
             }
@@ -210,9 +236,10 @@ object WfdOwnerBridge {
      * Get current pairing state: UNPAIRED, PAIRING, or PAIRED.
      */
     fun pairingState(): String {
-        return when (activeOwner.get()) {
+        val binding = ownerBinding.get()
+        return when (binding.owner) {
             WfdOwner.SHIZUKU -> try {
-                shellService.get()?.pairingState ?: "UNPAIRED"
+                binding.service?.pairingState ?: "UNPAIRED"
             } catch (err: Exception) {
                 Log.d(TAG, "pairingState via Shizuku failed", err)
                 "UNPAIRED"
@@ -236,9 +263,10 @@ object WfdOwnerBridge {
      */
     fun wmSize(displayId: Int?): String? {
         val id = displayId ?: -1
-        return when (activeOwner.get()) {
+        val binding = ownerBinding.get()
+        return when (binding.owner) {
             WfdOwner.SHIZUKU -> try {
-                shellService.get()?.wmSize(id)
+                binding.service?.wmSize(id)
             } catch (err: Exception) {
                 Log.w(TAG, "wm size via Shizuku failed", err)
                 null
@@ -252,7 +280,7 @@ object WfdOwnerBridge {
         pendingShizukuCommand = null
         sendHelperQuietly("STOP_ADVERTISE")
         try {
-            shellService.get()?.stopAdvertise()
+            ownerBinding.get().service?.stopAdvertise()
         } catch (err: Exception) {
             Log.w(TAG, "Shizuku stopAdvertise failed", err)
         }
@@ -287,7 +315,7 @@ object WfdOwnerBridge {
     private fun ownerListening(owner: WfdOwner): Boolean {
         return when (owner) {
             WfdOwner.SHIZUKU -> try {
-                shellService.get()?.isListening == true
+                ownerBinding.get().service?.isListening == true
             } catch (err: Exception) {
                 Log.d(TAG, "isListening via Shizuku failed", err)
                 false
@@ -323,7 +351,7 @@ object WfdOwnerBridge {
             Log.w(TAG, "Shizuku not ready for advertise")
             return false
         }
-        val service = shellService.get()
+        val service = ownerBinding.get().service
         if (service != null) {
             return dispatchShizuku(service, command)
         }
@@ -370,19 +398,65 @@ object WfdOwnerBridge {
         exchangeHelper(command)
     }
 
-    private fun exchangeHelper(command: String, readAll: Boolean = false): String? {
+    internal fun exchangeHelper(
+        command: String,
+        readAll: Boolean = false,
+        socketFactory: () -> LocalSocket = { LocalSocket() },
+        requestClockNanos: () -> Long = System::nanoTime,
+    ): String? {
+        val startedAtNanos = requestClockNanos()
+        val deadlineNanos = startedAtNanos + TimeUnit.MILLISECONDS.toNanos(OWNER_REPLY_DEADLINE_MS)
+        fun remainingTimeoutMs(): Int {
+            val remainingNanos = deadlineNanos - requestClockNanos()
+            if (remainingNanos <= 0) throw SocketTimeoutException("Helper request deadline expired")
+            return ((remainingNanos + 999_999L) / 1_000_000L)
+                .coerceAtMost(OWNER_READ_TIMEOUT_MS.toLong()).toInt()
+        }
         return try {
-            LocalSocket().use { socket ->
+            socketFactory().use { socket ->
+                // Allocate the FD before connect so its send timeout also bounds the kernel connect wait.
+                socket.outputStream
+                socket.setSoTimeout(remainingTimeoutMs())
                 socket.connect(LocalSocketAddress(Helper.SOCKET_NAME))
-                // PLY-015: bounded helper wait. A helper that never answers, or that
-                // keeps dripping a partial reply, must not park the RTSP pump's
-                // control/deadline ticks; per-read and whole-reply are both bounded.
-                socket.setSoTimeout(OWNER_READ_TIMEOUT_MS)
-                socket.outputStream.write("$command\n".toByteArray(StandardCharsets.UTF_8))
-                socket.outputStream.flush()
-                BufferedReader(InputStreamReader(socket.inputStream, StandardCharsets.UTF_8)).use { reader ->
-                    if (readAll) readHelperReply(reader) else reader.readLine()
+                val descriptor = socket.fileDescriptor
+                    ?: throw IOException("Helper socket descriptor unavailable")
+                val body = "$command\n".toByteArray(StandardCharsets.UTF_8)
+                var offset = 0
+                while (offset < body.size) {
+                    socket.setSoTimeout(remainingTimeoutMs())
+                    val written = try {
+                        Os.write(descriptor, body, offset, body.size - offset)
+                    } catch (err: ErrnoException) {
+                        throw IOException("Helper command write failed", err)
+                    }
+                    if (written <= 0) throw IOException("Helper command write made no progress")
+                    offset += written
                 }
+                val input = object : FilterInputStream(socket.inputStream) {
+                    override fun read(): Int {
+                        socket.setSoTimeout(remainingTimeoutMs())
+                        return super.read()
+                    }
+
+                    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                        socket.setSoTimeout(remainingTimeoutMs())
+                        return super.read(buffer, offset, length)
+                    }
+                }
+                val reply = input.use {
+                    if (requestClockNanos() - startedAtNanos >= TimeUnit.MILLISECONDS.toNanos(OWNER_REPLY_DEADLINE_MS)) {
+                        throw SocketTimeoutException("Helper request deadline expired")
+                    }
+                    InputStreamReader(it, StandardCharsets.UTF_8).use { reader ->
+                        readHelperReply(reader, readAll = readAll, clock = {
+                            TimeUnit.NANOSECONDS.toMillis(requestClockNanos() - startedAtNanos)
+                        })
+                    }
+                }
+                if (requestClockNanos() - startedAtNanos >= TimeUnit.MILLISECONDS.toNanos(OWNER_REPLY_DEADLINE_MS)) {
+                    throw SocketTimeoutException("Helper request deadline expired")
+                }
+                reply
             }
         } catch (err: Exception) {
             Log.d(TAG, "helper exchange failed: $command", err)
@@ -391,19 +465,33 @@ object WfdOwnerBridge {
     }
 
     /**
-     * PLY-015: reads a multi-line helper reply within [OWNER_REPLY_DEADLINE_MS].
+     * Reads the first line or the full helper reply.
      *
-     * Each individual read is already bounded by [OWNER_READ_TIMEOUT_MS]; this
-     * caps the whole reply so a helper that dribbles characters cannot extend
-     * the request indefinitely. Returns `null` for an incomplete reply, which
-     * existing callers already treat as "unknown".
+     * Checks [OWNER_REPLY_DEADLINE_MS] between reads and rejects a late single
+     * line before returning it. An in-flight socket read is still subject to
+     * [OWNER_READ_TIMEOUT_MS], not the total reply deadline.
      */
     internal fun readHelperReply(
         reader: Reader,
+        readAll: Boolean = true,
         clock: () -> Long = ownerClockMs,
     ): String? {
         val startedAt = clock()
         val sb = StringBuilder()
+        if (!readAll) {
+            val lineReader = reader.buffered()
+            while (clock() - startedAt < OWNER_REPLY_DEADLINE_MS) {
+                val next = lineReader.read()
+                if (clock() - startedAt >= OWNER_REPLY_DEADLINE_MS) return null
+                when (next) {
+                    -1 -> return sb.takeIf { it.isNotEmpty() }?.toString()
+                    '\n'.code, '\r'.code -> return sb.toString()
+                    else -> sb.append(next.toChar())
+                }
+            }
+            return null
+        }
+
         val buf = CharArray(256)
         while (true) {
             if (clock() - startedAt >= OWNER_REPLY_DEADLINE_MS) {
@@ -426,7 +514,7 @@ object WfdOwnerBridge {
         pendingShizukuCommand = null
         val args = boundArgs
         boundArgs = null
-        shellService.set(null)
+        updateService(null)
         lastCommand.set(null)
         if (args != null) {
             try {

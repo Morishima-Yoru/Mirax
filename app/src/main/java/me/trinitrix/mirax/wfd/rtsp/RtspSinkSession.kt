@@ -21,6 +21,15 @@ class RtspSinkSession(
     private var outstandingMethod: String = ""
     private var outstandingAtMs: Long = -1L
     private var outstandingKind: String = ""
+    /** One deferred source trigger; bounded single slot, cleared on commit or expiry. */
+    private var deferredTrigger: String? = null
+    /**
+     * Reentrant monitor around every read/write of the single outgoing
+     * transaction slot. RTSP replies arrive on the session loop while IDR
+     * refreshes are requested from another thread; without this, both can
+     * observe a free slot and overwrite each other's exchange.
+     */
+    private val transactionLock = Any()
     private var presentationUrl: String = ""
     private var sessionId: String = ""
     var state: String = "INIT"
@@ -69,6 +78,7 @@ var uibcPort: Int = -1
 
     /** Messages to write, in order, after receiving one complete RTSP message. */
 fun handle(message: String?): List<String> {
+        synchronized(transactionLock) {
         val out = ArrayList<String>()
         if (message == null) {
             return out
@@ -102,8 +112,10 @@ fun handle(message: String?): List<String> {
                         "",
                     ),
                 )
-                out.add(request("OPTIONS", "*", "Require: org.wfa.wfd1.0\r\n", ""))
-                state = "WAIT_M2"
+                if (state == "INIT" && outstandingCseq < 0) {
+                    out.add(request("OPTIONS", "*", "Require: org.wfa.wfd1.0\r\n", ""))
+                    state = "WAIT_M2"
+                }
             }
             "GET_PARAMETER" -> {
                 out.add(response(cseq, "Content-Type: text/parameters\r\n", getParameterBody(body)))
@@ -114,50 +126,39 @@ fun handle(message: String?): List<String> {
             "SET_PARAMETER" -> {
                 val trigger = applyParameters(body)
                 out.add(response(cseq, "", ""))
-                when (trigger) {
-                    "SETUP" -> {
-                        val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
-                        val transport = "Transport: RTP/AVP/UDP;unicast;client_port=" +
-                            "$activeRtpPort-${activeRtpPort + 1}\r\n"
-                        out.add(request("SETUP", url, transport, ""))
-                        state = "SETUP"
-                    }
-                    "PLAY" -> out.add(playRequest())
-                    "TEARDOWN" -> {
-                        out.add(teardownRequest())
-                        state = "TEARDOWN"
-                    }
-                    "PAUSE" -> {
-                        val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
-                        val extra = if (sessionId.isEmpty()) "" else "Session: $sessionId\r\n"
-                        out.add(request("PAUSE", url, extra, ""))
-                        state = "PAUSED"
-                    }
-                    else -> {
+                when {
+                    trigger !in OUTGOING_TRIGGERS -> {
                         if (state != "PLAYING" && formatChosen) {
                             state = "CONFIGURED"
                         }
                     }
+                    hasOutstandingTransaction() -> deferTrigger(trigger)
+                    else -> dispatchTrigger(trigger, out)
                 }
             }
             "TEARDOWN" -> {
+                abandonDeferredTrigger("incoming TEARDOWN")
                 out.add(response(cseq, "", ""))
                 state = "TEARDOWN"
             }
             else -> out.add(response(cseq, "", ""))
         }
         return out
+        }
     }
 
     fun requestIdr(): String {
+        synchronized(transactionLock) {
         if (state != "PLAYING" || hasOutstandingTransaction()) {
             return ""
         }
         return idrRequest()
+        }
     }
 
     /** WFD v2.1 section 6.5: exchange expiry terminates the session. */
     fun checkExchangeTimeout(): Boolean {
+        synchronized(transactionLock) {
         if (outstandingCseq < 0) {
             return false
         }
@@ -168,9 +169,11 @@ fun handle(message: String?): List<String> {
         outstandingMethod = ""
         outstandingKind = ""
         outstandingAtMs = -1L
+        abandonDeferredTrigger("exchange timeout")
         state = "ERROR"
         Log.w(TAG, "RTSP exchange timeout")
         return true
+        }
     }
 
     /**
@@ -180,6 +183,7 @@ fun handle(message: String?): List<String> {
      * best-effort nudge toward interactive encode when UIBC is active.
      */
     fun requestLatencyMode(mode: String): String {
+        synchronized(transactionLock) {
         if (state != "PLAYING" || hasOutstandingTransaction()) {
             return ""
         }
@@ -194,6 +198,7 @@ fun handle(message: String?): List<String> {
             "Content-Type: text/parameters\r\n",
             "microsoft_latency_management_capability: $normalized\r\n",
         )
+        }
     }
 
     /**
@@ -206,6 +211,7 @@ fun handle(message: String?): List<String> {
      * channel dials asynchronously; a TCP connection is not an M15 precondition.
      */
     fun requestUibcEnable(): String {
+        synchronized(transactionLock) {
         if (state != "PLAYING" || hasOutstandingTransaction() || uibcPort <= 0 || uibcEnabled) {
             return ""
         }
@@ -218,6 +224,7 @@ fun handle(message: String?): List<String> {
             "wfd_uibc_setting: enable\r\n",
             kind = "uibc-enable",
         )
+        }
     }
 
     private fun handleResponse(start: String, lines: List<String>, out: MutableList<String>) {
@@ -232,6 +239,7 @@ fun handle(message: String?): List<String> {
             outstandingMethod = ""
             outstandingKind = ""
             outstandingAtMs = -1L
+            abandonDeferredTrigger("late matching response")
             state = "ERROR"
             Log.w(TAG, "RTSP late response timeout")
             return
@@ -247,8 +255,10 @@ fun handle(message: String?): List<String> {
             // declined UIBC and the session keeps streaming without touch.
             if (kind == "uibc-enable") {
                 Log.i(TAG, "sink M15 enable rejected code=$code")
+                replayDeferredTrigger(out)
                 return
             }
+            abandonDeferredTrigger("rejected reply code=$code")
             state = "ERROR"
             return
         }
@@ -269,7 +279,10 @@ fun handle(message: String?): List<String> {
                 out.add(idrRequest())
             }
             "TEARDOWN" -> state = "TEARDOWN"
+            "PAUSE" -> state = "PAUSED"
         }
+
+        replayDeferredTrigger(out)
     }
 
     private fun playRequest(): String {
@@ -430,6 +443,73 @@ fun handle(message: String?): List<String> {
         return checkExchangeTimeout() || outstandingCseq >= 0
     }
 
+
+    /**
+     * Emit one admitted source trigger.
+     *
+     * PAUSE is intentionally uncommitted here: its state advances only when
+     * the matching 2xx reply arrives, so a rejected PAUSE cannot strand the
+     * session in a state the source never confirmed.
+     */
+    private fun dispatchTrigger(trigger: String, out: MutableList<String>) {
+        when (trigger) {
+            "SETUP" -> {
+                val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
+                val transport = "Transport: RTP/AVP/UDP;unicast;client_port=" +
+                    "$activeRtpPort-${activeRtpPort + 1}\r\n"
+                out.add(request("SETUP", url, transport, ""))
+                state = "SETUP"
+            }
+            "PLAY" -> out.add(playRequest())
+            "TEARDOWN" -> {
+                out.add(teardownRequest())
+                state = "TEARDOWN"
+            }
+            "PAUSE" -> {
+                val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
+                val extra = if (sessionId.isEmpty()) "" else "Session: $sessionId\r\n"
+                out.add(request("PAUSE", url, extra, ""))
+            }
+        }
+    }
+
+    /**
+     * Hold one source trigger while a sink request owns the wire.
+     *
+     * Capacity is exactly one slot: the first trigger is kept and any further
+     * trigger is refused and logged rather than queued, so the deferral can never
+     * grow. The owning exchange keeps its original deadline; deferring never
+     * extends it.
+     */
+    private fun deferTrigger(trigger: String) {
+        if (deferredTrigger != null) {
+            Log.w(TAG, "RTSP trigger refused, deferral slot busy: $trigger")
+            return
+        }
+        deferredTrigger = trigger
+        Log.i(TAG, "RTSP trigger deferred behind current exchange: $trigger")
+    }
+
+    /** End a deferred trigger with one explicit reason; never silently dropped. */
+    private fun abandonDeferredTrigger(reason: String) {
+        val abandoned = deferredTrigger ?: return
+        deferredTrigger = null
+        Log.w(TAG, "RTSP deferred trigger terminated ($reason): $abandoned")
+    }
+
+    /**
+     * Replay the one deferred trigger once the wire is free.
+     *
+     * Used by both the success path and the M15-rejection path so a
+     * refused UIBC enable can never leave the slot occupied forever.
+     */
+    private fun replayDeferredTrigger(out: MutableList<String>) {
+        if (outstandingCseq >= 0) return
+        val deferred = deferredTrigger ?: return
+        deferredTrigger = null
+        dispatchTrigger(deferred, out)
+    }
+
     private fun portField(value: String): Int {
         val match = Regex("port=(\\d+)").find(value) ?: return -1
         val port = match.groupValues[1].toIntOrNull() ?: return -1
@@ -464,6 +544,8 @@ fun handle(message: String?): List<String> {
 
     companion object {
         private const val TRANSACTION_TIMEOUT_MS = 5_000L
+        /** Source triggers that require the single outgoing transaction slot. */
+        private val OUTGOING_TRIGGERS = setOf("SETUP", "PLAY", "PAUSE", "TEARDOWN")
         private const val TAG = "MiraxUibc"
         private fun appendParam(sb: StringBuilder, name: String, value: String) {
             sb.append(name).append(": ").append(value).append("\r\n")

@@ -320,20 +320,45 @@ object UibcPackets {
      * Wrap a HID payload as one UIBC HIDC TCP message.
      */
     fun hidcPacket(hidType: Int, usage: Int, payload: ByteArray): ByteArray {
-        val bodyLen = 5 + payload.size
+        val out = ByteArray(hidcPacketSize(payload.size))
+        hidcPacketInto(out, 0, hidType, usage, payload)
+        return out
+    }
+
+    /** Total framed bytes for one HID payload, including header and even padding. */
+    internal fun hidcPacketSize(payloadSize: Int): Int {
+        val bodyLen = 5 + payloadSize
         val pad = if (bodyLen % 2 != 0) 1 else 0
-        val total = 4 + bodyLen + pad
+        return 4 + bodyLen + pad
+    }
+
+    /** Single shared framing encoder; writes one HIDC message at [offset]. */
+    private fun hidcPacketInto(out: ByteArray, offset: Int, hidType: Int, usage: Int, payload: ByteArray) {
+        val total = hidcPacketSize(payload.size)
+        out[offset] = 0
+        out[offset + 1] = 1
+        out[offset + 2] = ((total shr 8) and 0xFF).toByte()
+        out[offset + 3] = (total and 0xFF).toByte()
+        out[offset + 4] = 1
+        out[offset + 5] = hidType.toByte()
+        out[offset + 6] = usage.toByte()
+        out[offset + 7] = ((payload.size shr 8) and 0xFF).toByte()
+        out[offset + 8] = (payload.size and 0xFF).toByte()
+        payload.copyInto(out, offset + 9)
+    }
+
+    /** Frames the group's staged reports into the single owned 200-byte write. */
+    internal fun hidcContactGroup(reports: List<ByteArray>, hidType: Int): ByteArray {
+        var total = 0
+        for (report in reports) {
+            total += hidcPacketSize(report.size)
+        }
         val out = ByteArray(total)
-        out[0] = 0
-        out[1] = 1
-        out[2] = ((total shr 8) and 0xFF).toByte()
-        out[3] = (total and 0xFF).toByte()
-        out[4] = 1
-        out[5] = hidType.toByte()
-        out[6] = usage.toByte()
-        out[7] = ((payload.size shr 8) and 0xFF).toByte()
-        out[8] = (payload.size and 0xFF).toByte()
-        payload.copyInto(out, 9)
+        var offset = 0
+        for (report in reports) {
+            hidcPacketInto(out, offset, hidType, USAGE_INPUT_REPORT, report)
+            offset += hidcPacketSize(report.size)
+        }
         return out
     }
 
