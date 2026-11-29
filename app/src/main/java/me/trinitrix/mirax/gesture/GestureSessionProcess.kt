@@ -3,7 +3,10 @@ package me.trinitrix.mirax.gesture
 /** Managed broker slot for alternating standby/prewarm activations. */
 internal enum class BrokerSlot {
     A,
-    B,
+    B;
+
+    /** @return The other fixed slot, used for the next generation's standby. */
+    fun opposite(): BrokerSlot = if (this == A) B else A
 }
 
 /** Exact ordinary-broker identity and min eligibility; ABI admission belongs to the local contract. */

@@ -98,6 +98,9 @@ internal class AndroidGestureActivationBindings(
 
     override fun connection(tag: String, slot: BrokerSlot, events: Events): Connection = AndroidConnection(tag, slot, events)
 
+    /** The real Android boundary admits one extra unarmed binding pair for standby prewarm. */
+    override val standbySupported: Boolean get() = true
+
     override fun execute(action: Runnable): Boolean {
         io.launch { action.run() }
         return true

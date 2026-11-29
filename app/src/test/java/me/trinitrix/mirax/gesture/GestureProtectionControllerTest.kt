@@ -112,6 +112,7 @@ class GestureProtectionControllerTest {
         var onConnection: ((FakeConnection) -> Unit)? = null
         var rootCreations = 0
         val ownerTokens = mutableListOf<IBinder>()
+        override var standbySupported = false
 
         override fun preflight(): Failure? = AndroidGestureActivationBindings.preflightDecision(
             sdkInt = sdkInt,
@@ -175,14 +176,20 @@ class GestureProtectionControllerTest {
         }
         override fun fixedSession(binder: IBinder): IInterface {
             check(!conversionFailure) { "fixed interface unavailable" }
-            return connections.single { it.sessionEndpoint.binder === binder }.fixed
+            val matches = connections.filter { it.sessionEndpoint.binder === binder }
+            check(matches.size == 1) {
+                "fixed S1 Binder must identify exactly one connection, found ${matches.size} for $binder"
+            }
+            return matches.single().fixed
         }
         override fun root(session: IInterface, watchdog: IGestureLeaseService, lease: IBinder,
             broker: IManagedSessionBroker, lifetime: IBinder): Result<HostRootLifetime> = runCatching {
             check(isRootThread()) { "root factory off root looper" }
             check(!isMainThread())
             check(!rootFactoryFailure) { "root factory unavailable" }
-            val connection = connections.single { it.watchdog === watchdog && it.broker === broker }
+            val matches = connections.filter { it.watchdog === watchdog && it.broker === broker }
+            check(matches.size == 1) { "root peers must identify exactly one connection, found ${matches.size}" }
+            val connection = matches.single()
             assertThat(lease).isSameInstanceAs(connection.lease.binder)
             assertThat(lifetime).isSameInstanceAs(connection.lifetime.binder)
             assertThat(session).isSameInstanceAs(connection.fixed)
@@ -616,6 +623,185 @@ class GestureProtectionControllerTest {
             assertThat(connection.closeCalls).isEqualTo(1)
         }
         assertThat(slots).containsExactly(BrokerSlot.A, BrokerSlot.B, BrokerSlot.A).inOrder()
+    }
+
+    @Test
+    fun attachedEpochBindsExactlyOneUnarmedStandbyForTheOppositeSlot() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.attached()
+        fixture.pump()
+        assertThat(fixture.bindings.connections).hasSize(2)
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        assertThat(standby.slot).isEqualTo(live.slot.opposite())
+        assertThat(standby.tag).contains("standby")
+        // Unarmed means zero arming, renewal, session open, pairing, or window work on the standby.
+        assertThat(standby.renewTimes).isEmpty()
+        assertThat(standby.openCalls).isEqualTo(0)
+        assertThat(standby.ownerSeen).isNull()
+        assertThat(standby.adds).isEqualTo(0)
+        assertThat(standby.root).isNull()
+        assertThat(standby.wRegistered && standby.gRegistered).isTrue()
+        assertThat(fixture.bindings.log.filter { it.startsWith(standby.index.toString() + ":") })
+            .containsExactly("${standby.index}:bindW", "${standby.index}:registeredW",
+                "${standby.index}:bindG", "${standby.index}:registeredG").inOrder()
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun collapseAdoptsTheReadyStandbyWithoutAnyNewBinding() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.attached()
+        fixture.pump()
+        val first = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        val firstEpoch = (fixture.controller.state.value as State.Attached).epoch
+
+        // Panel expansion releases the live epoch but keeps the unarmed standby pair.
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        first.gEndpoint.die()
+        fixture.pump()
+
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        val adopted = fixture.controller.state.value
+        assertThat(adopted).isInstanceOf(State.Attached::class.java)
+        assertThat(adopted.epoch).isGreaterThan(firstEpoch)
+        // No third connection: the new generation reused the standby bindings.
+        assertThat(fixture.bindings.connections).hasSize(3)
+        assertThat(standby.armCalls).isEqualTo(1)
+        assertThat(standby.openCalls).isEqualTo(1)
+        assertThat(first.armCalls).isEqualTo(1)
+        assertThat(first.releaseCalls).isEqualTo(1)
+        // The adopted generation prewarmed exactly one new standby for the freed slot.
+        val next = fixture.bindings.connections.single { it.armCalls == 0 && it.openCalls == 0 }
+        assertThat(next.slot).isEqualTo(first.slot)
+        assertThat(next.renewTimes).isEmpty()
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun repeatedCollapseCyclesAlternateSlotsAndKeepPrewarmingOneStandby() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        val epochs = mutableListOf<Long>()
+        val armedStandbys = mutableListOf<Int>()
+        repeat(3) { round ->
+            val ready = fixture.bindings.connections.filter { it.armCalls == 0 && it.openCalls == 0 }
+            val live = if (round == 0) fixture.attached() else {
+                assertThat(fixture.controller.start()).isTrue()
+                fixture.pump()
+                ready.single()
+            }
+            fixture.pump()
+            epochs.add((fixture.controller.state.value as State.Attached).epoch)
+            assertThat(fixture.bindings.connections.count { it.armCalls == 0 && it.openCalls == 0 }).isAtMost(1)
+            armedStandbys.add(fixture.bindings.connections.count { it.armCalls == 1 })
+            fixture.controller.close(preserveStandby = true)
+            fixture.pump()
+            live.gEndpoint.die()
+            fixture.pump()
+        }
+        assertThat(epochs).containsExactly(1L, 2L, 3L).inOrder()
+        assertThat(armedStandbys).containsExactly(1, 2, 3).inOrder()
+    }
+
+    @Test
+    fun normalCloseTerminatesTheIdleStandbyPairWithoutTouchingTheLiveEpoch() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.attached()
+        fixture.pump()
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        fixture.controller.close()
+        fixture.pump()
+        assertThat(standby.removeCalls).isEqualTo(1)
+        assertThat(standby.unbindCalls).isEqualTo(1)
+        assertThat(standby.listenerRemovals).isEqualTo(1)
+        assertThat(standby.wEndpoint.recipients).isEmpty()
+        assertThat(standby.gEndpoint.recipients).isEmpty()
+        assertThat(live.releaseCalls).isEqualTo(1)
+        assertThat(live.closeCalls).isEqualTo(1)
+    }
+
+    @Test
+    fun lateOppositeDeathProofRetriesSuppressedStandby() {
+        // Documents the real dual-slot hazard, not the desired end state: when the adopted
+        // generation attaches before the opposite slot's death proof arrives, that late proof
+        // must not be misdelivered to the live epoch. This test pins the CURRENT misdelivery
+        // (BINDING_LOST on epoch 2) so #52's isolation work has a failing test to fix.
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        val first = fixture.attached()
+        fixture.pump()
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        val armed = fixture.bindings.connections.filter { it.armCalls == 1 }
+        assertThat(armed.size).isEqualTo(2)
+        val adopted = armed.single { it !== first }
+        assertThat(fixture.bindings.connections.count { it !== first && it !== adopted }).isEqualTo(0)
+        first.gEndpoint.die()
+        fixture.pump()
+        val misdelivered = fixture.controller.state.value as State.Unavailable
+        assertThat(misdelivered.epoch).isEqualTo(2L)
+        assertThat(misdelivered.failure.reason).isEqualTo(Reason.BINDING_LOST)
+        fixture.controller.close()
+        fixture.pump()
+    }
+
+    @Test
+    fun adoptedGenerationKeepsTheTouchFenceOnTheNewAdmissionOnly() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        val first = fixture.attached()
+        fixture.pump()
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        first.gEndpoint.die()
+        fixture.pump()
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        val adopted = fixture.controller.state.value as State.Attached
+        // Adoption always advances the epoch, so the product fence admits only the new admission:
+        // fence.stampDownTimeFence on re-admission drops the panel-spanning old press by down-time.
+        assertThat(adopted.epoch).isGreaterThan(first.let { 1L })
+        val fence = PictureGestureProtectionGate.EventFence(
+            activeAdmissionToken = adopted.epoch,
+            activeEpoch = adopted.epoch,
+            activeGeometryGeneration = 1L,
+            activeChannel = me.trinitrix.mirax.wfd.UibcTouchChannel.InputIdentity(1L, -1L),
+            lastAdmittedDownTime = 100L,
+        )
+        val stale = fence.checkTouch(
+            admissionToken = adopted.epoch,
+            epoch = adopted.epoch - 1L,
+            geometryGeneration = 1L,
+            channel = me.trinitrix.mirax.wfd.UibcTouchChannel.InputIdentity(1L, -1L),
+            eventDownTime = 90L,
+            isActionDown = true,
+            isActionCancel = false,
+            isActionUp = false,
+        )
+        assertThat(stale).isEqualTo(PictureGestureProtectionGate.TouchFenceResult.REJECT_STALE_EPOCH)
+        val fresh = fence.checkTouch(
+            admissionToken = adopted.epoch,
+            epoch = adopted.epoch,
+            geometryGeneration = 1L,
+            channel = me.trinitrix.mirax.wfd.UibcTouchChannel.InputIdentity(1L, -1L),
+            eventDownTime = 100L,
+            isActionDown = true,
+            isActionCancel = false,
+            isActionUp = false,
+        )
+        assertThat(fresh).isEqualTo(PictureGestureProtectionGate.TouchFenceResult.ADMIT)
+        fixture.closeAndObserve()
     }
 
     @Test

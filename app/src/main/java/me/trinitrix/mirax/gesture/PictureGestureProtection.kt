@@ -562,7 +562,8 @@ internal class PictureGestureProtection(
         }
         val proof = rootHandoff.controlProof(controller.state)
         invalidateAdmission()
-        controller.close()
+        // The panel keeps the unarmed standby for a fast collapse re-admission; the epoch itself dies.
+        controller.close(preserveStandby = true)
 
         var observer: Job? = null
         val request = ProtectionCloseRequest(proof.epoch) { completed, observed ->
