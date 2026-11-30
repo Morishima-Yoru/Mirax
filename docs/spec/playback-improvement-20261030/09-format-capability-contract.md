@@ -164,3 +164,10 @@ HEVC、色度重建、MS-MICE、新渲染器、驅動或 Windows 設定、自動
 - **布局閘門：** `PictureActivity.kt:155–158,1327–1336,1394–1404` 的觸控與 S Pen 共用已套用 frame。布局未套用或模式不符時不送新座標；匹配後沿用 `PictureTouchMap.kt:50–105` 換算。JVM 夾具驗證舊寬高與同尺寸位移等待期間不准入，布局完成後局部 `x=500` 換成 `500`。
 - **接觸釋放：** `PictureActivity.kt:1126–1156` 分別比對 frame 與舞台可視範圍，任一改變即結束舊接觸。`ACTUAL` 縮窗時子矩形不變，仍釋放接觸，但不要求額外布局；未恢復舞台與子 View 可見界線的錯誤比對。已核對 [複核發現](../../../.slim/deepwork/ply-ac-ledger-20261123/ply009-ac4-viewport-review.md) 對應的補丁。
 - **證據界線：** `%TEMP%/opencode/mirax/ply009-ac4-input-layout-20261127-03/exit.txt` = `0`，`green/build/app/test-results/testDebugUnitTest/` 原始 XML：`PicturePlacementTest` 8/8、`PictureContactStateTest` 16/16，零失敗、錯誤或跳過；五項輸入雜湊相符。JVM 只驗布局判斷、換算與接觸狀態；Activity 的釋放呼叫已核對原始碼，未驗 Android 時序或 Windows 實收。AC4 仍開放；未組裝或上機，無實測效能結論。
+
+### 2026-11-30 Round 2 項 5 畫質基線重記（`@7c2b925a`，僅記錄，不調優）
+
+- **功能**：驗收窗契約不變（`1920×1200@60`，`acceptance.md:39`）；兩窗 A2 + A3（APK `7c2b925a…707`）實選均為 `1440x900@60` 明示 mismatch（`logcat.txt:22`），`1920x1200@60` 缺席，30Hz 禁作基線；動態格式/座標世代/廣告項維持既有狀態。
+- **效能**：`N/A`（本單不宣稱延遲下降；`acceptance.md:62` 分列）。
+- **品質 blocked**：`displayed_pixels_verified=false` 全窗；photon `N/A`；UIBC RTT `N/A`；無 S Pen；現版影片層/音訊/觸控 `UNKNOWN`（`acceptance.md:54-57` 無法觀察不勾）。`35f1` 10min PASS 僅綁舊 `5636ff35`，不適用現行 `7c2b925a`。
+- **AC7 維持現狀**：僅保留窗口契約與分列紀錄；其餘 AC 勾選不動。詳見 [畫質基線](../../research/ply-quality-baseline-20261130.md)。

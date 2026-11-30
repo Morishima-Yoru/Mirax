@@ -163,3 +163,10 @@
   - `logcat.txt:22,38,66`：`source selected 1440x900@60 (mismatch: preferred 1440x2200@60)`、`decoder started c2.mtk.avc.decoder 1440x900@60`、`stream sps profile_idc=100 level_idc=51`（60Hz 實選且明示 mismatch）。
   - 品質對照 B（`35f1`/`a4c6`）無退步：`first_pes_to_first_codec_input=173.155 ms`、`pes_assembly_to_codec_input` `3.865/8.383/19.023 ms`、`decode p50=15.572 ms`、`present_dwell p50=4.837 ms`、`burst_suppressed=3`、RTP `36,569` 封包 0 漏 0 亂序。
 - **AC11 裁定 `[ ]`（PARTIAL / BLOCKED）**：現版於主機 `1440x900@60` 通過互動 60Hz 協商與明示 mismatch 實機核對；但本主機 `1920x1200` 僅供 `@23–30 Hz`（30Hz 禁作基線、顯示拓樸唯讀鎖定 `1440x900@60`）且零人工環境無實體 S Pen 輸入，兩項指定實機前提仍缺，故 AC11 誠實維持未勾；效能欄為 `not-applicable`（不宣稱延遲收益）。
+
+### 2026-11-30 Round 2 項 5 畫質基線重記（`@7c2b925a`，僅記錄，不調優）
+
+- **功能**：兩窗 A2 `3e3b07946d3b9acd45ec99b4e66209c4` + A3 `1af6d56f95f6c1ae21b88ee197d0bbc4`（APK `7c2b925a229ba81debbceef02ab682ac37270db08caa4008078c5f19c727c707`，握手完整）：`logcat.txt:7,16,22` 均為 `preferred=1440×2200@60 modes=4`、`M3 reply preferred 1440x2200@60`、`source selected 1440x900@60 (mismatch: preferred 1440x2200@60)`；`decoder started c2.mtk.avc.decoder 1440x900@60`（`:38`）、SPS `profile_idc=100 level_idc=51`（`:66-67`）。`1440x900@60` 記錄偏離：`1920x1200@60` 缺席、30Hz 禁作基線（`acceptance.md:41`）。
+- **效能**：`not-applicable`（本項不宣稱延遲/FPS 收益；`acceptance.md:62` 分列）。
+- **品質 blocked**：`displayed_pixels_verified=false` 全窗（A2/A3/35f1 `report.json:53`）；photon `N/A`；UIBC RTT `N/A`；無 S Pen；凍結素材影片層（文字/細線/彩色文字/快速動態/凍結，`acceptance.md:54`）無觀察 → `UNKNOWN`；音訊/觸控 `UNKNOWN`。`35f1` 10min PASS 僅綁舊 `5636ff35`，不適用現行 `7c2b925a`。
+- **AC11 維持 `[ ]` PARTIAL/BLOCKED**：無證不 tick。詳見 [畫質基線](../../research/ply-quality-baseline-20261130.md)。

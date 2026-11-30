@@ -136,3 +136,10 @@ SPS 沿用現有 `SpsParser`／parameter path；「只回傳可見寬高且沒�
 **仍未勾 2 條**：AC1 需依偏離門檻確認是否改變軟解後備行為（決策項）；AC11 需 PLY-001 合格窗口。
 
 **本節未改產品碼、未操作裝置。** 上述只是對現行源碼的核對。
+
+### 2026-11-30 Round 2 項 5 畫質基線重記（`@7c2b925a`，僅記錄，不調優）
+
+- **功能**：兩窗 A2 `3e3b07946d3b9acd45ec99b4e66209c4` + A3 `1af6d56f95f6c1ae21b88ee197d0bbc4`（APK `7c2b925a…707`，握手完整）：`decoder selected actual=c2.mtk.avc.decoder source=capability hardware=true mode=1440x900@60 supported=true performancePoint=true lowLatencyKeysAccepted=vendor vendorEffect=unknown`（`logcat.txt:38-40`）；SPS `profile_idc=100 level_idc=51`（`:66-67`）；offer cap `bitrate=20000kbps microsoft_max_bitrate=20000000`（`:7`）。現行 APK 重記補於既有 code7 紀錄之後。
+- **效能**：`not-applicable`（本單不宣稱延遲/FPS 收益；`acceptance.md:62` 分列）。
+- **品質 blocked**：`displayed_pixels_verified=false` 全窗；photon `N/A`；UIBC RTT `N/A`；無 S Pen；影片層/音訊/觸控 `UNKNOWN`。`35f1` 10min PASS 僅綁舊 `5636ff35`（且其 logcat 僅 tail，M4/decoder/SPS 缺席），不適用現行 `7c2b925a`。
+- **AC5/AC10 維持 `[x]`**：僅補現行 APK 重記，不新增宣稱；其餘 AC 勾選不動。詳見 [畫質基線](../../research/ply-quality-baseline-20261130.md)。
