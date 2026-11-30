@@ -1784,4 +1784,37 @@ class PictureGestureProtectionTest {
         assertThat(press.onUp(1, 200L)).isTrue()
         assertThat(press.onUp(1, 200L)).isFalse()
     }
+
+    @Test
+    fun shouldKeepStandby_requiresEveryProtectableCondition() {
+        assertThat(PictureGestureProtectionGate.shouldKeepStandby(
+            preferenceOn = true, hasPictureActivity = true, activityResumed = true,
+            isKeyguardLocked = false, hasFullscreenHost = true,
+        )).isTrue()
+        // Panel expansion or a confirmation dialog stealing decor focus must not discard the standby.
+        assertThat(PictureGestureProtectionGate.shouldKeepStandby(
+            preferenceOn = true, hasPictureActivity = true, activityResumed = true,
+            isKeyguardLocked = false, hasFullscreenHost = true,
+        )).isTrue()
+        assertThat(PictureGestureProtectionGate.shouldKeepStandby(
+            preferenceOn = false, hasPictureActivity = true, activityResumed = true,
+            isKeyguardLocked = false, hasFullscreenHost = true,
+        )).isFalse()
+        assertThat(PictureGestureProtectionGate.shouldKeepStandby(
+            preferenceOn = true, hasPictureActivity = false, activityResumed = true,
+            isKeyguardLocked = false, hasFullscreenHost = true,
+        )).isFalse()
+        assertThat(PictureGestureProtectionGate.shouldKeepStandby(
+            preferenceOn = true, hasPictureActivity = true, activityResumed = false,
+            isKeyguardLocked = false, hasFullscreenHost = true,
+        )).isFalse()
+        assertThat(PictureGestureProtectionGate.shouldKeepStandby(
+            preferenceOn = true, hasPictureActivity = true, activityResumed = true,
+            isKeyguardLocked = true, hasFullscreenHost = true,
+        )).isFalse()
+        assertThat(PictureGestureProtectionGate.shouldKeepStandby(
+            preferenceOn = true, hasPictureActivity = true, activityResumed = true,
+            isKeyguardLocked = false, hasFullscreenHost = false,
+        )).isFalse()
+    }
 }

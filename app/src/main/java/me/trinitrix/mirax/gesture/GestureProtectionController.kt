@@ -405,6 +405,7 @@ internal class GestureProtectionController internal constructor(private val bind
     private val standbySequence = AtomicLong(0L)
     // At most one unarmed standby pair; it survives a panel release and only a proven terminal clears it.
     private val standby = AtomicReference<GestureStandbyPrewarm?>(null)
+    private val standbyDiscardGeneration = AtomicLong(0L)
     private val current = AtomicReference<Epoch?>(null)
     // Per-controller slot retirement ledger: each value is the last epoch proven dead on that slot.
     private val slotRetirement = ReentrantLock()
@@ -427,7 +428,7 @@ internal class GestureProtectionController internal constructor(private val bind
             val number = sequence.incrementAndGet()
             val witness = AtomicReference<IBinder?>()
             observations.managedWitness = witness
-            val slot = if (number % 2L == 1L) BrokerSlot.A else BrokerSlot.B
+            val slot = BrokerSlot.forEpoch(number)
             Epoch(number, "mirax-gesture-$instanceTag-$number", slot, ManagedRetirement(number, mutableState, witness)).also {
                 current.set(it)
             }
@@ -451,15 +452,7 @@ internal class GestureProtectionController internal constructor(private val bind
             }
             if (!live(epoch)) return@worker
             epoch.owner.set(bindings.ownerDeath())
-            when (adoptStandby(epoch)) {
-                StandbyAdoption.ADOPTED -> {
-                    starting(epoch, Stage.BINDING)
-                    bootstrap(epoch)
-                    return@worker
-                }
-                StandbyAdoption.NONE -> Unit
-            }
-            val connection = bindings.connection(epoch.tag, epoch.slot, object : Events {
+            val epochEvents = object : Events {
                 override fun watchdogConnected(watchdog: IGestureLeaseService) {
                     receive(epoch, Member.WATCHDOG, watchdog, epoch.wSeen, epoch.watchdog, IGestureLeaseService.DESCRIPTOR)
                 }
@@ -474,7 +467,9 @@ internal class GestureProtectionController internal constructor(private val bind
                         retirementTrace?.mark(RetirementTrace.Point.DEATH_DISPATCH_EXIT)
                     }
                 }
-            })
+            }
+            if (adoptStandby(epoch, epochEvents)) return@worker
+            val connection = bindings.connection(epoch.tag, epoch.slot, epochEvents)
             epoch.connection.set(connection)
             if (!live(epoch)) {
                 cleanup(epoch)
@@ -501,6 +496,7 @@ internal class GestureProtectionController internal constructor(private val bind
 
     /** Discards exactly the one unarmed standby pair, if any. Never touches the live epoch. */
     private fun clearStandby() {
+        standbyDiscardGeneration.incrementAndGet()
         standby.getAndSet(null)?.close()
     }
 
@@ -512,9 +508,11 @@ internal class GestureProtectionController internal constructor(private val bind
      * @param epoch Terminal epoch whose managed death proof just became available.
      */
     private fun markSlotDeathProven(epoch: Epoch) {
-        slotRetirement.withLock { slotRetiredEpoch[epoch.slot] = epoch.number }
-        val live = current.get()
-        if (live != null && live.attached.get()) startStandby(live)
+        slotRetirement.withLock {
+            slotRetiredEpoch[epoch.slot] = maxOf(slotRetiredEpoch[epoch.slot] ?: 0L, epoch.number)
+        }
+        val currentEpoch = current.get()
+        if (currentEpoch != null && live(currentEpoch) && currentEpoch.attached.get()) startStandby(currentEpoch)
     }
 
     /**
@@ -526,7 +524,7 @@ internal class GestureProtectionController internal constructor(private val bind
         val previousOwner = sequence.get().let { current ->
             var candidate = current
             while (candidate > 0L) {
-                val candidateSlot = if (candidate % 2L == 1L) BrokerSlot.A else BrokerSlot.B
+                val candidateSlot = BrokerSlot.forEpoch(candidate)
                 if (candidateSlot == slot) break
                 candidate--
             }
@@ -552,17 +550,24 @@ internal class GestureProtectionController internal constructor(private val bind
         if (!slotAdmitsStandby(slot)) return
         if (!epoch.standbyRequested.compareAndSet(false, true)) return
         val tag = "mirax-gesture-$instanceTag-standby-${standbySequence.incrementAndGet()}"
-        worker(epoch, Reason.BINDING_FAILED, "standby bind") {
-            if (!live(epoch) || standby.get() != null) return@worker
+        val discardGen = standbyDiscardGeneration.get()
+        val task = Runnable {
+            if (standbyDiscardGeneration.get() != discardGen || current.get() !== epoch || standby.get() != null) return@Runnable
             val created = try {
-                GestureStandbyPrewarm(tag, slot) { events -> bindings.connection(tag, slot, events) }
+                GestureStandbyPrewarm(tag, slot, onDiscard = { standby.compareAndSet(it, null) }) { events ->
+                    bindings.connection(tag, slot, events)
+                }
             } catch (error: Throwable) {
                 Log.d(TAG, "epoch=${epoch.number} standby connection unavailable", error)
-                return@worker
+                return@Runnable
             }
             if (!standby.compareAndSet(null, created)) {
                 created.close()
-                return@worker
+                return@Runnable
+            }
+            if (standbyDiscardGeneration.get() != discardGen || current.get() !== epoch) {
+                if (standby.compareAndSet(created, null)) created.close()
+                return@Runnable
             }
             try {
                 val bound = created.issueBinds(
@@ -571,75 +576,63 @@ internal class GestureProtectionController internal constructor(private val bind
                 )
                 if (!bound) {
                     if (standby.compareAndSet(created, null)) created.close()
-                    return@worker
+                    return@Runnable
                 }
             } catch (error: Throwable) {
                 Log.d(TAG, "epoch=${epoch.number} standby bind failed", error)
                 if (standby.compareAndSet(created, null)) created.close()
-                return@worker
+                return@Runnable
             }
-            if (!live(epoch)) {
+            if (standbyDiscardGeneration.get() != discardGen) {
                 if (standby.compareAndSet(created, null)) created.close()
-                return@worker
+                return@Runnable
             }
             Log.d(TAG, "epoch=${epoch.number} standby bound slot=$slot tag=$tag")
         }
+        try {
+            if (!bindings.execute(task)) {
+                Log.d(TAG, "epoch=${epoch.number} standby IO rejected; live epoch undisturbed")
+            }
+        } catch (error: Throwable) {
+            Log.d(TAG, "epoch=${epoch.number} standby IO dispatch failed; live epoch undisturbed", error)
+        }
     }
 
-    /** How a new epoch relates to the surviving standby, if any. */
-    private enum class StandbyAdoption { ADOPTED, NONE }
-
     /**
+     * Hands the surviving standby to a new epoch, including while it is still binding.
+     *
      * @param epoch New epoch that may adopt the standby bound for its own slot.
-     * @return ADOPTED when ready peers were installed and binding must be skipped, NONE when no
-     * usable standby exists and the normal cold path runs. A standby for the other slot is kept
-     * because it still belongs to a future generation; a same-slot standby that is still binding
-     * or poisoned is discarded so the epoch falls back to a single clean cold bind.
+     * @param epochEvents New epoch's callbacks receiving already-connected and late peers.
+     * @return Whether the standby was claimed; true means binding must be skipped. A standby for
+     * the other slot is kept because it still belongs to a future generation; a same-slot standby
+     * that is poisoned is discarded so the epoch falls back to a single clean cold bind.
      */
-    private fun adoptStandby(epoch: Epoch): StandbyAdoption {
-        val created = standby.get() ?: return StandbyAdoption.NONE
-        if (created.slot != epoch.slot) return StandbyAdoption.NONE
-        if (!created.isReady()) {
-            if (standby.compareAndSet(created, null)) created.close()
-            return StandbyAdoption.NONE
-        }
-        // Claim the standby slot first: after consume() the peers are detached and must land on
-        // this epoch, so a lost claim race must fall back before consuming, never after.
-        if (!standby.compareAndSet(created, null)) return StandbyAdoption.NONE
-        val peers = created.consume { member, detail, cause ->
-            retirementTrace?.mark(RetirementTrace.Point.DEATH_DISPATCH_ENTER)
-            try {
-                if (live(epoch)) unavailable(epoch, Failure(Reason.BINDING_LOST, "$member: $detail", cause))
-            } finally {
-                retirementTrace?.mark(RetirementTrace.Point.DEATH_DISPATCH_EXIT)
-            }
-        }
-        if (peers == null) {
+    private fun adoptStandby(epoch: Epoch, epochEvents: Events): Boolean {
+        val created = standby.get() ?: return false
+        if (created.slot != epoch.slot) return false
+        // Claim the standby slot first: after adopt() the peers are detached and must land on
+        // this epoch, so a lost claim race must fall back before adopting, never after.
+        if (!standby.compareAndSet(created, null)) return false
+        val adopted = created.adopt(epochEvents)
+        if (adopted == null) {
             created.close()
-            return StandbyAdoption.NONE
+            return false
         }
-        val (watchdog, broker) = peers
-        try {
-            val watchdogLink = deathLink(epoch, watchdog.binder, "WATCHDOG Binder died")
-            link(epoch, watchdogLink)
-            epoch.watchdog.set(Peer(watchdog.service, watchdogLink).also { it.ready.set(true) })
-            val brokerLink = deathLink(epoch, broker.binder, "MANAGED Binder died", managed = true)
-            link(epoch, brokerLink)
-            epoch.managed.set(Peer(broker.service, brokerLink).also { it.ready.set(true) })
-            epoch.wSeen.set(true)
-            epoch.gSeen.set(true)
-            epoch.wBind.begun.set(true)
-            epoch.wBind.finished.set(true)
-            epoch.gBind.begun.set(true)
-            epoch.gBind.finished.set(true)
-            epoch.connection.set(created.connection)
-        } catch (error: Throwable) {
-            Log.d(TAG, "epoch=${epoch.number} standby adoption failed", error)
-            created.closeForFailedAdoption()
-            return StandbyAdoption.NONE
+        epoch.connection.set(created.connection)
+        epoch.wBind.begun.set(true)
+        epoch.wBind.finished.set(true)
+        epoch.gBind.begun.set(true)
+        epoch.gBind.finished.set(true)
+        if (!live(epoch)) {
+            cleanup(epoch)
+            return true
         }
-        Log.d(TAG, "epoch=${epoch.number} adopted standby slot=${created.slot}")
-        return StandbyAdoption.ADOPTED
+        starting(epoch, Stage.BINDING)
+        adopted.watchdog?.let { epochEvents.watchdogConnected(it) }
+        adopted.broker?.let { epochEvents.managedConnected(it) }
+        Log.d(TAG, "epoch=${epoch.number} adopted standby slot=${created.slot} " +
+            "wReady=${adopted.watchdog != null} gReady=${adopted.broker != null}")
+        return true
     }
 
     /** @return Whether only this exact epoch can still admit work. */
@@ -1260,6 +1253,11 @@ internal class GestureProtectionController internal constructor(private val bind
     private fun issue(epoch: Epoch, cause: Failure) {
         Log.e(TAG, "epoch=${epoch.number} ${cause.detail}", cause.cause)
         synchronized(epoch) { epoch.issues.add(cause) }
+        // A cleanup failure landing after a STOPPED terminal must not keep a preserved standby.
+        if (cause.reason == Reason.CLEANUP_FAILED) {
+            Log.d(TAG, "epoch=${epoch.number} standby discarded after cleanup failure")
+            clearStandby()
+        }
         if (live(epoch)) unavailable(epoch, cause) else refreshTerminal(epoch)
     }
 

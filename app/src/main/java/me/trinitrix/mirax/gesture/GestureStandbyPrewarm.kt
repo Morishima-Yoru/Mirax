@@ -3,14 +3,9 @@ package me.trinitrix.mirax.gesture
 import android.os.IBinder
 import android.os.IInterface
 import android.util.Log
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 import me.trinitrix.mirax.gesture.GestureProtectionController.Connection
 import me.trinitrix.mirax.gesture.GestureProtectionController.Events
 import me.trinitrix.mirax.gesture.GestureProtectionController.Member
-
-/** Loss callback shared by the pre-adoption standby and its adopting epoch. */
-internal typealias StandbyLost = (Member, String, Throwable?) -> Unit
 
 /**
  * One unarmed standby binding pair kept ready for collapse recovery.
@@ -26,45 +21,52 @@ internal typealias StandbyLost = (Member, String, Throwable?) -> Unit
  *
  * @param tag Unique activation tag for this standby's own Shizuku/AMS bindings.
  * @param slot Fixed dedicated broker slot this standby owns.
+ * @param onDiscard Clears the controller's standby reference when this standby discards itself.
  * @param connect Creates the standby-only binding boundary from this standby's own [Events].
  */
 internal class GestureStandbyPrewarm(
     val tag: String,
     val slot: BrokerSlot,
+    private val onDiscard: (GestureStandbyPrewarm) -> Unit = {},
     connect: (Events) -> Connection,
 ) {
     /** Standby lifecycle; READY means both peers connected and linked, still unarmed. */
-    enum class Phase { BINDING, READY, CONSUMED, CLOSED }
+    enum class Phase { CREATED, BINDING, READY, CONSUMED, CLOSED }
 
     /** One connected standby peer with the pre-adoption death link that discards it. */
     class StandbyPeer<T : IInterface>(val service: T, val binder: IBinder, val death: IBinder.DeathRecipient)
 
-    private val wPeer = AtomicReference<StandbyPeer<IGestureLeaseService>?>(null)
-    private val gPeer = AtomicReference<StandbyPeer<IManagedSessionBroker>?>(null)
-    private val wSeen = AtomicBoolean(false)
-    private val gSeen = AtomicBoolean(false)
-    private val phase = AtomicReference(Phase.BINDING)
-    private val adoptedLost = AtomicReference<StandbyLost?>(null)
-    // Guarded by synchronized(this); read by close() to remove only what was actually issued.
+    /** Adopted peers; null members are still binding and arrive later via forwarded callbacks. */
+    class AdoptedStandby(val watchdog: IGestureLeaseService?, val broker: IManagedSessionBroker?)
+
+    // All guarded by synchronized(this); Binder IPC never runs under the monitor except issueBinds.
+    private var phase = Phase.CREATED
     private var wBindIssued = false
     private var gBindIssued = false
+    private var wPeer: StandbyPeer<IGestureLeaseService>? = null
+    private var gPeer: StandbyPeer<IManagedSessionBroker>? = null
+    private var wSeen = false
+    private var gSeen = false
+    private var adoptedEvents: Events? = null
 
     /** Binding callbacks: pre-adoption they pin peers or discard, post-adoption they only forward loss. */
     val events: Events = object : Events {
         override fun watchdogConnected(watchdog: IGestureLeaseService) {
-            if (adoptedLost.get() == null) offerPeer(wSeen, wPeer, watchdog)
+            offerPeer(isWatchdog = true, service = watchdog)
         }
 
         override fun managedConnected(broker: IManagedSessionBroker) {
-            if (adoptedLost.get() == null) offerPeer(gSeen, gPeer, broker)
+            offerPeer(isWatchdog = false, service = broker)
         }
 
         override fun lost(member: Member, detail: String, cause: Throwable?) {
-            val adopted = adoptedLost.get()
-            if (adopted == null) {
+            val adopted = synchronized(this@GestureStandbyPrewarm) { adoptedEvents }
+            if (adopted != null) {
+                adopted.lost(member, detail, cause)
+            } else {
                 Log.d(TAG, "tag=$tag standby lost $member before adoption: $detail")
                 close()
-            } else adopted(member, detail, cause)
+            }
         }
     }
 
@@ -72,107 +74,199 @@ internal class GestureStandbyPrewarm(
     val connection: Connection = connect(events)
 
     /**
+     * Unlinks one standby death link quietly.
+     *
+     * @param binder Pinned peer binder.
+     * @param death Pre-adoption recipient.
+     * @param context Distinct W/G phase for the discard log.
+     */
+    private fun unlinkQuietly(binder: IBinder, death: IBinder.DeathRecipient, context: String) {
+        runCatching { binder.unlinkToDeath(death, 0) }
+            .onFailure { Log.w(TAG, "tag=$tag $context failed", it) }
+    }
+
+    /**
      * Links one peer's death and records it; a link completing after closure is removed again.
      *
-     * @param seen First-connection guard for this member; a second connection is ignored.
-     * @param target Peer holder receiving the linked standby peer.
+     * @param isWatchdog Whether this peer is the W side; false means the G side.
      * @param service Connected interface whose Binder identity is pinned here.
      */
-    private fun <T : IInterface> offerPeer(
-        seen: AtomicBoolean,
-        target: AtomicReference<StandbyPeer<T>?>,
-        service: T,
-    ) {
-        if (phase.get() != Phase.BINDING || !seen.compareAndSet(false, true)) return
-        val binder = try {
+    private fun offerPeer(isWatchdog: Boolean, service: IInterface) {
+        val side = if (isWatchdog) "W" else "G"
+        var consumedPhase = false
+        var consumedEvents: Events? = null
+        var consumedDuplicate = false
+        var shouldReturn = false
+        var isDuplicate = false
+        synchronized(this) {
+            if (phase == Phase.CONSUMED) {
+                if (if (isWatchdog) wSeen else gSeen) {
+                    consumedDuplicate = true
+                } else {
+                    if (isWatchdog) wSeen = true else gSeen = true
+                    consumedPhase = true
+                    consumedEvents = adoptedEvents
+                }
+            } else if (phase == Phase.CREATED || phase == Phase.CLOSED) {
+                shouldReturn = true
+            } else if (if (isWatchdog) wSeen else gSeen) {
+                isDuplicate = true
+            } else {
+                if (isWatchdog) wSeen = true else gSeen = true
+            }
+        }
+        if (consumedDuplicate) {
+            Log.d(TAG, "tag=$tag standby duplicate $side callback after adoption discarded")
+            return
+        }
+        if (consumedPhase) {
+            if (consumedEvents == null) return
+            if (isWatchdog) consumedEvents.watchdogConnected(service as IGestureLeaseService)
+            else consumedEvents.managedConnected(service as IManagedSessionBroker)
+            return
+        }
+        if (shouldReturn) return
+        if (isDuplicate) {
+            close()
+            return
+        }
+        val binder: IBinder? = try {
             service.asBinder()
         } catch (error: Exception) {
             Log.w(TAG, "tag=$tag standby peer Binder unavailable", error)
+            close()
             return
-        } ?: return
-        if (phase.get() != Phase.BINDING) return
+        }
+        if (binder == null || !binder.isBinderAlive) {
+            Log.w(TAG, "tag=$tag standby peer Binder dead on arrival")
+            close()
+            return
+        }
         val death = IBinder.DeathRecipient { close() }
         try {
             binder.linkToDeath(death, 0)
         } catch (error: Exception) {
             Log.w(TAG, "tag=$tag standby peer already dead", error)
+            close()
             return
         }
-        // The standby may have been discarded while linkToDeath was in flight.
-        if (phase.get() != Phase.BINDING) {
-            runCatching { binder.unlinkToDeath(death, 0) }
-                .onFailure { Log.w(TAG, "tag=$tag standby late unlink failed", it) }
+        if (!binder.isBinderAlive) {
+            unlinkQuietly(binder, death, "standby $side unlink after death")
+            close()
             return
         }
-        target.set(StandbyPeer(service, binder, death))
-        if (wPeer.get() != null && gPeer.get() != null) phase.compareAndSet(Phase.BINDING, Phase.READY)
+        var forwardAfterAdopt: Events? = null
+        var unlinkLate = false
+        synchronized(this) {
+            if (phase == Phase.CONSUMED) {
+                forwardAfterAdopt = adoptedEvents
+                if (forwardAfterAdopt == null) unlinkLate = true
+            } else if (phase != Phase.BINDING) {
+                unlinkLate = true
+            } else {
+                if (isWatchdog) {
+                    wPeer = StandbyPeer(service as IGestureLeaseService, binder, death)
+                } else {
+                    gPeer = StandbyPeer(service as IManagedSessionBroker, binder, death)
+                }
+                if (wPeer != null && gPeer != null) phase = Phase.READY
+            }
+        }
+        if (forwardAfterAdopt != null) {
+            unlinkQuietly(binder, death, "standby $side unlink before forward")
+            val forward: Events = forwardAfterAdopt
+            if (isWatchdog) forward.watchdogConnected(service as IGestureLeaseService)
+            else forward.managedConnected(service as IManagedSessionBroker)
+            return
+        }
+        if (unlinkLate) {
+            unlinkQuietly(binder, death, "standby $side late unlink")
+        }
     }
 
     /** @return Current phase; CONSUMED and CLOSED never change again. */
-    fun currentPhase(): Phase = phase.get()
+    fun currentPhase(): Phase = synchronized(this) { phase }
 
     /** @return Whether both peers are connected and linked while still unarmed. */
-    fun isReady(): Boolean = phase.get() == Phase.READY && wPeer.get() != null && gPeer.get() != null
+    fun isReady(): Boolean = synchronized(this) { phase == Phase.READY && wPeer != null && gPeer != null }
 
     /**
      * Issues both standby binds exactly once unless the standby is already gone.
      * A bind that throws leaves only the members issued before it; the caller must discard this
      * standby so those registrations are removed.
      *
-     * @param bindWatchdog Issues the W bind; runs only while this standby is still BINDING.
+     * @param bindWatchdog Issues the W bind; runs only while this standby is still CREATED.
      * @param bindManaged Issues the G bind; runs only after the W bind was issued.
      * @return Whether both binds were issued.
      */
-    fun issueBinds(bindWatchdog: () -> Unit, bindManaged: () -> Unit): Boolean = synchronized(this) {
-        if (phase.get() != Phase.BINDING) return false
-        bindWatchdog()
-        wBindIssued = true
-        bindManaged()
-        gBindIssued = true
-        true
-    }
-
-    /**
-     * @param lost Adopting epoch's own loss callback, installed before the peers are handed over.
-     * @return The adopted peers, or null unless READY; adoption happens at most once.
-     * This standby's pre-adoption death recipients are unlinked here so the epoch owns them next.
-     */
-    fun consume(lost: StandbyLost): Pair<StandbyPeer<IGestureLeaseService>, StandbyPeer<IManagedSessionBroker>>? {
-        if (!phase.compareAndSet(Phase.READY, Phase.CONSUMED)) return null
-        val watchdog = wPeer.getAndSet(null) ?: return null
-        val broker = gPeer.getAndSet(null) ?: return null
-        runCatching { watchdog.binder.unlinkToDeath(watchdog.death, 0) }
-            .onFailure { Log.w(TAG, "tag=$tag standby W unlink before adoption failed", it) }
-        runCatching { broker.binder.unlinkToDeath(broker.death, 0) }
-            .onFailure { Log.w(TAG, "tag=$tag standby G unlink before adoption failed", it) }
-        adoptedLost.set(lost)
-        return watchdog to broker
-    }
-
-    /**
-     * Releases a consumed standby whose adoption failed partway: the peers are already detached,
-     * so the bindings must be removed here instead of kept for an epoch that never took them.
-     * Only the adopting epoch calls this, only after a failed adoption.
-     */
-    fun closeForFailedAdoption() {
-        var removeWatchdog = false
-        var unbindManaged = false
+    fun issueBinds(bindWatchdog: () -> Unit, bindManaged: () -> Unit): Boolean {
+        var removeWatchdogOnly = false
+        var removeManagedOnly = false
         synchronized(this) {
-            phase.set(Phase.CLOSED)
-            removeWatchdog = wBindIssued
-            unbindManaged = gBindIssued
+            if (phase != Phase.CREATED) return false
+            phase = Phase.BINDING
+            bindWatchdog()
+            if (phase == Phase.CLOSED) {
+                removeWatchdogOnly = true
+            } else {
+                wBindIssued = true
+            }
+            if (removeWatchdogOnly) {
+                // Fall through to outside-lock removal below.
+            } else {
+                bindManaged()
+                if (phase == Phase.CLOSED) {
+                    // Reentrant close already removed W; only the fresh G registration remains.
+                    removeManagedOnly = true
+                } else {
+                    gBindIssued = true
+                }
+            }
+            if (removeWatchdogOnly || removeManagedOnly) {
+                // Exit synchronized block; removals run outside the monitor.
+            } else {
+                return true
+            }
         }
-        adoptedLost.set(null)
-        if (removeWatchdog) {
+        if (removeWatchdogOnly) {
             runCatching { connection.removeWatchdog() }
-                .onFailure { Log.w(TAG, "tag=$tag standby W removal after failed adoption failed", it) }
+                .onFailure { Log.w(TAG, "tag=$tag standby W removal after reentrant close failed", it) }
+            return false
         }
-        if (unbindManaged) {
+        if (removeManagedOnly) {
             runCatching { connection.unbindManaged() }
-                .onFailure { Log.w(TAG, "tag=$tag standby G unbind after failed adoption failed", it) }
+                .onFailure { Log.w(TAG, "tag=$tag standby G unbind after reentrant close failed", it) }
+            return false
         }
-        runCatching { connection.stopWatchingManager() }
-            .onFailure { Log.w(TAG, "tag=$tag standby manager unwatch after failed adoption failed", it) }
+        return false
+    }
+
+    /**
+     * Hands this standby to an epoch, including while peers are still binding.
+     *
+     * @param epochEvents Adopting epoch's callbacks receiving already-connected peers and late arrivals.
+     * @return The connected peers (null members arrive later), or null unless both binds were issued.
+     */
+    fun adopt(epochEvents: Events): AdoptedStandby? {
+        val watchdog: StandbyPeer<IGestureLeaseService>?
+        val broker: StandbyPeer<IManagedSessionBroker>?
+        synchronized(this) {
+            if ((phase != Phase.BINDING && phase != Phase.READY) || !wBindIssued || !gBindIssued) return null
+            if (wPeer?.binder?.isBinderAlive == false || gPeer?.binder?.isBinderAlive == false) return null
+            phase = Phase.CONSUMED
+            adoptedEvents = epochEvents
+            watchdog = wPeer
+            broker = gPeer
+            wPeer = null
+            gPeer = null
+        }
+        watchdog?.let {
+            unlinkQuietly(it.binder, it.death, "standby W unlink before adoption")
+        }
+        broker?.let {
+            unlinkQuietly(it.binder, it.death, "standby G unlink before adoption")
+        }
+        return AdoptedStandby(watchdog?.service, broker?.service)
     }
 
     /**
@@ -181,29 +275,32 @@ internal class GestureStandbyPrewarm(
      * adopting epoch.
      */
     fun close() {
-        var previous = Phase.CLOSED
-        var watchdog: StandbyPeer<IGestureLeaseService>? = null
-        var broker: StandbyPeer<IManagedSessionBroker>? = null
-        var removeWatchdog = false
-        var unbindManaged = false
+        val watchdog: StandbyPeer<IGestureLeaseService>?
+        val broker: StandbyPeer<IManagedSessionBroker>?
+        val removeWatchdog: Boolean
+        val unbindManaged: Boolean
         synchronized(this) {
-            previous = phase.getAndSet(Phase.CLOSED)
-            watchdog = wPeer.getAndSet(null)
-            broker = gPeer.getAndSet(null)
+            if (phase == Phase.CLOSED || phase == Phase.CONSUMED) return
+            phase = Phase.CLOSED
+            watchdog = wPeer
+            broker = gPeer
+            wPeer = null
+            gPeer = null
+            adoptedEvents = null
             removeWatchdog = wBindIssued
             unbindManaged = gBindIssued
         }
         watchdog?.let {
-            runCatching { it.binder.unlinkToDeath(it.death, 0) }
-                .onFailure { error -> Log.w(TAG, "tag=$tag standby W unlink on discard failed", error) }
+            unlinkQuietly(it.binder, it.death, "standby W unlink on discard")
         }
         broker?.let {
-            runCatching { it.binder.unlinkToDeath(it.death, 0) }
-                .onFailure { error -> Log.w(TAG, "tag=$tag standby G unlink on discard failed", error) }
+            unlinkQuietly(it.binder, it.death, "standby G unlink on discard")
         }
-        if (previous == Phase.CLOSED || previous == Phase.CONSUMED) return
-        adoptedLost.set(null)
-        // The manager listener is added when the connection is created, so it is always removed.
+        try {
+            onDiscard(this)
+        } catch (error: Exception) {
+            Log.w(TAG, "tag=$tag standby onDiscard failed", error)
+        }
         if (removeWatchdog) {
             runCatching { connection.removeWatchdog() }
                 .onFailure { Log.w(TAG, "tag=$tag standby W removal on discard failed", it) }

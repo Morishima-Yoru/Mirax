@@ -7,6 +7,15 @@ internal enum class BrokerSlot {
 
     /** @return The other fixed slot, used for the next generation's standby. */
     fun opposite(): BrokerSlot = if (this == A) B else A
+
+    /** @return Watchdog process suffix isolating this slot's lease service. */
+    fun watchdogProcessSuffix(): String =
+        if (this == A) GestureSessionProcess.WATCHDOG_SLOT_A_SUFFIX else GestureSessionProcess.WATCHDOG_SLOT_B_SUFFIX
+
+    companion object {
+        /** @return Fixed slot for the epoch number, odd for A and even for B. */
+        fun forEpoch(number: Long): BrokerSlot = if (number % 2L == 1L) A else B
+    }
 }
 
 /** Exact ordinary-broker identity and min eligibility; ABI admission belongs to the local contract. */
@@ -14,6 +23,8 @@ internal object GestureSessionProcess {
     const val APP_PACKAGE = "me.trinitrix.mirax"
     const val SLOT_A_PROCESS_NAME = "$APP_PACKAGE:gesture_slot_a"
     const val SLOT_B_PROCESS_NAME = "$APP_PACKAGE:gesture_slot_b"
+    const val WATCHDOG_SLOT_A_SUFFIX = "gesture_lease_a"
+    const val WATCHDOG_SLOT_B_SUFFIX = "gesture_lease_b"
 
     /** @return Whether only the dedicated broker must skip normal Mirax application initialization. */
     fun isBrokerProcess(processName: String?): Boolean =

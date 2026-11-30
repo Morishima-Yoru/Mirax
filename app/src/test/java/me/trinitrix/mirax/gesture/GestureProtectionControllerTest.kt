@@ -99,6 +99,8 @@ class GestureProtectionControllerTest {
         var selectedMode: Boolean? = null
         var contractProbes = 0
         var rejectNextIO = false
+        // Passes one execute, then rejects the following one; arms standby-task rejection past cancelTimeout.
+        var passOneThenRejectNext = false
         var rejectMain = false
         var rejectTimeout = false
         var conversionFailure = false
@@ -134,6 +136,12 @@ class GestureProtectionControllerTest {
             if (rejectNextIO) {
                 rejectNextIO = false
                 return false
+            }
+            if (passOneThenRejectNext) {
+                passOneThenRejectNext = false
+                workers.addLast(action)
+                rejectNextIO = true
+                return true
             }
             workers.addLast(action)
             return true
@@ -314,6 +322,8 @@ class GestureProtectionControllerTest {
         var requireRegisteredOnRemove = false
         var wRegistered = false
         var gRegistered = false
+        var deferWatchdogConnect = false
+        var deferManagedConnect = false
         var onBindW: (() -> Unit)? = null
         var onBindG: (() -> Unit)? = null
         var onArm: (() -> Unit)? = null
@@ -481,7 +491,7 @@ class GestureProtectionControllerTest {
             onBindW?.invoke()
             wRegistered = true
             bindings.log += "$index:registeredW"
-            events.watchdogConnected(watchdog)
+            if (!deferWatchdogConnect) events.watchdogConnected(watchdog)
         }
         override fun bindManaged() {
             bindings.log += "$index:bindG"
@@ -489,7 +499,7 @@ class GestureProtectionControllerTest {
             onBindG?.invoke()
             gRegistered = true
             bindings.log += "$index:registeredG"
-            events.managedConnected(broker)
+            if (!deferManagedConnect) events.managedConnected(broker)
         }
         override fun removeWatchdog() {
             removeCalls++
@@ -818,14 +828,13 @@ class GestureProtectionControllerTest {
     @Test
     fun lateOppositeDeathProofAdmitsTheSuppressedStandbyWithoutConflict() {
         // #52 AC4: no standby is prewarmed for the opposite slot before its previous death proof
-        // arrives. The Fake delivers one endpoint death to every recipient on it, so the live
-        // adopted epoch is killed here too; assert the suppression half (no standby before the
-        // proof) and the recovery half (the next cold epoch attaches and prewarms exactly one
-        // standby for the freed slot). Real per-slot death isolation is a #54 device gate item.
+        // arrives. Epoch 2 adopts and attaches with no new standby (2 connections); the late
+        // proof then admits exactly one unarmed standby for the freed slot without conflicts.
         val fixture = Fixture()
         fixture.bindings.standbySupported = true
-        val first = fixture.attached()
+        fixture.attached()
         fixture.pump()
+        val first = fixture.bindings.connections.single { it.armCalls == 1 }
         fixture.controller.close(preserveStandby = true)
         fixture.pump()
         // Adopt WITHOUT the old slot's death proof: the adopted epoch attaches, but its own
@@ -834,13 +843,12 @@ class GestureProtectionControllerTest {
         fixture.pump()
         assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
         assertThat(fixture.bindings.connections).hasSize(2)
-        // The late proof arrives; the Fake kills the live epoch too, so recover cold next.
+        // The late proof arrives; Epoch 2 stays Attached and prewarms the freed slot.
         first.gEndpoint.die()
         fixture.pump()
-        assertThat(fixture.controller.state.value).isInstanceOf(State.Unavailable::class.java)
-        assertThat(fixture.controller.start()).isTrue()
-        fixture.pump()
-        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        val live = fixture.controller.state.value as State.Attached
+        assertThat(live.epoch).isEqualTo(2L)
+        assertThat(fixture.bindings.connections).hasSize(3)
         val standby = fixture.bindings.connections.single { it.armCalls == 0 }
         assertThat(standby.slot).isEqualTo(first.slot)
         assertThat(standby.openCalls).isEqualTo(0)
@@ -871,10 +879,176 @@ class GestureProtectionControllerTest {
     }
 
     @Test
+    fun collapseDuringInFlightStandbyBindJoinsWithoutDuplicateBind() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.bindings.onConnection = { connection ->
+            if (connection.tag.contains("standby")) connection.deferWatchdogConnect = true
+        }
+        fixture.attached()
+        fixture.pump()
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        assertThat(standby.wRegistered && standby.gRegistered).isTrue()
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        // Adopted in-flight: no third connection, one bind pair only, still Starting, no RECONNECTED.
+        assertThat(fixture.bindings.connections).hasSize(2)
+        assertThat(fixture.bindings.log.count { it == "${standby.index}:bindW" }).isEqualTo(1)
+        assertThat(fixture.bindings.log.count { it == "${standby.index}:bindG" }).isEqualTo(1)
+        val starting = fixture.controller.state.value
+        assertThat(starting).isInstanceOf(State.Starting::class.java)
+        assertThat(starting.epoch).isEqualTo(2L)
+        standby.events.watchdogConnected(standby.watchdog)
+        fixture.pump()
+        val attached = fixture.controller.state.value as State.Attached
+        assertThat(attached.epoch).isEqualTo(2L)
+        assertThat(standby.armCalls).isEqualTo(1)
+        assertThat(live.armCalls).isEqualTo(1)
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun collapseDuringInFlightStandbyWithNeitherPeerConnectedJoinsCleanly() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.bindings.onConnection = { connection ->
+            if (connection.tag.contains("standby")) {
+                connection.deferWatchdogConnect = true
+                connection.deferManagedConnect = true
+            }
+        }
+        fixture.attached()
+        fixture.pump()
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        assertThat(fixture.bindings.connections).hasSize(2)
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Starting::class.java)
+        standby.events.watchdogConnected(standby.watchdog)
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Starting::class.java)
+        standby.events.managedConnected(standby.broker)
+        fixture.pump()
+        val attached = fixture.controller.state.value as State.Attached
+        assertThat(attached.epoch).isEqualTo(2L)
+        assertThat(fixture.bindings.log.count { it == "${standby.index}:bindW" }).isEqualTo(1)
+        assertThat(fixture.bindings.log.count { it == "${standby.index}:bindG" }).isEqualTo(1)
+        assertThat(standby.armCalls).isEqualTo(1)
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun standbyWorkerRejectionNeverDisturbsLiveAttachedEpoch() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.bindings.onRootFactory = { fixture.bindings.passOneThenRejectNext = true }
+        fixture.attached()
+        fixture.pump()
+        val attached = fixture.controller.state.value as State.Attached
+        assertThat(attached.epoch).isEqualTo(1L)
+        // The standby bind task was rejected; the live epoch stays Attached, never Unavailable.
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        assertThat(fixture.bindings.connections).hasSize(1)
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun panelOpenWhileStandbyQueuedLetsPrewarmCompleteForCollapse() {
+        for (preserve in listOf(true, false)) {
+            val fixture = Fixture()
+            fixture.bindings.standbySupported = true
+            assertThat(fixture.controller.start()).isTrue()
+            for (step in 0 until 10) {
+                fixture.bindings.drainWorkers()
+                fixture.bindings.drainRoot()
+                fixture.bindings.mainReady()
+                if (fixture.controller.state.value is State.Attached) break
+            }
+            assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+            // Pause before the standby IO task runs, then open the panel.
+            val queued = fixture.bindings.workers.toList()
+            fixture.bindings.workers.clear()
+            if (preserve) fixture.controller.close(preserveStandby = true)
+            else fixture.controller.discardStandby()
+            queued.forEach { fixture.bindings.workers.addLast(it) }
+            fixture.pump()
+            if (preserve) {
+                // Prewarm still completes: the collapse adopts it with no extra bind.
+                assertThat(fixture.bindings.connections).hasSize(2)
+                val live = fixture.bindings.connections.single { it.armCalls == 1 }
+                live.gEndpoint.die()
+                fixture.pump()
+                assertThat(fixture.controller.start()).isTrue()
+                fixture.pump()
+                assertThat((fixture.controller.state.value as State.Attached).epoch).isEqualTo(2L)
+                assertThat(fixture.bindings.connections).hasSize(3)
+            } else {
+                // Discard aborts the queued prewarm before any bind is issued.
+                assertThat(fixture.bindings.connections).hasSize(1)
+                assertThat(fixture.bindings.log.none { it.endsWith(":bindW") && it.startsWith("1:") }).isTrue()
+                assertThat(fixture.bindings.log.none { it.endsWith(":bindG") && it.startsWith("1:") }).isTrue()
+            }
+            fixture.controller.close()
+            fixture.pump()
+        }
+    }
+
+    @Test
+    fun deadBinderOnReadyStandbyFallsBackToColdStart() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.attached()
+        fixture.pump()
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        // Race: the standby W binder dies without delivering its DeathRecipient yet.
+        standby.wEndpoint.alive = false
+        live.gEndpoint.die()
+        fixture.pump()
+        val before = fixture.bindings.connections.size
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        // Dead standby discarded; cold bind for the epoch plus its own fresh standby.
+        assertThat(fixture.bindings.connections).hasSize(before + 2)
+        assertThat(standby.armCalls).isEqualTo(0)
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun duplicateStandbyCallbackDiscardsStandbyWithoutDisturbingLive() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.bindings.onConnection = { connection ->
+            if (connection.tag.contains("standby")) connection.deferManagedConnect = true
+        }
+        fixture.attached()
+        fixture.pump()
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        // Standby is BINDING with W connected; a duplicate W callback discards it.
+        standby.events.watchdogConnected(standby.watchdog)
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        assertThat(standby.removeCalls).isEqualTo(1)
+        assertThat(standby.unbindCalls).isEqualTo(1)
+        assertThat(standby.listenerRemovals).isEqualTo(1)
+        assertThat(live.armCalls).isEqualTo(1)
+        assertThat(live.openCalls).isEqualTo(1)
+        fixture.closeAndObserve()
+    }
+
+    @Test
     fun collapseDuringStandbyBindFallsBackToOneCleanColdBind() {
-        // #52 AC3: a same-slot standby that is still binding when the collapse lands is
-        // discarded, and the epoch runs exactly one clean cold bind: one new connection, no
-        // RECONNECTED, and the epoch attaches exactly once.
+        // A same-slot standby poisoned before the collapse is discarded, and the epoch runs
+        // exactly one clean cold bind: one new connection, no RECONNECTED, attached exactly once.
         val fixture = Fixture()
         fixture.bindings.standbySupported = true
         fixture.attached()
@@ -895,6 +1069,93 @@ class GestureProtectionControllerTest {
         assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
         // Cold bind for the epoch plus its own fresh standby for the freed slot.
         assertThat(fixture.bindings.connections).hasSize(before + 2)
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun stoppedCleanupFailureAfterPreservedCloseDiscardsStandbyAndRecoversCold() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.attached()
+        fixture.pump()
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        // Panel expansion preserves the standby, but the stopped epoch's cleanup then fails.
+        live.releaseFailure = true
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        val closed = fixture.controller.state.value as State.Closed
+        assertThat(closed.reason).isEqualTo(Reason.STOPPED)
+        assertThat(closed.cleanup.issues.map { it.reason }).contains(Reason.CLEANUP_FAILED)
+        assertThat(standby.removeCalls).isEqualTo(1)
+        assertThat(standby.unbindCalls).isEqualTo(1)
+        assertThat(standby.listenerRemovals).isEqualTo(1)
+        live.gEndpoint.die()
+        fixture.pump()
+        val before = fixture.bindings.connections.size
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        val attached = fixture.controller.state.value as State.Attached
+        assertThat(attached.epoch).isEqualTo(2L)
+        // The discarded standby is never adopted: cold bind plus its own fresh standby.
+        assertThat(fixture.bindings.connections).hasSize(before + 2)
+        assertThat(standby.armCalls).isEqualTo(0)
+        val cold = fixture.bindings.connections.filter { it.armCalls == 1 }.single { it !== live }
+        assertThat(cold.tag).doesNotContain("standby")
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun duplicateStandbyCallbackAfterReadyAdoptIsDiscardedWithoutReconnect() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.attached()
+        fixture.pump()
+        val live = fixture.bindings.connections.single { it.armCalls == 1 }
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        live.gEndpoint.die()
+        fixture.pump()
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        // A repeated G callback after READY adoption is dropped, never a second epoch receive.
+        standby.events.managedConnected(standby.broker)
+        fixture.pump()
+        val state = fixture.controller.state.value
+        assertThat(state).isInstanceOf(State.Attached::class.java)
+        assertThat((state as State.Attached).epoch).isEqualTo(2L)
+        assertThat(standby.armCalls).isEqualTo(1)
+        fixture.closeAndObserve()
+    }
+
+    @Test
+    fun duplicateStandbyCallbacksAfterBindingAdoptAreDiscardedWithoutReconnect() {
+        val fixture = Fixture()
+        fixture.bindings.standbySupported = true
+        fixture.bindings.onConnection = { connection ->
+            if (connection.tag.contains("standby")) connection.deferManagedConnect = true
+        }
+        fixture.attached()
+        fixture.pump()
+        val standby = fixture.bindings.connections.single { it.armCalls == 0 }
+        fixture.controller.close(preserveStandby = true)
+        fixture.pump()
+        assertThat(fixture.controller.start()).isTrue()
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Starting::class.java)
+        // First late G arrival forwards normally; repeats on both sides are dropped.
+        standby.events.managedConnected(standby.broker)
+        fixture.pump()
+        assertThat(fixture.controller.state.value).isInstanceOf(State.Attached::class.java)
+        standby.events.watchdogConnected(standby.watchdog)
+        standby.events.managedConnected(standby.broker)
+        fixture.pump()
+        val state = fixture.controller.state.value
+        assertThat(state).isInstanceOf(State.Attached::class.java)
+        assertThat((state as State.Attached).epoch).isEqualTo(2L)
+        assertThat(standby.armCalls).isEqualTo(1)
         fixture.closeAndObserve()
     }
 

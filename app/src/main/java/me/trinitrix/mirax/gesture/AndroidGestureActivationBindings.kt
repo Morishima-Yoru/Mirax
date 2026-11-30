@@ -155,7 +155,7 @@ internal class AndroidGestureActivationBindings(
     private inner class AndroidConnection(tag: String, private val slot: BrokerSlot, private val events: Events) : Connection {
         private val args = Shizuku.UserServiceArgs(
             ComponentName(applicationContext.packageName, GestureLeaseUserService::class.java.name),
-        ).daemon(false).processNameSuffix("gesture_lease").tag(tag).version(USER_SERVICE_VERSION)
+        ).daemon(false).processNameSuffix(slot.watchdogProcessSuffix()).tag(tag).version(USER_SERVICE_VERSION)
         private val managerDied = Shizuku.OnBinderDeadListener {
             events.lost(Member.MANAGER, "Shizuku Binder died")
         }

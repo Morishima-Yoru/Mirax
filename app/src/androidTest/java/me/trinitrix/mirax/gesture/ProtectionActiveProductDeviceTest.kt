@@ -506,7 +506,8 @@ class ProtectionActiveProductDeviceTest {
             }
             val state = sample.controller
             if (state.epoch == epoch && (state is State.Closed || state is State.Unavailable) &&
-                sample.typed !is PictureGestureProtectionGate.ProductState.Active
+                sample.typed !is PictureGestureProtectionGate.ProductState.Active &&
+                isCleanupSettled(state)
             ) {
                 return trace
             }
@@ -522,9 +523,15 @@ class ProtectionActiveProductDeviceTest {
      * @param fixture Owning case resources.
      * @param startedAt Elapsed-realtime receipt taken after RESUMED.
      * @param releasedEpoch Exact epoch retired by the foreground loss; re-admit must exceed it.
+     * @param pollMs Polling interval in ms; use [FAST_POLL_MS] to reduce quantization error.
      * @return Full observed re-admit sequence ending in the Active sample.
      */
-    private fun awaitReAdmit(fixture: Fixture, startedAt: Long, releasedEpoch: Long): List<GateSample> {
+    private fun awaitReAdmit(
+        fixture: Fixture,
+        startedAt: Long,
+        releasedEpoch: Long,
+        pollMs: Long = POLL_MS,
+    ): List<GateSample> {
         val deadline = startedAt + ACTIVE_WAIT_MS
         check(SystemClock.elapsedRealtime() < deadline) { "Re-admit deadline already elapsed" }
         val trace = ArrayList<GateSample>()
@@ -571,7 +578,7 @@ class ProtectionActiveProductDeviceTest {
                 }
                 return trace
             }
-            Thread.sleep(POLL_MS)
+            Thread.sleep(pollMs)
         }
         throw AssertionError("Re-admit past epoch $releasedEpoch unreachable within " +
             "${ACTIVE_WAIT_MS}ms: ${describeTrace(trace)}")
@@ -861,6 +868,296 @@ class ProtectionActiveProductDeviceTest {
     }
 
     /**
+     * Standby prewarm recovers panel collapse within half a second (option B acceptance).
+     *
+     * Dwell collapse (>= 3s), quick collapse (< 1s) and cancel-dialog collapse each
+     * re-admit a newer epoch to Active within 500ms via the adopted standby pair;
+     * scenario close clears the standby. All drives are the production path.
+     */
+    @Test(timeout = CASE_TIMEOUT_MS)
+    fun standbyPrewarmRecoversPanelCollapseUnderHalfSecond() {
+        check(Looper.myLooper() !== Looper.getMainLooper()) { "Test must run off H MAIN" }
+        val initialUid = Process.myUid()
+        check(initialUid >= 10_000) { "Ordinary App UID >= 10000 required, was $initialUid" }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val session = MiraxApp.instance.session
+        val initialSnapshot = session.snapshot()
+        val initialSettings = session.exportSettings()
+        check(PictureActivity.current() == null) { "PictureActivity must not run before active-product" }
+        check(!initialSnapshot.showPicture) { "showPicture must be false before active-product" }
+        check(initialSnapshot.wfdOwner == WfdOwner.NONE) {
+            "WFD owner must be absent before active-product, owner=${initialSnapshot.wfdOwner}"
+        }
+        check(!initialSnapshot.advertisingEnabled) { "Advertising must be off before active-product" }
+        check(initialSnapshot.phase == ScreenPhase.FROZEN) {
+            "Ownerless idle phase must be FROZEN before active-product, phase=${initialSnapshot.phase}"
+        }
+        check(initialSnapshot.effects.isEmpty()) {
+            "Queued session effects must be empty before active-product, effects=${initialSnapshot.effects}"
+        }
+        check((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            "Debug build required for the mock projection activity"
+        }
+        val keyguard = checkNotNull(context.getSystemService(KeyguardManager::class.java)) {
+            "KeyguardManager unavailable"
+        }
+        check(!keyguard.isKeyguardLocked) { "Device must be unlocked before active-product" }
+        check(Shizuku.pingBinder()) { "Shizuku Binder is not live before active-product" }
+        check(Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+            "Shizuku permission must already be granted before active-product"
+        }
+
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val hadKey = prefs.contains(KEY_PREVENT_GESTURE_EXIT)
+        val originalValue = if (hadKey) prefs.getBoolean(KEY_PREVENT_GESTURE_EXIT, false) else null
+        val originalRequested = initialSnapshot.preventGestureExit
+        check(originalRequested == (originalValue ?: false)) {
+            "Stored preference and session snapshot disagree before active-product"
+        }
+
+        var scenario: ActivityScenario<PictureActivity>? = null
+        var fixture: Fixture? = null
+        var bodyError: Throwable? = null
+        try {
+            check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, false).commit()) {
+                "Failed to write the probe preference value"
+            }
+            assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
+            check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, true).commit()) {
+                "Failed to force the preference on before launch"
+            }
+            instrumentation.runOnMainSync { SessionHost.setPreventGestureExit(context, true) }
+            assertThat(session.snapshot().preventGestureExit).isTrue()
+            assertThat(SessionPreferences.load(context).preventGestureExit).isTrue()
+
+            val intent = Intent(context, PictureActivity::class.java).putExtra(MOCK_SESSION_EXTRA, true)
+            val owned = ActivityScenario.launch<PictureActivity>(intent)
+            scenario = owned
+            lateinit var activity: PictureActivity
+            owned.onActivity { activity = it }
+            val coordinator = coordinatorOf(activity)
+            val controller = controllerOf(coordinator)
+            val opened = Fixture(owned, activity, coordinator, controller)
+            fixture = opened
+
+            owned.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            awaitCollapsed(opened)
+            opened.onMain { current ->
+                assertThat(current.currentSnapshot().controlPanelExpanded).isFalse()
+                assertThat(panelRootOf(current).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(current.isConfirmDialogShowing()).isFalse()
+                assertThat(current.currentSnapshot().showPicture).isTrue()
+            }
+
+            // Stage A: first Active plus standby ready.
+            val launchedAt = SystemClock.elapsedRealtime()
+            val activeTrace1 = awaitActive(opened, launchedAt)
+            val active1 = activeTrace1.last()
+            val attached1 = active1.controller as? State.Attached
+                ?: throw AssertionError("Active without Attached: ${describeTrace(activeTrace1)}")
+            val epoch1 = attached1.epoch
+            check(epoch1 > 0L) { "Active epoch must be a real started epoch, was $epoch1" }
+            check(active1.deliverEpoch == epoch1) {
+                "Deliver epoch ${active1.deliverEpoch} diverged from Attached epoch $epoch1"
+            }
+            val standby1Ms = awaitStandbyReady(controller, SystemClock.elapsedRealtime())
+            Log.i(TAG, "case=standby ready1 epoch=$epoch1 standbyMs=$standby1Ms")
+
+            // Stage B: dwell >= 3s then collapse recovers within 500ms.
+            opened.onMain { current ->
+                val handle = controlButtonOf(current)
+                check(handle.isShown && handle.isEnabled) {
+                    "Floating handle must be shown and enabled, shown=${handle.isShown} enabled=${handle.isEnabled}"
+                }
+                check(handle.performClick()) { "Floating handle click was not handled" }
+            }
+            val panelTrace1 = awaitPanelOpen(opened, epoch1)
+            val panel1 = panelTrace1.last()
+            assertPanelRelease(panel1, epoch1, "standby dwell panel")
+            check(standbyOf(controller)?.isReady() == true) { "Standby must stay ready while panel open" }
+            Thread.sleep(DWELL_MS)
+            check(standbyOf(controller)?.isReady() == true) { "Standby must stay ready after dwell" }
+            val collapseAt1 = SystemClock.elapsedRealtime()
+            owned.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            awaitCollapsed(opened, FAST_POLL_MS)
+            val readmitTrace1 = awaitReAdmit(opened, collapseAt1, epoch1, FAST_POLL_MS)
+            val active2 = readmitTrace1.last()
+            val attached2 = active2.controller as? State.Attached
+                ?: throw AssertionError("Re-admit without Attached: ${describeTrace(readmitTrace1)}")
+            val epoch2 = attached2.epoch
+            val dwellRecoveryMs = active2.elapsedMs - collapseAt1
+            check(epoch2 > epoch1) {
+                "Re-admit epoch $epoch2 must be newer than panel-released epoch $epoch1"
+            }
+            opened.onMain { current ->
+                check(!isProtectionWaitingOf(current)) { "Waiting cover must clear once Active" }
+            }
+            check(dwellRecoveryMs <= COLLAPSE_RECOVERY_TARGET_MS) {
+                "Dwell recovery ${dwellRecoveryMs}ms exceeded ${COLLAPSE_RECOVERY_TARGET_MS}ms"
+            }
+            Log.i(TAG, "case=standby dwell-collapse epoch=$epoch2 recoveryMs=$dwellRecoveryMs")
+
+            // Stage C: quick open-close (< 1s dwell) recovers within 500ms.
+            val standby2Ms = awaitStandbyReady(controller, SystemClock.elapsedRealtime())
+            Log.i(TAG, "case=standby ready2 epoch=$epoch2 standbyMs=$standby2Ms")
+            opened.onMain { current ->
+                val handle = controlButtonOf(current)
+                check(handle.isShown && handle.isEnabled) {
+                    "Floating handle must be shown and enabled, shown=${handle.isShown} enabled=${handle.isEnabled}"
+                }
+                check(handle.performClick()) { "Floating handle click was not handled" }
+            }
+            val panelTrace2 = awaitPanelOpen(opened, epoch2)
+            val panel2 = panelTrace2.last()
+            assertPanelRelease(panel2, epoch2, "standby quick panel")
+            val collapseAt2 = SystemClock.elapsedRealtime()
+            val quickDwellMs = collapseAt2 - panel2.elapsedMs
+            check(quickDwellMs < 1_000L) { "Quick dwell ${quickDwellMs}ms must stay under 1s" }
+            owned.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            awaitCollapsed(opened, FAST_POLL_MS)
+            val readmitTrace2 = awaitReAdmit(opened, collapseAt2, epoch2, FAST_POLL_MS)
+            val active3 = readmitTrace2.last()
+            val attached3 = active3.controller as? State.Attached
+                ?: throw AssertionError("Re-admit without Attached: ${describeTrace(readmitTrace2)}")
+            val epoch3 = attached3.epoch
+            val quickRecoveryMs = active3.elapsedMs - collapseAt2
+            check(epoch3 > epoch2) {
+                "Re-admit epoch $epoch3 must be newer than panel-released epoch $epoch2"
+            }
+            check(quickRecoveryMs <= COLLAPSE_RECOVERY_TARGET_MS) {
+                "Quick recovery ${quickRecoveryMs}ms exceeded ${COLLAPSE_RECOVERY_TARGET_MS}ms"
+            }
+            Log.i(TAG, "case=standby quick-collapse epoch=$epoch3 recoveryMs=$quickRecoveryMs")
+
+            // Stage D: cancel keeps standby and recovers within 500ms, then close clears it.
+            val standby3Ms = awaitStandbyReady(controller, SystemClock.elapsedRealtime())
+            Log.i(TAG, "case=standby ready3 epoch=$epoch3 standbyMs=$standby3Ms")
+            opened.onMain { current ->
+                val handle = controlButtonOf(current)
+                check(handle.isShown && handle.isEnabled) {
+                    "Floating handle must be shown and enabled, shown=${handle.isShown} enabled=${handle.isEnabled}"
+                }
+                check(handle.performClick()) { "Floating handle click was not handled" }
+            }
+            val panelTrace3 = awaitPanelOpen(opened, epoch3)
+            val panel3 = panelTrace3.last()
+            assertPanelRelease(panel3, epoch3, "standby cancel panel")
+            opened.onMain { current ->
+                val end = controlPanelEndButtonOf(current)
+                check(end.isShown && end.isEnabled) {
+                    "Panel end button must be shown and enabled, shown=${end.isShown} enabled=${end.isEnabled}"
+                }
+                check(end.performClick()) { "Panel end button click was not handled" }
+            }
+            awaitDialogShown(opened)
+            opened.onMain { current ->
+                val dialog = dialogOf(current)
+                    ?: throw AssertionError("Confirm dialog missing after it showed")
+                val negative = checkNotNull(dialog.getButton(DialogInterface.BUTTON_NEGATIVE)) {
+                    "Confirm dialog has no negative button"
+                }
+                check(negative.performClick()) { "Confirm negative button click was not handled" }
+            }
+            val dismissDeadline = SystemClock.elapsedRealtime() + DIALOG_WAIT_MS
+            check(SystemClock.elapsedRealtime() < dismissDeadline) { "Dialog-dismiss deadline already elapsed" }
+            while (true) {
+                val dismissed = opened.onMain { current ->
+                    dialogOf(current)?.isShowing != true && !current.isConfirmDialogShowing()
+                }
+                if (dismissed) break
+                check(SystemClock.elapsedRealtime() < dismissDeadline) {
+                    "Confirm dialog never dismissed within ${DIALOG_WAIT_MS}ms"
+                }
+                Thread.sleep(POLL_MS)
+            }
+            check(standbyOf(controller)?.isReady() == true) { "Standby must stay ready after cancel" }
+            val collapseAt3 = SystemClock.elapsedRealtime()
+            owned.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            awaitCollapsed(opened, FAST_POLL_MS)
+            val readmitTrace3 = awaitReAdmit(opened, collapseAt3, epoch3, FAST_POLL_MS)
+            val active4 = readmitTrace3.last()
+            val attached4 = active4.controller as? State.Attached
+                ?: throw AssertionError("Re-admit without Attached: ${describeTrace(readmitTrace3)}")
+            val epoch4 = attached4.epoch
+            val cancelRecoveryMs = active4.elapsedMs - collapseAt3
+            check(epoch4 > epoch3) {
+                "Re-admit epoch $epoch4 must be newer than panel-released epoch $epoch3"
+            }
+            check(cancelRecoveryMs <= COLLAPSE_RECOVERY_TARGET_MS) {
+                "Cancel recovery ${cancelRecoveryMs}ms exceeded ${COLLAPSE_RECOVERY_TARGET_MS}ms"
+            }
+            Log.i(TAG, "case=standby cancel-dialog-collapse epoch=$epoch4 recoveryMs=$cancelRecoveryMs")
+
+            val standby4Ms = awaitStandbyReady(controller, SystemClock.elapsedRealtime())
+            Log.i(TAG, "case=standby ready4 epoch=$epoch4 standbyMs=$standby4Ms")
+            opened.closeScenario()
+            mainBarrier()
+            awaitTerminal(controller, epoch4)
+            check(standbyOf(controller) == null) { "Standby must clear after terminal close" }
+        } catch (error: Throwable) {
+            bodyError = error
+            throw error
+        } finally {
+            val cleanupErrors = ArrayList<Throwable>()
+            fun cleanup(label: String, action: () -> Unit) {
+                try {
+                    action()
+                } catch (error: Throwable) {
+                    Log.e(TAG, "case=standby cleanup=$label failed", error)
+                    cleanupErrors.add(error)
+                }
+            }
+
+            cleanup("scenario close") {
+                val owned = fixture
+                if (owned != null) owned.closeScenario() else scenario?.close()
+            }
+            cleanup("idle mock session") {
+                instrumentation.runOnMainSync {
+                    session.handle(SessionAction.AcknowledgeEffects)
+                    session.handle(SessionAction.ConnectionEnded)
+                    SessionHost.commit(context)
+                }
+            }
+            cleanup("session preference restore") {
+                instrumentation.runOnMainSync { SessionHost.setPreventGestureExit(context, originalRequested) }
+            }
+            cleanup("preference restore") {
+                val editor = prefs.edit()
+                if (hadKey && originalValue != null) {
+                    editor.putBoolean(KEY_PREVENT_GESTURE_EXIT, originalValue)
+                } else {
+                    editor.remove(KEY_PREVENT_GESTURE_EXIT)
+                }
+                check(editor.commit()) { "Failed to restore the preference key state" }
+            }
+            cleanup("restored state check") {
+                assertThat(SessionPreferences.load(context).preventGestureExit).isEqualTo(originalRequested)
+                assertThat(session.snapshot().preventGestureExit).isEqualTo(originalRequested)
+                assertThat(session.snapshot().showPicture).isFalse()
+                assertThat(session.snapshot().phase).isNotEqualTo(ScreenPhase.CONNECTED)
+                assertThat(session.snapshot().wfdOwner).isEqualTo(WfdOwner.NONE)
+                assertThat(session.snapshot().advertisingEnabled).isFalse()
+                assertThat(session.snapshot().effects).isEmpty()
+                assertThat(session.exportSettings()).isEqualTo(initialSettings)
+                assertThat(PictureActivity.current()).isNull()
+                assertThat(Process.myUid()).isEqualTo(initialUid)
+            }
+
+            if (cleanupErrors.isNotEmpty()) {
+                if (bodyError != null) {
+                    cleanupErrors.forEach { bodyError.addSuppressed(it) }
+                } else {
+                    val primary = cleanupErrors.first()
+                    for (index in 1 until cleanupErrors.size) primary.addSuppressed(cleanupErrors[index])
+                    throw primary
+                }
+            }
+        }
+    }
+
+    /**
      * Polls one consistent MAIN sample until the panel is open with its epoch proven released.
      *
      * @param fixture Owning case resources.
@@ -893,7 +1190,8 @@ class ProtectionActiveProductDeviceTest {
             val state = sample.controller
             if (state.epoch == epoch && state is State.Closed && sample.panelExpanded &&
                 sample.panelVisible && sample.typed is PictureGestureProtectionGate.ProductState.Paused &&
-                sample.typed.reason == PictureGestureProtectionGate.PausedReason.Panel
+                sample.typed.reason == PictureGestureProtectionGate.PausedReason.Panel &&
+                isCleanupSettled(state)
             ) {
                 return trace
             }
@@ -1012,12 +1310,13 @@ class ProtectionActiveProductDeviceTest {
      * Polls the collapsed expectation through the real session path; the mock back-press is async.
      *
      * @param fixture Owning case resources.
+     * @param pollMs Polling interval in ms; use [FAST_POLL_MS] to reduce quantization error.
      */
-    private fun awaitCollapsed(fixture: Fixture) {
+    private fun awaitCollapsed(fixture: Fixture, pollMs: Long = POLL_MS) {
         val deadline = SystemClock.elapsedRealtime() + COLLAPSE_WAIT_MS
         while (SystemClock.elapsedRealtime() < deadline) {
             if (!fixture.onMain { it.currentSnapshot().controlPanelExpanded }) return
-            Thread.sleep(POLL_MS)
+            Thread.sleep(pollMs)
         }
         assertThat(fixture.onMain { it.currentSnapshot().controlPanelExpanded }).isFalse()
     }
@@ -1093,7 +1392,9 @@ class ProtectionActiveProductDeviceTest {
         check(SystemClock.elapsedRealtime() < deadline) { "Close-settle deadline already elapsed" }
         while (SystemClock.elapsedRealtime() < deadline) {
             val state = controller.state.value
-            if (state.epoch == epoch && (state is State.Closed || state is State.Unavailable)) {
+            if (state.epoch == epoch && (state is State.Closed || state is State.Unavailable) &&
+                isCleanupSettled(state)
+            ) {
                 return state
             }
             Thread.sleep(POLL_MS)
@@ -1126,6 +1427,50 @@ class ProtectionActiveProductDeviceTest {
         is State.Closed -> state.cleanup
         is State.Unavailable -> state.cleanup
         else -> null
+    }
+
+    /**
+     * Whether the terminal cleanup IO has settled past the first Closed revision.
+     *
+     * ProtectionCloseRequest waits only for rootState CLOSED, while the G_CLOSE IO
+     * coroutine still needs ~100-300ms for completeCleanup; without this the release
+     * polls return on pending=[G_CLOSE] and the pending assertions flake.
+     *
+     * @param state Public controller state.
+     * @return True when cleanup finished (or recorded issues, still terminal evidence).
+     */
+    private fun isCleanupSettled(state: State): Boolean {
+        val cleanup = cleanupOf(state) ?: return false
+        return cleanup.issues.isNotEmpty() || (cleanup.pending.isEmpty() && cleanup.managedRetirementProven)
+    }
+
+    /**
+     * Reads the single unarmed standby pair owned by the production controller.
+     *
+     * @param controller Production controller owning the standby reference.
+     * @return Current standby, or null when none is bound.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun standbyOf(controller: GestureProtectionController): GestureStandbyPrewarm? =
+        (field(GestureProtectionController::class.java, "standby").get(controller)
+            as AtomicReference<GestureStandbyPrewarm?>).get()
+
+    /**
+     * Polls until the standby pair reports ready.
+     *
+     * @param controller Production controller owning the standby reference.
+     * @param startedAt Elapsed-realtime receipt taken before polling.
+     * @return Standby-ready latency in ms from [startedAt].
+     */
+    private fun awaitStandbyReady(controller: GestureProtectionController, startedAt: Long): Long {
+        val deadline = startedAt + STANDBY_WAIT_MS
+        check(SystemClock.elapsedRealtime() < deadline) { "Standby-ready deadline already elapsed" }
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val ready = standbyOf(controller)?.isReady() == true
+            if (ready) return SystemClock.elapsedRealtime() - startedAt
+            Thread.sleep(POLL_MS)
+        }
+        throw AssertionError("Standby never ready within ${STANDBY_WAIT_MS}ms")
     }
 
     private fun coordinatorOf(activity: PictureActivity): PictureGestureProtection =
@@ -1177,5 +1522,9 @@ class ProtectionActiveProductDeviceTest {
         private const val DIALOG_WAIT_MS = 10_000L
         private const val DISCONNECT_WAIT_MS = 10_000L
         private const val BARRIER_TIMEOUT_MS = 2_000L
+        private const val FAST_POLL_MS = 10L
+        private const val STANDBY_WAIT_MS = 10_000L
+        private const val COLLAPSE_RECOVERY_TARGET_MS = 500L
+        private const val DWELL_MS = 3_100L
     }
 }

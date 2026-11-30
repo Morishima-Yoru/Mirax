@@ -53,6 +53,24 @@ internal object PictureGestureProtectionGate {
         ProductState.Starting, is ProductState.Paused -> false
     }
 
+    /**
+     * Whether the unarmed standby pair may stay bound while the session is protectable.
+     *
+     * @param preferenceOn Whether the user enabled gesture-exit prevention.
+     * @param hasPictureActivity Whether a picture session is showing.
+     * @param activityResumed Whether the picture host is resumed in the foreground.
+     * @param isKeyguardLocked Whether the keyguard is currently locked.
+     * @param hasFullscreenHost Whether the host occupies the full default display.
+     * @return Whether the standby must be kept; false means it must be discarded.
+     */
+    fun shouldKeepStandby(
+        preferenceOn: Boolean,
+        hasPictureActivity: Boolean,
+        activityResumed: Boolean,
+        isKeyguardLocked: Boolean,
+        hasFullscreenHost: Boolean,
+    ): Boolean = preferenceOn && hasPictureActivity && activityResumed && !isKeyguardLocked && hasFullscreenHost
+
     /** In-App picture presentation while protection reacquires; panel/session ownership unchanged. */
     enum class PicturePresentation { READY, WAITING }
 
