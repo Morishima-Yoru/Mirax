@@ -39,6 +39,7 @@ class ControlPanelE2ETest {
 
     private lateinit var device: UiDevice
     private lateinit var context: Context
+    private var gesturePreference: LegacyPanelGesturePreference? = null
     private val packageName = "me.trinitrix.mirax"
     private val launchTimeoutMs = 10000L
     private var originalOrientationLock = false
@@ -71,8 +72,12 @@ class ControlPanelE2ETest {
     fun setUp() {
         val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
         device = UiDevice.getInstance(instrumentation)
-        context = ApplicationProvider.getApplicationContext<Context>()
-        val session = (context as MiraxApp).session
+        val app = ApplicationProvider.getApplicationContext<MiraxApp>()
+        context = app
+        val preference = LegacyPanelGesturePreference(app)
+        gesturePreference = preference
+        preference.pinOff()
+        val session = app.session
         originalOrientationLock = session.snapshot().orientationLockEnabled
         val preferences = context.getSharedPreferences("mirax_session", Context.MODE_PRIVATE)
         originalPersistedOrientationLock = if (preferences.contains("orientation_lock_enabled")) {
@@ -94,17 +99,23 @@ class ControlPanelE2ETest {
     @After
     fun tearDown() {
         try {
-            device.pressHome()
+            if (::device.isInitialized) device.pressHome()
         } finally {
-            (context as MiraxApp).session.handle(SessionAction.SetOrientationLock(originalOrientationLock))
-            val editor = context.getSharedPreferences("mirax_session", Context.MODE_PRIVATE).edit()
-            val persisted = originalPersistedOrientationLock
-            if (persisted == null) {
-                editor.remove("orientation_lock_enabled")
-            } else {
-                editor.putBoolean("orientation_lock_enabled", persisted)
+            try {
+                if (::context.isInitialized) {
+                    (context as MiraxApp).session.handle(SessionAction.SetOrientationLock(originalOrientationLock))
+                    val editor = context.getSharedPreferences("mirax_session", Context.MODE_PRIVATE).edit()
+                    val persisted = originalPersistedOrientationLock
+                    if (persisted == null) {
+                        editor.remove("orientation_lock_enabled")
+                    } else {
+                        editor.putBoolean("orientation_lock_enabled", persisted)
+                    }
+                    check(editor.commit()) { "Could not restore the original orientation-lock preference" }
+                }
+            } finally {
+                gesturePreference?.restore()
             }
-            check(editor.commit()) { "Could not restore the original orientation-lock preference" }
         }
     }
 
@@ -359,6 +370,10 @@ class ControlPanelE2ETest {
 
             snapshot = session.session.snapshot()
             assertThat(snapshot.phase).isNotEqualTo(me.trinitrix.mirax.session.ScreenPhase.CONNECTED)
+
+            // The confirmed host commit must also retire the live picture surface.
+            SessionHost.confirmEndConnection(activity)
+            assertThat(activity.isFinishing).isTrue()
         }
 
         scenario.close()
@@ -422,7 +437,9 @@ class ControlPanelE2ETest {
             }
         } finally {
             scenario.close()
-            SessionHost.toggleOrientationLock(context, originalLock)
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                SessionHost.toggleOrientationLock(context, originalLock)
+            }
         }
     }
 

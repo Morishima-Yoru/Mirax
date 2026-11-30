@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
+import android.hardware.input.InputManager
 import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
@@ -23,6 +24,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -35,6 +37,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import android.graphics.Rect
 import android.graphics.RectF
+import me.trinitrix.mirax.gesture.PictureGestureProtection
+import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
+import me.trinitrix.mirax.gesture.ProtectionCloseRequest
 import me.trinitrix.mirax.session.PicturePlacement
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureContactState
@@ -100,6 +105,21 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var currentFixedW: Int = 0
     private var currentFixedH: Int = 0
     private val pictureContacts = PictureContactState(UibcPackets.MAX_CONTACTS, UibcTouchChannel.inputGeneration())
+    private lateinit var gestureProtection: PictureGestureProtection
+    private var protectedTouchDispatcher: ProtectedTouchDispatcher? = null
+    private var isPanelOpenPending: Boolean = false
+    private var isConfirmDialogPending: Boolean = false
+    private var isProtectionWaiting = false
+    private lateinit var protectionWaitingCover: FrameLayout
+    private val ctrlEnterPress = PictureGestureProtectionGate.CtrlEnterPress()
+    private val inputManager by lazy { getSystemService(InputManager::class.java) }
+    private var inputDevicesObserved = false
+    private val inputDevices = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = onInputDevicesChanged()
+        override fun onInputDeviceChanged(deviceId: Int) = onInputDevicesChanged()
+        override fun onInputDeviceRemoved(deviceId: Int) = onInputDevicesChanged()
+    }
+    private var lastInputGeneration: Long = -1L
     private var lastPictureFrame: PictureFrame? = null
     private val visiblePictureBounds = Rect()
     private var lastInputAllowed = false
@@ -130,7 +150,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        showing = WeakReference(this)
+        takeProjectionHost()
         lockedDirectionIsLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -171,6 +191,33 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         stage.addView(cursorView)
         stage.isClickable = true
 
+        // Ordinary in-Activity waiting cover: above video/cursor, below controls/panel/dialogs.
+        // Decoder SurfaceView stays visible; no overlay window, no focus stealing.
+        protectionWaitingCover = FrameLayout(this).apply {
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = false
+            setBackgroundColor(MiraxUi.scrimColor(this@PictureActivity))
+            addView(TextView(this@PictureActivity).apply {
+                text = getString(R.string.protection_waiting_preparing)
+                textSize = 15f
+                typeface = MiraxUi.weight(700)
+                setTextColor(getColor(R.color.mirax_on_surface))
+                gravity = Gravity.CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER,
+                )
+            })
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        stage.addView(protectionWaitingCover)
+
         phoneControls = ProjectionControlsLayer(this)
         stage.addView(phoneControls, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -190,8 +237,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     openControlPanel()
                 }
             }
-            onPositionChanged = { endCoveredContacts() }
+            onPositionChanged = {
+                endCoveredContacts()
+                syncProtectionHost()
+            }
         }
+        controlButton.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncProtectionHost() }
         phoneControls.addView(controlButton)
         phoneControls.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
@@ -224,13 +275,28 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         debugOverlay.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> endCoveredContacts() }
         debugOverlay.onPositionChanged = { endCoveredContacts() }
         phoneControls.bringChildToFront(controlButton)
+        stage.bringChildToFront(protectionWaitingCover)
+        stage.bringChildToFront(phoneControls)
         stage.bringChildToFront(controlPanelRoot)
 
         surfaceView.holder.addCallback(this)
+        surfaceView.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (l != oldL || t != oldT || r != oldR || b != oldB) {
+                endProtectedContacts()
+                if (::gestureProtection.isInitialized) gestureProtection.onGeometryChanged()
+            }
+        }
         stage.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            syncProtectionHost()
             layoutPicture()
             updateGestureExclusion()
         }
+        stage.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(view: View) = syncProtectionHost()
+            override fun onViewDetachedFromWindow(view: View) {
+                if (::gestureProtection.isInitialized) gestureProtection.onHostDetached()
+            }
+        })
         ViewCompat.setOnApplyWindowInsetsListener(stage) { view, insets ->
             applyProjectionCutoutInsets(view, insets)
             insets
@@ -273,7 +339,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             MiraxApp.instance.session.handle(SessionAction.ToggleControlPanel)
             SessionHost.commit(this)
         }
-        hideSystemBars()
+        gestureProtection = PictureGestureProtection(applicationContext, this)
+        observeInputIdentity()
+        syncSystemBars()
         applySession(MiraxApp.instance.session.snapshot())
         if (!mockSession) {
             startDebugOverlayUpdates()
@@ -282,18 +350,37 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (::gestureProtection.isInitialized) {
+            gestureProtection.onHostFocusChanged()
+        }
         if (hasFocus) {
-            hideSystemBars()
+            syncSystemBars()
         }
         updateGestureExclusion()
     }
 
-    /** Open the panel once; key repeats must not toggle it closed again. */
-    private fun openControlPanel() {
-        val snapshot = MiraxApp.instance.session.snapshot()
-        if (snapshot.showPicture && !snapshot.controlPanelExpanded) {
-            applySession(SessionHost.toggleControlPanel(this))
+    /** @return Whether the existing panel route accepted a single request. */
+    private fun openControlPanel(): Boolean {
+        if (isFinishing || isDestroyed || !::gestureProtection.isInitialized) return false
+        val snapshot = currentSnapshot()
+        if (!snapshot.showPicture || snapshot.controlPanelExpanded || isPanelOpenPending) return false
+        endProtectedContacts()
+        isPanelOpenPending = true
+        updateProtectionWaiting(currentSnapshot())
+        gestureProtection.prepareForPanel { outcome ->
+            isPanelOpenPending = false
+            updateProtectionWaiting(currentSnapshot())
+            if (outcome != ProtectionCloseRequest.Outcome.RELEASED) {
+                if (outcome == ProtectionCloseRequest.Outcome.UNPROVEN) showProtectionCloseFailure()
+                return@prepareForPanel
+            }
+            if (isFinishing || isDestroyed) return@prepareForPanel
+            val current = currentSnapshot()
+            if (current.showPicture && !current.controlPanelExpanded) {
+                applySession(SessionHost.toggleControlPanel(this))
+            }
         }
+        return true
     }
 
     /** @return whether this key belongs to the foreground projection's panel shortcut */
@@ -302,6 +389,26 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             MiraxApp.instance.session.snapshot().let {
                 it.showPicture && it.controlPanelEntry == ControlPanelEntry.VOLUME_KEYS
             }
+
+    /** Keeps the PGE press paired even if opening controls changes the focused child. */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_ENTER) {
+            val handled = when (event.action) {
+                KeyEvent.ACTION_DOWN -> ctrlEnterPress.onDown(
+                    event.deviceId, event.downTime, event.repeatCount != 0,
+                    productState = {
+                        if (event.isCtrlPressed && ::gestureProtection.isInitialized) gestureProtection.currentProductState()
+                        else PictureGestureProtectionGate.ProductState.Off
+                    },
+                    open = ::openControlPanel,
+                )
+                KeyEvent.ACTION_UP -> ctrlEnterPress.onUp(event.deviceId, event.downTime)
+                else -> false
+            }
+            if (handled) return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
     /**
      * Defer volume adjustment until release so a long press changes no volume.
@@ -360,13 +467,19 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
-        hideSystemBars()
+        takeProjectionHost()
+        observeInputDevices()
+        syncSystemBars()
         // Projection is foreground again — hide the ball without ending the connection.
         val session = MiraxApp.instance.session
         if (session.snapshot().orientationLockEnabled && requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
             lockedDirectionIsLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         }
-        applySession(SessionHost.projectionPresented(this))
+        val snapshot = SessionHost.projectionPresented(this)
+        if (::gestureProtection.isInitialized) {
+            gestureProtection.onResumed(snapshot)
+        }
+        applySession(snapshot)
         startDebugOverlayUpdates()
     }
 
@@ -378,9 +491,22 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    /** End remote contacts before the picture leaves its resumed lifecycle. */
+    override fun onPause() {
+        if (::gestureProtection.isInitialized) {
+            gestureProtection.onPaused()
+        }
+        stopObservingInputDevices()
+        endProtectedContacts()
+        super.onPause()
+    }
+
     override fun onStop() {
         stage.removeCallbacks(pictureLayoutRunnable)
-        endPictureContacts()
+        if (::gestureProtection.isInitialized) {
+            gestureProtection.onPaused()
+        }
+        endProtectedContacts()
         pictureContacts.cancelAll()
         stage.systemGestureExclusionRects = emptyList()
         super.onStop()
@@ -397,18 +523,44 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    /** Re-samples host eligibility when the window leaves or enters multi-window. */
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        syncProtectionHost()
+    }
+
+    /** Re-samples host eligibility when the window leaves or enters picture-in-picture. */
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        syncProtectionHost()
+    }
+
     /** Rebuild the projection layout and controls after device rotation. */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        syncProtectionHost()
         if (!MiraxApp.instance.session.snapshot().orientationLockEnabled) {
             lockedDirectionIsLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
         }
-        hideSystemBars()
+        syncSystemBars()
         MiraxApp.instance.session.report(
             PictureRotationReport(SessionHost.pictureRotationDegrees(this, displayId = null)),
         )
+        endProtectedContacts()
+        if (::gestureProtection.isInitialized) {
+            gestureProtection.onGeometryChanged()
+        }
         stage.removeView(controlPanelRoot)
         buildControlPanel()
+        if (::protectionWaitingCover.isInitialized) {
+            stage.bringChildToFront(protectionWaitingCover)
+        }
+        if (::phoneControls.isInitialized) {
+            stage.bringChildToFront(phoneControls)
+        }
         stage.addView(
             controlPanelRoot,
             FrameLayout.LayoutParams(
@@ -422,7 +574,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         stage.removeCallbacks(pictureLayoutRunnable)
-        endPictureContacts()
+        isPanelOpenPending = false
+        isConfirmDialogPending = false
+        if (::gestureProtection.isInitialized) {
+            gestureProtection.close()
+        }
+        endProtectedContacts()
         debugOverlay.onPositionChanged = null
         controlButton.onPositionChanged = null
         stopDebugOverlayUpdates()
@@ -450,17 +607,24 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        endPictureContacts()
+        endProtectedContacts()
+        if (::gestureProtection.isInitialized) {
+            gestureProtection.onGeometryChanged()
+        }
         SinkConnectionController.decoder.attachSurface(null)
     }
 
     private fun applySession(snapshot: SessionSnapshot) {
-        val inputAllowed = canForwardPictureInput(snapshot)
+        // Same presentation decision drives cover visibility and input admission.
+        updateProtectionWaiting(snapshot)
+        val generation = observeInputIdentity().generation
+        val inputAllowed = canForwardPictureInput(snapshot, generation)
         if (!inputAllowed) {
             endPictureContacts()
         }
         lastInputAllowed = inputAllowed
         if (!snapshot.showPicture) {
+            if (::gestureProtection.isInitialized) gestureProtection.sync(snapshot)
             finish()
             return
         }
@@ -470,12 +634,16 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         val showDebugOverlay = snapshot.showDebugOverlay
         debugOverlay.visibility = if (showDebugOverlay) View.VISIBLE else View.GONE
+        protectedTouchDispatcher?.cancelHiddenControls()
         if (showDebugOverlay) {
             endCoveredContacts()
             startDebugOverlayUpdates()
             updateDebugOverlay(snapshot)
         } else {
             stopDebugOverlayUpdates()
+        }
+        if (::gestureProtection.isInitialized) {
+            gestureProtection.sync(snapshot)
         }
     }
 
@@ -1028,19 +1196,334 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    fun showEndConnectionConfirm(onConfirmed: () -> Unit) {
-        if (isFinishing) {
-            return
+    internal fun gestureProtectionState(): PictureGestureProtectionGate.ProductState {
+        if (!::gestureProtection.isInitialized) {
+            return PictureGestureProtectionGate.ProductState.Paused(
+                PictureGestureProtectionGate.PausedReason.NotResumed,
+            )
         }
-        if (endConnectionDialog?.isShowing == true) {
-            return
-        }
+        return gestureProtection.currentProductState()
+    }
+
+    private fun takeProjectionHost() {
+        val previous = current()
+        if (previous === this) return
+        showing = WeakReference(this)
+        previous?.releaseGestureProtectionForCover()
+    }
+
+    private fun syncProtectionHost() {
+        if (::gestureProtection.isInitialized) gestureProtection.sync(currentSnapshot())
+    }
+
+    internal fun releaseGestureProtectionForCover() {
+        if (::gestureProtection.isInitialized) gestureProtection.onCovered()
+    }
+
+    /**
+     * Targeted MAIN presentation refresh for protection transitions. Only touches the
+     * waiting cover and picture admission; never re-renders panel text, switches,
+     * orientation, scrim ownership, or dialog state.
+     */
+    internal fun notifyProtectionStatusChanged() {
+        if (current() !== this || isFinishing || isDestroyed || !::stage.isInitialized) return
+        updateProtectionWaiting(currentSnapshot())
+        updateGestureExclusion()
+        syncSystemBars()
+    }
+
+    /** Predecessor retirement keeps its existing full re-render; status changes stay targeted. */
+    internal fun onProtectionPredecessorRetired() {
+        if (current() === this && !isFinishing && !isDestroyed) applySession(currentSnapshot())
+    }
+
+    internal fun openControlPanelFromProtection() {
+        openControlPanel()
+    }
+
+    internal fun currentSnapshot(): SessionSnapshot =
+        MiraxApp.instance.session.snapshot()
+
+    internal fun isConfirmDialogShowing(): Boolean =
+        (endConnectionDialog?.isShowing == true) || isConfirmDialogPending
+
+    internal fun endProtectedContacts() {
+        val dispatcher = protectedTouchDispatcher
+        protectedTouchDispatcher = null
         endPictureContacts()
+        dispatcher?.cancelLocalContacts()
+    }
+
+    /** @return Measured fullscreen scope of the attached stage/decor; no receiver focus inference. */
+    internal fun hasProtectionFullscreenHost(): Boolean {
+        check(Looper.myLooper() === Looper.getMainLooper()) { "Host scope must be sampled on MAIN" }
+        if (!::stage.isInitialized || !stage.isAttachedToWindow || !stage.isShown) return false
+        val decor = window.peekDecorView() ?: return false
+        val display = decor.display ?: return false
+        if (!display.isValid || stage.display?.displayId != display.displayId || stage.rootView !== decor) return false
+        return try {
+            val metrics = windowManager.currentWindowMetrics.bounds
+            val maximum = windowManager.maximumWindowMetrics.bounds
+            val origin = IntArray(2)
+            decor.getLocationOnScreen(origin)
+            PictureGestureProtectionGate.isFullscreenHost(
+                attached = decor.isAttachedToWindow,
+                displayId = display.displayId,
+                inMultiWindowMode = isInMultiWindowMode,
+                inPictureInPictureMode = isInPictureInPictureMode,
+                currentWidth = decor.width,
+                currentHeight = decor.height,
+                maximumWidth = maximum.width(),
+                maximumHeight = maximum.height(),
+            ) && metrics == maximum && origin[0] == maximum.left && origin[1] == maximum.top
+        } catch (error: RuntimeException) {
+            Log.w("PictureActivity", "Projection window metrics unavailable", error)
+            false
+        }
+    }
+
+    /** @return Source-backed reachability of the selected entry and its existing confirmation route. */
+    internal fun isProtectionEntryReachable(): Boolean {
+        if (isFinishing || isDestroyed) return false
+        val entry = currentSnapshot().controlPanelEntry
+        val confirmationBound = ::controlPanelRoot.isInitialized && controlPanelRoot.parent === stage &&
+            ::controlPanelEndButton.isInitialized && controlPanelEndButton.isAttachedToWindow &&
+            controlPanelEndButton.visibility == View.VISIBLE && canActivate(controlPanelEndButton)
+        return PictureGestureProtectionGate.isSelectedEntryOperable(
+            entry = entry,
+            volumeKeysSupported = entry == ControlPanelEntry.VOLUME_KEYS && hasVolumeKeyEntry(),
+            handleUsable = entry == ControlPanelEntry.FLOATING_BUTTON && ::controlButton.isInitialized &&
+                canActivate(controlButton) && isInsideUsableViewport(controlButton),
+            confirmationBound = confirmationBound,
+        )
+    }
+
+    private fun canActivate(view: View): Boolean = view.isEnabled && view.isClickable &&
+        view.isFocusable && view.isImportantForAccessibility && view.hasOnClickListeners()
+
+    private fun isInsideUsableViewport(view: View): Boolean {
+        if (!view.isAttachedToWindow || !view.isShown || view.width <= 0 || view.height <= 0) return false
+        val visible = Rect()
+        val viewport = Rect()
+        return view.getGlobalVisibleRect(visible) && stage.getGlobalVisibleRect(viewport) &&
+            !visible.isEmpty && viewport.contains(visible)
+    }
+
+    private fun hasVolumeKeyEntry(): Boolean {
+        if (!inputDevicesObserved) return false
+        val input = inputManager ?: return false
+        return try {
+            input.inputDeviceIds.any { id ->
+                val device = input.getInputDevice(id)
+                device != null && !device.isVirtual && device.isEnabled &&
+                    device.hasKeys(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN).any { it }
+            }
+        } catch (error: RuntimeException) {
+            Log.w("PictureActivity", "Volume key capability unavailable", error)
+            false
+        }
+    }
+
+    private fun observeInputDevices() {
+        if (inputDevicesObserved) return
+        val input = inputManager ?: return
+        try {
+            input.registerInputDeviceListener(inputDevices, Handler(Looper.getMainLooper()))
+            inputDevicesObserved = true
+        } catch (error: RuntimeException) {
+            Log.w("PictureActivity", "Cannot observe volume key capability", error)
+        }
+    }
+
+    private fun stopObservingInputDevices() {
+        if (!inputDevicesObserved) return
+        inputDevicesObserved = false
+        try {
+            inputManager?.unregisterInputDeviceListener(inputDevices)
+        } catch (error: RuntimeException) {
+            Log.w("PictureActivity", "Cannot remove volume key capability observer", error)
+        }
+    }
+
+    private fun onInputDevicesChanged() {
+        val snapshot = currentSnapshot()
+        if (inputDevicesObserved && snapshot.preventGestureExit && snapshot.controlPanelEntry == ControlPanelEntry.VOLUME_KEYS) {
+            syncProtectionHost()
+        }
+    }
+
+    /** Uses framework pointer splitting without changing the attached compositor hierarchy. */
+    internal fun dispatchProtectedTouch(event: MotionEvent, pictureGeneration: Long?) {
+        val dispatcher = protectedTouchDispatcher ?: ProtectedTouchDispatcher().also { protectedTouchDispatcher = it }
+        dispatcher.route(event, pictureGeneration)
+    }
+
+    internal fun dispatchProtectedHover(event: MotionEvent, generation: Long) {
+        inMotionCoordinates(event, surfaceView) { forwardPictureHover(event, generation) }
+    }
+
+    private inline fun inMotionCoordinates(event: MotionEvent, view: View?, dispatch: () -> Unit) {
+        val origin = IntArray(2)
+        view?.getLocationOnScreen(origin)
+        val dx = event.rawX - event.x - origin[0]
+        val dy = event.rawY - event.y - origin[1]
+        event.offsetLocation(dx, dy)
+        try {
+            dispatch()
+        } finally {
+            event.offsetLocation(-dx, -dy)
+        }
+    }
+
+    /**
+     * The attached full-size phone layer can claim another pointer before checking its children.
+     * This detached dispatcher gives the existing controls and picture a flat set of split targets.
+     */
+    private inner class ProtectedTouchDispatcher : FrameLayout(this@PictureActivity) {
+        private var pictureGeneration: Long? = null
+        private var canceledPointer: Int? = null
+        private val picture = object : View(context) {
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                val generation = pictureGeneration
+                if (generation != null && protectedTouchDispatcher === this@ProtectedTouchDispatcher) {
+                    inMotionCoordinates(event, surfaceView) { forwardPictureTouch(event, generation) }
+                }
+                return true // Margins retain a target, but the picture mapper never admits them.
+            }
+        }
+        private val overlay = PhoneTarget(debugOverlay, debugOverlay::cancelContact)
+        private val handle = PhoneTarget(controlButton, controlButton::cancelContact)
+
+        init {
+            isMotionEventSplittingEnabled = true
+            addView(picture)
+            addView(overlay)
+            addView(handle)
+        }
+
+        fun route(event: MotionEvent, generation: Long?) {
+            if (PictureGestureProtectionGate.cancelsArmedHandleBeforeSplit(event.actionMasked)) handle.reset()
+            if (protectedTouchDispatcher !== this) return
+            pictureGeneration = generation
+            canceledPointer = if (PictureGestureProtectionGate.isCanceledPointerUp(event.actionMasked, event.flags)) {
+                event.getPointerId(event.actionIndex)
+            } else null
+            val decor = window.decorView
+            val origin = IntArray(2)
+            decor.getLocationOnScreen(origin)
+            picture.layout(origin[0], origin[1], origin[0] + decor.width, origin[1] + decor.height)
+            overlay.refreshBounds()
+            handle.refreshBounds()
+            try {
+                inMotionCoordinates(event, null) { dispatchTouchEvent(event) }
+            } finally {
+                pictureGeneration = null
+                canceledPointer = null
+            }
+        }
+
+        fun cancelLocalContacts() {
+            overlay.reset()
+            handle.reset()
+        }
+
+        fun cancelHiddenControls() {
+            if (!debugOverlay.isShown) overlay.reset()
+            if (!controlButton.isShown) handle.reset()
+        }
+
+        private inner class PhoneTarget(private val view: View, private val cancelContact: () -> Unit) : View(view.context) {
+            private var capturedPointer: Int? = null
+
+            fun refreshBounds() {
+                val bounds = Rect()
+                if (!view.isShown || !view.getLocalVisibleRect(bounds)) {
+                    reset()
+                    layout(0, 0, 0, 0)
+                    return
+                }
+                val origin = IntArray(2)
+                view.getLocationOnScreen(origin)
+                bounds.offset(origin[0], origin[1])
+                layout(bounds.left, bounds.top, bounds.right, bounds.bottom)
+            }
+
+            fun reset() {
+                if (capturedPointer == null) return
+                capturedPointer = null
+                cancelContact()
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (protectedTouchDispatcher !== this@ProtectedTouchDispatcher) return true
+                val action = event.actionMasked
+                if (action == MotionEvent.ACTION_DOWN) capturedPointer = event.getPointerId(0)
+                val owner = capturedPointer ?: return true
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL || canceledPointer == owner) {
+                    capturedPointer = null
+                }
+                inMotionCoordinates(event, view) {
+                    if (view is ProjectionControlButton) {
+                        view.onProtectedTouchEvent(event, canceledPointer)
+                    } else if (canceledPointer == owner && action == MotionEvent.ACTION_POINTER_UP) {
+                        // A split retaining multiple pointers may still carry POINTER_UP.
+                        cancelContact()
+                    } else {
+                        view.onTouchEvent(event)
+                    }
+                }
+                return true
+            }
+        }
+    }
+
+    fun showEndConnectionConfirm(onConfirmed: () -> Unit) {
+        if (isFinishing || isDestroyed || !::gestureProtection.isInitialized || isConfirmDialogShowing()) return
+        endProtectedContacts()
+        isConfirmDialogPending = true
+        updateProtectionWaiting(currentSnapshot())
+        gestureProtection.prepareForDialog { outcome ->
+            if (outcome != ProtectionCloseRequest.Outcome.RELEASED) {
+                isConfirmDialogPending = false
+                updateProtectionWaiting(currentSnapshot())
+                if (outcome == ProtectionCloseRequest.Outcome.UNPROVEN) showProtectionCloseFailure()
+                return@prepareForDialog
+            }
+            if (isFinishing || isDestroyed || !isConfirmDialogPending) {
+                isConfirmDialogPending = false
+                updateProtectionWaiting(currentSnapshot())
+                return@prepareForDialog
+            }
+            showActualEndConnectionDialog(onConfirmed)
+        }
+    }
+
+    /**
+     * Reports that controls stayed closed because root input retirement was not proven.
+     * A timeout, a guardian, or any native terminal state is never treated as that proof.
+     */
+    private fun showProtectionCloseFailure() {
+        if (isFinishing || isDestroyed) return
+        Toast.makeText(this, R.string.protection_close_unproven, Toast.LENGTH_LONG).show()
+    }
+
+    private fun showActualEndConnectionDialog(onConfirmed: () -> Unit) {
+        if (isFinishing || isDestroyed) return
         endConnectionDialog = MaterialAlertDialogBuilder(this)
             .setMessage(R.string.end_connection_confirm_message)
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.end_connection_confirm_action) { _, _ ->
-                onConfirmed()
+                if (current() === this && !isFinishing && !isDestroyed && gestureProtection.controlsReleased()) {
+                    onConfirmed()
+                }
+            }
+            .setOnDismissListener {
+                isConfirmDialogPending = false
+                endConnectionDialog = null
+                updateProtectionWaiting(currentSnapshot())
+                if (!isFinishing && !isDestroyed && ::gestureProtection.isInitialized) {
+                    gestureProtection.sync(currentSnapshot())
+                }
             }
             .create()
         endConnectionDialog?.show()
@@ -1057,6 +1540,14 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         phoneControls.visibility = if (!snapshot.controlPanelExpanded &&
             (snapshot.controlPanelEntry == ControlPanelEntry.FLOATING_BUTTON || snapshot.showDebugOverlay)
         ) View.VISIBLE else View.GONE
+        protectedTouchDispatcher?.cancelHiddenControls()
+        // Cover and panel have separate owners; waiting never holds controlPanelExpanded true.
+        updateProtectionWaiting(snapshot)
+        if (isProtectionWaiting) {
+            controlPanelRoot.visibility = View.GONE
+            updateGestureExclusion()
+            return
+        }
         if (!snapshot.controlPanelExpanded) {
             showSettingsPage(false)
             controlPanelRoot.visibility = View.GONE
@@ -1064,9 +1555,16 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             updateGestureExclusion()
             return
         }
-        if (controlPanelRoot.visibility != View.VISIBLE) {
-            endPictureContacts()
+
+        if (isPanelOpenPending || !gestureProtection.controlsReleased()) {
+            controlPanelRoot.visibility = View.GONE
+            return
         }
+
+        if (controlPanelRoot.visibility != View.VISIBLE) {
+            endProtectedContacts()
+        }
+        controlPanelRoot.visibility = View.VISIBLE
         val sourceName = snapshot.sourceDeviceName ?: getString(R.string.control_panel_unknown_source)
         controlPanelSourceName.text = sourceName
         controlPanelResolutionValue.text = snapshot.handleResolutionText
@@ -1120,6 +1618,51 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         updateGestureExclusion()
     }
 
+    /**
+     * Settles the ordinary waiting cover and picture-input admission from one presentation
+     * decision. No panel/session ownership change; decoder Surface and panel scrim untouched.
+     *
+     * @return true while the waiting cover parks touch instead of the usable picture
+     */
+    internal fun updateProtectionWaiting(snapshot: SessionSnapshot): Boolean {
+        renderProtectionWaitingCover(isProtectionWaitingFor(snapshot))
+        return isProtectionWaiting
+    }
+
+    /**
+     * Applies one presentation decision to the cover and admission.
+     * Caller passes the Gate presentation result; this fn only flips visibility/state.
+     */
+    internal fun renderProtectionWaitingCover(waiting: Boolean) {
+        if (waiting != isProtectionWaiting) {
+            // Drop contacts held across the transition; the next fresh DOWN is not replayed.
+            endProtectedContacts()
+            isProtectionWaiting = waiting
+        }
+        if (::protectionWaitingCover.isInitialized) {
+            protectionWaitingCover.visibility = if (isProtectionWaiting) View.VISIBLE else View.GONE
+        }
+    }
+
+    /** @return The same admission the waiting cover shows; callable from tests without views. */
+    internal fun isProtectionWaitingFor(snapshot: SessionSnapshot): Boolean {
+        return PictureGestureProtectionGate.picturePresentation(
+            showPicture = snapshot.showPicture,
+            panelExpanded = snapshot.controlPanelExpanded,
+            preventGestureExit = snapshot.preventGestureExit,
+            coordinatorInitialized = ::gestureProtection.isInitialized,
+            transitionPending = isPanelOpenPending || isConfirmDialogPending ||
+                (snapshot.controlPanelExpanded && ::gestureProtection.isInitialized &&
+                    !gestureProtection.controlsReleased()),
+            state = lastProtectionState(),
+        ) == PictureGestureProtectionGate.PicturePresentation.WAITING
+    }
+
+    /** Latest MAIN product state when available; PGE requested but uninitialized is never Ready. */
+    private fun lastProtectionState(): PictureGestureProtectionGate.ProductState =
+        if (::gestureProtection.isInitialized) gestureProtection.currentProductState()
+        else PictureGestureProtectionGate.ProductState.Starting
+
     /** Switch the right-hand pane in landscape, or the whole body in portrait. */
     private fun showSettingsPage(show: Boolean) {
         controlPanelCardScrollView.scrollTo(0, 0)
@@ -1136,20 +1679,35 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             return
         }
         if (stage.width <= 0 || stage.height <= 0) {
-            endPictureContacts()
+            if (lastPictureFrame != null) {
+                endProtectedContacts()
+                if (::gestureProtection.isInitialized) {
+                    gestureProtection.onGeometryChanged()
+                }
+            }
             lastPictureFrame = null
             return
         }
         val snapshot = MiraxApp.instance.session.snapshot()
         val picture = snapshot.selectedMode ?: run {
-            endPictureContacts()
+            if (lastPictureFrame != null) {
+                endProtectedContacts()
+                if (::gestureProtection.isInitialized) {
+                    gestureProtection.onGeometryChanged()
+                }
+            }
             lastPictureFrame = null
             return
         }
         val pictureW = picture.width
         val pictureH = picture.height
         if (pictureW <= 0 || pictureH <= 0) {
-            endPictureContacts()
+            if (lastPictureFrame != null) {
+                endProtectedContacts()
+                if (::gestureProtection.isInitialized) {
+                    gestureProtection.onGeometryChanged()
+                }
+            }
             lastPictureFrame = null
             return
         }
@@ -1174,8 +1732,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             visibleRight = stage.width - stage.paddingRight,
             visibleBottom = stage.height - stage.paddingBottom,
         )
-        if (lastPictureFrame != null && lastPictureFrame != frame) {
-            endPictureContacts()
+        val frameChanged = lastPictureFrame != frame
+        if (frameChanged) {
+            endProtectedContacts()
+            if (::gestureProtection.isInitialized) {
+                gestureProtection.onGeometryChanged()
+            }
         }
         lastPictureFrame = frame
         val currentParams = surfaceView.layoutParams as? FrameLayout.LayoutParams
@@ -1207,7 +1769,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     /** Release locally owned pointers before the picture or its input state changes. */
     private fun endPictureContacts() {
         if (pictureContacts.hasContacts() || pictureContacts.hasPenHover()) {
-            UibcTouchChannel.liftAll()
+            UibcTouchChannel.liftAll(expectedGeneration = lastInputGeneration)
         }
         pictureContacts.endAll()
     }
@@ -1229,20 +1791,27 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    /** Observe a transport reset before accepting another Android motion sample. */
-    private fun observeInputGeneration() {
-        pictureContacts.observeInputGeneration(UibcTouchChannel.inputGeneration())
+    /** Reconciles Windows ownership before deciding whether the captured sample is current. */
+    internal fun observeInputIdentity(): UibcTouchChannel.InputIdentity {
+        val identity = UibcTouchChannel.inputIdentity()
+        if (identity.generation != lastInputGeneration) endPictureContacts()
+        lastInputGeneration = identity.generation
+        pictureContacts.observeInputGeneration(identity.generation)
+        return identity
     }
 
     /**
      * Only an available HIDC socket can own new Android picture contacts.
+     * Presentation, not this predicate, parks touch; the waiting cover is the visible
+     * interlock and the pending panel/dialog release keeps it closed.
      *
      * @param snapshot current session preferences and negotiated picture mode
+     * @param generation current transport generation for the captured sample
      * @return true when new input can reach the current UIBC channel
      */
-    private fun canForwardPictureInput(snapshot: SessionSnapshot): Boolean =
+    private fun canForwardPictureInput(snapshot: SessionSnapshot, generation: Long): Boolean =
         snapshot.touchEnabled && snapshot.showPicture && snapshot.selectedMode != null &&
-            UibcTouchChannel.canForwardInput()
+            UibcTouchChannel.canForwardInput(generation) && !isProtectionWaiting
 
     /** @return all visible phone control bounds in picture-view coordinates */
     private fun phoneControlBounds(): List<RectF> {
@@ -1269,7 +1838,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (bounds.isEmpty()) return
         val ended = pictureContacts.endCovered { x, y -> bounds.any { it.contains(x, y) } }
         if (ended.touchSlots.isNotEmpty() || ended.pen) {
-            UibcTouchChannel.releaseCovered(ended.touchSlots, ended.pen)
+            UibcTouchChannel.releaseCovered(ended.touchSlots, ended.pen, lastInputGeneration)
         }
     }
 
@@ -1281,7 +1850,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
      * @return true only for an uncovered, visible picture sample
      */
     private fun isInsideVisiblePicture(x: Float, y: Float): Boolean {
-        if (controlPanelRoot.visibility == View.VISIBLE || !surfaceView.getLocalVisibleRect(visiblePictureBounds)) {
+        if (controlPanelRoot.visibility == View.VISIBLE || isProtectionWaiting ||
+            !surfaceView.getLocalVisibleRect(visiblePictureBounds)) {
             return false
         }
         if (x < visiblePictureBounds.left || x >= visiblePictureBounds.right ||
@@ -1352,11 +1922,14 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun forwardPictureHover(event: MotionEvent) {
-        observeInputGeneration()
+    private fun forwardPictureHover(event: MotionEvent, generation: Long = UibcTouchChannel.inputGeneration()) {
+        if (observeInputIdentity().generation != generation || isProtectionWaiting) {
+            if (isProtectionWaiting) endPictureContacts()
+            return
+        }
         val snapshot = MiraxApp.instance.session.snapshot()
         val mode = snapshot.selectedMode
-        val inputAllowed = canForwardPictureInput(snapshot)
+        val inputAllowed = canForwardPictureInput(snapshot, generation)
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
         }
@@ -1380,13 +1953,14 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         event.getX(index), event.getY(index),
                         entering = event.actionMasked == MotionEvent.ACTION_HOVER_ENTER,
                     )) {
-                    releaseOutsideContacts()
+                    releaseOutsideContacts(generation)
                     return
                 }
                 val x = PictureTouchMap.clampedPixel(event.getX(index), surfaceView.width, mode.width) ?: return
                 val y = PictureTouchMap.clampedPixel(event.getY(index), surfaceView.height, mode.height) ?: return
                 UibcTouchChannel.submitPen(
-                    UibcPenContact(
+                    expectedGeneration = generation,
+                    pen = UibcPenContact(
                         x = x,
                         y = y,
                         tip = false,
@@ -1405,7 +1979,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val x = PictureTouchMap.clampedPixel(event.getX(index), surfaceView.width, mode.width) ?: 0
                 val y = PictureTouchMap.clampedPixel(event.getY(index), surfaceView.height, mode.height) ?: 0
                 UibcTouchChannel.submitPen(
-                    UibcPenContact(
+                    expectedGeneration = generation,
+                    pen = UibcPenContact(
                         x = x,
                         y = y,
                         tip = false,
@@ -1419,11 +1994,18 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun forwardPictureTouch(event: MotionEvent) {
-        observeInputGeneration()
+    private fun forwardPictureTouch(event: MotionEvent, generation: Long = UibcTouchChannel.inputGeneration()) {
+        if (observeInputIdentity().generation != generation) return
+        // Waiting cover parks ordinary touch; held contacts are dropped, never revived or replayed.
+        if (isProtectionWaiting) {
+            endPictureContacts()
+            pictureContacts.cancelAll()
+            return
+        }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) pictureContacts.beginGesture()
         val snapshot = MiraxApp.instance.session.snapshot()
         val mode = snapshot.selectedMode
-        val inputAllowed = canForwardPictureInput(snapshot)
+        val inputAllowed = canForwardPictureInput(snapshot, generation)
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
         }
@@ -1453,7 +2035,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     pictureContacts.penDown(pointerId, insidePicture)
                 }
                 if (pictureContacts.penMove(pointerId, insidePicture, event.getX(index), event.getY(index))) {
-                    forwardStylusTouch(event, mode, index)
+                    forwardStylusTouch(event, mode, index, generation)
                 }
                 if (isTarget && (event.actionMasked == MotionEvent.ACTION_UP ||
                         event.actionMasked == MotionEvent.ACTION_POINTER_UP)) {
@@ -1462,7 +2044,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
         if (hasStylus && event.pointerCount == 1) {
-            releaseOutsideContacts()
+            releaseOutsideContacts(generation)
             finishPictureGesture(event)
             return
         }
@@ -1474,22 +2056,22 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (!isStylus(event, index)) {
                     pictureContacts.touchDown(
                         event.getPointerId(index), isInsideVisiblePicture(event.getX(index), event.getY(index)),
-                        UibcTouchChannel.touchSlotLimit(),
+                        UibcTouchChannel.touchSlotLimit(generation),
                     )
                 }
-                submitContacts(event, mode, liftingPointerId = null)
+                submitContacts(event, mode, generation, liftingPointerId = null)
             }
-            MotionEvent.ACTION_MOVE -> submitContacts(event, mode, liftingPointerId = null)
+            MotionEvent.ACTION_MOVE -> submitContacts(event, mode, generation, liftingPointerId = null)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val pointerId = event.getPointerId(event.actionIndex)
-                submitContacts(event, mode, liftingPointerId = pointerId)
+                submitContacts(event, mode, generation, liftingPointerId = pointerId)
                 pictureContacts.touchUp(pointerId)
                 finishPictureGesture(event)
             }
         }
     }
 
-    private fun forwardStylusTouch(event: MotionEvent, mode: VideoMode, index: Int) {
+    private fun forwardStylusTouch(event: MotionEvent, mode: VideoMode, index: Int, generation: Long) {
         val tool = event.getToolType(index)
         val isEraser = tool == MotionEvent.TOOL_TYPE_ERASER
         val barrel = (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
@@ -1499,7 +2081,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
             UibcTouchChannel.submitPen(
-                UibcPenContact(
+                expectedGeneration = generation,
+                pen = UibcPenContact(
                     x = 0,
                     y = 0,
                     tip = false,
@@ -1519,7 +2102,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (isUp) {
             if (x != null && y != null) {
                 UibcTouchChannel.submitPen(
-                    UibcPenContact(
+                    expectedGeneration = generation,
+                    pen = UibcPenContact(
                         x = x,
                         y = y,
                         tip = false,
@@ -1531,7 +2115,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 )
             } else {
                 UibcTouchChannel.submitPen(
-                    UibcPenContact(
+                    expectedGeneration = generation,
+                    pen = UibcPenContact(
                         x = 0,
                         y = 0,
                         tip = false,
@@ -1548,7 +2133,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val raw = event.getPressure(index)
                 val pressure = (raw * UibcPackets.MAX_PEN_PRESSURE).toInt().coerceIn(1, UibcPackets.MAX_PEN_PRESSURE)
                 UibcTouchChannel.submitPen(
-                    UibcPenContact(
+                    expectedGeneration = generation,
+                    pen = UibcPenContact(
                         x = x,
                         y = y,
                         tip = true,
@@ -1560,7 +2146,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 )
             } else {
                 UibcTouchChannel.submitPen(
-                    UibcPenContact(
+                    expectedGeneration = generation,
+                    pen = UibcPenContact(
                         x = 0,
                         y = 0,
                         tip = false,
@@ -1574,7 +2161,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun submitContacts(event: MotionEvent, mode: VideoMode, liftingPointerId: Int?) {
+    private fun submitContacts(event: MotionEvent, mode: VideoMode, generation: Long, liftingPointerId: Int?) {
         val contacts = ArrayList<UibcContact>()
         for (index in 0 until event.pointerCount) {
             if (isStylus(event, index)) {
@@ -1595,15 +2182,15 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 ),
             )
         }
-        releaseOutsideContacts()
-        UibcTouchChannel.submit(contacts)
+        releaseOutsideContacts(generation)
+        UibcTouchChannel.submit(contacts, generation)
     }
 
     /** Send terminal reports before the next active frame drops the ended slots. */
-    private fun releaseOutsideContacts() {
+    private fun releaseOutsideContacts(generation: Long) {
         val ended = pictureContacts.takeOutsideReleases()
         if (ended.touchSlots.isNotEmpty() || ended.pen) {
-            UibcTouchChannel.releaseCovered(ended.touchSlots, ended.pen)
+            UibcTouchChannel.releaseCovered(ended.touchSlots, ended.pen, generation)
         }
     }
 
@@ -1612,11 +2199,11 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER
     }
 
-    /** Request Back-gesture ownership only while the picture, not the panel, is active. */
+    /** Request Back-gesture ownership only while the picture, not the panel or waiting surface, is active. */
     private fun updateGestureExclusion() {
         if (!::stage.isInitialized || !::controlPanelRoot.isInitialized) return
         val pictureActive = hasWindowFocus() && MiraxApp.instance.session.snapshot().showPicture &&
-            controlPanelRoot.visibility != View.VISIBLE
+            controlPanelRoot.visibility != View.VISIBLE && !isProtectionWaiting
         // Sticky immersive hides navigation; mandatory Home/Recents gestures remain system-owned.
         stage.systemGestureExclusionRects = if (pictureActive && stage.width > 0 && stage.height > 0) {
             listOf(Rect(0, 0, stage.width, stage.height))
@@ -1634,6 +2221,37 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
+        if (::stage.isInitialized) {
+            ViewCompat.requestApplyInsets(stage)
+        }
+    }
+
+    /** Shows real bars while PGE is Active so edge swipes never request transient bars. */
+    private fun syncSystemBars() {
+        if (::gestureProtection.isInitialized &&
+            gestureProtection.currentProductState() == PictureGestureProtectionGate.ProductState.Active
+        ) {
+            showSystemBarsForProtection()
+        } else {
+            hideSystemBars()
+        }
+    }
+
+    /** Transparent real bars keep fullscreen layout without transient-bar gesture bypass. */
+    private fun showSystemBarsForProtection() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        window.isStatusBarContrastEnforced = false
+        window.isNavigationBarContrastEnforced = false
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.show(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
         if (::stage.isInitialized) {
             ViewCompat.requestApplyInsets(stage)
         }
@@ -1712,7 +2330,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
 
-        /** Refresh the panel after an asynchronous source-name lookup. */
+        /** Re-apply the latest session snapshot to the live picture surface. */
         fun refreshIfShowing() {
             showing?.get()?.runOnUiThread {
                 showing?.get()?.applySession(MiraxApp.instance.session.snapshot())

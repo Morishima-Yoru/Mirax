@@ -1,5 +1,6 @@
 package me.trinitrix.mirax.wfd
 
+import android.os.SystemClock
 import android.util.Log
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -16,28 +17,59 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object UibcTouchChannel {
     private const val TAG = "MiraxUibc"
-    private val state = AtomicReference(Channel())
+    /** The installed input configuration and its cut in MotionEvent's uptime clock. */
+    internal data class InputIdentity(val generation: Long, val cutUptimeMs: Long)
+
+    private data class InputState(val channel: Channel, val identity: InputIdentity) {
+        fun cut(next: Channel = channel): InputState =
+            InputState(next, InputIdentity(identity.generation + 1L, SystemClock.uptimeMillis()))
+    }
+
+    private val state = AtomicReference(InputState(Channel(), InputIdentity(0L, -1L)))
     private val epoch = AtomicLong(0L)
-    private val inputGeneration = AtomicLong(0L)
 
-    /** @return monotonic channel lifecycle version observed before forwarding a gesture. */
-    fun inputGeneration(): Long = inputGeneration.get()
+    /** @return The exact installed input identity and its cut from one atomic read. */
+    internal fun inputIdentity(): InputIdentity = state.get().identity
 
-    /** @return whether the connected channel can accept a new picture contact. */
-    fun canForwardInput(): Boolean {
-        val current = state.get()
+    /** @return Monotonic version of the exact installed channel and input configuration. */
+    fun inputGeneration(): Long = inputIdentity().generation
+
+    /**
+     * Stamps a new input generation cut if [current] is still the installed channel.
+     *
+     * @param current active channel instance owned by the caller
+     */
+    private fun advanceInputGeneration(current: Channel) {
+        state.updateAndGet { if (it.channel === current) it.cut() else it }
+    }
+
+    /**
+     * Checks that [current] and [expectedGeneration] still match the installed state.
+     *
+     * @param current channel lock held by the caller
+     * @param expectedGeneration generation captured before entering the channel operation
+     * @return true when no newer cut or channel has replaced this configuration
+     */
+    private fun matchesInput(current: Channel, expectedGeneration: Long): Boolean {
+        val installed = state.get()
+        return installed.channel === current && installed.identity.generation == expectedGeneration
+    }
+
+    /** @return Whether this exact input generation can accept a new picture contact. */
+    fun canForwardInput(expectedGeneration: Long = inputGeneration()): Boolean {
+        val current = state.get().channel
         synchronized(current) {
             val socket = current.socket
-            return current.enabled && !current.closed && current.descriptorSent &&
-                socket != null && socket.isConnected && !socket.isClosed
+            return matchesInput(current, expectedGeneration) && current.enabled && !current.closed &&
+                current.descriptorSent && socket != null && socket.isConnected && !socket.isClosed
         }
     }
 
-    /** @return touch slots described by the currently negotiated HIDC type. */
-    fun touchSlotLimit(): Int {
-        val current = state.get()
+    /** @return Touch slots for this input generation, or zero if it was replaced. */
+    fun touchSlotLimit(expectedGeneration: Long = inputGeneration()): Int {
+        val current = state.get().channel
         synchronized(current) {
-            return UibcPackets.maxContacts(current.hidType)
+            return if (matchesInput(current, expectedGeneration)) UibcPackets.maxContacts(current.hidType) else 0
         }
     }
     private val writer = Executors.newSingleThreadExecutor { runnable ->
@@ -66,7 +98,7 @@ object UibcTouchChannel {
         Log.d(TAG, "open: host=$host port=$port hidType=$hidType enabled=$enabled")
         close()
         val next = Channel(hidType = hidType, enabled = enabled)
-        state.set(next)
+        state.updateAndGet { it.cut(next) }
         Thread({
             val socket = Socket()
             try {
@@ -99,7 +131,7 @@ object UibcTouchChannel {
 
     /** Change input availability, releasing live contacts before disabling. */
     fun setEnabled(enabled: Boolean) {
-        val current = state.get()
+        val current = state.get().channel
         synchronized(current) {
             if (current.enabled == enabled) {
                 return
@@ -107,7 +139,7 @@ object UibcTouchChannel {
             if (!enabled) {
                 epoch.incrementAndGet()
             }
-            inputGeneration.incrementAndGet()
+            advanceInputGeneration(current)
             if (!enabled) {
                 liftActive(current)
             }
@@ -126,13 +158,13 @@ object UibcTouchChannel {
     }
 
     fun setPictureSize(width: Int, height: Int) {
-        val current = state.get()
+        val current = state.get().channel
         synchronized(current) {
             if (current.pictureWidth == width && current.pictureHeight == height) {
                 return
             }
             liftActive(current)
-            inputGeneration.incrementAndGet()
+            advanceInputGeneration(current)
             current.pictureWidth = width
             current.pictureHeight = height
             current.descriptorSent = false
@@ -148,13 +180,13 @@ object UibcTouchChannel {
      * already been sent, so the source learns the updated contact limit.
      */
     fun setHidType(hidType: Int) {
-        val current = state.get()
+        val current = state.get().channel
         synchronized(current) {
             if (current.hidType == hidType) {
                 return
             }
             liftActive(current)
-            inputGeneration.incrementAndGet()
+            advanceInputGeneration(current)
             current.hidType = hidType
             if (current.descriptorSent) {
                 current.descriptorSent = false
@@ -168,7 +200,7 @@ object UibcTouchChannel {
      * descriptor, so an experiment can compare the two forms.
      */
     fun setContactMaximumMode(mode: UibcPackets.ContactMaximumMode) {
-        val current = state.get()
+        val current = state.get().channel
         synchronized(current) {
             if (current.maximumMode == mode) {
                 return
@@ -181,10 +213,10 @@ object UibcTouchChannel {
         }
     }
 
-    fun submit(contacts: List<UibcContact>) {
-        val current = state.get()
+    fun submit(contacts: List<UibcContact>, expectedGeneration: Long = inputGeneration()) {
+        val current = state.get().channel
         synchronized(current) {
-            if (!current.enabled || current.closed) {
+            if (!matchesInput(current, expectedGeneration) || !current.enabled || current.closed) {
                 return
             }
             if (contacts.isEmpty() && current.last.isEmpty()) {
@@ -199,10 +231,10 @@ object UibcTouchChannel {
         }
     }
 
-    fun submitPen(pen: UibcPenContact) {
-        val current = state.get()
+    fun submitPen(pen: UibcPenContact, expectedGeneration: Long = inputGeneration()) {
+        val current = state.get().channel
         synchronized(current) {
-            if (!current.enabled || current.closed) {
+            if (!matchesInput(current, expectedGeneration) || !current.enabled || current.closed) {
                 return
             }
             if (current.hidType != UibcPackets.HID_MULTI_TOUCH && current.hidType != UibcPackets.HID_SINGLE_TOUCH) {
@@ -225,10 +257,10 @@ object UibcTouchChannel {
         }
     }
 
-    fun liftAll() {
-        val current = state.get()
+    fun liftAll(expectedGeneration: Long = inputGeneration()) {
+        val current = state.get().channel
         synchronized(current) {
-            if (!current.enabled || current.closed) {
+            if (!matchesInput(current, expectedGeneration) || !current.enabled || current.closed) {
                 return
             }
             liftActive(current)
@@ -241,10 +273,10 @@ object UibcTouchChannel {
      * @param touchSlots finger TLCs to end
      * @param releasePen whether the pen stream must leave range
      */
-    fun releaseCovered(touchSlots: Set<Int>, releasePen: Boolean) {
-        val current = state.get()
+    fun releaseCovered(touchSlots: Set<Int>, releasePen: Boolean, expectedGeneration: Long = inputGeneration()) {
+        val current = state.get().channel
         synchronized(current) {
-            if (!current.enabled || current.closed) {
+            if (!matchesInput(current, expectedGeneration) || !current.enabled || current.closed) {
                 return
             }
             val lifted = current.last.filter { it.id in touchSlots && it.tip }.map { it.copy(tip = false) }
@@ -300,8 +332,8 @@ object UibcTouchChannel {
 
     fun close() {
         epoch.incrementAndGet()
-        inputGeneration.incrementAndGet()
-        val current = state.getAndSet(Channel())
+        val replacement = Channel()
+        val current = state.getAndUpdate { it.cut(replacement) }.channel
         synchronized(current) {
             current.closed = true
             try {
@@ -396,7 +428,7 @@ object UibcTouchChannel {
         writeRunner {
             // Read the epoch lock-free: a synchronous writeRunner joins while
             // the caller holds the channel lock, so taking it here deadlocks.
-            if (state.get() !== current || enqueuedEpoch != epoch.get()) {
+            if (state.get().channel !== current || enqueuedEpoch != epoch.get() || current.closed) {
                 return@writeRunner
             }
             try {
@@ -408,10 +440,10 @@ object UibcTouchChannel {
             } catch (err: Exception) {
                 inlineResult = false
                 Log.w(TAG, "UIBC write failed", err)
-                if (state.get() === current && epoch.compareAndSet(enqueuedEpoch, enqueuedEpoch + 1)) {
+                if (state.get().channel === current && epoch.compareAndSet(enqueuedEpoch, enqueuedEpoch + 1)) {
                     current.closed = true
                     current.descriptorSent = false
-                    inputGeneration.incrementAndGet()
+                    advanceInputGeneration(current)
                     onFailure()
                     try {
                         target.close()

@@ -155,12 +155,17 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                gesture = Gesture.NONE
-                parent?.requestDisallowInterceptTouchEvent(false)
+                cancelContact()
                 return true
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    /** Ends an owned drag/scroll when its receiver or visibility is lost. */
+    internal fun cancelContact() {
+        gesture = Gesture.NONE
+        parent?.requestDisallowInterceptTouchEvent(false)
     }
 
     fun updateDecoderStats(stats: H264SurfaceDecoder.DebugStats) {
