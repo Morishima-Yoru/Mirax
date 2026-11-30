@@ -2,6 +2,7 @@ package me.trinitrix.mirax
 
 import android.content.DialogInterface
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
@@ -71,6 +72,7 @@ import me.trinitrix.mirax.ui.standby.settings.StandbySettingsPanelModel
 import me.trinitrix.mirax.ui.standby.settings.StandbySettingsPanelView
 import me.trinitrix.mirax.ui.standby.settings.StandbySettingsSubmission
 import me.trinitrix.mirax.databinding.ActivityMainBinding
+import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
 import me.trinitrix.mirax.host.HostEnvironment
 import me.trinitrix.mirax.host.SessionPlatformBinding
 import me.trinitrix.mirax.session.AppLanguage
@@ -233,6 +235,9 @@ class MainActivity : AppCompatActivity() {
 
     /** Avoid [commitMaxBitrate] re-entering [render] while navigation is clearing focus. */
     private var suppressMaxBitrateCommit: Boolean = false
+
+    private val isDebuggable: Boolean
+        get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     /** True until the first [onStart] right after [onCreate] skips the redundant privilege refresh. */
     private var justCreated: Boolean = false
@@ -424,6 +429,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        PictureActivity.current()?.releaseGestureProtectionForCover()
         activityStarted = true
         instance = this
         showing = true
@@ -1649,7 +1655,7 @@ class MainActivity : AppCompatActivity() {
                 .joinToString { "${it.mode.format()}=${it.checked}" }
             Page.SCALE -> snapshot.pictureScale.name
             Page.LANGUAGE -> snapshot.languagePreference.name
-            Page.ADVANCED -> "${snapshot.showDebugMessages}|${snapshot.cameraCutoutAffectsLayout}|${snapshot.broadcastAutoStopMinutes}|${snapshot.controlPanelEntry}"
+            Page.ADVANCED -> "${snapshot.showDebugMessages}|${snapshot.cameraCutoutAffectsLayout}|${snapshot.broadcastAutoStopMinutes}|${snapshot.controlPanelEntry}|${snapshot.preventGestureExit}|${preventGestureExitStatusSignature(snapshot)}"
             Page.HISTORY -> historyRunKey(snapshot)
             Page.ABOUT -> versionName()
         }
@@ -1701,6 +1707,11 @@ class MainActivity : AppCompatActivity() {
             Page.ADVANCED -> {
                 updateSwitch(root, "debug", snapshot.showDebugMessages)
                 updateSwitch(root, "cutout", snapshot.cameraCutoutAffectsLayout)
+                updateSwitch(root, "prevent-gesture-exit", snapshot.preventGestureExit)
+                contentColumn(root).findViewWithTag<TextView>("prevent-gesture-exit-status")?.text =
+                    preventGestureExitStatusText(snapshot)
+                root.findViewById<MaterialButton>(R.id.mock_projection_debug)?.isEnabled =
+                    canStartMockProjection(snapshot)
                 restyleChoices(root, "control-panel-entry", snapshot.controlPanelEntry.name)
                 contentColumn(root).findViewWithTag<TextView>("auto-stop")?.apply {
                     text = formatAutoStop(snapshot.broadcastAutoStopMinutes)
@@ -3531,6 +3542,49 @@ class MainActivity : AppCompatActivity() {
             })
         })
         column.addView(cutoutHint)
+        column.addView(switchRow(
+            getString(R.string.prevent_gesture_exit),
+            snapshot.preventGestureExit,
+        ) { enabled ->
+            if (enabled) {
+                SessionPlatformBinding.platform.requestShizukuPermission(this)
+            }
+            render(SessionHost.setPreventGestureExit(this, enabled))
+        }.apply {
+            tag = "prevent-gesture-exit"
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
+        })
+        column.addView(hint(preventGestureExitStatusText(snapshot)).apply {
+            tag = "prevent-gesture-exit-status"
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
+        })
+        if (isDebuggable) {
+            column.addView(MaterialButton(
+                this,
+                null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle,
+            ).apply {
+                id = R.id.mock_projection_debug
+                setText(R.string.mock_projection_debug)
+                isAllCaps = false
+                cornerRadius = dp(14)
+                minHeight = dp(48)
+                isEnabled = canStartMockProjection(snapshot)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(12) }
+                setOnClickListener {
+                    val live = MiraxApp.instance.session.snapshot()
+                    if (canStartMockProjection(live)) {
+                        startActivity(
+                            Intent(this@MainActivity, PictureActivity::class.java)
+                                .putExtra("mirax_mock_session", true),
+                        )
+                    }
+                }
+            })
+        }
         val autoStopTitle = section(getString(R.string.broadcast_auto_stop)).apply {
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
             layoutParams.width = 0
@@ -3558,6 +3612,14 @@ class MainActivity : AppCompatActivity() {
         column.addView(autoStopHint)
         return column
     }
+
+    /**
+     * @param snapshot Session state from the render or a fresh click-time read.
+     * @return Whether the debuggable app is idle, including without a broadcast owner.
+     */
+    private fun canStartMockProjection(snapshot: SessionSnapshot): Boolean =
+        isDebuggable && !snapshot.advertisingEnabled && !snapshot.showPicture &&
+            (snapshot.phase == ScreenPhase.READY || snapshot.phase == ScreenPhase.FROZEN)
 
     private fun autoStopRow(minutes: Int): LinearLayout {
         return LinearLayout(this).apply {
@@ -4458,6 +4520,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    /** Reads actual runtime protection state or falls back to preference state when not projecting. */
+    private fun currentGestureProtectionState(snapshot: SessionSnapshot): PictureGestureProtectionGate.ProductState {
+        return PictureActivity.current()?.gestureProtectionState()
+            ?: if (snapshot.preventGestureExit) {
+                PictureGestureProtectionGate.ProductState.Paused(
+                    PictureGestureProtectionGate.PausedReason.NotProjecting,
+                )
+            } else {
+                PictureGestureProtectionGate.ProductState.Off
+            }
+    }
+
+    /**
+     * Formats localized status text for Advanced settings.
+     * Preserves static explanation and appends active/paused/unavailable reason when turned on.
+     */
+    private fun preventGestureExitStatusText(snapshot: SessionSnapshot): String {
+        val state = currentGestureProtectionState(snapshot)
+        val explanation = getString(R.string.prevent_gesture_exit_hint)
+        if (state is PictureGestureProtectionGate.ProductState.Off) {
+            return explanation
+        }
+        val status = getString(PictureGestureProtectionGate.statusStringRes(state))
+        return "$status\n\n$explanation"
+    }
+
+    /** Computes compact signature for change detection on the Advanced page. */
+    private fun preventGestureExitStatusSignature(snapshot: SessionSnapshot): String {
+        return PictureGestureProtectionGate.statusSignature(currentGestureProtectionState(snapshot))
+    }
 
     companion object {
         private const val AUTO_WAIT_MS = 2_000L

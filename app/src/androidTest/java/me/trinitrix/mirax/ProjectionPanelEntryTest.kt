@@ -1,5 +1,6 @@
 package me.trinitrix.mirax
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -709,13 +710,15 @@ class ProjectionPanelEntryTest {
     private fun withHiddenPanel(block: (ActivityScenario<PictureActivity>) -> Unit) {
         val app = ApplicationProvider.getApplicationContext<MiraxApp>()
         val originalEntry = app.session.snapshot().controlPanelEntry
-        app.session.handle(SessionAction.SetControlPanelEntry(ControlPanelEntry.FLOATING_BUTTON))
-        SessionPreferences.saveControlPanelEntry(app, ControlPanelEntry.FLOATING_BUTTON)
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val device = UiDevice.getInstance(instrumentation)
-        device.wakeUp()
-        device.executeShellCommand("wm dismiss-keyguard")
+        val gesturePreference = LegacyPanelGesturePreference(app)
         try {
+            app.session.handle(SessionAction.SetControlPanelEntry(ControlPanelEntry.FLOATING_BUTTON))
+            SessionPreferences.saveControlPanelEntry(app, ControlPanelEntry.FLOATING_BUTTON)
+            gesturePreference.pinOff()
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            val device = UiDevice.getInstance(instrumentation)
+            device.wakeUp()
+            device.executeShellCommand("wm dismiss-keyguard")
             val scenario = ActivityScenario.launch<PictureActivity>(
                 Intent(app, PictureActivity::class.java).putExtra("mirax_mock_session", true),
             )
@@ -730,8 +733,12 @@ class ProjectionPanelEntryTest {
                 scenario.close()
             }
         } finally {
-            app.session.handle(SessionAction.SetControlPanelEntry(originalEntry))
-            SessionPreferences.saveControlPanelEntry(app, originalEntry)
+            try {
+                app.session.handle(SessionAction.SetControlPanelEntry(originalEntry))
+                SessionPreferences.saveControlPanelEntry(app, originalEntry)
+            } finally {
+                gesturePreference.restore()
+            }
         }
     }
 
@@ -760,48 +767,91 @@ class ProjectionPanelEntryTest {
         val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
         device.wakeUp()
         device.executeShellCommand("wm dismiss-keyguard")
-        val scenario = ActivityScenario.launch<PictureActivity>(
-            Intent(app, PictureActivity::class.java).putExtra("mirax_mock_session", true),
-        )
+        val gesturePreference = LegacyPanelGesturePreference(app)
         try {
-            scenario.onActivity { activity ->
-                SessionHost.setPictureScale(activity, PictureScale.PROPORTIONAL)
-                SessionHost.collapseControlPanel(activity)
-                PictureActivity.refreshIfShowing()
-            }
-            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-            scenario.onActivity { activity ->
-                val content = activity.findViewById<FrameLayout>(android.R.id.content)
-                val stage = content.getChildAt(0) as FrameLayout
-                assertThat(stage.children.filter { it.javaClass == FrameLayout::class.java }.single().isShown).isFalse()
-                val surface = stage.children.filterIsInstance<SurfaceView>().single()
-                val x: Float
-                val y: Float
-                if (surface.top > stage.paddingTop) {
-                    x = stage.width / 2f
-                    y = (stage.paddingTop + surface.top) / 2f
-                } else {
-                    assertThat(surface.left).isGreaterThan(stage.paddingLeft)
-                    x = (stage.paddingLeft + surface.left) / 2f
-                    y = stage.height / 2f
+            gesturePreference.pinOff()
+            val scenario = ActivityScenario.launch<PictureActivity>(
+                Intent(app, PictureActivity::class.java).putExtra("mirax_mock_session", true),
+            )
+            try {
+                scenario.onActivity { activity ->
+                    SessionHost.setPictureScale(activity, PictureScale.PROPORTIONAL)
+                    SessionHost.collapseControlPanel(activity)
+                    PictureActivity.refreshIfShowing()
                 }
-                val now = SystemClock.uptimeMillis()
-                for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
-                    val event = MotionEvent.obtain(now, now, action, x, y, 0)
-                    try {
-                        stage.dispatchTouchEvent(event)
-                    } finally {
-                        event.recycle()
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                scenario.onActivity { activity ->
+                    val content = activity.findViewById<FrameLayout>(android.R.id.content)
+                    val stage = content.getChildAt(0) as FrameLayout
+                    assertThat(stage.children.filter { it.javaClass == FrameLayout::class.java }.single().isShown).isFalse()
+                    val surface = stage.children.filterIsInstance<SurfaceView>().single()
+                    val x: Float
+                    val y: Float
+                    if (surface.top > stage.paddingTop) {
+                        x = stage.width / 2f
+                        y = (stage.paddingTop + surface.top) / 2f
+                    } else {
+                        assertThat(surface.left).isGreaterThan(stage.paddingLeft)
+                        x = (stage.paddingLeft + surface.left) / 2f
+                        y = stage.height / 2f
+                    }
+                    val now = SystemClock.uptimeMillis()
+                    for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                        val event = MotionEvent.obtain(now, now, action, x, y, 0)
+                        try {
+                            stage.dispatchTouchEvent(event)
+                        } finally {
+                            event.recycle()
+                        }
                     }
                 }
-            }
-            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-            scenario.onActivity {
-                assertThat(app.session.snapshot().controlPanelExpanded).isFalse()
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                scenario.onActivity {
+                    assertThat(app.session.snapshot().controlPanelExpanded).isFalse()
+                }
+            } finally {
+                try {
+                    scenario.onActivity { SessionHost.setPictureScale(it, originalScale) }
+                } finally {
+                    scenario.close()
+                }
             }
         } finally {
-            scenario.onActivity { SessionHost.setPictureScale(it, originalScale) }
-            scenario.close()
+            gesturePreference.restore()
         }
+    }
+}
+
+/** Captures the legacy panel fixture's session and persisted requests independently. */
+internal class LegacyPanelGesturePreference(app: MiraxApp) {
+    private val session = app.session
+    private val prefs = app.getSharedPreferences("mirax_session", Context.MODE_PRIVATE)
+    private val originalRequested = session.snapshot().preventGestureExit
+    private val originalStored = if (prefs.contains(KEY_PREVENT_GESTURE_EXIT)) {
+        prefs.getBoolean(KEY_PREVENT_GESTURE_EXIT, false)
+    } else {
+        null
+    }
+
+    /** Pin the session and disk settings before launching a legacy panel. */
+    fun pinOff() {
+        session.handle(SessionAction.SetPreventGestureExit(false))
+        writeStored(false)
+    }
+
+    /** Restore the original request and the exact key state, including absence. */
+    fun restore() {
+        session.handle(SessionAction.SetPreventGestureExit(originalRequested))
+        writeStored(originalStored)
+    }
+
+    private fun writeStored(value: Boolean?) {
+        val editor = prefs.edit()
+        if (value == null) editor.remove(KEY_PREVENT_GESTURE_EXIT) else editor.putBoolean(KEY_PREVENT_GESTURE_EXIT, value)
+        check(editor.commit()) { "Failed to commit legacy panel Prevent Gesture Exit preference" }
+    }
+
+    private companion object {
+        const val KEY_PREVENT_GESTURE_EXIT = "prevent_gesture_exit"
     }
 }

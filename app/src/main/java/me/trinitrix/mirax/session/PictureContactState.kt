@@ -286,6 +286,11 @@ internal class PictureContactState(private val maxTouchSlots: Int, private var i
         endedPointers.clear()
     }
 
+    /** A fresh DOWN may reuse an ID whose old terminal was fenced out. */
+    fun beginGesture() {
+        endedPointers.clear()
+    }
+
     /** Complete an Android gesture while retaining a pen still hovering in range. */
     fun finishGesture() {
         endedPointers.clear()

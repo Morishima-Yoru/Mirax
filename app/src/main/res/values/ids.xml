@@ -2,4 +2,5 @@
 <resources>
     <item name="page_signature" type="id" />
     <item name="page_exiting" type="id" />
+    <item name="mock_projection_debug" type="id" />
 </resources>

@@ -61,6 +61,18 @@
         </service>
 
         <service
+            android:name=".gesture.ManagedSessionBrokerSlotA"
+            android:exported="false"
+            android:isolatedProcess="false"
+            android:process=":gesture_slot_a" />
+
+        <service
+            android:name=".gesture.ManagedSessionBrokerSlotB"
+            android:exported="false"
+            android:isolatedProcess="false"
+            android:process=":gesture_slot_b" />
+
+        <service
             android:name=".shell.MiraxShellUserService"
             android:exported="false"
             android:process=":wfd"

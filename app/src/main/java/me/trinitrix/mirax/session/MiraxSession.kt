@@ -37,6 +37,7 @@ class MiraxSession(
         initialControlPanelEnabled = initialSettings.controlPanelEnabled,
         initialControlPanelEntry = initialSettings.controlPanelEntry,
         initialOrientationLockEnabled = initialSettings.orientationLockEnabled,
+        initialPreventGestureExit = initialSettings.preventGestureExit,
     )
     private var activeConnection = ActiveConnectionState()
     private val diagnostics = ConnectionDiagnosticsRepository()
@@ -296,6 +297,9 @@ class MiraxSession(
             is SessionAction.SetOrientationLock -> {
                 display.setOrientationLockEnabled(action.enabled)
             }
+            is SessionAction.SetPreventGestureExit -> {
+                display.setPreventGestureExit(action.enabled)
+            }
             is SessionAction.SetSourceDeviceName -> {
                 sourceDeviceName = action.name
             }
@@ -377,6 +381,7 @@ class MiraxSession(
             controlPanelEntry = display.controlPanelEntry,
             orientationLockEnabled = display.orientationLockEnabled,
             sourceDeviceName = sourceDeviceName,
+            preventGestureExit = display.preventGestureExit,
             handshakeLog = if (phase == ScreenPhase.CONNECTING && display.showDebugMessages) {
                 diagnostics.currentHandshakeLog()
             } else {
@@ -408,6 +413,7 @@ class MiraxSession(
             controlPanelEnabled = display.controlPanelEnabled,
             controlPanelEntry = display.controlPanelEntry,
             orientationLockEnabled = display.orientationLockEnabled,
+            preventGestureExit = display.preventGestureExit,
         )
     }
 

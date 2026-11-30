@@ -850,6 +850,51 @@ class UibcTouchChannelTest {
         }
     }
 
+    @Test
+    fun staleSamplesAndReleasesCannotEnqueueAfterSameSocketInputCut() {
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
+        ServerSocket(0).use { listener ->
+            listener.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listener.localPort, UibcPackets.HID_MULTI_TOUCH)
+            listener.accept().use { socket ->
+                socket.soTimeout = 2_000
+                val input = DataInputStream(socket.getInputStream())
+                UibcTouchChannel.setPictureSize(1920, 1080)
+                readPacket(input)
+                assertTouchReport(input, emptyList())
+                val beforeCut = UibcTouchChannel.inputIdentity()
+                val old = beforeCut.generation
+
+                UibcTouchChannel.setEnabled(false)
+                val disabled = UibcTouchChannel.inputIdentity()
+                UibcTouchChannel.setEnabled(false)
+                assertThat(UibcTouchChannel.inputIdentity()).isEqualTo(disabled)
+                UibcTouchChannel.setEnabled(true)
+                readPacket(input)
+                assertTouchReport(input, emptyList())
+                val afterCut = UibcTouchChannel.inputIdentity()
+                val current = afterCut.generation
+                assertThat(disabled.generation).isGreaterThan(old)
+                assertThat(current).isGreaterThan(disabled.generation)
+                assertThat(afterCut.cutUptimeMs).isAtLeast(beforeCut.cutUptimeMs)
+                assertThat(UibcTouchChannel.canForwardInput(old)).isFalse()
+                assertThat(UibcTouchChannel.canForwardInput(current)).isTrue()
+
+                val contact = UibcContact(0, 100, 120, tip = true)
+                UibcTouchChannel.submit(listOf(contact.copy(x = 20)), old)
+                UibcTouchChannel.submit(listOf(contact), current)
+                assertTouchReport(input, listOf(contact))
+                UibcTouchChannel.submitPen(UibcPenContact(20, 30, tip = false, inRange = true), old)
+                UibcTouchChannel.releaseCovered(setOf(0), releasePen = true, expectedGeneration = old)
+                UibcTouchChannel.liftAll(old)
+                val moved = contact.copy(x = 130)
+                UibcTouchChannel.submit(listOf(moved), current)
+                assertTouchReport(input, listOf(moved))
+            }
+        }
+    }
+
     /** Checks each independent touch report using the transmitted frame timestamp. */
     private fun assertTypeTwoTouchReports(input: DataInputStream, contacts: List<UibcContact>) {
         repeat(UibcPackets.MAX_CONTACTS) { slot ->

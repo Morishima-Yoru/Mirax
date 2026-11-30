@@ -51,8 +51,8 @@ android {
         applicationId = "me.trinitrix.mirax"
         minSdk = 34
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.0.7"
+        versionCode = 8
+        versionName = "0.0.8-pge.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "TRIAL_SHIZUKU_ONLY", trialShizukuOnlyBuild.toString())
     }
@@ -114,6 +114,7 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.1")
 
     // DataStore for ConnectionHistory
     implementation("androidx.datastore:datastore-preferences:1.1.1")
