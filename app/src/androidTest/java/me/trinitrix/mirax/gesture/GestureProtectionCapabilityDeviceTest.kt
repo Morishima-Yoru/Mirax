@@ -40,9 +40,11 @@ import kotlinx.coroutines.withTimeout
 import me.trinitrix.mirax.MainActivity
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
+import me.trinitrix.mirax.gesture.GestureLeaseUserService
 import me.trinitrix.mirax.gesture.GestureProtectionController.State
 import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace
 import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace.Point
+import me.trinitrix.mirax.host.PrivilegeProbe
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.lsposed.hiddenapibypass.HiddenApiBypass
@@ -77,7 +79,7 @@ class GestureProtectionCapabilityDeviceTest {
     }
 
     /**
-     * Checks only pregranted shell capability while preserving the ordinary App identity.
+     * Checks only a live privileged watchdog source while preserving the ordinary App identity.
      *
      * Creates no controller, root, lease, or Activity; never requests grants or uses UiAutomation.
      */
@@ -91,16 +93,16 @@ class GestureProtectionCapabilityDeviceTest {
         assertThat(Application.getProcessName()).isEqualTo(context.packageName)
         assertThat(context.packageManager.getPackagesForUid(appUid)?.singleOrNull())
             .isEqualTo(context.packageName)
-        val live = Shizuku.pingBinder()
-        assertThat(live).isTrue()
-        val granted = Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        assertThat(granted).isTrue()
-        val serverUid = Shizuku.getUid()
-        assertThat(serverUid).isEqualTo(2000)
+        val shizukuReady = Shizuku.pingBinder() &&
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED &&
+            Shizuku.getUid() in GestureLeaseUserService.ALLOWED_SERVICE_UIDS
+        val helperUid = PrivilegeProbe.helperUid()
+        val helperReady = helperUid != null && helperUid in GestureLeaseUserService.ALLOWED_SERVICE_UIDS
+        assertThat(shizukuReady || helperReady).isTrue()
         assertThat(Process.myUid()).isEqualTo(appUid)
         assertThat(context.applicationInfo.uid).isEqualTo(appUid)
-        Log.i(TAG, "pregranted_shell_capability pid=${Process.myPid()} appUid=$appUid " +
-            "serverUid=$serverUid live=$live granted=$granted")
+        Log.i(TAG, "pregranted_watchdog_capability pid=${Process.myPid()} appUid=$appUid " +
+            "shizukuReady=$shizukuReady helperUid=$helperUid")
     }
 
     /** A short real attachment/renewal/close must preserve the preexisting ordinary H/S0 identities. */
@@ -205,11 +207,15 @@ class GestureProtectionCapabilityDeviceTest {
                     Application.getProcessName() == context.packageName &&
                     Process.myUid() == context.applicationInfo.uid) { "Ordinary target App-UID H required" }
                 // MainActivity may request Shizuku itself when missing; fail before launching it.
-                check(Shizuku.pingBinder()) { "Preflight unavailable: Shizuku Binder is not live" }
-                check(Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                    "Preflight unavailable: Shizuku permission must already be granted"
+                // Real attach needs a live privileged watchdog source; never grants, only reads the preflight.
+                val shizukuReady = Shizuku.pingBinder() &&
+                    Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED &&
+                    Shizuku.getUid() in GestureLeaseUserService.ALLOWED_SERVICE_UIDS
+                val helperUid = PrivilegeProbe.helperUid()
+                val helperReady = helperUid != null && helperUid in GestureLeaseUserService.ALLOWED_SERVICE_UIDS
+                check(shizukuReady || helperReady) {
+                    "Preflight unavailable: no live privileged watchdog source"
                 }
-                check(Shizuku.getUid() == 2000) { "Preflight unavailable: shell UID2000 Shizuku required" }
                 check(HiddenApiBypass.addHiddenApiExemptions("Landroid/view/ViewRootImpl;")) {
                     "Read-only ordinary root/session reflection unavailable"
                 }

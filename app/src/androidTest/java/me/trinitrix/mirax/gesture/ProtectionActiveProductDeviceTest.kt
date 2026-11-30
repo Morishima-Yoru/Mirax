@@ -23,9 +23,11 @@ import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.PictureActivity
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.gesture.GestureLeaseUserService
 import me.trinitrix.mirax.gesture.GestureProtectionController.Cleanup
 import me.trinitrix.mirax.gesture.GestureProtectionController.Reason
 import me.trinitrix.mirax.gesture.GestureProtectionController.State
+import me.trinitrix.mirax.host.PrivilegeProbe
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.WfdOwner
@@ -125,11 +127,9 @@ class ProtectionActiveProductDeviceTest {
             "KeyguardManager unavailable"
         }
         check(!keyguard.isKeyguardLocked) { "Device must be unlocked before active-product" }
-        // Real attach needs the live pregranted shell; never grants, only reads the preflight.
-        check(Shizuku.pingBinder()) { "Shizuku Binder is not live before active-product" }
-        check(Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-            "Shizuku permission must already be granted before active-product"
-        }
+        // Real attach needs a live privileged watchdog source; never grants, only reads the preflight.
+        requirePrivilegedWatchdogSource()
+        logPrivilegedWatchdogSource()
 
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val hadKey = prefs.contains(KEY_PREVENT_GESTURE_EXIT)
@@ -315,11 +315,9 @@ class ProtectionActiveProductDeviceTest {
             "KeyguardManager unavailable"
         }
         check(!keyguard.isKeyguardLocked) { "Device must be unlocked before active-product" }
-        // Real attach needs the live pregranted shell; never grants, only reads the preflight.
-        check(Shizuku.pingBinder()) { "Shizuku Binder is not live before active-product" }
-        check(Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-            "Shizuku permission must already be granted before active-product"
-        }
+        // Real attach needs a live privileged watchdog source; never grants, only reads the preflight.
+        requirePrivilegedWatchdogSource()
+        logPrivilegedWatchdogSource()
 
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val hadKey = prefs.contains(KEY_PREVENT_GESTURE_EXIT)
@@ -663,11 +661,9 @@ class ProtectionActiveProductDeviceTest {
             "KeyguardManager unavailable"
         }
         check(!keyguard.isKeyguardLocked) { "Device must be unlocked before active-product" }
-        // Real attach needs the live pregranted shell; never grants, only reads the preflight.
-        check(Shizuku.pingBinder()) { "Shizuku Binder is not live before active-product" }
-        check(Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-            "Shizuku permission must already be granted before active-product"
-        }
+        // Real attach needs a live privileged watchdog source; never grants, only reads the preflight.
+        requirePrivilegedWatchdogSource()
+        logPrivilegedWatchdogSource()
 
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val hadKey = prefs.contains(KEY_PREVENT_GESTURE_EXIT)
@@ -909,10 +905,9 @@ class ProtectionActiveProductDeviceTest {
             "KeyguardManager unavailable"
         }
         check(!keyguard.isKeyguardLocked) { "Device must be unlocked before active-product" }
-        check(Shizuku.pingBinder()) { "Shizuku Binder is not live before active-product" }
-        check(Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-            "Shizuku permission must already be granted before active-product"
-        }
+        // Real attach needs a live privileged watchdog source; never grants, only reads the preflight.
+        requirePrivilegedWatchdogSource()
+        logPrivilegedWatchdogSource()
 
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val hadKey = prefs.contains(KEY_PREVENT_GESTURE_EXIT)
@@ -1477,6 +1472,24 @@ class ProtectionActiveProductDeviceTest {
             Thread.sleep(POLL_MS)
         }
         throw AssertionError("Standby never ready within ${STANDBY_WAIT_MS}ms")
+    }
+
+    /** Accepts a live pregranted Shizuku grant or an allowed-UID Helper, never granting either. */
+    private fun requirePrivilegedWatchdogSource() {
+        if (Shizuku.pingBinder() &&
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED &&
+            Shizuku.getUid() in GestureLeaseUserService.ALLOWED_SERVICE_UIDS
+        ) return
+        val helperUid = PrivilegeProbe.helperUid()
+        check(helperUid != null && helperUid in GestureLeaseUserService.ALLOWED_SERVICE_UIDS) {
+            "No live privileged watchdog source before active-product"
+        }
+    }
+
+    private fun logPrivilegedWatchdogSource() {
+        val shizukuLive = try { Shizuku.pingBinder() } catch (_ignored: Exception) { false }
+        val helperUid = try { PrivilegeProbe.helperUid() } catch (_ignored: Exception) { null }
+        Log.i(TAG, "watchdog source shizukuLive=$shizukuLive helperUid=$helperUid")
     }
 
     private fun coordinatorOf(activity: PictureActivity): PictureGestureProtection =
