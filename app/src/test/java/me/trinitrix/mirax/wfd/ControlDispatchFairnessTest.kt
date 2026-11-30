@@ -359,12 +359,14 @@ class ControlDispatchFairnessTest {
             readAll = false,
             socketFactory = scenario.socketFactory(),
             requestClockNanos = scenario.requestClock(),
+            descriptorWriter = scenario.descriptorWriter(),
         )
 
         assertThat(result).isNull()
         assertThat(scenario.readCalls).isEqualTo(1)
-        assertThat(scenario.timeouts).containsExactly(250).inOrder()
+        assertThat(scenario.timeouts).containsExactly(250, 250, 250).inOrder()
         assertThat(scenario.closed).isTrue()
+        assertThat(scenario.writeCalls).isAtLeast(1)
         assertThat(scenario.requestNanosCalls).isAtLeast(1)
     }
 
@@ -377,12 +379,14 @@ class ControlDispatchFairnessTest {
             readAll = true,
             socketFactory = scenario.socketFactory(),
             requestClockNanos = scenario.requestClock(),
+            descriptorWriter = scenario.descriptorWriter(),
         )
 
         assertThat(result).isNull()
         assertThat(scenario.readCalls).isEqualTo(1)
-        assertThat(scenario.timeouts).containsExactly(250).inOrder()
+        assertThat(scenario.timeouts).containsExactly(250, 250, 250).inOrder()
         assertThat(scenario.closed).isTrue()
+        assertThat(scenario.writeCalls).isAtLeast(1)
         assertThat(scenario.requestNanosCalls).isAtLeast(1)
     }
 
@@ -630,6 +634,8 @@ class ControlDispatchFairnessTest {
         val timeouts = mutableListOf<Int>()
         var readCalls = 0
             private set
+        var writeCalls = 0
+            private set
         var closed = false
             private set
         val socket = object : LocalSocket() {
@@ -642,16 +648,14 @@ class ControlDispatchFairnessTest {
             override fun getInputStream(): InputStream = object : InputStream() {
                 override fun read(): Int {
                     readCalls++
-                    return -1
+                    nowNanos += TimeUnit.MILLISECONDS.toNanos(1_000L)
+                    throw SocketTimeoutException("fixture read timeout")
                 }
 
                 override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
                     readCalls++
-                    if (readAll) {
-                        nowNanos += TimeUnit.MILLISECONDS.toNanos(1_000L)
-                        throw SocketTimeoutException("fixture read timeout")
-                    }
-                    return -1
+                    nowNanos += TimeUnit.MILLISECONDS.toNanos(1_000L)
+                    throw SocketTimeoutException("fixture read timeout")
                 }
             }
 
@@ -671,6 +675,11 @@ class ControlDispatchFairnessTest {
         }
 
         fun socketFactory(): () -> LocalSocket = { socket }
+
+        fun descriptorWriter(): (java.io.FileDescriptor, ByteArray, Int, Int) -> Int = { _, _, _, len ->
+            writeCalls++
+            len
+        }
 
         fun requestClock(): () -> Long = {
             requestNanosCalls++

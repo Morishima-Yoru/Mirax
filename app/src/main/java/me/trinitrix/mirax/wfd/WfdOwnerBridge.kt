@@ -403,6 +403,7 @@ object WfdOwnerBridge {
         readAll: Boolean = false,
         socketFactory: () -> LocalSocket = { LocalSocket() },
         requestClockNanos: () -> Long = System::nanoTime,
+        descriptorWriter: (java.io.FileDescriptor, ByteArray, Int, Int) -> Int = { fd, data, off, len -> Os.write(fd, data, off, len) },
     ): String? {
         val startedAtNanos = requestClockNanos()
         val deadlineNanos = startedAtNanos + TimeUnit.MILLISECONDS.toNanos(OWNER_REPLY_DEADLINE_MS)
@@ -425,7 +426,7 @@ object WfdOwnerBridge {
                 while (offset < body.size) {
                     socket.setSoTimeout(remainingTimeoutMs())
                     val written = try {
-                        Os.write(descriptor, body, offset, body.size - offset)
+                        descriptorWriter(descriptor, body, offset, body.size - offset)
                     } catch (err: ErrnoException) {
                         throw IOException("Helper command write failed", err)
                     }

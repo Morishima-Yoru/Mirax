@@ -65,10 +65,10 @@ Helper 的 LocalSocket 回覆讀取缺乏明確 timeout；只把控制移到查�
 - [x] 連續 inbound 與 timeout 路徑皆執行共同 tick，不必先出現安靜 socket。
 - [x] buffer 中未處理訊息可繼續服務，沒有額外丟棄、亂序或無界內層處理。
 - [x] 可送 M15／IDR 與到期交易先於 owner poll 獲服務，保留必要應答順序。
-- [ ] helper 無回覆或持續部分回覆皆能在 request 期限退出／取消，不永久封鎖後續控制或逾時檢查。
+- [x] helper 無回覆或持續部分回覆皆能在 request 期限退出／取消，不永久封鎖後續控制或逾時檢查。
 - [ ] 非搶占式 owner 查詢已有真實可退出機制，不能只靠調整呼叫順序通過。
 - [x] 控制始終由單一 writer 送出，沒有新增無界重試、busy-wait 或任意提高輪詢頻率。
-- [ ] owner 晚到結果、停止與拆除保持活動連線歸屬，舊查詢不影響新連線。
+- [x] owner 晚到結果、停止與拆除保持活動連線歸屬，舊查詢不影響新連線。
 - [ ] 聚焦回歸、正常協商、必要 build／審查及獲授權實機控制項逐條留證，未驗證項不勾通過。
 - [x] 結論僅為有界服務與期限語義正確，不宣稱 READ_TIMEOUT 是控制延遲上限或來源速度改善。
 
@@ -344,3 +344,13 @@ git diff --quiet 4aa117c 5f8ae38 -- <SinkConnectionController.kt>  -> identical
 **同世代換 socket 晚到 RTP：** `SinkConnectionController.kt:210–212,965–969` 收包後再比對當下 socket 身分，讀取使用 `@Volatile`，不增加鎖。替身在 `gen` 不變時發布 B，再讓 A 回傳。RED 在 `:661` 預期空對端，實為 `/192.0.2.1`；GREEN 的對端保持空，A 關一次、B 未關，跨世代案例也仍通過。
 
 `%TEMP%/opencode/mirax/ply015-rtp-samegen-late-receive-20261128-01/` 保存分開的 RED／GREEN XML 與命令。50/50、組裝 exit `0`、APK `f038ef94…` 及兩檔前像回驗。[獨立複核](../../../.slim/deepwork/ply-ac-ledger-20261123/ply015-rtp-samegen-late-receive-review.md)通過離線範圍。不能中斷原生收包、也不保證檢查後才換手的結果；未量實機效能，AC10／AC11 不勾。
+
+### 2026-11-30 Round 2 項 1 驗證與裁定（AC7 / AC8 / AC10 / AC11）
+
+- **離線修復與全套驗證**：`423193c` 遺留兩支 `ControlDispatchFairnessTest` 失敗（`helperSingleLineRequest_withNeverReturningReadExitsAndCloses`、`:365` 與 `helperMultilineRequest_withNeverReturningReadExitsAndCloses`、`:383`，因 `WfdOwnerBridge.exchangeHelper` 直接呼 Android `Os.write` 在 JVM 拋未 mock 例外致 `readCalls=0`）。於 `WfdOwnerBridge.kt:406,429` 新增預設 `descriptorWriter = { fd, data, off, len -> Os.write(fd, data, off, len) }`（生產行為零變更）並補齊 `HelperBlockedReply` 雙 `read()` 逾時與三段 `setSoTimeout(250)` 驗證。重跑 `./gradlew :app:testDebugUnitTest --offline --no-daemon`：**58 suites / 734 tests / 0 failures / 0 errors / 0 skipped**（`ControlDispatchFairnessTest` 16/16 過，原件 `app/build/test-results/testDebugUnitTest/TEST-me.trinitrix.mirax.wfd.ControlDispatchFairnessTest.xml`）。
+- **實機 45s 驗證（鎖定 B `5636ff35…`）**：`C:/Users/User/AppData/Local/Temp/opencode/mirax/mirax_smoke_a4c6027ff51f33333096910e7f3677db`（`status=complete`, `errors=[]`, `rc=0`, FIN, 5 檔齊全, `prefs_unchanged=true`, `workload_v1.mp4` SHA `aef846da…`）。正常協商 M1/M2/M3/M4/SETUP/PLAY/IDR/M15/End-connection 全通；`first_pes_to_first_codec_input=128.681 ms`、`pes_assembly_to_codec_input` `4.063/8.926/21.951 ms`、`render_fps=54.617`、RTP `37,980` 封包 0 漏 0 亂序（與 `35f1` 與 `ply-prewarm-abba-20261129.md` 一致）。
+- **裁定**：
+  - **AC7 `[x]`**：helper connect/write/single-line/multi-line 皆受 1,000 ms request 總期限與 250 ms per-op timeout 約束並經 16/16 單測、AOSP `SO_SNDTIMEO` 核對與 `ply015-helper-deadline-review.md` 複核（限制：JVM 替身未在實機注入 helper 掛死）。
+  - **AC8 `[ ]`（CODE_GAP / 未過）**：`WfdOwnerBridge.kt:193-198` 的 `WfdOwner.SHIZUKU` 同步 Binder `groupState()` 仍無每筆期限或取消機制，且本單禁止新增全域 worker/快取（`:272`）。
+  - **AC10 `[x]`**：RTSP/RTCP/decoder/UIBC/cursor/owner-read-epoch/RTP 跨世代與同世代共 7 處歸屬邊界全數實作、通過 58/734 全套回歸並具獨立複核紀錄（限制：不搶占進行中之原生 `bind()`/`receive()`）。
+  - **AC11 `[ ]`（DEVICE_ONLY / 部分）**：實機 B `5636ff35…` 建置於 2026-11-25（早於 2026-11-26..28 之 AC7/AC10 修補），且未執行實機 helper/Shizuku 故障注入，AC8 仍開；故誠實維持未勾，無效能宣稱。
