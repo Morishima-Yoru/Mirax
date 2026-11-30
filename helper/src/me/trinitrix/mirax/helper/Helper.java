@@ -765,6 +765,15 @@ public final class Helper {
             };
         }
 
+        /**
+         * Starts one gesture lease child for the validated slot.
+         *
+         * @param slot {@code "A"} or {@code "B"}
+         * @param tag validated caller tag, passed via stdin only
+         * @param nonce validated lease nonce, passed via stdin only
+         * @return started child process
+         * @throws IOException when the child cannot start or rejects the payload
+         */
         private static Process launchProductionChild(String slot, String tag, String nonce)
                 throws IOException {
             String classpath = System.getenv("CLASSPATH");
@@ -790,10 +799,18 @@ public final class Helper {
             return child;
         }
 
+        /**
+         * @param slot candidate slot name
+         * @return whether it is exactly {@code "A"} or {@code "B"}
+         */
         private static boolean isValidSlot(String slot) {
             return "A".equals(slot) || "B".equals(slot);
         }
 
+        /**
+         * @param tag candidate caller tag
+         * @return whether it is 1..80 chars of {@code [A-Za-z0-9._-]}
+         */
         private static boolean isValidTag(String tag) {
             if (tag == null || tag.isEmpty() || tag.length() > TAG_MAX_LENGTH) {
                 return false;
@@ -811,6 +828,10 @@ public final class Helper {
             return true;
         }
 
+        /**
+         * @param nonce candidate lease nonce
+         * @return whether it is 32..64 lowercase hex chars
+         */
         private static boolean isValidNonce(String nonce) {
             if (nonce == null || nonce.length() < NONCE_MIN_LENGTH
                     || nonce.length() > NONCE_MAX_LENGTH) {
@@ -827,6 +848,7 @@ public final class Helper {
             return true;
         }
 
+        /** Drops tracked children that already exited; caller must hold the registry monitor. */
         private void pruneLocked() {
             children.entrySet().removeIf(entry -> !entry.getValue().isAlive());
         }

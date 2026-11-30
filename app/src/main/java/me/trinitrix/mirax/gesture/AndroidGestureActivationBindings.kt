@@ -104,7 +104,11 @@ internal class AndroidGestureActivationBindings(
         Failure(Reason.MANAGER_UNAVAILABLE, "Shizuku capability preflight failed", error)
     }
 
-    /** Helper fallback probe; identical failures to `HelperGestureActivationBindings.checkHelper`. */
+    /**
+     * Helper fallback probe; identical failures to `HelperGestureActivationBindings.checkHelper`.
+     *
+     * @return Null when a usable Helper is present, otherwise an honest typed denial.
+     */
     private fun checkHelper(): Failure? = try {
         when (helper.helperUid()) {
             null -> Failure(Reason.MANAGER_UNAVAILABLE, "Helper is unavailable")
@@ -304,6 +308,13 @@ internal class AndroidGestureActivationBindings(
          * proceeds to the platform contract. Any denied grant short-circuits without contract
          * probing or any window allocation/binding/request. Only a granted observation proceeds
          * to the platform contract; a Shizuku grant never confers window authority by itself.
+         *
+         * @param sdkInt Device SDK used only for min eligibility.
+         * @param checkIdentity Validates the sole-package normal H application context.
+         * @param probeContract Resolves the platform contract before any binding.
+         * @param checkShizuku Probes the Shizuku grant; only its absence admits Helper fallback.
+         * @param checkHelper Probes the Helper path; evaluated only after absent Shizuku Binder.
+         * @return Denial for the failing stage, or null when a transport may proceed.
          */
         internal fun preflightDecision(
             sdkInt: Int,

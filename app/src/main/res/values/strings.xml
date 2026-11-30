@@ -206,8 +206,8 @@
     <string name="status_prevent_gesture_exit_permission_required">Unavailable · Shizuku permission required</string>
     <string name="status_prevent_gesture_exit_unsupported_sdk">Unavailable · Unsupported Android version</string>
     <string name="status_prevent_gesture_exit_contract_unsupported">Unavailable · Could not start protection on this device</string>
-    <string name="status_prevent_gesture_exit_manager_unavailable">Unavailable · Shizuku service not running</string>
-    <string name="status_prevent_gesture_exit_wrong_uid">Unavailable · Shizuku must run as shell (UID 2000)</string>
+    <string name="status_prevent_gesture_exit_manager_unavailable">Unavailable · Protection service not running</string>
+    <string name="status_prevent_gesture_exit_wrong_uid">Unavailable · Protection service must run as UID 0 or 2000</string>
     <string name="status_prevent_gesture_exit_root_failed">Unavailable · Failed to acquire system window capability</string>
     <string name="status_prevent_gesture_exit_binding_lost">Unavailable · Privileged service disconnected</string>
     <string name="status_prevent_gesture_exit_cleanup_failed">Unavailable · Protection window cleanup failed</string>

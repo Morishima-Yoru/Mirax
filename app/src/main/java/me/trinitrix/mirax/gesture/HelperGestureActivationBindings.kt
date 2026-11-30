@@ -71,6 +71,9 @@ internal class HelperGestureActivationBindings(
         checkShizuku = ::checkHelper,
     )
 
+    /**
+     * @return Null for the sole-package normal H context, otherwise a typed denial.
+     */
     private fun checkAppIdentity(): Failure? {
         try {
             if (applicationContext !== applicationContext.applicationContext ||
@@ -85,11 +88,17 @@ internal class HelperGestureActivationBindings(
         return null
     }
 
+    /**
+     * @return Null after resolving the platform contract; throws on an unknown contract.
+     */
     private fun probeContract(): Failure? {
         platform = GesturePlatformContract.resolve(Build.VERSION.SDK_INT)
         return null
     }
 
+    /**
+     * @return Null when a usable Helper is present, otherwise an honest typed denial.
+     */
     private fun checkHelper(): Failure? = try {
         when (val uid = helper.helperUid()) {
             null -> Failure(Reason.MANAGER_UNAVAILABLE, "Helper is unavailable")

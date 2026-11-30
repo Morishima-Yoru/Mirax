@@ -76,6 +76,12 @@ internal class GestureLeaseRendezvous<HandleT>(
     /**
      * Delivers one pending registration to its callback outside the lock.
      *
+     * @param callerUid Actual publisher UID from the Binder transaction.
+     * @param callerPid Actual publisher PID from the Binder transaction.
+     * @param nonce Single-use registration key supplied by the publisher.
+     * @param slotName Slot name supplied by the publisher for cross-check.
+     * @param handle Published watchdog handle.
+     * @param nowMs Current time in the same basis as registration expiry.
      * @return Whether the nonce was present, live, slot-matching, and delivered exactly once.
      */
     fun deliver(
