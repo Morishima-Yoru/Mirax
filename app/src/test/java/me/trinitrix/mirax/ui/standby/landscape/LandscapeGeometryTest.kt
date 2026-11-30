@@ -10,7 +10,8 @@ import kotlin.math.sin
 /**
  * Cross-checks [LandscapeGeometry] against fixed prototype vectors.
  *
- * Sources: `design/big-standby-prototype.html` and an isolated Chromium 156
+ * Sources: archived `design/big-standby-prototype.html` at
+ * `8d58c242730dd3e87720fece4da519d451146138` and an isolated Chromium 156
  * SVG with its 1600x1000 viewBox, exact moon path and transform. Chromium's
  * getBBox uses floats; its observed bounds differ from the analytic circles
  * by up to 0.00014 viewBox units, so that comparison allows 0.0002.

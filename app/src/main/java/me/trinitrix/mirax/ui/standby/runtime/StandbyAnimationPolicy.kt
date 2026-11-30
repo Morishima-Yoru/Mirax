@@ -20,7 +20,8 @@ enum class StandbyAnimationPreference {
 /**
  * Pure policy: ambient motion ignores animation preferences.
  *
- * Prototype reference: `design/big-standby-prototype.html` lines 1229-1234
+ * Prototype reference: archived `design/big-standby-prototype.html` at
+ * `8d58c242730dd3e87720fece4da519d451146138`, lines 1229-1234
  * (`oledShiftActive` and `effectiveMotion` consult paused, hidden, home,
  * and phase only, never an animation-preference kill switch). Nothing here
  * reads or writes any system setting.

@@ -8,7 +8,8 @@ import kotlin.math.sin
 
 /**
  * Pure deterministic per-particle data for the production Matter field,
- * ported from the v41 prototype (`design/big-standby-prototype.html`
+ * ported from the archived v41 prototype (`design/big-standby-prototype.html`
+ * at `8d58c242730dd3e87720fece4da519d451146138`,
  * `drawParticles` lines 2742-2767 plus `cParticleSampleProject` frozen branch
  * lines 2506-2518, seeded particles lines 2436-2438).
  *

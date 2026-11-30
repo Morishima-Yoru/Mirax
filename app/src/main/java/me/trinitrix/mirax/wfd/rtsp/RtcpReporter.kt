@@ -13,7 +13,7 @@ import kotlin.random.Random
  *
  * Win11 uses RR loss/RTT to raise or cut encode bitrate. A wrong destination
  * or inflated jitter makes the source sit at ~2–3 Mbps with ~500 ms burst
- * pacing — seen on this Phh sink while Samsung Fold 5 stays healthy.
+ * pacing.
  */
 class RtcpReporter(
     private val localSsrc: Int = Random.nextInt(),

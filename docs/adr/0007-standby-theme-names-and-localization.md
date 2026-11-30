@@ -3,6 +3,10 @@
 Status: Accepted for product naming, multilingual policy, scale units, and the extreme-inset layout policy below; complete native locale/layout acceptance remains pending.
 Date: 2026-11-01
 
+> Archive note: the frozen web prototype is archived in 0.0.8; prototype
+> line references below point at immutable commit
+> `8d58c242730dd3e87720fece4da519d451146138`. This decision text is unchanged.
+
 ## Context
 
 User instruction explicitly mandates retiring alphabetic theme aliases (`A`, `C`, `D`)
@@ -25,7 +29,8 @@ archive keys; no code rename migration or enum rewrites are authorized at this s
 | `D` | `硬線 · MIRAX 形構` | Hardline | Geometry / stream lines; default `study-118-section-extrusion` only (historical alias: `硬線 · 斜切指令流`) |
 
 Formal Chinese display labels are established directly from prototype settings options
-(`design/big-standby-prototype.html:847-851`) with experimental letter prefixes removed.
+(immutable commit `8d58c242730dd3e87720fece4da519d451146138`,
+`design/big-standby-prototype.html:847-851`) with experimental letter prefixes removed.
 English identities represent established design concepts; full localized English subtitles
 require reviewed resource content rather than unvetted literal marketing inventions.
 Native preferences MUST persist a stable non-localized theme identity, never visible localized strings.
@@ -112,7 +117,9 @@ In the 540 × 1200 px portrait **Landscape** layout at density 1.5, fontScale 1 
   the resolved metrics and available width determine natural wrapping. The two-line English-text-normalized
   zh-Hant reference is not a native line-count requirement. Retain the original comparison and verify complete,
   unclipped text, native line flow and the first-line indent; no font substitution or forced line break is approved.
-- **Legacy motion units**: In [the frozen prototype](../../design/big-standby-prototype.html),
+- **Legacy motion units**: In the frozen prototype at immutable commit
+  `8d58c242730dd3e87720fece4da519d451146138`
+  (`design/big-standby-prototype.html`),
   `applyAmbientTransforms` uses shared `t = particleTime / 1000`, not wall/display time;
   `StandbyOledDriftMath.burnOffsets` matches and is wired. Landscape/Hardline `#standby-view` receives
   two-decimal burn offsets in CSS pixels, converted to native pixels with display density; the broadcast dock does not drift.

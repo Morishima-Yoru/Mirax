@@ -7,10 +7,12 @@ import org.junit.Test
  * Cross-checks [MatterParticleField] against independent numeric references
  * derived from the approved v41 prototype, not from this implementation.
  *
- * Vector provenance: throwaway `node` processes evaluating raw prototype logic
- * (`design/big-standby-prototype.html` lines 2436-2438 seeds, 2742-2767 free
+ * Vector provenance: throwaway `node` processes evaluating archived raw prototype logic
+ * (`design/big-standby-prototype.html` at `8d58c242730dd3e87720fece4da519d451146138`,
+ * lines 2436-2438 seeds, 2742-2767 free
  * cloud, 2506-2518 frozen lattice) plus `MiraxCParticleAssembly` from
- * `design/big-standby-c-particle-assembly.js` for assembled projections.
+ * archived `design/big-standby-c-particle-assembly.js` at
+ * `8d58c242730dd3e87720fece4da519d451146138` for assembled projections.
  * Pasted below as literals. Cases use `new MiraxCParticleAssembly(1800)` with
  * `setBroadcast(true, 0)` unless noted, particle time in ms converted with
  * `* 0.001`, and sizes 800x600 / 1080x1920.

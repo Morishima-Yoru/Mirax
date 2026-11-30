@@ -24,7 +24,8 @@ import me.trinitrix.mirax.ui.standby.runtime.StandbyTiltMapper.TiltStatus
  * Smoothing and pixel scaling stay in [StandbyParallaxMath]; this emits normalized
  * `[-1, 1]` targets plus explicit status.
  *
- * Prototype source: `design/big-standby-c-gyroscope.js` lines 152-202
+ * Prototype source: archived `design/big-standby-c-gyroscope.js` at
+ * `8d58c242730dd3e87720fece4da519d451146138`, lines 152-202
  * (first/gap zeros, `elapsed <= 0` drop, relative `atan2` rate over
  * 90 deg/sec, 90/180/270 screen transform, 150ms idle zero, 3000ms
  * no-sample unavailable).

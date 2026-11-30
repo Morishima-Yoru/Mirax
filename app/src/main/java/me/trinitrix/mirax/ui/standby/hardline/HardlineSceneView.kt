@@ -30,8 +30,10 @@ import me.trinitrix.mirax.ui.standby.StandbyViewportScale
  * (formal name `硬線 · MIRAX 形構`, English identity Hardline).
  *
  * Ports only the approved default motion `study-118-section-extrusion`
- * (`design/big-standby-motion-prototype/118-section-extrusion.js`) over the
- * static Hardline scene (`design/big-standby-prototype.html` `#hardline-scene`):
+ * (archived `design/big-standby-motion-prototype/118-section-extrusion.js` at
+ * `8d58c242730dd3e87720fece4da519d451146138`) over the
+ * static Hardline scene (archived `design/big-standby-prototype.html` at
+ * `8d58c242730dd3e87720fece4da519d451146138`, `#hardline-scene`):
  * `mirax-mark` X arms plus center diamond, the sliced `1600x1000`
  * `xMidYMid slice` stage mapping, the paired lower-left rails, the verticals,
  * the header rule, and the 118 underlay / longitudinal edges / 4 travelling
