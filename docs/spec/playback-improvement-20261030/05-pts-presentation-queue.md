@@ -300,3 +300,47 @@ for (i in outputs.indices) {
 **這修正了本作業流對剩餘 AC 的分類**：它們不是「等待存取實測證據」，而是「等待實作」。後者可以離線開工，前者不行。
 
 **本節未改產品碼。** 不改 `renderFrom`、不加佇列、不改 burst 策略，因為那需要先凍結三個上限舎確認滿載處置（AC1）。本節只把阻塞類別寫正確。
+
+### 2026-11-30 Round 2 項 4：實施前凍結三上限、滿載處置與主指標（先於任何改碼與 B）
+
+- **已觀測負載包絡**（TCL `9469X` 實機收據 `35f1952f…` 10min / 35,615 幀、`a4c6027f…` 45s / 2,595 幀、`9e1b2c2e…` 45s / 2,413 幀、`352a55c6…` 150 KB 噪點壓力幀）：
+  - burst 深度：全部 70 次 burst（`35f1` 61 次、`a4c6` 6 次、`9e1b` 3 次）深度皆為 `2` 幀。
+  - 來源 PTS 間距：`p50=16.667 ms`、`p95=18.944–33.333 ms`、正常影片 `max=83.333 ms`（上游停頓時偶發 `521 ms`）。
+  - AU/PES wire 位元組：`workload_v1.mp4` `p50=19.5–19.7 KB`、`p95=24.5–25.0 KB`、`max=48.6 KB`；高熵噪點壓力幀 `max=157.8 KB`。
+- **凍結三維有限上限（寫入工單後始開工，非 provisional）**：
+  1. **張數上限 `PRESENT_QUEUE_MAX_FRAMES = 4`**（觀測最大 burst 深度 `2` 的 2 倍，最壞排隊有界 ≤ 67 ms）。
+  2. **年齡上限 `PRESENT_QUEUE_MAX_AGE_NS = 120_000_000L`**（`120 ms` / 90 kHz `10_800` ticks，高於正常影片 `83.333 ms` 最大 PTS 間距，同時作為新時期跳躍界限）。
+  3. **保留位元組上限 `PRESENT_QUEUE_MAX_BYTES = 524_288`**（`512 KiB`，可容 4× 正常最大幀與 3× 噪點壓力幀）。
+- **滿載處置（AC1，依本輪預授權 `kickoff-decisions.md` 政策）**：任一上限觸發時採「顯式 overload 拒絕（`presentQueueOverloadDrops++`）+ 以 `render=false` 釋放超額輸出緩衝 + 保留原 `pesSequence` 逐筆可數追蹤（`TraceReason.BURST_SUPPRESSED`）+ 不靜默丟已接受有效幀 + 不主動斷線」，沿用既有 IDR／hard backlog 清理並同時釋放呈現佇列中所有已排隊緩衝；觸頂 run 標為未接受。
+- **凍結主指標（於 B 之前定案）**：
+  1. `output_released/burst_suppressed`（越低越好；基線 45s `3–6`、10min `61`）與有效輸出呈現覆蓋率 `render_requests / codec_output`（越高越好）。
+  2. 護欄（不得退步）：`render_interval_ms.p95`、`pes_assembly_to_codec_input`、`decode_dwell_ms`、`present_dwell_ms`、`first_pes_to_first_codec_input_ms`、`source` 完整動態與無新增崩潰；無相機下 `displayed_pixels_verified=false`，面板實際呈現維持 `N/A`（視覺驗收維持 `blocked`）。
+  3. 對照組：**A** = `@091c579`（APK `7c2b925a…`）vs **B** = 僅加入 PLY-005 呈現佇列之單一變因組建，走 45s `A1-B1-B2-A2`，雙配對改善大於 `delta = max(A-to-A 變異, 解析度)` 始進 10 分鐘整合；未達標則標 `performance-not-accepted`、保留數據並回滾程式碼與 APK。
+
+### 2026-11-30 Round 2 項 4：A-B-B-A 對比裁定 `performance-not-accepted`（A1廢棄→A3補跑，排序偏離，護欄退步，已回滾）
+
+- **候選實作（已回滾，證據保留）**：`H264SurfaceDecoder.kt` 呈現佇列（InFlightUnit FIFO配對＋signedPtsDelta90k＋presentEpoch＋排序/起搏＋4幀/120ms/512KiB overload＋presentQueueOverloadDrops）＋`H264DecoderPresentationQueueTest.kt` 11 tests（AC3x2/AC4x3/AC5x3/AC6x3，注入clock無sleep）＋seam預期更新。離線 `:app:testDebugUnitTest --offline` 59 suites/745 tests 0 fail；B APK `2c3408fca5c8469098eafefa8a664fd66e4552d7fdde0dbdb537d6abf785a494`（A APK `7c2b925a229ba81debbceef02ab682ac37270db08caa4008078c5f19c727c707` @091c579，單一變因）。
+- **A1廢棄**：`mirax_smoke_23e287d6.../report.json:32-33,61-62,95-96` burst79/RTP 10441包缺56/render p50 7.845ms；`logcat.txt` 45x gap_ms 452-578＋bitrate崩至~1.2k（餘窗~7k）→ `environment-unstable`，不納入比較。
+- **A3補跑合格**：`mirax_smoke_1af6d56f...` status complete/errors []/play_rc 0/FIN/5檔齊，APK 7c2b925a prefs不變，P2P idle，source 2691/6/0 IsEnded；`logcat.txt:7,16,22,38,66-67` offer/M3/1440x900@60/c2.mtk.avc.decoder/sps 100/51，RTP 37794/缺0，僅4x gap 90-103ms（:74,81,216,221），bitrate穩~7-8k。burst3落凍結基線3-6內。
+- **四窗對比**（各 `report.json:31-34,60-62,69-78,94-96`；coverage=render_requests/codec_output）：
+  - A2 `3e3b0794`：burst6，coverage 2802/2808=99.786%，render 16.868/31.818，decode 15.478/19.444，present 4.724/9.997，RTP缺0，first_pes→in 163.068ms。
+  - A3 `1af6d56f`：burst3，coverage 2685/2688=99.888%，render 17.545/31.896，decode 15.647/19.581，present 4.946/10.165，RTP缺0，first_pes→in 105.859ms。
+  - B1 `f2f7a516`：burst1，coverage 2578/2579=99.961%，render 16.934/35.182，decode 15.661/19.454，present 5.264/10.974，RTP缺0，first_pes→in 261.955ms。
+  - B2 `bda10e43`：burst0，coverage 2532/2532=100%，render 17.707/37.586，decode 15.802/19.969，present 5.455/12.007，RTP缺0，first_pes→in 61.234ms。
+- **排序偏離**：有效A（A2 15:00Z、A3 15:41Z）皆在B（B1 14:44Z、B2 14:54Z）之後，非凍結 `A1-B1-B2-A2` 包夾。任何配對皆事後指定，不宣稱嚴格ABBA。
+- **Delta門全滅**：burst v=3、delta=3，A3-B1=2、A3-B2=3（非>）→ 不一致；coverage v=0.102pp、delta=0.102pp，B1-A3=0.073pp未過，B2-A3=0.112pp僅險過（餘量0.01pp約0.27幀）→ 配對依賴。兩主指標皆無雙配對穩定超越（acceptance.md:48）。
+- **護欄退步（B雙窗皆劣於A雙窗）**：render p95 +3.3~+5.8ms（A-to-A僅0.078）；present p50 +0.3~+0.7、p95 +0.8~+2.0；decode p50 +0.01~+0.32；pes_assembly median +0.07~+0.26。方向一致非噪音：佇列起搏開銷主導，burst基線僅3-6/45s無收益空間。另B1 invalid_config 14高於A（6-8），B2 fps 46.2低於A（48.9-51.6）。
+- **裁定**：`performance-not-accepted`（acceptance.md:48-50規則3/5＋凍結護欄），未進10分鐘整合。AC1/AC3/AC4/AC5/AC6維持[ ]（政策/上限/佇列隨碼回滾，live未觸頂）；AC2/AC7/AC8/AC9維持[x]。
+- **回滾**：產品碼＋seam測試恢復 @091c579，刪除未追蹤 queue測試，裝置確認留 APK 7c2b925a（A3驗訖免重裝），B APK 2c3408fc僅留 %TEMP% 備份。四窗收據保留不覆寫。
+
+### 2026-11-30 Round 2 項 4：A3 正式裁定（合格核驗＋performance-not-accepted 確認，不改 304-318 凍結）
+
+- **A3 合格核驗**（`mirax_smoke_1af6d56f95f6c1ae21b88ee197d0bbc4/`，唯讀引用）：
+  - `summary.json:5` status complete、`summary.json:6` errors []、`summary.json:248` play_rc 0、`summary.json:26` prefs_unchanged true。
+  - `summary.json:11,21` model 9469X（FILFVGGQGAF6WSSW）、`report.json:4`＋`summary.json:14,23` APK `7c2b925a229ba81debbceef02ab682ac37270db08caa4008078c5f19c727c707`。
+  - `summary.json:27-30` P2P idle（group_formed false／mgroup null）、`summary.json:33` IsEnded true、`report.json:11-13` source 2691/6/0。
+  - 5 檔齊：logcat.txt／report.json／source.json／summary.json／trace.csv；FIN 見 parent shell Complete FIN promoted（本輪未重跑）。
+  - `logcat.txt:7` interactive offer、`logcat.txt:16` M3 reply、`logcat.txt:22` source selected 1440x900@60、`logcat.txt:38` c2.mtk.avc.decoder 1440x900@60、`logcat.txt:66-67` sps profile_idc=100 level_idc=51。
+  - `report.json:94-96` RTP 37794／缺0；`logcat.txt:74,81,216,221` 僅 4x RTP gap 90-103ms；bitrate 穩 ~7-8k；`report.json:33` burst3 落凍結基線 3-6 內。
+- **裁定確認**：四窗主指標／delta／護欄已逐項核對 325-333 行，與預期一致 → `performance-not-accepted` 成立。AC1/AC3/AC4/AC5/AC6 維持 [ ]，AC2/AC7/AC8/AC9 維持 [x]，未進 10 分鐘整合。
+- **回滾確認**：`git checkout 091c579 -- H264SurfaceDecoder.kt H264DecoderCodecInputSeamTest.kt`＋刪除未追蹤 `H264DecoderPresentationQueueTest.kt`；裝置 `9469X`＋base.apk `7c2b925a…7707`（A3 驗訖免重裝）；ledger phase 行已正確未重寫。
