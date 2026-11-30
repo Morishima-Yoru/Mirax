@@ -154,3 +154,12 @@
 既有 M3 原例同驗 `wfd_video_formats`／`wfdx_video_formats` 尾欄 `11 0780 04B0`，另驗異名／異模式不借偏好（`ControllerTransportLifetimeTest.kt:371–434`）。證據仍只綁原候選；本差分通過套用預檢，未編譯、未重跑 M3，也非獨立 APK。AC11 維持未勾。
 
 **原 GREEN 基線不可由現有歸檔確認重建：** `ply002-m3-owner-fallback-20261126-01/green/inputs.sha256` 與 `assemble/inputs.sha256` 都只鎖 controller、測試與 Gradle init 三項；`baseline/` 也只留兩個來源檔。原命令直接在工作樹建置，未釘選完整來源樹。對現工作樹驗 `green/inputs.sha256`，controller 不符、另兩項相符，exit `1`。保留歷史 18＋26 例與單檔差分，不拼補基線、不重跑、不改 AC11。
+
+### 2026-11-30 Round 2 項 2 實機模式核對（`@84412ea`, `1440x900@60`）
+
+- **程式與離線回歸**：`MiraxSession.kt:524-546` 與 `SinkConnectionController.kt:348-349,603-615` 已具備完整 60Hz 契約與 M3 owner-agnostic fallback，無需改碼；全套離線單測 **58 suites / 734 tests / 0 failures**（`:app:assembleDebug` 成功，APK SHA `7c2b925a229ba81debbceef02ab682ac37270db08caa4008078c5f19c727c707`，實機安裝回驗 byte-exact 相符）。
+- **實機 45s 互通收據**：`C:/Users/User/AppData/Local/Temp/opencode/mirax/mirax_smoke_9e1b2c2e0fb2b313fe7ec2bc597d1171`（`status=complete`, `errors=[]`, `rc=0`, FIN, 5 檔齊全, `prefs_unchanged=true`, `touch_enabled=true`, `workload_v1.mp4` SHA `aef846da…`, source `2699/0/0`）。
+  - `logcat.txt:7,16-17`：`interactive offer ... preferred=1440×2200@60 modes=4`、`M3 reply preferred 1440x2200@60`（互動模式保留 60Hz 偏好與模式集，未靜默改寫為 30Hz）。
+  - `logcat.txt:22,38,66`：`source selected 1440x900@60 (mismatch: preferred 1440x2200@60)`、`decoder started c2.mtk.avc.decoder 1440x900@60`、`stream sps profile_idc=100 level_idc=51`（60Hz 實選且明示 mismatch）。
+  - 品質對照 B（`35f1`/`a4c6`）無退步：`first_pes_to_first_codec_input=173.155 ms`、`pes_assembly_to_codec_input` `3.865/8.383/19.023 ms`、`decode p50=15.572 ms`、`present_dwell p50=4.837 ms`、`burst_suppressed=3`、RTP `36,569` 封包 0 漏 0 亂序。
+- **AC11 裁定 `[ ]`（PARTIAL / BLOCKED）**：現版於主機 `1440x900@60` 通過互動 60Hz 協商與明示 mismatch 實機核對；但本主機 `1920x1200` 僅供 `@23–30 Hz`（30Hz 禁作基線、顯示拓樸唯讀鎖定 `1440x900@60`）且零人工環境無實體 S Pen 輸入，兩項指定實機前提仍缺，故 AC11 誠實維持未勾；效能欄為 `not-applicable`（不宣稱延遲收益）。
