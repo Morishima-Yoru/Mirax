@@ -199,7 +199,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             isFocusable = false
             setBackgroundColor(MiraxUi.scrimColor(this@PictureActivity))
             addView(TextView(this@PictureActivity).apply {
-                text = getString(R.string.status_prevent_gesture_exit_starting)
+                text = getString(R.string.protection_waiting_preparing)
                 textSize = 15f
                 typeface = MiraxUi.weight(700)
                 setTextColor(getColor(R.color.mirax_on_surface))

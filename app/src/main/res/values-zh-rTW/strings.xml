@@ -192,7 +192,8 @@
     <string name="prevent_gesture_exit">防止手勢退出</string>
     <string name="prevent_gesture_exit_hint">只在投放前景生效。依賴支援的特權能力。用投放控制面板離開。偏好開啟不代表已生效。</string>
     <string name="status_prevent_gesture_exit_active">已生效</string>
-    <string name="status_prevent_gesture_exit_starting">正在啟動…</string>
+    <string name="status_prevent_gesture_exit_starting">準備中…</string>
+    <string name="protection_waiting_preparing">手勢保護準備中…</string>
     <string name="status_prevent_gesture_exit_not_projecting">已暫停 · 尚未投放</string>
     <string name="status_prevent_gesture_exit_panel">已暫停 · 投放控制面板已展開</string>
     <string name="status_prevent_gesture_exit_confirm">已暫停 · 正在確認結束連線</string>

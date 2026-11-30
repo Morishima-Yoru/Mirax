@@ -194,7 +194,8 @@
     <string name="prevent_gesture_exit">Prevent Gesture Exit</string>
     <string name="prevent_gesture_exit_hint">Applies only while casting is in the foreground. Requires a supported privileged capability. Leave through the projection controls. Turning this preference on is not proof that protection is active.</string>
     <string name="status_prevent_gesture_exit_active">Active</string>
-    <string name="status_prevent_gesture_exit_starting">Starting…</string>
+    <string name="status_prevent_gesture_exit_starting">Preparing…</string>
+    <string name="protection_waiting_preparing">Preparing gesture protection…</string>
     <string name="status_prevent_gesture_exit_not_projecting">Paused · Not projecting</string>
     <string name="status_prevent_gesture_exit_panel">Paused · Controls open</string>
     <string name="status_prevent_gesture_exit_confirm">Paused · Disconnect prompt</string>
