@@ -170,7 +170,7 @@ class GestureProtectionCapabilityDeviceTest {
         val retirementTrace = if (stallMain) RetirementTrace() else null
         val probeDiagnostic = if (stallMain) HostRootNativeRetirementProbe.Diagnostic() else null
         val retirementProbeFailure = if (stallMain) AtomicReference<Throwable?>(null) else null
-        val bindings = AndroidGestureActivationBindings(context, retirementTrace) { ownContext -> View(ownContext) }
+        val bindings = AndroidGestureActivationBindings(context, retirementTrace, { ownContext -> View(ownContext) })
         val controller = GestureProtectionController(bindings)
         val terminal = CompletableDeferred<Observation>()
         val ttl = scope.launch {
@@ -837,7 +837,7 @@ class GestureProtectionCapabilityDeviceTest {
     fun rootOwnerStartsOnceAndCancelBeforeStartDoesNotCreateIt() {
         val before = AndroidGestureActivationBindings.peekRootHandler()
         val context = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
-        val bindings = AndroidGestureActivationBindings(context) { owner -> View(owner) }
+        val bindings = AndroidGestureActivationBindings(context, contentFactory = { owner -> View(owner) })
         bindings.cancelRoot(GestureProtectionController.RootToken())
         if (before == null) {
             assertThat(AndroidGestureActivationBindings.peekRootHandler()).isNull()

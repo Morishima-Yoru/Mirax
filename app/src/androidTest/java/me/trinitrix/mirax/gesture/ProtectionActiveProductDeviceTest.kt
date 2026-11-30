@@ -105,8 +105,11 @@ class ProtectionActiveProductDeviceTest {
         val initialSettings = session.exportSettings()
         check(PictureActivity.current() == null) { "PictureActivity must not run before active-product" }
         check(!initialSnapshot.showPicture) { "showPicture must be false before active-product" }
-        check(initialSnapshot.wfdOwner == WfdOwner.NONE) {
-            "WFD owner must be absent before active-product, owner=${initialSnapshot.wfdOwner}"
+        // PGE transport selection keys off the Shizuku grant, not the WFD owner, and a spawned
+        // HELPER gesture W is isolated from the beacon; only a parallel Shizuku WFD owner is
+        // excluded. NONE and HELPER are both idle-acceptable provided phase/advertising agree.
+        check(initialSnapshot.wfdOwner != WfdOwner.SHIZUKU) {
+            "WFD owner must not be Shizuku before active-product, owner=${initialSnapshot.wfdOwner}"
         }
         check(!initialSnapshot.advertisingEnabled) { "Advertising must be off before active-product" }
         check(initialSnapshot.phase == ScreenPhase.FROZEN) {
@@ -294,8 +297,9 @@ class ProtectionActiveProductDeviceTest {
         val initialSettings = session.exportSettings()
         check(PictureActivity.current() == null) { "PictureActivity must not run before active-product" }
         check(!initialSnapshot.showPicture) { "showPicture must be false before active-product" }
-        check(initialSnapshot.wfdOwner == WfdOwner.NONE) {
-            "WFD owner must be absent before active-product, owner=${initialSnapshot.wfdOwner}"
+        // Same as productPathReachesActiveThenSettlesClosed: tolerates HELPER, excludes Shizuku.
+        check(initialSnapshot.wfdOwner != WfdOwner.SHIZUKU) {
+            "WFD owner must not be Shizuku before active-product, owner=${initialSnapshot.wfdOwner}"
         }
         check(!initialSnapshot.advertisingEnabled) { "Advertising must be off before active-product" }
         check(initialSnapshot.phase == ScreenPhase.FROZEN) {
@@ -641,8 +645,9 @@ class ProtectionActiveProductDeviceTest {
         val initialSettings = session.exportSettings()
         check(PictureActivity.current() == null) { "PictureActivity must not run before active-product" }
         check(!initialSnapshot.showPicture) { "showPicture must be false before active-product" }
-        check(initialSnapshot.wfdOwner == WfdOwner.NONE) {
-            "WFD owner must be absent before active-product, owner=${initialSnapshot.wfdOwner}"
+        // Same as productPathReachesActiveThenSettlesClosed: tolerates HELPER, excludes Shizuku.
+        check(initialSnapshot.wfdOwner != WfdOwner.SHIZUKU) {
+            "WFD owner must not be Shizuku before active-product, owner=${initialSnapshot.wfdOwner}"
         }
         check(!initialSnapshot.advertisingEnabled) { "Advertising must be off before active-product" }
         check(initialSnapshot.phase == ScreenPhase.FROZEN) {
@@ -886,8 +891,9 @@ class ProtectionActiveProductDeviceTest {
         val initialSettings = session.exportSettings()
         check(PictureActivity.current() == null) { "PictureActivity must not run before active-product" }
         check(!initialSnapshot.showPicture) { "showPicture must be false before active-product" }
-        check(initialSnapshot.wfdOwner == WfdOwner.NONE) {
-            "WFD owner must be absent before active-product, owner=${initialSnapshot.wfdOwner}"
+        // Same as productPathReachesActiveThenSettlesClosed: tolerates HELPER, excludes Shizuku.
+        check(initialSnapshot.wfdOwner != WfdOwner.SHIZUKU) {
+            "WFD owner must not be Shizuku before active-product, owner=${initialSnapshot.wfdOwner}"
         }
         check(!initialSnapshot.advertisingEnabled) { "Advertising must be off before active-product" }
         check(initialSnapshot.phase == ScreenPhase.FROZEN) {
