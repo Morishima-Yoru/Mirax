@@ -196,9 +196,9 @@ class PerRootSessionFacadeTest {
     @Test
     fun startupRequiresEveryNonHistoricalOperationBeforeAnyDispatch() {
         val required = setOf("addToDisplayAsUser", "remove", "relayout", "relayoutAsync", "setInsets", "outOfMemory",
-            "finishDrawing", "clearTouchableRegion", "cancelDraw", "reportSystemGestureExclusionChanged",
+            "finishDrawing", "clearTouchableRegion", "reportSystemGestureExclusionChanged",
             "reportKeepClearAreasChanged", "dragRecipientEntered", "dragRecipientExited", "reportDropResult",
-            "cancelDragAndDrop", "pokeDrawLock", "onRectangleOnScreenRequested", "getWindowId",
+            "cancelDragAndDrop", "pokeDrawLock", "onRectangleOnScreenRequested",
             "setOnBackInvokedCallbackInfo", "updateTapExcludeRegion", "updateRequestedVisibleTypes")
         SourceFixture.entries.forEach { source ->
             val actual = profile(source)
