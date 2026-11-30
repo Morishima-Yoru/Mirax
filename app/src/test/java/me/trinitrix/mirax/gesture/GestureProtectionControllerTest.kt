@@ -2897,6 +2897,81 @@ class GestureProtectionControllerTest {
     }
 
     @Test
+    fun productionFallbackProbesHelperOnlyWhenShizukuBinderAbsent() {
+        // (a) Shizuku ok: contract probed once, helper never touched.
+        var helperCalls = 0
+        var contractCalls = 0
+        val admitted = AndroidGestureActivationBindings.preflightDecision(
+            sdkInt = 34,
+            checkIdentity = { null },
+            probeContract = { contractCalls++; null },
+            checkShizuku = { null },
+            checkHelper = { helperCalls++; null },
+        )
+        assertThat(admitted).isNull()
+        assertThat(contractCalls).isEqualTo(1)
+        assertThat(helperCalls).isEqualTo(0)
+
+        // (b)(c) Honest Shizuku denials: returned directly, helper and contract never touched.
+        for (reason in listOf(Reason.PERMISSION_REQUIRED, Reason.WRONG_SHIZUKU_UID)) {
+            helperCalls = 0
+            contractCalls = 0
+            val shizukuFailure = Failure(reason, "shizuku refused")
+            val observed = AndroidGestureActivationBindings.preflightDecision(
+                sdkInt = 34,
+                checkIdentity = { null },
+                probeContract = { contractCalls++; null },
+                checkShizuku = { shizukuFailure },
+                checkHelper = { helperCalls++; null },
+            )
+            assertThat(observed).isSameInstanceAs(shizukuFailure)
+            assertThat(contractCalls).isEqualTo(0)
+            assertThat(helperCalls).isEqualTo(0)
+        }
+
+        // (d) Shizuku binder absent + Helper ok: contract probed, admitted.
+        helperCalls = 0
+        contractCalls = 0
+        val helperAdmitted = AndroidGestureActivationBindings.preflightDecision(
+            sdkInt = 34,
+            checkIdentity = { null },
+            probeContract = { contractCalls++; null },
+            checkShizuku = { Failure(Reason.MANAGER_UNAVAILABLE, "Shizuku Binder is unavailable") },
+            checkHelper = { helperCalls++; null },
+        )
+        assertThat(helperAdmitted).isNull()
+        assertThat(helperCalls).isEqualTo(1)
+        assertThat(contractCalls).isEqualTo(1)
+
+        // (e) Shizuku binder absent + Helper refused: helper failure returned, contract never.
+        helperCalls = 0
+        contractCalls = 0
+        val helperFailure = Failure(Reason.WRONG_SHIZUKU_UID, "Helper must run as UID 0 or 2000")
+        val helperDenied = AndroidGestureActivationBindings.preflightDecision(
+            sdkInt = 34,
+            checkIdentity = { null },
+            probeContract = { contractCalls++; null },
+            checkShizuku = { Failure(Reason.MANAGER_UNAVAILABLE, "Shizuku Binder is unavailable") },
+            checkHelper = { helperCalls++; helperFailure },
+        )
+        assertThat(helperDenied).isSameInstanceAs(helperFailure)
+        assertThat(helperCalls).isEqualTo(1)
+        assertThat(contractCalls).isEqualTo(0)
+
+        // (f) Throwing helper probe: MANAGER_UNAVAILABLE, contract never probed.
+        contractCalls = 0
+        val thrown = AndroidGestureActivationBindings.preflightDecision(
+            sdkInt = 34,
+            checkIdentity = { null },
+            probeContract = { contractCalls++; null },
+            checkShizuku = { Failure(Reason.MANAGER_UNAVAILABLE, "Shizuku Binder is unavailable") },
+            checkHelper = { throw SecurityException("helper probe threw") },
+        )
+        assertThat(thrown?.reason).isEqualTo(Reason.MANAGER_UNAVAILABLE)
+        assertThat(contractCalls).isEqualTo(0)
+    }
+
+    @Test
     fun productionAdmissionThrowingGrantCheckStaysManagerUnavailableWithoutProbing() {
         val fixture = Fixture()
         fixture.bindings.grantError = SecurityException("grant check threw")

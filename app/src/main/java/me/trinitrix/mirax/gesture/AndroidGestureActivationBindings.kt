@@ -32,6 +32,8 @@ import rikka.shizuku.Shizuku
 
 /**
  * Real separate Shizuku/AMS bindings, independent IO/default timers, H MAIN heartbeats, and one process-lifetime H root looper.
+ * When the Shizuku Binder is absent, preflight and per-epoch connections fall back to the Helper-spawned
+ * watchdog path through one shared [HelperGestureActivationBindings]; a denied Shizuku grant never falls back.
  *
  * That [HandlerThread] starts once and is never quit or replaced. The companion stores only the thread and its [Handler].
  * [contentFactory] runs on the root looper inside [HostRootLifetime.create], never on MAIN.
@@ -42,17 +44,23 @@ import rikka.shizuku.Shizuku
  * @param applicationContext Own normal H application context, validated before any binding.
  * @param retirementTrace Null in production; shared primitive-only diagnostics for one native-retirement case.
  * @param contentFactory Own-WindowContext content. Invoked on the dedicated root looper only.
+ * @param helper Socket transport for the fallback UID probe; production is [SocketHelperGestureTransport].
  */
 internal class AndroidGestureActivationBindings(
     private val applicationContext: Context,
     override val retirementTrace: GestureProtectionController.RetirementTrace? = null,
     private val contentFactory: (Context) -> View,
+    private val helper: HelperGestureTransport = SocketHelperGestureTransport,
 ) : GestureProtectionController.Bindings {
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val timers = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val main = Handler(Looper.getMainLooper())
     @Volatile
     private var platform: GesturePlatformContract? = null
+
+    private val helperFallback: HelperGestureActivationBindings by lazy {
+        HelperGestureActivationBindings(applicationContext, retirementTrace, contentFactory, helper)
+    }
 
     override val hostPid: Int get() = Process.myPid()
 
@@ -61,6 +69,7 @@ internal class AndroidGestureActivationBindings(
         checkIdentity = ::checkAppIdentity,
         probeContract = ::probeContract,
         checkShizuku = ::checkShizuku,
+        checkHelper = ::checkHelper,
     )
 
     private fun checkAppIdentity(): Failure? {
@@ -87,16 +96,41 @@ internal class AndroidGestureActivationBindings(
             !Shizuku.pingBinder() -> Failure(Reason.MANAGER_UNAVAILABLE, "Shizuku Binder is unavailable")
             Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED ->
                 Failure(Reason.PERMISSION_REQUIRED, "Shizuku permission must already be granted")
-            Shizuku.getUid() != SHELL_UID -> Failure(Reason.WRONG_SHIZUKU_UID, "Shizuku must run as shell UID2000, not root")
+            Shizuku.getUid() !in GestureLeaseUserService.ALLOWED_SERVICE_UIDS ->
+                Failure(Reason.WRONG_SHIZUKU_UID, "Shizuku must run as UID 0 or 2000")
             else -> null
         }
     } catch (error: Exception) {
         Failure(Reason.MANAGER_UNAVAILABLE, "Shizuku capability preflight failed", error)
     }
 
+    /**
+     * Helper fallback probe; identical failures to `HelperGestureActivationBindings.checkHelper`.
+     *
+     * @return Null when a usable Helper is present, otherwise an honest typed denial.
+     */
+    private fun checkHelper(): Failure? = try {
+        when (helper.helperUid()) {
+            null -> Failure(Reason.MANAGER_UNAVAILABLE, "Helper is unavailable")
+            in GestureLeaseUserService.ALLOWED_SERVICE_UIDS -> null
+            else -> Failure(Reason.WRONG_SHIZUKU_UID, "Helper must run as UID 0 or 2000")
+        }
+    } catch (error: Exception) {
+        Failure(Reason.MANAGER_UNAVAILABLE, "Helper capability preflight failed", error)
+    }
+
     override fun ownerDeath(): IBinder = Binder()
 
-    override fun connection(tag: String, slot: BrokerSlot, events: Events): Connection = AndroidConnection(tag, slot, events)
+    /**
+     * Creates one per-epoch connection on the Shizuku or Helper transport.
+     *
+     * The transport is chosen deterministically at creation from the same Shizuku grant
+     * observation as preflight. The controller calls this on its IO worker (never MAIN),
+     * so the synchronous [Shizuku.pingBinder] grant probe stays off the UI thread.
+     */
+    override fun connection(tag: String, slot: BrokerSlot, events: Events): Connection =
+        if (shizukuGrantOk()) AndroidConnection(tag, slot, events)
+        else helperFallback.connection(tag, slot, events)
 
     /** The real Android boundary admits one extra unarmed binding pair for standby prewarm. */
     override val standbySupported: Boolean get() = true
@@ -234,7 +268,6 @@ internal class AndroidGestureActivationBindings(
     }
 
     companion object {
-        private const val SHELL_UID = 2000
         private const val USER_SERVICE_VERSION = 1
 
         /**
@@ -265,6 +298,64 @@ internal class AndroidGestureActivationBindings(
             } catch (error: LinkageError) {
                 Failure(Reason.UNSUPPORTED_CONTRACT, "Required platform linkage unavailable", error)
             }
+        }
+
+        /**
+         * Production admission order with Helper fallback: SDK, ordinary app identity, Shizuku grant,
+         * then the Helper probe only when the Shizuku Binder is absent, and finally contract shape.
+         * A denied Shizuku grant returns honestly without fallback; only [Reason.MANAGER_UNAVAILABLE]
+         * from Shizuku evaluates [checkHelper], whose failure is then returned or whose success
+         * proceeds to the platform contract. Any denied grant short-circuits without contract
+         * probing or any window allocation/binding/request. Only a granted observation proceeds
+         * to the platform contract; a Shizuku grant never confers window authority by itself.
+         *
+         * @param sdkInt Device SDK used only for min eligibility.
+         * @param checkIdentity Validates the sole-package normal H application context.
+         * @param probeContract Resolves the platform contract before any binding.
+         * @param checkShizuku Probes the Shizuku grant; only its absence admits Helper fallback.
+         * @param checkHelper Probes the Helper path; evaluated only after absent Shizuku Binder.
+         * @return Denial for the failing stage, or null when a transport may proceed.
+         */
+        internal fun preflightDecision(
+            sdkInt: Int,
+            checkIdentity: () -> Failure?,
+            probeContract: () -> Failure?,
+            checkShizuku: () -> Failure?,
+            checkHelper: () -> Failure?,
+        ): Failure? {
+            if (!GestureSessionProcess.supportsSdk(sdkInt)) {
+                return Failure(Reason.UNSUPPORTED_SDK, "Platform is below minSdk 34")
+            }
+            checkIdentity()?.let { return it }
+            val shizukuDenied = try {
+                checkShizuku()
+            } catch (error: Exception) {
+                return Failure(Reason.MANAGER_UNAVAILABLE, "Shizuku capability preflight failed", error)
+            }
+            if (shizukuDenied != null && shizukuDenied.reason != Reason.MANAGER_UNAVAILABLE) return shizukuDenied
+            if (shizukuDenied != null) {
+                try {
+                    checkHelper()?.let { return it }
+                } catch (error: Exception) {
+                    return Failure(Reason.MANAGER_UNAVAILABLE, "Helper capability preflight failed", error)
+                }
+            }
+            return try {
+                probeContract()
+            } catch (error: Exception) {
+                Failure(Reason.UNSUPPORTED_CONTRACT, "Required platform contract unavailable", error)
+            } catch (error: LinkageError) {
+                Failure(Reason.UNSUPPORTED_CONTRACT, "Required platform linkage unavailable", error)
+            }
+        }
+
+        /** @return Whether the same Shizuku grant probes used by `checkShizuku` all pass. */
+        internal fun shizukuGrantOk(): Boolean = try {
+            Shizuku.pingBinder() &&
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED &&
+                Shizuku.getUid() in GestureLeaseUserService.ALLOWED_SERVICE_UIDS
+        } catch (error: Exception) {
+            false
         }
         private object RootOwnerLock
         private var rootThread: HandlerThread? = null
