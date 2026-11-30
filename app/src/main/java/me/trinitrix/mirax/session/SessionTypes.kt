@@ -48,6 +48,31 @@ enum class AdvertisingPhase {
 }
 
 /**
+ * Source identity for one sink worker group attempt.
+ *
+ * Issued when the worker observes a group or retries its registration, never
+ * at terminal time. [generation] is the controller generation, and
+ * [groupSequence] is a process-wide monotonic source-registration sequence.
+ * The pair distinguishes attempts even when they reuse the same generation,
+ * so a stale timer or outcome carrying an older identity can never overwrite
+ * newer reality. Ordering is lexicographic: first [generation], then
+ * [groupSequence].
+ *
+ * @property generation Controller generation at registration.
+ * @property groupSequence Monotonic source-registration sequence.
+ */
+data class SinkAttemptSource(
+    val generation: Int,
+    val groupSequence: Long,
+) : Comparable<SinkAttemptSource> {
+    override fun compareTo(other: SinkAttemptSource): Int {
+        val genCmp = generation.compareTo(other.generation)
+        if (genCmp != 0) return genCmp
+        return groupSequence.compareTo(other.groupSequence)
+    }
+}
+
+/**
  * Who currently owns WFD advertise privileges for Mirax.
  */
 enum class WfdOwner {
@@ -305,6 +330,7 @@ data class SessionSettings(
     val languagePreference: LanguagePreference = LanguagePreference.FOLLOW_SYSTEM,
     val displayNameOverride: String? = null,
     val preferredMode: VideoMode? = null,
+    /** Checked fixed modes, including Microsoft extensions; retains the existing preference key. */
     val checkedStandardModes: Set<VideoMode> = StandardVideoModes.DEFAULT_CHECKED,
     val maxVideoBitrateBps: Long = StandardVideoModes.BITRATE_CAP_BPS,
     val provisioningConsumed: Boolean = false,
@@ -315,8 +341,8 @@ data class SessionSettings(
     val touchEnabled: Boolean = true,
     val showDebugMessages: Boolean = true,
     val cameraCutoutAffectsLayout: Boolean = false,
-    /** Minutes of advertising before it turns itself off. Default one minute. */
-    val broadcastAutoStopMinutes: Int = 1,
+    /** Minutes of advertising before it turns itself off. 0 disables. Default five minutes. */
+    val broadcastAutoStopMinutes: Int = 5,
     /** Show debug overlay with stream info, frame tree, and crop controls. */
     val showDebugOverlay: Boolean = false,
     /** Enable/disable the control panel. Default true. */
@@ -434,6 +460,7 @@ data class SessionSnapshot(
     val widgetStatus: WidgetStatus,
     val advertisingEnabled: Boolean,
     val shouldRequestShizukuPermission: Boolean,
+    val canOfferShizukuPermission: Boolean = false,
     val canReadWmSize: Boolean,
     /**
      * True after a privilege owner failed to arm listening, or while frozen
@@ -493,7 +520,7 @@ data class SessionSnapshot(
     /** Source device name for display, if set. */
     val sourceDeviceName: String? = null,
     /** Minutes until an active broadcast turns itself off. */
-    val broadcastAutoStopMinutes: Int = 1,
+    val broadcastAutoStopMinutes: Int = 5,
     /**
      * English handshake lines for the open attempt. Empty unless the phase
      * is [ScreenPhase.CONNECTING] and [showDebugMessages] is true. The underlying
@@ -509,6 +536,8 @@ data class SessionSnapshot(
     val connectionPreferredMode: VideoMode? = null,
     /** Requested preference only; does not report active gesture-exit protection. */
     val preventGestureExit: Boolean = false,
+    /** Opt-in Microsoft 3:2 rows, separate from the CEA/VESA/HH catalog. */
+    val microsoftModes: List<StandardModeRow> = emptyList(),
 )
 
 /**
@@ -587,10 +616,13 @@ sealed interface SessionAction {
     /**
      * Start one connection run and snapshot the settings in force now.
      *
-     * Args:
-     *     remoteHost: Source address for this attempt. Blank when it is not known yet.
+     * @param remoteHost source address for this attempt, blank when not known yet
+     * @param sourceDeviceName peer name supplied by Wi-Fi Direct, null when unavailable
      */
-    data class BeginConnectionRun(val remoteHost: String) : SessionAction
+    data class BeginConnectionRun(
+        val remoteHost: String,
+        val sourceDeviceName: String? = null,
+    ) : SessionAction
 
     /**
      * Append one English line to the open connection run.
@@ -715,6 +747,9 @@ sealed interface SessionAction {
      */
     data object OpenedMiraxDashboard : SessionAction
 
+    /** The projection activity resumed and can present the current connection's picture. */
+    data object ProjectionPresented : SessionAction
+
     /**
      * User tapped the floating ball to return to projection.
      */
@@ -753,7 +788,7 @@ sealed interface SessionAction {
     /** User asked whether dashboard padding should clear the camera cutout. */
     data class SetCameraCutoutAffectsLayout(val enabled: Boolean) : SessionAction
 
-    /** Minutes until an active broadcast turns itself off. Clamped to 1–180. */
+    /** Minutes until an active broadcast turns itself off. 0 disables; clamped to 0–180. */
     data class SetBroadcastAutoStopMinutes(val minutes: Int) : SessionAction
 
     /**

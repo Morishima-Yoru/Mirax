@@ -1,47 +1,47 @@
 package me.trinitrix.mirax.wfd
 
-import android.net.LocalSocket
-import android.net.LocalSocketAddress
 import android.util.Log
-import me.trinitrix.mirax.helper.Helper
+import me.trinitrix.mirax.host.HelperClient
+import me.trinitrix.mirax.host.HelperUnavailableException
+import me.trinitrix.mirax.host.helperPathsAllowed
 import me.trinitrix.mirax.session.WfdAdvertiseCommand
 import me.trinitrix.mirax.session.WfdOwner
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.nio.charset.StandardCharsets
+import java.io.IOException
 
-/** WFD owner transport backed by the local helper socket. */
-class SocketHelperAdapter : WfdOwnerTransport {
+class SocketHelperAdapter(
+    private val groupExchange: ((String) -> String?)? = null,
+) : WfdOwnerTransport {
     override val owner: WfdOwner = WfdOwner.HELPER
 
-    /** Advertises [command] through the helper socket. */
     override fun advertise(command: WfdAdvertiseCommand): Boolean {
-        val line = "ADVERTISE	${sanitizeName(command.broadcastName)}	${WfdOwnerBridge.encodeModes(command.modes)}"
-        return exchangeHelper(line) != null
+        val line = "ADVERTISE\t${sanitizeName(command.broadcastName)}\t${WfdOwnerBridge.encodeModes(command.modes)}"
+        return exchangeHelper(line) == "OK"
     }
 
-    /** Stops helper advertising. */
     override fun stopAdvertise() {
         sendHelperQuietly("STOP_ADVERTISE")
     }
 
-    /** Returns whether the helper is listening. */
     override fun isListening(): Boolean = exchangeHelper("LISTENING") == "YES"
 
-    /** Returns the current group state, or null if unavailable. */
     override fun groupState(): String? = exchangeHelper("GROUP")
 
-    /** Ends the current WFD session. */
+    override fun groupSnapshotV2(): OwnerGroupSnapshot? =
+        OwnerGroupSnapshot.parse(owner, exchangeGroup("GROUP_V2"))
+
+    override fun endSessionIfEpoch(snapshot: OwnerGroupSnapshot): Boolean {
+        if (!snapshot.canEndBy(owner)) return false
+        return exchangeGroup("END_V2 ${snapshot.epoch}") == "QUEUED"
+    }
+
     override fun endSession() {
         sendHelperQuietly("END")
     }
 
-    /** Forgets all saved WFD pairings. */
     override fun forgetAllPairings() {
         sendHelperQuietly("FORGET_PAIRINGS")
     }
 
-    /** Returns the pairing state, defaulting to unpaired if unavailable. */
     override fun pairingState(): String {
         return when (val state = exchangeHelper("PAIRING_STATE")) {
             "UNPAIRED", "PAIRING", "PAIRED" -> state
@@ -49,38 +49,58 @@ class SocketHelperAdapter : WfdOwnerTransport {
         }
     }
 
-    /** Returns the window-manager size for [displayId], or null on failure. */
     override fun wmSize(displayId: Int?): String? {
         val cmd = if (displayId == null) "WM_SIZE" else "WM_SIZE $displayId"
         return exchangeHelper(cmd, readAll = true)
     }
 
-    /** Sends [command] without expecting a response. */
     private fun sendHelperQuietly(command: String) {
-        exchangeHelper(command)
+        if (exchangeHelper(command) != "OK") Log.w(TAG, "helper command failed: $command")
     }
 
-    /** Exchanges [command] and reads one line or the entire response when [readAll] is true. */
-    private fun exchangeHelper(command: String, readAll: Boolean = false): String? {
-        return try {
-            LocalSocket().use { socket ->
-                socket.connect(LocalSocketAddress(Helper.SOCKET_NAME))
-                socket.outputStream.write("$command\n".toByteArray(StandardCharsets.UTF_8))
-                socket.outputStream.flush()
-                BufferedReader(InputStreamReader(socket.inputStream, StandardCharsets.UTF_8)).use { reader ->
-                    if (readAll) reader.readText() else reader.readLine()
-                }
+    private fun exchangeGroup(command: String): String? {
+        if (groupExchange != null) {
+            return try {
+                groupExchange.invoke(command)
+            } catch (err: Exception) {
+                Log.w(TAG, "V2 helper exchange unavailable or outcome unknown", err)
+                null
             }
-        } catch (err: Exception) {
-            Log.d(TAG, "helper exchange failed: $command", err)
+        }
+        if (!helperPathsAllowed()) return null
+        return try {
+            HelperClient.exchangeBounded(command, GROUP_IO_TIMEOUT_MS, GROUP_RESPONSE_LIMIT).also { response ->
+                if (response.startsWith("ERR")) Log.w(TAG, "helper rejected $command: $response")
+            }
+        } catch (err: HelperUnavailableException) {
+            Log.d(TAG, "Helper absent: $command", err)
+            null
+        } catch (err: IOException) {
+            Log.w(TAG, "helper exchange failed: $command", err)
             null
         }
     }
 
-    /** Removes protocol delimiters from [name]. */
-    private fun sanitizeName(name: String): String = name.replace('	', ' ').replace('\n', ' ')
+    private fun exchangeHelper(command: String, readAll: Boolean = false): String? {
+        if (!helperPathsAllowed()) return null
+        return try {
+            HelperClient.exchange(command, readAll, GROUP_IO_TIMEOUT_MS).also { response ->
+                if (response.startsWith("ERR")) Log.w(TAG, "helper rejected $command: $response")
+            }
+        } catch (err: HelperUnavailableException) {
+            Log.d(TAG, "Helper absent: $command", err)
+            null
+        } catch (err: IOException) {
+            Log.w(TAG, "helper exchange failed: $command", err)
+            null
+        }
+    }
+
+    private fun sanitizeName(name: String): String = name.replace('\t', ' ').replace('\n', ' ')
 
     companion object {
         private const val TAG = "SocketHelperAdapter"
+        private const val GROUP_IO_TIMEOUT_MS = 750
+        private const val GROUP_RESPONSE_LIMIT = 512
     }
 }

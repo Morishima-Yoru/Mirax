@@ -1,5 +1,6 @@
 package me.trinitrix.mirax.gesture
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -438,6 +439,7 @@ internal class HostRootLifetime internal constructor(
 
         override fun post(action: Runnable): Boolean = handler.post(action)
 
+        @SuppressLint("WrongConstant")
         override fun prepare(session: IInterface) {
             check(isOwnerThread())
             val display = requireNotNull(applicationContext.getSystemService(DisplayManager::class.java)

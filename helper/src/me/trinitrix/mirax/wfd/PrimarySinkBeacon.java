@@ -1,5 +1,6 @@
 package me.trinitrix.mirax.wfd;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.net.MacAddress;
 import android.net.wifi.WifiManager;
@@ -15,8 +16,10 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import me.trinitrix.mirax.shell.ShellContext;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -24,7 +27,16 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * Shell-UID Wi-Fi Display Primary Sink beacon.
@@ -37,6 +49,10 @@ import java.util.Set;
  * reinvocation works without re-pairing. Must run as shell (UID 2000) or root
  * — never from the Mirax app process. Does not touch Samsung SmartMirroring
  * or SecondScreenPlayer.
+ *
+ * Method-level permission suppressions cover shared code scanned against the
+ * app manifest: these calls run in the privileged helper, not the app process.
+ * Runtime failures are still handled because OEM shell grants can differ.
  */
 public final class PrimarySinkBeacon {
     private static final String TAG = "MiraxWfdBeacon";
@@ -44,14 +60,18 @@ public final class PrimarySinkBeacon {
     public static final int RTSP_CONTROL_PORT = 7236;
     private static final int MAX_THROUGHPUT_MBPS = 50;
     private static final long POLL_INTERVAL_MS = 1000;
+    private static final long NEIGHBOR_TIMEOUT_MS = 750;
+    private static final int NEIGHBOR_OUTPUT_LIMIT = 65536;
     /** Android shuts an idle P2P interface down after 150 s; re-arm well before that. */
     private static final long RELISTEN_INTERVAL_MS = 30_000;
+    /** Upper bound to wait for requestGroupInfo before publishing UP nameless. */
+    private static final long NAME_REQUEST_TIMEOUT_MS = 2_000;
     /** WPS pairing timeout. */
     private static final long WPS_TIMEOUT_MS = 120_000;
 
     /** No P2P group is formed. */
     public static final String GROUP_DOWN = "DOWN";
-    /** A group is formed but the source address is not known yet. */
+    /** A group is formed but its source is not ready to publish yet. */
     public static final String GROUP_PENDING = "PENDING";
     /** Prefix of the group state once the source address is known: {@code UP <ipv4>}. */
     public static final String GROUP_UP_PREFIX = "UP ";
@@ -64,20 +84,256 @@ public final class PrimarySinkBeacon {
     }
 
     private final Handler handler;
+    private final GroupTracker groupTracker = new GroupTracker();
+    private final NeighborQuery neighborQuery;
     private final Set<String> approverMacs = new HashSet<>();
     private Context context;
     private WifiP2pManager manager;
     private WifiP2pManager.Channel channel;
     private volatile boolean wanted;
     private volatile boolean advertising;
-    private volatile String groupState = GROUP_DOWN;
+    private long advertisingGeneration;
     private volatile String lastName = "";
-    private boolean groupFormed;
+    /** Handler-confined lifecycle generation rejecting callbacks from a stopped or replaced group. */
+    private int nameGeneration;
+    /** Pending observation whose requestGroupInfo is already in flight. */
+    private GroupTracker.Snapshot nameRequestedSnapshot;
+    /** Request-time fallback used only for a matching current group peer. */
+    private String requestedPeerMac = "";
+    private String requestedPeerName = "";
     private boolean forgetSavedGroups;
     private long lastArmedAt;
     private volatile PairingState pairingState = PairingState.UNPAIRED;
     private String pendingPairingMac = null;
     private Runnable wpsTimeoutRunnable = null;
+
+    private static final Pattern EPOCH_PATTERN = Pattern.compile(
+            "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[1-9][0-9]{0,18}");
+
+    /**
+     * @param epoch untrusted epoch token
+     * @return whether the token has the exact owner epoch wire format
+     */
+    public static boolean isValidGroupEpoch(String epoch) {
+        return epoch != null && EPOCH_PATTERN.matcher(epoch).matches();
+    }
+
+    /**
+     * Handler-confined observations with an atomic cross-thread snapshot.
+     * Unobserved replacement groups with the same address remain indistinguishable.
+     */
+    static final class GroupTracker {
+        /** Immutable group state and its owner-issued identity. */
+        static final class Snapshot {
+            final String epoch;
+            final String state;
+            final boolean phoneIsOwner;
+            final String source;
+
+            Snapshot(String epoch, String state, boolean phoneIsOwner, String source) {
+                this.epoch = epoch;
+                this.state = state;
+                this.phoneIsOwner = phoneIsOwner;
+                this.source = source;
+            }
+        }
+
+        /** Identity of one asynchronous connection-info request. */
+        static final class Request {
+            final long generation;
+            final long sequence;
+
+            Request(long generation, long sequence) {
+                this.generation = generation;
+                this.sequence = sequence;
+            }
+        }
+
+        private final String nonce = UUID.randomUUID().toString();
+        private long epochCounter;
+        private long generation;
+        private long requestSequence;
+        private long acceptedSequence;
+        private boolean wanted;
+        private boolean consumed;
+        private volatile Snapshot snapshot = new Snapshot(nextEpoch(), GROUP_DOWN, false, null);
+
+        private String nextEpoch() {
+            return nonce + "-" + ++epochCounter;
+        }
+
+        Snapshot snapshot() {
+            return snapshot;
+        }
+
+        boolean isFormed() {
+            return !GROUP_DOWN.equals(snapshot.state);
+        }
+
+        void setWanted(boolean nextWanted) {
+            if (wanted == nextWanted) {
+                return;
+            }
+            wanted = nextWanted;
+            generation++;
+            snapshot = new Snapshot(nextEpoch(), GROUP_DOWN, false, null);
+        }
+
+        Request request() {
+            return new Request(generation, ++requestSequence);
+        }
+
+        boolean accept(Request request, Runnable callback) {
+            if (!wanted || request.generation != generation
+                    || request.sequence <= acceptedSequence || request.sequence > requestSequence) {
+                return false;
+            }
+            acceptedSequence = request.sequence;
+            callback.run();
+            return true;
+        }
+
+        void observe(boolean formed, boolean phoneIsOwner, String source) {
+            observe(formed, phoneIsOwner, source, null);
+        }
+
+        void observe(boolean formed, boolean phoneIsOwner, String source, String name) {
+            String state = !formed ? GROUP_DOWN : source == null ? GROUP_PENDING
+                    : formatGroupState(source, phoneIsOwner, name);
+            // A reset or formed-state change does not prove the prior removal has finished.
+            if (!formed) {
+                consumed = false;
+            }
+            update(state, formed && phoneIsOwner, formed ? source : null);
+        }
+
+        /** Invalidate the previous epoch as soon as a replacement is observed, before resolving its name. */
+        void observePending(boolean phoneIsOwner, String source) {
+            update(GROUP_PENDING, phoneIsOwner, source);
+        }
+
+        private void update(String state, boolean phoneIsOwner, String source) {
+            Snapshot current = snapshot;
+            if (!current.state.equals(state) || current.phoneIsOwner != phoneIsOwner
+                    || !Objects.equals(current.source, source)) {
+                snapshot = new Snapshot(nextEpoch(), state, phoneIsOwner, source);
+            }
+        }
+
+        boolean acceptsNeighbor(Request request, String epoch) {
+            Snapshot current = snapshot;
+            return wanted && request.generation == generation && request.sequence == acceptedSequence
+                    && current.epoch.equals(epoch) && current.phoneIsOwner && isFormed();
+        }
+
+        /**
+         * @param epoch observed group identity
+         * @param remove starts removal and receives success and failure callbacks
+         * @return handler runnable that consumes the epoch before removal
+         */
+        Runnable guardedEnd(String epoch, BiConsumer<Runnable, Runnable> remove) {
+            return () -> {
+                Snapshot current = snapshot;
+                if (!wanted || !isValidGroupEpoch(epoch) || GROUP_DOWN.equals(current.state)
+                        || !current.epoch.equals(epoch) || consumed) {
+                    return;
+                }
+                consumed = true;
+                long endGeneration = ++generation;
+                boolean[] completed = {false};
+                Runnable onSuccess = () -> completed[0] = true;
+                Runnable onFailure = () -> {
+                    if (completed[0]) {
+                        return;
+                    }
+                    completed[0] = true;
+                    Snapshot latest = snapshot;
+                    if (wanted && consumed && generation == endGeneration && latest.epoch.equals(epoch)) {
+                        consumed = false;
+                        snapshot = new Snapshot(nextEpoch(), latest.state, latest.phoneIsOwner, latest.source);
+                    }
+                };
+                // Wi-Fi Direct has no atomic group-ID check at removeGroup execution.
+                try {
+                    remove.accept(onSuccess, onFailure);
+                } catch (RuntimeException | Error err) {
+                    onFailure.run();
+                    throw err;
+                }
+            };
+        }
+    }
+
+    /** One outstanding owner-neighbor query; all state is confined to the beacon handler. */
+    static final class NeighborQuery {
+        private final GroupTracker tracker;
+        private final Executor worker;
+        private final Consumer<Runnable> post;
+        private final BiFunction<Runnable, Long, Boolean> schedule;
+        private final Supplier<String> lookup;
+        private boolean running;
+        private boolean expired;
+        private long ticket;
+
+        NeighborQuery(GroupTracker tracker, Executor worker, Consumer<Runnable> post,
+                BiFunction<Runnable, Long, Boolean> schedule, Supplier<String> lookup) {
+            this.tracker = tracker;
+            this.worker = worker;
+            this.post = post;
+            this.schedule = schedule;
+            this.lookup = lookup;
+        }
+
+        void request(GroupTracker.Request request) {
+            request(request, address -> tracker.observe(true, true, address));
+        }
+
+        void request(GroupTracker.Request request, Consumer<String> onAddress) {
+            GroupTracker.Snapshot current = tracker.snapshot();
+            if (running || !tracker.acceptsNeighbor(request, current.epoch)) {
+                return;
+            }
+            running = true;
+            expired = false;
+            long nextTicket = ++ticket;
+            try {
+                if (!schedule.apply(() -> {
+                    if (running && ticket == nextTicket) {
+                        expired = true;
+                    }
+                }, NEIGHBOR_TIMEOUT_MS)) {
+                    running = false;
+                    Log.w(TAG, "neighbor timeout could not be scheduled");
+                    return;
+                }
+                worker.execute(() -> {
+                    String address = null;
+                    try {
+                        address = lookup.get();
+                    } catch (Throwable err) {
+                        Log.w(TAG, "neighbor lookup failed", err);
+                    }
+                    String result = address;
+                    post.accept(() -> finish(nextTicket, request, current.epoch, result, onAddress));
+                });
+            } catch (RuntimeException err) {
+                running = false;
+                Log.w(TAG, "neighbor scheduling failed", err);
+            }
+        }
+
+        private void finish(long finishedTicket, GroupTracker.Request request, String epoch,
+                String address, Consumer<String> onAddress) {
+            if (!running || ticket != finishedTicket) {
+                return;
+            }
+            running = false;
+            if (expired || address == null || !tracker.acceptsNeighbor(request, epoch)) {
+                return;
+            }
+            onAddress.accept(address);
+        }
+    }
 
     private final Runnable poll = new Runnable() {
         @Override
@@ -92,6 +348,15 @@ public final class PrimarySinkBeacon {
 
     public PrimarySinkBeacon(Looper looper) {
         this.handler = new Handler(looper);
+        this.neighborQuery = new NeighborQuery(groupTracker, task -> {
+            Thread worker = new Thread(task, "mirax-neighbor");
+            worker.setDaemon(true);
+            worker.start();
+        }, task -> {
+            if (!handler.post(task)) {
+                Log.w(TAG, "neighbor result could not be posted");
+            }
+        }, (task, delay) -> handler.postDelayed(task, delay), PrimarySinkBeacon::p2pNeighbor);
     }
 
     /**
@@ -117,6 +382,49 @@ public final class PrimarySinkBeacon {
         void onFailed(String detail);
     }
 
+    /**
+     * Wire encoding of the group-state line consumed by the app-process owner
+     * bridge. Format: {@code UP <source> [OWNER]} with an optional tab and name.
+     * A nameless group keeps the legacy header so older owners still parse it.
+     * A name that is empty after sanitising falls back to the nameless form.
+     *
+     * @param sourceAddress IPv4 of the Miracast peer (Windows source)
+     * @param phoneIsOwner  true when this phone is the P2P group owner (DHCP)
+     * @param name          peer name from Wi-Fi Direct; may be null or empty
+     * @return wire string for the group-state publish
+     */
+    public static String formatGroupState(String sourceAddress, boolean phoneIsOwner, String name) {
+        if (sourceAddress == null || sourceAddress.isEmpty()) {
+            return GROUP_DOWN;
+        }
+        StringBuilder sb = new StringBuilder(GROUP_UP_PREFIX);
+        sb.append(sourceAddress);
+        if (phoneIsOwner) {
+            sb.append(" OWNER");
+        }
+        String sanitized = sanitizeName(name);
+        if (sanitized != null) {
+            sb.append('\t').append(sanitized);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Sanitise a peer name for the wire format. Tab, CR and LF are protocol
+     * delimiters and become a space; surrounding whitespace is trimmed.
+     * Unicode and inner spaces are kept as is.
+     *
+     * @param name raw Wi-Fi Direct device name, may be null
+     * @return wire-safe name, or null when nothing printable remains
+     */
+    private static String sanitizeName(String name) {
+        if (name == null) {
+            return null;
+        }
+        String clean = name.replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim();
+        return clean.isEmpty() ? null : clean;
+    }
+
     private volatile ArmCallback armCallback;
 
     /**
@@ -131,15 +439,13 @@ public final class PrimarySinkBeacon {
     /**
      * Initialise Wi-Fi P2P.
      *
-     * @param appContext when non-null, use this application context. When null,
+     * @param suppliedContext when non-null, retain this context and its attribution. When null,
      *     build a shell attribution context for adb/Shizuku.
      * @return true when the P2P channel is ready
      */
-    public boolean initialize(Context appContext) {
+    public boolean initialize(Context suppliedContext) {
         try {
-            context = appContext != null
-                    ? appContext.getApplicationContext()
-                    : systemContext();
+            context = suppliedContext != null ? suppliedContext : ShellContext.create();
             manager = (WifiP2pManager) context.getSystemService(Context.WIFI_P2P_SERVICE);
             if (manager == null) {
                 Log.e(TAG, "WifiP2pManager is null");
@@ -164,6 +470,7 @@ public final class PrimarySinkBeacon {
      */
     public void startAdvertising(final String broadcastName) {
         handler.post(() -> {
+            advertisingGeneration++;
             String nextName = broadcastName == null ? "" : broadcastName;
             boolean rename = wanted && !nextName.equals(lastName);
             lastName = nextName;
@@ -181,8 +488,8 @@ public final class PrimarySinkBeacon {
             applyDeviceName(lastName);
             if (!wanted) {
                 wanted = true;
-                groupFormed = false;
-                groupState = GROUP_DOWN;
+                groupTracker.setWanted(true);
+                resetNameState();
                 removeGroupQuietly("removeGroup");
             }
             // Clear any leftover approvers from previous runs
@@ -197,31 +504,65 @@ public final class PrimarySinkBeacon {
 
     /** Stop listening, drop any group, and clear the WFD IE so the phone is not a connectable sink. */
     public void stopAdvertising() {
+        stopAdvertising(null);
+    }
+
+    /**
+     * Stop advertising and acknowledge after stop operations have been issued on the owner looper.
+     *
+     * @param onStopped optional acknowledgment used before handing WFD to another owner
+     */
+    public void stopAdvertising(Runnable onStopped) {
         handler.post(() -> {
-            wanted = false;
-            advertising = false;
-            groupFormed = false;
-            groupState = GROUP_DOWN;
-            clientConnectAttempted.clear();
-            handler.removeCallbacks(poll);
-            if (manager == null || channel == null) {
-                return;
-            }
             try {
-                manager.stopListening(channel, logged("stopListening"));
-                removeGroupQuietly("removeGroup");
-                clearWfdInfo();
-                removeApprovers();
-            } catch (Throwable err) {
-                Log.w(TAG, "stopAdvertising failed", err);
+                advertisingGeneration++;
+                wanted = false;
+                advertising = false;
+                groupTracker.setWanted(false);
+                resetNameState();
+                clientConnectAttempted.clear();
+                handler.removeCallbacks(poll);
+                if (manager == null || channel == null) {
+                    return;
+                }
+                try {
+                    manager.stopListening(channel, logged("stopListening"));
+                    removeGroupQuietly("removeGroup");
+                    clearWfdInfo();
+                    removeApprovers();
+                } catch (Throwable err) {
+                    Log.w(TAG, "stopAdvertising failed", err);
+                }
+                Log.i(TAG, "broadcast off");
+            } finally {
+                if (onStopped != null) onStopped.run();
             }
-            Log.i(TAG, "broadcast off");
         });
     }
 
     /** End the current connection's P2P group; advertising resumes once the group is down. */
     public void endSession() {
-        handler.post(() -> removeGroupQuietly("endSession"));
+        handler.post(() -> removeSessionGroup("endSession", null, null));
+    }
+
+    /**
+     * Queue an epoch-guarded group removal; success only means the runnable was queued.
+     *
+     * @param epoch owner-issued group epoch
+     * @return true if the request was valid and queued
+     */
+    public boolean endSessionIfEpoch(String epoch) {
+        return isValidGroupEpoch(epoch)
+                && handler.post(groupTracker.guardedEnd(epoch,
+                        (onSuccess, onFailure) -> removeSessionGroup("endSessionV2", onSuccess, onFailure)));
+    }
+
+    /** Clear name work only when the end actually reaches the owner-side removal path. */
+    private void removeSessionGroup(String label, Runnable onSuccess, Runnable onFailure) {
+        resetNameState();
+        removeGroupQuietly(label, onSuccess, onFailure);
+        // Keep requests enabled even when teardown produces no group-down event.
+        armBroadcastApprover();
     }
 
     /**
@@ -257,10 +598,16 @@ public final class PrimarySinkBeacon {
     }
 
     /**
-     * @return {@link #GROUP_DOWN}, {@link #GROUP_PENDING}, or {@code UP <source address>}
+     * @return {@link #GROUP_DOWN}, {@link #GROUP_PENDING}, or {@code UP <source> [OWNER]} with an optional tab and name
      */
     public String groupState() {
-        return groupState;
+        return groupTracker.snapshot().state;
+    }
+
+    /** @return a versioned group state and epoch from the same snapshot */
+    public String groupSnapshotV2() {
+        GroupTracker.Snapshot current = groupTracker.snapshot();
+        return "V2 " + current.epoch + " " + current.state;
     }
 
     /**
@@ -290,38 +637,60 @@ public final class PrimarySinkBeacon {
         return null;
     }
 
+    /**
+     * @param output currently available process output
+     * @return the first peer from a complete line, or null
+     */
+    static String parseAvailableP2pNeighbor(String output) {
+        int end = output.lastIndexOf('\n');
+        return end < 0 ? null : parseP2pNeighbor(output.substring(0, end));
+    }
+
+    @SuppressLint("MissingPermission")
     private void pollOnce() {
         if (manager == null || channel == null) {
             return;
         }
         try {
-            manager.requestConnectionInfo(channel, this::onConnectionInfo);
+            final int generation = nameGeneration;
+            GroupTracker.Request request = groupTracker.request();
+            manager.requestConnectionInfo(channel, info -> {
+                if (generation == nameGeneration) {
+                    groupTracker.accept(request, () -> onConnectionInfo(info, request));
+                }
+            });
             manager.requestPeers(channel, peers -> {
-                if (peers == null) {
+                if (generation != nameGeneration || !wanted || peers == null) {
                     return;
                 }
                 for (WifiP2pDevice device : peers.getDeviceList()) {
                     watchPeer(device);
                 }
             });
+        } catch (SecurityException err) {
+            Log.w(TAG, "poll permission denied", err);
         } catch (Throwable err) {
             Log.w(TAG, "poll failed", err);
         }
-        if (!groupFormed && SystemClock.elapsedRealtime() - lastArmedAt >= RELISTEN_INTERVAL_MS) {
+        if (!groupTracker.isFormed() && SystemClock.elapsedRealtime() - lastArmedAt >= RELISTEN_INTERVAL_MS) {
             armSink();
         }
     }
 
-    private void onConnectionInfo(WifiP2pInfo info) {
+    private void onConnectionInfo(WifiP2pInfo info, GroupTracker.Request request) {
         if (!wanted) {
             return;
         }
-        boolean formed = info != null && info.groupFormed;
-        if (!formed) {
-            if (groupFormed) {
+        if (info == null) {
+            Log.w(TAG, "connection info unavailable");
+            return;
+        }
+        if (!info.groupFormed) {
+            boolean wasFormed = groupTracker.isFormed();
+            groupTracker.observe(false, false, null);
+            if (wasFormed) {
                 Log.i(TAG, "P2P group down");
-                groupFormed = false;
-                groupState = GROUP_DOWN;
+                resetNameState();
                 clientConnectAttempted.clear();
                 // Do NOT forget saved groups here - preserve persistent group for reinvocation
                 // forgetSavedGroups is only set to true when user explicitly calls forgetAllPairings()
@@ -329,10 +698,11 @@ public final class PrimarySinkBeacon {
             }
             return;
         }
-        if (!groupFormed) {
-            groupFormed = true;
-            groupState = GROUP_PENDING;
-            Log.i(TAG, "P2P group up phoneIsOwner=" + info.isGroupOwner
+        boolean owner = info.isGroupOwner;
+        String source = owner ? null : hostOf(info.groupOwnerAddress);
+        if (!groupTracker.isFormed()) {
+            groupTracker.observePending(owner, source);
+            Log.i(TAG, "P2P group up phoneIsOwner=" + owner
                     + " owner=" + info.groupOwnerAddress);
             if (pairingState != PairingState.PAIRED) {
                 PairingState previousPairingState = pairingState;
@@ -345,20 +715,133 @@ public final class PrimarySinkBeacon {
                 Log.i(TAG, "P2P group formed; pairing state " + previousPairingState + " -> PAIRED");
             }
         }
-        if (groupState.startsWith(GROUP_UP_PREFIX)) {
-            return;
-        }
-        String source = info.isGroupOwner ? p2pNeighbor() : hostOf(info.groupOwnerAddress);
-        if (source != null) {
-            // OWNER suffix tells the app-process sink to accept RTSP instead of
-            // dialing: when this phone is GO, Windows is the client.
-            groupState = GROUP_UP_PREFIX + source + (info.isGroupOwner ? " OWNER" : "");
-            Log.i(TAG, "source address " + source + " phoneIsOwner=" + info.isGroupOwner);
+        if (owner) {
+            if (!groupTracker.snapshot().phoneIsOwner) {
+                observeSource(true, null);
+            }
+            final int generation = nameGeneration;
+            neighborQuery.request(request, address -> {
+                if (generation == nameGeneration) {
+                    observeSource(true, address);
+                }
+            });
+        } else {
+            observeSource(false, source);
         }
     }
 
+    /**
+     * Retire a replaced source before starting any async name work for the next one.
+     *
+     * @param owner whether the phone owns the observed group
+     * @param source observed peer address, or null when not available yet
+     */
+    private void observeSource(boolean owner, String source) {
+        GroupTracker.Snapshot current = groupTracker.snapshot();
+        boolean roleChanged = current.phoneIsOwner != owner;
+        if (roleChanged || !Objects.equals(current.source, source)) {
+            groupTracker.observePending(owner, source);
+            if (roleChanged || current.source != null) {
+                resetNameState();
+                armBroadcastApprover();
+            }
+            current = groupTracker.snapshot();
+        }
+        if (source != null && GROUP_PENDING.equals(current.state)) {
+            requestPeerName(current);
+        }
+    }
+
+    /**
+     * Invalidate in-flight requestGroupInfo callbacks and drop the cached
+     * request-time peer so the next group cannot inherit a previous name.
+     */
+    private void resetNameState() {
+        nameGeneration++;
+        nameRequestedSnapshot = null;
+        requestedPeerMac = "";
+        requestedPeerName = "";
+        removeApprovers();
+    }
+
+    /**
+     * Wait briefly for the pending source's name before publishing its UP observation.
+     *
+     * @param pending group observation carrying the source address and role
+     */
+    @SuppressLint("MissingPermission")
+    private void requestPeerName(GroupTracker.Snapshot pending) {
+        if (nameRequestedSnapshot == pending) {
+            return;
+        }
+        final int generation = nameGeneration;
+        nameRequestedSnapshot = pending;
+        try {
+            manager.requestGroupInfo(channel, group -> publishUp(pending, generation, group));
+            // A callback that never arrives must not block casting.
+            handler.postDelayed(() -> {
+                if (publishUp(pending, generation, null)) {
+                    Log.w(TAG, "requestGroupInfo timed out; published nameless");
+                }
+            }, NAME_REQUEST_TIMEOUT_MS);
+        } catch (SecurityException err) {
+            Log.w(TAG, "requestGroupInfo permission denied; publishing nameless", err);
+            publishUp(pending, generation, null);
+        } catch (Throwable err) {
+            Log.w(TAG, "requestGroupInfo failed; publishing nameless", err);
+            publishUp(pending, generation, null);
+        }
+    }
+
+    /**
+     * Use the current group peer's name, with an identity-matched request-time fallback.
+     *
+     * @param group formed group from requestGroupInfo
+     * @param owner true when this phone is the group owner
+     * @return peer device name, or null when unavailable or ambiguous
+     */
+    private String peerName(WifiP2pGroup group, boolean owner) {
+        WifiP2pDevice peer;
+        if (owner) {
+            Collection<WifiP2pDevice> clients = group.getClientList();
+            peer = clients != null && clients.size() == 1 ? clients.iterator().next() : null;
+        } else {
+            peer = group.getOwner();
+        }
+        if (peer == null || peer.deviceAddress == null || peer.deviceAddress.isEmpty()) {
+            return null;
+        }
+        String name = sanitizeName(peer.deviceName);
+        if (name != null) {
+            return name;
+        }
+        return peer.deviceAddress.equalsIgnoreCase(requestedPeerMac)
+                ? sanitizeName(requestedPeerName) : null;
+    }
+
+    /**
+     * Publish the source and name together only while this name request owns the pending observation.
+     *
+     * @param pending source observation captured before requesting group info
+     * @param generation name lifecycle captured before requesting group info
+     * @param group group info, or null for a nameless publication
+     * @return true if the UP observation was published
+     */
+    private boolean publishUp(GroupTracker.Snapshot pending, int generation, WifiP2pGroup group) {
+        if (generation != nameGeneration || pending != groupTracker.snapshot()) {
+            return false;
+        }
+        String name = group == null ? null : peerName(group, pending.phoneIsOwner);
+        groupTracker.observe(true, pending.phoneIsOwner, pending.source, name);
+        Log.i(TAG, "source address " + pending.source + " phoneIsOwner=" + pending.phoneIsOwner
+                + " name=" + (name == null ? "(none)" : "\"" + name + "\""));
+        return true;
+    }
+
+    /** Issue WFD information for the current owner-looper advertisement lifecycle. */
+    @SuppressLint("MissingPermission")
     private void armSink() {
-        if (manager == null || channel == null) {
+        if (!wanted || manager == null || channel == null) {
             return;
         }
         lastArmedAt = SystemClock.elapsedRealtime();
@@ -379,25 +862,7 @@ public final class PrimarySinkBeacon {
             Log.i(TAG, "WFD info " + wfd + " name=\"" + lastName + "\" pairing=" + pairingState);
         }
         try {
-            manager.setWfdInfo(channel, wfd, new WifiP2pManager.ActionListener() {
-                @Override
-                public void onSuccess() {
-                    if (announce) {
-                        Log.i(TAG, "setWfdInfo success");
-                    }
-                    // Driver hint: sink mode (2) shortens scan dwell so STA+P2P
-                    // concurrency hurts Miracast less. Hidden WifiManager API.
-                    setMiracastModeSink();
-                    admitThenListen(announce);
-                }
-
-                @Override
-                public void onFailure(int reason) {
-                    advertising = false;
-                    Log.e(TAG, "setWfdInfo FAILED reason=" + reason);
-                    notifyArmFailed("setWfdInfo failed reason=" + reason);
-                }
-            });
+            manager.setWfdInfo(channel, wfd, wfdInfoListener(announce, advertisingGeneration));
         } catch (SecurityException err) {
             // Some GSIs keep CONFIGURE_WIFI_DISPLAY as signature-only and
             // never grant it to shell UID 2000 (unlike OEM builds Mirax targets).
@@ -405,6 +870,43 @@ public final class PrimarySinkBeacon {
             Log.e(TAG, "setWfdInfo denied for this UID; Miracast sink cannot advertise", err);
             notifyArmFailed("setWfdInfo denied");
         }
+    }
+
+    /**
+     * Build the listener used by the actual WFD information request.
+     * @param announce whether this request should announce listening status
+     * @param generation advertisement lifecycle that owns this callback
+     * @return framework callback for this request
+     */
+    WifiP2pManager.ActionListener wfdInfoListener(boolean announce, long generation) {
+        return new WifiP2pManager.ActionListener() {
+            @Override
+            public void onSuccess() {
+                if (!isCurrentAdvertisement(generation)) return;
+                if (announce) {
+                    Log.i(TAG, "setWfdInfo success");
+                }
+                // Driver hint: sink mode (2) shortens scan dwell so STA+P2P concurrency hurts less.
+                setMiracastModeSink();
+                admitThenListen(announce, generation);
+            }
+
+            @Override
+            public void onFailure(int reason) {
+                if (!isCurrentAdvertisement(generation)) return;
+                advertising = false;
+                Log.e(TAG, "setWfdInfo FAILED reason=" + reason);
+                notifyArmFailed("setWfdInfo failed reason=" + reason);
+            }
+        };
+    }
+
+    /**
+     * @param generation captured lifecycle
+     * @return whether this callback still owns advertising
+     */
+    private boolean isCurrentAdvertisement(long generation) {
+        return wanted && generation == advertisingGeneration;
     }
 
     /**
@@ -425,6 +927,7 @@ public final class PrimarySinkBeacon {
         }
     }
 
+    @SuppressLint("MissingPermission")
     private void clearWfdInfo() {
         try {
             final WifiP2pWfdInfo wfd = new WifiP2pWfdInfo();
@@ -468,12 +971,40 @@ public final class PrimarySinkBeacon {
     }
 
     private void removeGroupQuietly(String label) {
+        removeGroupQuietly(label, null, null);
+    }
+
+    private void removeGroupQuietly(String label, Runnable onSuccess, Runnable onFailure) {
         if (manager == null || channel == null) {
+            if (onFailure != null) {
+                Log.w(TAG, label + " unavailable");
+                onFailure.run();
+            }
             return;
         }
         try {
-            manager.removeGroup(channel, logged(label));
-        } catch (Throwable ignored) {
+            manager.removeGroup(channel, new WifiP2pManager.ActionListener() {
+                @Override
+                public void onSuccess() {
+                    Log.i(TAG, label + " success");
+                    if (onSuccess != null) {
+                        onSuccess.run();
+                    }
+                }
+
+                @Override
+                public void onFailure(int reason) {
+                    Log.w(TAG, label + " failed reason=" + reason);
+                    if (onFailure != null) {
+                        onFailure.run();
+                    }
+                }
+            });
+        } catch (Throwable err) {
+            Log.w(TAG, label + " failed", err);
+            if (onFailure != null) {
+                onFailure.run();
+            }
         }
     }
 
@@ -524,10 +1055,12 @@ public final class PrimarySinkBeacon {
      * Arm the broadcast ExternalApprover (GO intent 0 + WPS on first pair), then
      * listen. Persistent-group reinvoke still keeps prior GO role until the user
      * forgets pairings — intent only applies on fresh negotiation.
+     * @param announce whether this request should announce listening status
+     * @param generation advertisement lifecycle that owns this request
      */
-    private void admitThenListen(boolean announce) {
+    private void admitThenListen(boolean announce, long generation) {
         armBroadcastApprover();
-        Runnable listen = () -> startListening(announce);
+        Runnable listen = () -> startListening(announce, generation);
         // Only delete persistent groups if explicitly requested (forgetAllPairings)
         if (forgetSavedGroups) {
             forgetSavedGroups = false;
@@ -539,13 +1072,39 @@ public final class PrimarySinkBeacon {
         }
     }
 
-    private void startListening(boolean announce) {
-        if (!wanted || manager == null || channel == null) {
+    /**
+     * Start listening for the current lifecycle, handling permission denial on the helper looper.
+     *
+     * @param announce whether this request should announce listening status
+     * @param generation advertisement lifecycle that owns this request
+     */
+    @SuppressLint("MissingPermission")
+    private void startListening(boolean announce, long generation) {
+        if (!isCurrentAdvertisement(generation) || manager == null || channel == null) {
             return;
         }
-        manager.startListening(channel, new WifiP2pManager.ActionListener() {
+        try {
+            manager.startListening(channel, listeningListener(announce, generation));
+        } catch (SecurityException err) {
+            advertising = false;
+            Log.e(TAG, "startListening permission denied", err);
+            if (announce) {
+                notifyArmFailed("startListening denied");
+            }
+        }
+    }
+
+    /**
+     * Build the listener used by the actual listening request.
+     * @param announce whether this request should announce listening status
+     * @param generation advertisement lifecycle that owns this callback
+     * @return framework callback for this request
+     */
+    WifiP2pManager.ActionListener listeningListener(boolean announce, long generation) {
+        return new WifiP2pManager.ActionListener() {
             @Override
             public void onSuccess() {
+                if (!isCurrentAdvertisement(generation)) return;
                 if (!advertising) {
                     Log.i(TAG, "startListening success; Primary Sink on port "
                             + RTSP_CONTROL_PORT);
@@ -556,13 +1115,14 @@ public final class PrimarySinkBeacon {
 
             @Override
             public void onFailure(int reason) {
+                if (!isCurrentAdvertisement(generation)) return;
                 if (announce) {
                     advertising = false;
                     Log.e(TAG, "startListening failed reason=" + reason);
                     notifyArmFailed("startListening failed reason=" + reason);
                 }
             }
-        });
+        };
     }
 
     private void notifyArmListening() {
@@ -592,6 +1152,7 @@ public final class PrimarySinkBeacon {
         armBroadcastApprover();
     }
 
+    @SuppressLint("MissingPermission")
     private void armBroadcastApprover() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
                 || manager == null || channel == null || !wanted) {
@@ -602,7 +1163,7 @@ public final class PrimarySinkBeacon {
             return;
         }
         try {
-            manager.addExternalApprover(channel, MacAddress.BROADCAST_ADDRESS, approver);
+            manager.addExternalApprover(channel, MacAddress.BROADCAST_ADDRESS, createApprover());
             Log.i(TAG, "addExternalApprover broadcast pairingState=" + pairingState);
         } catch (Throwable err) {
             approverMacs.remove(mac);
@@ -624,10 +1185,10 @@ public final class PrimarySinkBeacon {
             if (wpsTimeoutRunnable != null) {
                 handler.removeCallbacks(wpsTimeoutRunnable);
             }
-            
+
             pairingState = PairingState.PAIRING;
             pendingPairingMac = pairingMac;
-            
+
             // Set timeout for WPS pairing (120s)
             wpsTimeoutRunnable = () -> {
                 Log.w(TAG, "WPS pairing timed out for " + pairingMac);
@@ -669,6 +1230,13 @@ public final class PrimarySinkBeacon {
 
             startWps.invoke(manager, channel, wpsConfig, wpsListener);
             Log.i(TAG, "WPS PBC initiated for " + deviceAddress);
+        } catch (SecurityException err) {
+            Log.w(TAG, "startWps permission denied", err);
+            if (wpsTimeoutRunnable != null) {
+                handler.removeCallbacks(wpsTimeoutRunnable);
+            }
+            pairingState = PairingState.UNPAIRED;
+            pendingPairingMac = null;
         } catch (Throwable err) {
             Log.w(TAG, "startWps failed", err);
             if (wpsTimeoutRunnable != null) {
@@ -781,6 +1349,7 @@ public final class PrimarySinkBeacon {
         return null;
     }
 
+    @SuppressLint("MissingPermission")
     private void watchPeer(WifiP2pDevice device) {
         if (device == null || device.deviceAddress == null) {
             return;
@@ -801,7 +1370,7 @@ public final class PrimarySinkBeacon {
             return;
         }
         try {
-            manager.addExternalApprover(channel, MacAddress.fromString(device.deviceAddress), approver);
+            manager.addExternalApprover(channel, MacAddress.fromString(device.deviceAddress), createApprover());
         } catch (Throwable err) {
             approverMacs.remove(device.deviceAddress);
             Log.w(TAG, "addExternalApprover failed for " + device.deviceAddress, err);
@@ -812,8 +1381,9 @@ public final class PrimarySinkBeacon {
      * Drive GO negotiation ourselves with {@code groupOwnerIntent=0} so Windows
      * can become GO. Only Miracast sources (Win+K) are chased.
      */
+    @SuppressLint("MissingPermission")
     private void maybeConnectAsClient(WifiP2pDevice device) {
-        if (!wanted || groupFormed || manager == null || channel == null) {
+        if (!wanted || groupTracker.isFormed() || manager == null || channel == null) {
             return;
         }
         WifiP2pWfdInfo wfd = device.getWfdInfo();
@@ -849,6 +1419,9 @@ public final class PrimarySinkBeacon {
                             + " peer=" + device.deviceAddress);
                 }
             });
+        } catch (SecurityException err) {
+            clientConnectAttempted.remove(device.deviceAddress);
+            Log.w(TAG, "connect as client permission denied", err);
         } catch (Throwable err) {
             clientConnectAttempted.remove(device.deviceAddress);
             Log.w(TAG, "connect as client failed", err);
@@ -867,6 +1440,7 @@ public final class PrimarySinkBeacon {
     /** Peers we already issued {@link #maybeConnectAsClient} for (API &lt; 33). */
     private final Set<String> clientConnectAttempted = new HashSet<>();
 
+    @SuppressLint("MissingPermission")
     private void removeApprovers() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             return;
@@ -874,82 +1448,99 @@ public final class PrimarySinkBeacon {
         for (String mac : approverMacs) {
             try {
                 manager.removeExternalApprover(channel, MacAddress.fromString(mac), logged("removeExternalApprover"));
-            } catch (Throwable ignored) {
+            } catch (Throwable err) {
+                Log.w(TAG, "removeExternalApprover failed for " + mac, err);
             }
         }
         approverMacs.clear();
     }
 
-    private final WifiP2pManager.ExternalApproverRequestListener approver =
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ? null
-                    : new WifiP2pManager.ExternalApproverRequestListener() {
-                @Override
-                public void onAttached(MacAddress deviceAddress) {
-                    Log.d(TAG, "approver attached " + deviceAddress);
+    /**
+     * Bind request-name updates to the lifecycle that registered this approver.
+     *
+     * @return listener whose callbacks cannot write into a newer lifecycle
+     */
+    private WifiP2pManager.ExternalApproverRequestListener createApprover() {
+        final int generation = nameGeneration;
+        return new WifiP2pManager.ExternalApproverRequestListener() {
+            @Override
+            public void onAttached(MacAddress deviceAddress) {
+                Log.d(TAG, "approver attached " + deviceAddress);
+            }
+
+            @Override
+            public void onDetached(MacAddress deviceAddress, int reason) {
+                if (generation != nameGeneration) {
+                    return;
+                }
+                Log.i(TAG, "approver detached " + deviceAddress + " reason=" + reason);
+                // REPLACE means a second registration is already stored.
+                // REMOVE is how the framework drops the approver after ACCEPT.
+                if (reason == WifiP2pManager.ExternalApproverRequestListener
+                        .APPROVER_DETACH_REASON_REPLACE) {
+                    return;
+                }
+                if (deviceAddress != null) {
+                    approverMacs.remove(deviceAddress.toString());
+                }
+                if (wanted) {
+                    armApproverForPairedDevices();
+                }
+            }
+
+            @Override
+            public void onConnectionRequested(int requestType, WifiP2pConfig config, WifiP2pDevice device) {
+                if (generation != nameGeneration) {
+                    Log.d(TAG, "Ignoring connection request from a previous beacon lifecycle");
+                    return;
+                }
+                String address = device != null && device.deviceAddress != null
+                        ? device.deviceAddress
+                        : (config != null ? config.deviceAddress : null);
+                if (address == null) {
+                    return;
+                }
+                // Prefer client (Windows as GO). Phh/MTK often wins GO with
+                // AUTO intent; Fold stays client. AOSP WifiDisplay uses MIN.
+                if (config != null) {
+                    int before = config.groupOwnerIntent;
+                    config.groupOwnerIntent = 0;
+                    Log.i(TAG, "P2P connection request type=" + requestType + " from " + address
+                            + (device != null ? " \"" + device.deviceName + "\"" : "")
+                            + " pairingState=" + pairingState
+                            + " goIntent " + before + "→0");
+                } else {
+                    Log.i(TAG, "P2P connection request type=" + requestType + " from " + address
+                            + (device != null ? " \"" + device.deviceName + "\"" : "")
+                            + " pairingState=" + pairingState);
                 }
 
-                @Override
-                public void onDetached(MacAddress deviceAddress, int reason) {
-                    Log.i(TAG, "approver detached " + deviceAddress + " reason=" + reason);
-                    // REPLACE means a second registration is already stored.
-                    // REMOVE is how the framework drops the approver after ACCEPT.
-                    if (reason == WifiP2pManager.ExternalApproverRequestListener
-                            .APPROVER_DETACH_REASON_REPLACE) {
-                        return;
-                    }
-                    if (deviceAddress != null) {
-                        approverMacs.remove(deviceAddress.toString());
-                    }
-                    if (wanted) {
-                        armApproverForPairedDevices();
-                    }
+                if (!wanted) {
+                    setConnectionResult(address, WifiP2pManager.CONNECTION_REQUEST_REJECT);
+                    return;
                 }
+                requestedPeerMac = address;
+                String requestedName = device == null ? null : sanitizeName(device.deviceName);
+                requestedPeerName = requestedName == null ? "" : requestedName;
 
-                @Override
-                public void onConnectionRequested(int requestType, WifiP2pConfig config, WifiP2pDevice device) {
-                    String address = device != null && device.deviceAddress != null
-                            ? device.deviceAddress
-                            : (config != null ? config.deviceAddress : null);
-                    if (address == null) {
-                        return;
-                    }
-                    // Prefer client (Windows as GO). Phh/MTK often wins GO with
-                    // AUTO intent; Fold stays client. AOSP WifiDisplay uses MIN.
-                    if (config != null) {
-                        int before = config.groupOwnerIntent;
-                        config.groupOwnerIntent = 0;
-                        Log.i(TAG, "P2P connection request type=" + requestType + " from " + address
-                                + (device != null ? " \"" + device.deviceName + "\"" : "")
-                                + " pairingState=" + pairingState
-                                + " goIntent " + before + "→0");
-                    } else {
-                        Log.i(TAG, "P2P connection request type=" + requestType + " from " + address
-                                + (device != null ? " \"" + device.deviceName + "\"" : "")
-                                + " pairingState=" + pairingState);
-                    }
-
-                    if (!wanted) {
-                        setConnectionResult(address, WifiP2pManager.CONNECTION_REQUEST_REJECT);
-                        return;
-                    }
-
-                    // For first-time pairing (UNPAIRED state), accept connection AND start WPS PBC
-                    if (pairingState == PairingState.UNPAIRED) {
-                        Log.i(TAG, "First-time connection: accepting + starting WPS PBC for " + address);
-                        setConnectionResult(address, config, WifiP2pManager.CONNECTION_REQUEST_ACCEPT);
-                        startWpsPbc(address);
-                    } else {
-                        // Already paired or reinvoking: accept directly
-                        Log.i(TAG, "Reinvoking or paired connection: accepting directly");
-                        setConnectionResult(address, config, WifiP2pManager.CONNECTION_REQUEST_ACCEPT);
-                    }
+                // For first-time pairing (UNPAIRED state), accept connection AND start WPS PBC
+                if (pairingState == PairingState.UNPAIRED) {
+                    Log.i(TAG, "First-time connection: accepting + starting WPS PBC for " + address);
+                    setConnectionResult(address, config, WifiP2pManager.CONNECTION_REQUEST_ACCEPT);
+                    startWpsPbc(address);
+                } else {
+                    // Already paired or reinvoking: accept directly
+                    Log.i(TAG, "Reinvoking or paired connection: accepting directly");
+                    setConnectionResult(address, config, WifiP2pManager.CONNECTION_REQUEST_ACCEPT);
                 }
+            }
 
-                @Override
-                public void onPinGenerated(MacAddress deviceAddress, String pin) {
-                    Log.i(TAG, "WPS PIN generated for " + deviceAddress);
-                }
-            };
+            @Override
+            public void onPinGenerated(MacAddress deviceAddress, String pin) {
+                Log.i(TAG, "WPS PIN generated for " + deviceAddress);
+            }
+        };
+    }
 
     private void setConnectionResult(String address, int result) {
         setConnectionResult(address, null, result);
@@ -959,6 +1550,7 @@ public final class PrimarySinkBeacon {
      * Accept/reject a peer request. Prefer the overload that keeps our mutated
      * {@link WifiP2pConfig} (groupOwnerIntent=0) so Phh does not always become GO.
      */
+    @SuppressLint("MissingPermission")
     private void setConnectionResult(String address, WifiP2pConfig config, int result) {
         try {
             MacAddress peer = MacAddress.fromString(address);
@@ -1012,61 +1604,61 @@ public final class PrimarySinkBeacon {
     }
 
     private static String p2pNeighbor() {
+        Process process = null;
         try {
-            Process process = new ProcessBuilder("ip", "-4", "neigh", "show")
+            process = new ProcessBuilder("ip", "-4", "neigh", "show")
                     .redirectErrorStream(true)
                     .start();
-            StringBuilder text = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                String row;
-                while ((row = reader.readLine()) != null) {
-                    text.append(row).append('\n');
-                }
+            // shortcut: a full pipe times out; add bounded concurrent draining if discovery needs it.
+            if (!process.waitFor(NEIGHBOR_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                Log.w(TAG, "ip neigh timed out");
+                return null;
             }
-            process.waitFor();
-            return parseP2pNeighbor(text.toString());
+            if (process.exitValue() != 0) {
+                Log.w(TAG, "ip neigh exited with " + process.exitValue());
+                return null;
+            }
+            try (InputStream input = process.getInputStream()) {
+                ByteArrayOutputStream text = new ByteArrayOutputStream();
+                byte[] buffer = new byte[4096];
+                int available;
+                while ((available = input.available()) > 0) {
+                    if (text.size() >= NEIGHBOR_OUTPUT_LIMIT) {
+                        Log.w(TAG, "ip neigh output exceeded limit");
+                        return null;
+                    }
+                    int count = input.read(buffer, 0, Math.min(available,
+                            Math.min(buffer.length, NEIGHBOR_OUTPUT_LIMIT - text.size())));
+                    if (count <= 0) {
+                        break;
+                    }
+                    text.write(buffer, 0, count);
+                }
+                return parseAvailableP2pNeighbor(text.toString(StandardCharsets.UTF_8.name()));
+            }
+        } catch (InterruptedException err) {
+            Thread.currentThread().interrupt();
+            Log.w(TAG, "ip neigh interrupted", err);
+            return null;
         } catch (Exception err) {
             Log.w(TAG, "ip neigh failed", err);
             return null;
-        }
-    }
-
-    private static Context systemContext() throws Exception {
-        Class<?> activityThreadClass = Class.forName("android.app.ActivityThread");
-        Object activityThread = activityThreadClass.getMethod("systemMain").invoke(null);
-        Context ctx = (Context) activityThreadClass.getMethod("getSystemContext").invoke(activityThread);
-        // AttributionSource arrived in API 31; on Android 11 only the package
-        // name fields exist and must be enough for shell-UID WifiP2pManager.
-        if (Build.VERSION.SDK_INT >= 31) {
-            Class<?> builderClass = Class.forName("android.content.AttributionSource$Builder");
-            Object builder = builderClass.getConstructor(int.class).newInstance(2000);
-            builderClass.getMethod("setPackageName", String.class)
-                    .invoke(builder, "com.android.shell");
-            Object shellSource = builderClass.getMethod("build").invoke(builder);
-            setField(ctx, "mAttributionSource", shellSource);
-        }
-        setField(ctx, "mOpPackageName", "com.android.shell");
-        setField(ctx, "mBasePackageName", "com.android.shell");
-        return ctx;
-    }
-
-    private static void setField(Object target, String name, Object value) throws Exception {
-        Field field = findField(target.getClass(), name);
-        field.setAccessible(true);
-        field.set(target, value);
-    }
-
-    private static Field findField(Class<?> type, String name) throws NoSuchFieldException {
-        Class<?> current = type;
-        while (current != null) {
-            try {
-                return current.getDeclaredField(name);
-            } catch (NoSuchFieldException ignored) {
-                current = current.getSuperclass();
+        } finally {
+            if (process != null) {
+                try {
+                    process.destroyForcibly();
+                } catch (Exception err) {
+                    Log.w(TAG, "ip neigh destroy failed", err);
+                }
+                try (InputStream output = process.getInputStream();
+                        InputStream error = process.getErrorStream();
+                        OutputStream input = process.getOutputStream()) {
+                    // Closing all three pipes also runs when one close fails.
+                } catch (Exception err) {
+                    Log.w(TAG, "ip neigh pipe cleanup failed", err);
+                }
             }
         }
-        throw new NoSuchFieldException(name);
     }
 
     private static WifiP2pManager.ActionListener logged(final String label) {

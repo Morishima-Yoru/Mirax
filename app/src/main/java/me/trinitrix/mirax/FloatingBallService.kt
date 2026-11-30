@@ -1,6 +1,7 @@
 package me.trinitrix.mirax
 
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -18,6 +19,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.appcompat.widget.AppCompatImageView
 import me.trinitrix.mirax.host.OverlayPermission
 import me.trinitrix.mirax.session.SessionSnapshot
 import kotlin.math.abs
@@ -69,6 +71,8 @@ class FloatingBallService : Service() {
         super.onDestroy()
     }
 
+    // ic_mirax_mark is a fixed fillColor vector with no tint need, so plain ImageView is safe here.
+    @SuppressLint("AppCompatCustomView")
     private fun ensureViews() {
         if (ballView != null) {
             return
@@ -88,6 +92,7 @@ class FloatingBallService : Service() {
         }
         trashIcon = TextView(this).apply {
             text = "×"
+            contentDescription = getString(R.string.end_connection_confirm_action)
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 36f)
             gravity = Gravity.CENTER
@@ -111,7 +116,7 @@ class FloatingBallService : Service() {
         )
         wm.addView(trashRoot, trashParams)
 
-        val ball = object : ImageView(this) {
+        val ball = object : AppCompatImageView(this) {
             override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
                 super.onLayout(changed, left, top, right, bottom)
                 // View coordinates. The system opts this area out of the back gesture.
@@ -123,7 +128,10 @@ class FloatingBallService : Service() {
             setImageResource(R.drawable.ic_mirax_mark)
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = getString(R.string.app_name)
-            elevation = 8 * density
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(getColor(R.color.mirax_background))
+            }
         }
         ballParams = overlayParams(ballSize, ballSize, Gravity.TOP or Gravity.START).apply {
             x = screen.first - ballSize - edgeX

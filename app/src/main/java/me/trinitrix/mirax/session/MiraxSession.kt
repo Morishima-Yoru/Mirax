@@ -49,7 +49,8 @@ class MiraxSession(
     private var systemLocale: SystemLocaleReport = SystemLocaleReport()
     private var deviceName: String = ""
     private var sourceDeviceName: String? = null
-    var sourceNameGeneration: Long = 0L
+    /** Invalidates pending display calibration when the user edits the preferred mode. */
+    internal var preferredModeGeneration: Long = 0L
         private set
     private var miraxDisplayId: Int = 0
     private var pictureRotationDegrees: Int = 0
@@ -62,7 +63,7 @@ class MiraxSession(
     private companion object {
         private const val TAG = "MiraxSession"
 
-        fun clampAutoStopMinutes(minutes: Int): Int = minutes.coerceIn(1, 180)
+        fun clampAutoStopMinutes(minutes: Int): Int = DisplayPreferences.clampAutoStopMinutes(minutes)
 
         private fun normalizeOverride(value: String?): String? {
             if (value == null) return null
@@ -84,10 +85,8 @@ class MiraxSession(
             }
         } else {
             maybeRequestProvisioningRead()
-            // If owner changed from NONE to a valid owner and advertising is enabled,
-            // we need to re-apply the advertising state with the new owner
-            if (prevOwner == WfdOwner.NONE && advertisingState.advertisingEnabledState) {
-                advertisingState.setAdvertising(true, nextOwner, wifiEnabled)
+            if (prevOwner != nextOwner) {
+                advertisingState.onOwnerAvailable()
             }
         }
     }
@@ -103,6 +102,9 @@ class MiraxSession(
     fun report(report: WifiReport) {
         val wasEnabled = wifiEnabled
         wifiEnabled = report.enabled
+        if (!report.enabled) {
+            advertisingState.onWifiDisabled()
+        }
         if (!report.enabled && advertisingState.advertisingEnabledState) {
             if (activeConnection.isConnected) {
                 endConnectionState(emitDrop = true)
@@ -128,7 +130,6 @@ class MiraxSession(
 
     /** Enter a mock connected state with [mode] and a visible source [name]. */
     fun enterMockConnected(mode: VideoMode = VideoMode(1920, 1080, 60), name: String = "Mock Device") {
-        sourceNameGeneration++
         activeConnection.enterMockConnected(mode)
         sourceDeviceName = name
     }
@@ -171,8 +172,7 @@ class MiraxSession(
                 endConnectionState(emitDrop = false)
             }
             is SessionAction.BeginConnectionRun -> {
-                sourceNameGeneration++
-                sourceDeviceName = null
+                sourceDeviceName = action.sourceDeviceName?.trim()?.ifEmpty { null }
                 activeConnection.onPrePlayProgress(caps.resolveNextAdvertisementModes())
                 diagnostics.beginRun(action.remoteHost, configurationBackup())
                 connectionHistory.start(action.remoteHost, configurationBackup())
@@ -195,9 +195,11 @@ class MiraxSession(
                 displayNameOverride = normalizeOverride(action.value)
             }
             SessionAction.PreferredModeFieldEdited -> {
+                preferredModeGeneration++
                 consumeProvisioning()
             }
             is SessionAction.CommitPreferredModeText -> {
+                preferredModeGeneration++
                 caps.commitPreferredModeText(action.text)
             }
             is SessionAction.SetStandardModeChecked -> {
@@ -209,6 +211,7 @@ class MiraxSession(
             is SessionAction.UseThisScreen -> {
                 if (resolveOwner(privilege) != WfdOwner.NONE) {
                     caps.useThisScreen(action.reading, pictureRotationDegrees)
+                    pendingEffects = pendingEffects - SessionEffect.ReadPlainWmSizeForProvisioning
                 }
             }
             is SessionAction.ApplyProvisioningWmSize -> {
@@ -249,6 +252,12 @@ class MiraxSession(
             }
             SessionAction.OpenedMiraxDashboard -> {
                 activeConnection.setAwayOnHomeScreen(false)
+                if (activeConnection.isConnected && !activeConnection.picturePresented) {
+                    enqueueEffect(SessionEffect.BringProjectionToFront)
+                }
+            }
+            SessionAction.ProjectionPresented -> {
+                activeConnection.onProjectionPresented()
             }
             SessionAction.FloatingBallTapped -> {
                 onFloatingBallTapped()
@@ -278,13 +287,10 @@ class MiraxSession(
                 caps.setMaxVideoBitrateBps(action.bps)
             }
             is SessionAction.FreezeConnectionOffer -> freezeConnectionOffer(action.reading)
-            SessionAction.ClearConnectionHistory -> {
-                try {
-                    connectionHistory.clear()
-                } catch (err: Exception) {
-                    Log.w(TAG, "Failed to clear connection history", err)
-                }
-            }
+            SessionAction.ClearConnectionHistory -> connectionHistory.clear().subscribe(
+                { },
+                { error -> Log.e(TAG, "Failed to clear connection history", error) },
+            )
             SessionAction.ToggleControlPanel -> {
                 activeConnection.setControlPanelExpanded(!activeConnection.controlPanelExpandedState)
             }
@@ -300,7 +306,7 @@ class MiraxSession(
         }
     }
 
-fun snapshot(): SessionSnapshot {
+    fun snapshot(): SessionSnapshot {
         val owner = resolveOwner(privilege)
         val phase = composeScreenPhase(
             owner = owner,
@@ -332,9 +338,9 @@ fun snapshot(): SessionSnapshot {
             widgetStatus = resolveWidget(owner, phase),
             advertisingEnabled = advertisingState.advertisingEnabledState,
             shouldRequestShizukuPermission = pendingPermissionRequest,
+            canOfferShizukuPermission = privilege.shizukuServiceRunning && !privilege.shizukuAuthorized,
             canReadWmSize = canRead,
-            showCompatibilityNotice =
-                phase == ScreenPhase.FROZEN || advertisingState.isDeniedByPrivilege(),
+            showCompatibilityNotice = phase == ScreenPhase.FROZEN || advertisingState.isDeniedByPrivilege(),
             rootAvailable = privilege.rootAvailable,
             effects = pendingEffects,
             languagePreference = languagePreference,
@@ -347,6 +353,9 @@ fun snapshot(): SessionSnapshot {
             preferredModeText = caps.preferredMode?.format().orEmpty(),
             canUseThisScreen = canRead,
             standardModes = standardRows,
+            microsoftModes = MicrosoftVideoModes.catalog().map { mode ->
+                StandardModeRow(mode = mode, checked = mode in caps.checkedStandardModes)
+            },
             nextAdvertisementModes = nextModes,
             currentResolutionText = resolutionText,
             miraxDisplayId = miraxDisplayId,
@@ -442,7 +451,7 @@ fun snapshot(): SessionSnapshot {
 
     private fun onFloatingBallTapped() {
         if (!activeConnection.isConnected || !activeConnection.awayOnHomeScreenState) return
-        activeConnection.setAwayOnHomeScreen(false)
+        activeConnection.requestProjectionPresentation()
         pendingEffects = pendingEffects.filterNot { it is SessionEffect.ConfirmEndConnection }
         enqueueEffect(SessionEffect.BringProjectionToFront)
     }
@@ -485,6 +494,9 @@ fun snapshot(): SessionSnapshot {
     }
 
     private fun onBeaconListening() {
+        if (!wifiEnabled) {
+            return
+        }
         advertisingState.onBeaconListening(resolveOwner(privilege))
     }
 
@@ -521,15 +533,17 @@ fun snapshot(): SessionSnapshot {
         if (resolveOwner(privilege) == WfdOwner.NONE || !advertisingState.advertisingEnabledState || !wifiEnabled) {
             return
         }
+        val savedModes = caps.resolveNextAdvertisementModes()
         val injectedMode = if (caps.autoAddWmSizeOnConnect) {
             modeFromWmSize(reading, display.touchEnabled, pictureRotationDegrees)
+                ?.takeIf { !MicrosoftVideoModes.contains(it) || it in savedModes }
         } else {
             null
         }
         val finalOfferedModes = if (caps.autoAddWmSizeOnConnect && injectedMode != null) {
-            caps.resolveNextAdvertisementModes() + injectedMode
+            savedModes + injectedMode
         } else {
-            caps.resolveNextAdvertisementModes()
+            savedModes
         }
         val preferredMode = injectedMode ?: caps.customModes.firstOrNull() ?: caps.preferredMode
         activeConnection.freezeOffer(
@@ -556,7 +570,9 @@ fun snapshot(): SessionSnapshot {
     }
 
     private fun enterPlay() {
-        if (resolveOwner(privilege) != WfdOwner.NONE && advertisingState.advertisingEnabledState) {
+        if (!activeConnection.isConnected &&
+            resolveOwner(privilege) != WfdOwner.NONE && advertisingState.advertisingEnabledState
+        ) {
             activeConnection.enterPlay()
             activeConnection.onPlayStarted()
             enqueueEffect(SessionEffect.BringProjectionToFront)
@@ -564,7 +580,6 @@ fun snapshot(): SessionSnapshot {
     }
 
     private fun clearConnectionEphemerals() {
-        sourceNameGeneration++
         activeConnection = ActiveConnectionState()
         sourceDeviceName = null
     }
@@ -689,7 +704,9 @@ fun snapshot(): SessionSnapshot {
         if (advertisingPhase == AdvertisingPhase.IDLE) {
             return ScreenPhase.READY
         }
-        if (!wifiEnabled && advertisingPhase == AdvertisingPhase.ADVERTISING) {
+        if (!wifiEnabled &&
+            (advertisingPhase == AdvertisingPhase.ADVERTISING || advertisingPhase == AdvertisingPhase.BEACON_LISTENING)
+        ) {
             return ScreenPhase.WIFI_PAUSED
         }
         // Negotiating or offer frozen = connecting

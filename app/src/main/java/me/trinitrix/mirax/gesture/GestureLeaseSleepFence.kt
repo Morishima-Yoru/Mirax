@@ -165,7 +165,7 @@ internal class GestureLeaseSleepFence(
 
     companion object {
         const val ACK_WAIT_MS = 500L
-        const val PARTIAL_WAKE_LOCK_TAG = "MiraxGestureLease"
+        const val PARTIAL_WAKE_LOCK_TAG = "Mirax:GestureLease"
     }
 }
 

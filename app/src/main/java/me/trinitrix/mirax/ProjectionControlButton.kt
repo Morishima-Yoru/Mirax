@@ -51,7 +51,6 @@ internal class ProjectionControlButton(context: Context) : AppCompatImageButton(
         isClickable = true
         isFocusable = true
         backgroundTintList = null
-        supportBackgroundTintList = null
         background = handleDrawable
     }
 

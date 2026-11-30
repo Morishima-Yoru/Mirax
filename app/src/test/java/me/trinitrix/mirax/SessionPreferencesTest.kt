@@ -12,6 +12,7 @@ import me.trinitrix.mirax.session.SessionSettings
 import me.trinitrix.mirax.session.StandardVideoModes
 import me.trinitrix.mirax.session.TestConnectionHistory
 import me.trinitrix.mirax.session.VideoMode
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -19,6 +20,11 @@ import org.junit.Test
  * These tests do not verify Android disk commits or process-death recovery.
  */
 class SessionPreferencesTest {
+
+    @Before
+    fun setUp() {
+        SessionPreferences.resetCacheForTesting()
+    }
 
     @Test
     fun sessionSettings_defaultsIncludeControlPanelAndOrientationLock() {
@@ -75,7 +81,7 @@ class SessionPreferencesTest {
             showDebugMessages = true,
             showDebugOverlay = false,
             cameraCutoutAffectsLayout = false,
-            broadcastAutoStopMinutes = 1,
+            broadcastAutoStopMinutes = 5,
             controlPanelEnabled = true,
             controlPanelEntry = ControlPanelEntry.FLOATING_BUTTON,
             orientationLockEnabled = false,

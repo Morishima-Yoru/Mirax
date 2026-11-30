@@ -38,6 +38,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import me.trinitrix.mirax.MainActivity
+import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.gesture.GestureProtectionController.State
 import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace
 import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace.Point
@@ -193,6 +195,7 @@ class GestureProtectionCapabilityDeviceTest {
         var cutoffSample: CompletableDeferred<Unit>? = null
         var cutoffSampleDeadline = workDeadline
         val cutoffStacks = AtomicReference<CutoffStacks?>(null)
+        var originalStandbyTheme: StandbyThemeId? = null
 
         try {
             val setupDeadline = minOf(workDeadline, caseStart + 10_000L)
@@ -215,6 +218,10 @@ class GestureProtectionCapabilityDeviceTest {
                 launchInFlight.set(true)
                 try {
                     check(!ending.get() && SystemClock.elapsedRealtime() < setupDeadline) { "Launch admission expired" }
+                    // Pin LEGACY standby so launch avoids the animated default theme.
+                    val capturedTheme = runBlocking { MiraxApp.instance.standbyThemeSettings.current() }
+                    originalStandbyTheme = capturedTheme
+                    runBlocking { MiraxApp.instance.standbyThemeSettings.setTheme(StandbyThemeId.LEGACY) }
                     val owned = ActivityScenario.launch(MainActivity::class.java)
                     scenarioOwner.set(owned)
                     if (ending.get() || SystemClock.elapsedRealtime() >= setupDeadline) {
@@ -523,6 +530,11 @@ class GestureProtectionCapabilityDeviceTest {
                 retirementTrace?.let { trace -> dumpNativeDiagnostics(run, trace, cutoffStacks.get(), probeDiagnostic) }
                 retirementProbeFailure?.get()?.let { Log.e(TAG, "run=$run native retirement probe failed", it) }
                 probeDiagnostic?.selfCheck()
+            }
+            originalStandbyTheme?.let { theme ->
+                cleanup("restore standby theme") {
+                    runBlocking { MiraxApp.instance.standbyThemeSettings.setTheme(theme) }
+                }
             }
             if (primaryFailure == null && cleanupFailure == null && scenarioClosed && !launchInFlight.get()) {
                 ttl.cancel()

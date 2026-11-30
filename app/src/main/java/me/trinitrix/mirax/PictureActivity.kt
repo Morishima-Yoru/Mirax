@@ -146,6 +146,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var debugOverlay: DebugOverlayView
     private val debugOverlayHandler = Handler(Looper.getMainLooper())
     private val debugOverlayRunnable = Runnable { updateDebugOverlayPeriodic() }
+    private val pictureLayoutRunnable = Runnable { layoutPicture() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -243,7 +244,11 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         controlButton.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncProtectionHost() }
         phoneControls.addView(controlButton)
-        phoneControls.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> controlButton.constrainToParent() }
+        phoneControls.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
+                controlButton.constrainToParent()
+            }
+        }
 
         buildControlPanel()
         stage.addView(
@@ -470,15 +475,11 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (session.snapshot().orientationLockEnabled && requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
             lockedDirectionIsLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         }
-        val snapshot = session.snapshot()
+        val snapshot = SessionHost.projectionPresented(this)
         if (::gestureProtection.isInitialized) {
             gestureProtection.onResumed(snapshot)
         }
-        if (snapshot.showFloatingBall) {
-            applySession(SessionHost.openedMiraxDashboard(this))
-        } else {
-            applySession(snapshot)
-        }
+        applySession(snapshot)
         startDebugOverlayUpdates()
     }
 
@@ -501,6 +502,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun onStop() {
+        stage.removeCallbacks(pictureLayoutRunnable)
         if (::gestureProtection.isInitialized) {
             gestureProtection.onPaused()
         }
@@ -551,7 +553,6 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (::gestureProtection.isInitialized) {
             gestureProtection.onGeometryChanged()
         }
-        layoutPicture()
         stage.removeView(controlPanelRoot)
         buildControlPanel()
         if (::protectionWaitingCover.isInitialized) {
@@ -572,6 +573,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        stage.removeCallbacks(pictureLayoutRunnable)
         isPanelOpenPending = false
         isConfirmDialogPending = false
         if (::gestureProtection.isInitialized) {
@@ -1670,6 +1672,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun layoutPicture() {
+        if (stage.isInLayout) {
+            // Apply child parameters after the parent traversal so measured bounds can catch up.
+            stage.removeCallbacks(pictureLayoutRunnable)
+            stage.post(pictureLayoutRunnable)
+            return
+        }
         if (stage.width <= 0 || stage.height <= 0) {
             if (lastPictureFrame != null) {
                 endProtectedContacts()

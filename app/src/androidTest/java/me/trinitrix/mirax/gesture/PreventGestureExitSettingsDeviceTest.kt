@@ -30,6 +30,7 @@ import me.trinitrix.mirax.PictureActivity
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.session.ScreenPhase
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -170,6 +171,7 @@ class PreventGestureExitSettingsDeviceTest {
         }
 
         var bodyError: Throwable? = null
+        var originalStandbyTheme: StandbyThemeId? = null
         try {
             runOnMainBeforeDeadline(main, workDeadline, "initial SessionHost.setPreventGestureExit off") {
                 checkWorkAdmission("Initial Prevent Gesture Exit write")
@@ -178,6 +180,12 @@ class PreventGestureExitSettingsDeviceTest {
             val offSnapshot = session.snapshot()
             assertThat(offSnapshot.preventGestureExit).isFalse()
             assertThat(offSnapshot.touchEnabled).isEqualTo(originalTouch)
+
+            // Pin LEGACY standby so MainActivity renders non-animated chrome with menuButton.
+            val app = context.applicationContext as MiraxApp
+            val capturedTheme = runBlocking { app.standbyThemeSettings.current() }
+            originalStandbyTheme = capturedTheme
+            runBlocking { app.standbyThemeSettings.setTheme(StandbyThemeId.LEGACY) }
 
             val scenario = bounded(scope, workDeadline, "ordinary MainActivity launch") {
                 check(
@@ -390,6 +398,16 @@ class PreventGestureExitSettingsDeviceTest {
             } catch (restoreError: Throwable) {
                 Log.e(TAG, "Original Prevent Gesture Exit session/key restoration unconfirmed", restoreError)
                 cleanupErrors.add(restoreError)
+            }
+
+            originalStandbyTheme?.let { theme ->
+                try {
+                    val app = context.applicationContext as MiraxApp
+                    runBlocking { app.standbyThemeSettings.setTheme(theme) }
+                } catch (themeRestoreError: Throwable) {
+                    Log.e(TAG, "Original standby theme restoration unconfirmed", themeRestoreError)
+                    if (themeRestoreError !== bodyError) cleanupErrors.add(themeRestoreError)
+                }
             }
 
             try {
