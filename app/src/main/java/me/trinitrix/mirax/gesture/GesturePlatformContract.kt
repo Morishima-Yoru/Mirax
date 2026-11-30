@@ -183,7 +183,7 @@ internal class GesturePlatformContract private constructor(
             val historical = setOf("relayoutLegacy", "performHapticFeedback", "performHapticFeedbackAsync",
                 "updatePointerIcon", "wallpaperOffsetsComplete", "wallpaperCommandComplete",
                 "reportDecorViewGestureInterceptionChanged", "moveFocusToAdjacentWindow", "updateAnimatingTypes",
-                "notifyImeWindowVisibilityChangedFromClient")
+                "notifyImeWindowVisibilityChangedFromClient", "cancelDraw", "getWindowId")
             val selected = catalog.mapNotNull { (name, variants) ->
                 val declarations = actual.filter { it.name == name }
                 if (declarations.isEmpty() && name in historical) null else {
@@ -343,9 +343,11 @@ internal class GesturePlatformContract private constructor(
                 "Unknown IWindow method modifiers"
             }
             val catalog = callbackCatalog().groupBy { it.name }
+            // A17 removed dispatchWindowShown; its absence is fenced by the resize family below.
+            val historicalCallbacks = setOf("updatePointerIcon", "dumpWindow", "dispatchWindowShown")
             val selected = catalog.mapNotNull { (name, variants) ->
                 val declarations = actual.filter { it.name == name }
-                if (declarations.isEmpty() && name in setOf("updatePointerIcon", "dumpWindow")) null else {
+                if (declarations.isEmpty() && name in historicalCallbacks) null else {
                     require(declarations.size == 1) { "Missing/ambiguous IWindow callback: $name" }
                     variants.singleOrNull { sameShape(declarations.single(), it) }
                         ?: error("Unknown IWindow callback: $name")
