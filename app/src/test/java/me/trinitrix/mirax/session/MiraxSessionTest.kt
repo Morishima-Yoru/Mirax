@@ -2277,6 +2277,79 @@ class MiraxSessionTest {
     }
 
     @Test
+    fun preventGestureExit_defaultsChangesExportsAndReloads() {
+        val session = freshSession()
+        assertThat(session.snapshot().preventGestureExit).isFalse()
+        assertThat(session.exportSettings().preventGestureExit).isFalse()
+
+        for (enabled in listOf(true, false)) {
+            val before = session.snapshot()
+            val settingsBefore = session.exportSettings()
+            session.handle(SessionAction.SetPreventGestureExit(enabled))
+
+            assertThat(session.snapshot()).isEqualTo(before.copy(preventGestureExit = enabled))
+            val exported = session.exportSettings()
+            assertThat(exported).isEqualTo(settingsBefore.copy(preventGestureExit = enabled))
+            val reloaded = MiraxSession(exported, TestConnectionHistory())
+            assertThat(reloaded.snapshot().preventGestureExit).isEqualTo(enabled)
+            assertThat(reloaded.exportSettings().preventGestureExit).isEqualTo(enabled)
+        }
+    }
+
+    @Test
+    fun preventGestureExit_survivesConnectionEndAndReconnect_withoutChangingConnectionState() {
+        for (enabled in listOf(true, false)) {
+            val session = connectedSession()
+            session.handle(SessionAction.SetTouchEnabled(false))
+            session.handle(SessionAction.SetOrientationLock(true))
+            session.handle(SessionAction.ToggleControlPanel)
+            val before = session.snapshot()
+            val settingsBefore = session.exportSettings()
+
+            session.handle(SessionAction.SetPreventGestureExit(enabled))
+            assertThat(session.snapshot()).isEqualTo(before.copy(preventGestureExit = enabled))
+            assertThat(session.exportSettings()).isEqualTo(settingsBefore.copy(preventGestureExit = enabled))
+
+            session.handle(SessionAction.ConnectionEnded)
+            assertThat(session.snapshot().phase).isEqualTo(ScreenPhase.ADVERTISING)
+            assertThat(session.snapshot().preventGestureExit).isEqualTo(enabled)
+            assertThat(session.exportSettings().preventGestureExit).isEqualTo(enabled)
+
+            session.handle(SessionAction.SourceSelectedMode(VideoMode(1920, 1080, 60)))
+            session.handle(SessionAction.EnteredPlay)
+            assertThat(session.snapshot().phase).isEqualTo(ScreenPhase.CONNECTED)
+            assertThat(session.snapshot().preventGestureExit).isEqualTo(enabled)
+            assertThat(session.snapshot().touchEnabled).isFalse()
+            assertThat(session.snapshot().orientationLockEnabled).isTrue()
+
+            session.handle(SessionAction.EndConnection)
+            assertThat(session.snapshot().preventGestureExit).isEqualTo(enabled)
+            assertThat(session.exportSettings().preventGestureExit).isEqualTo(enabled)
+        }
+    }
+
+    @Test
+    fun preventGestureExit_andTouchRemainIndependent() {
+        val session = MiraxSession(SessionSettings(touchEnabled = false), TestConnectionHistory())
+
+        session.handle(SessionAction.SetPreventGestureExit(true))
+        assertThat(session.snapshot().preventGestureExit).isTrue()
+        assertThat(session.snapshot().touchEnabled).isFalse()
+
+        session.handle(SessionAction.SetTouchEnabled(true))
+        assertThat(session.snapshot().preventGestureExit).isTrue()
+        assertThat(session.snapshot().touchEnabled).isTrue()
+
+        session.handle(SessionAction.SetPreventGestureExit(false))
+        assertThat(session.snapshot().preventGestureExit).isFalse()
+        assertThat(session.snapshot().touchEnabled).isTrue()
+
+        session.handle(SessionAction.SetTouchEnabled(false))
+        assertThat(session.snapshot().preventGestureExit).isFalse()
+        assertThat(session.snapshot().touchEnabled).isFalse()
+    }
+
+    @Test
     fun collapseControlPanel_setsExpandedFalse() {
         val session = connectedSession()
         session.handle(SessionAction.ToggleControlPanel)

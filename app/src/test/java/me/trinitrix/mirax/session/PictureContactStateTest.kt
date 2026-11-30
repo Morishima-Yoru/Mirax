@@ -111,6 +111,39 @@ class PictureContactStateTest {
     }
 
     @Test
+    fun firstFreshGestureReusesFingerAndPenIdsWithoutOldTerminals() {
+        val contacts = PictureContactState(2, inputGeneration = 1L)
+        for (channelCut in listOf(false, true)) {
+            contacts.touchDown(0, insidePicture = true)
+            contacts.penDown(1, insidePicture = true)
+            if (channelCut) contacts.observeInputGeneration(2L) else contacts.endAll()
+            assertThat(contacts.touchMove(0, true, 10f, 10f)).isNull()
+            assertThat(contacts.penMove(1, true, 10f, 10f)).isFalse()
+            contacts.beginGesture()
+            contacts.touchDown(0, insidePicture = true)
+            contacts.penDown(1, insidePicture = true)
+            assertThat(contacts.touchSlot(0)).isEqualTo(0)
+            assertThat(contacts.penActive(1)).isTrue()
+            contacts.cancelAll()
+        }
+    }
+
+    @Test
+    fun marginAndPictureOwnersStayIndependentInBothDownAndLiftOrders() {
+        for (order in listOf(listOf(0, 1), listOf(1, 0))) {
+            val contacts = PictureContactState(2)
+            for (pointerId in order) contacts.touchDown(pointerId, insidePicture = pointerId == 1)
+            assertThat(contacts.touchMove(0, true, 10f, 10f)).isNull()
+            assertThat(contacts.touchMove(1, true, 10f, 10f)).isEqualTo(0)
+            contacts.touchUp(order.first())
+            assertThat(contacts.touchSlot(1)).isEqualTo(if (order.first() == 0) 0 else null)
+            assertThat(contacts.touchMove(0, true, 10f, 10f)).isNull()
+            contacts.touchUp(order.last())
+            assertThat(contacts.hasContacts()).isFalse()
+        }
+    }
+
+    @Test
     fun hoverLeavingPictureDoesNotRestartUntilHoverExit() {
         val contacts = PictureContactState(2)
         assertThat(contacts.penHover(true, 10f, 10f)).isTrue()

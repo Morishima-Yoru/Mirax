@@ -36,6 +36,7 @@ object SessionPreferences {
     private const val KEY_CONTROL_PANEL_ENABLED = "control_panel_enabled"
     private const val KEY_CONTROL_PANEL_ENTRY = "control_panel_entry"
     private const val KEY_ORIENTATION_LOCK_ENABLED = "orientation_lock_enabled"
+    private const val KEY_PREVENT_GESTURE_EXIT = "prevent_gesture_exit"
 
     /** Last settings written by [saveResolutionSettings]; skips redundant startup writes. */
     @Volatile
@@ -110,6 +111,7 @@ object SessionPreferences {
                 else -> ControlPanelEntry.FLOATING_BUTTON
             },
             orientationLockEnabled = prefs.getBoolean(KEY_ORIENTATION_LOCK_ENABLED, false),
+            preventGestureExit = prefs.getBoolean(KEY_PREVENT_GESTURE_EXIT, false),
         )
     }
 
@@ -144,7 +146,7 @@ object SessionPreferences {
 
     /**
      * Persist preferred mode, checklist, bitrate cap, provisioning flag,
-     * floating-ball, picture-scale, and control-panel entry settings.
+     * floating-ball, picture-scale, control-panel entry, and requested gesture-exit settings.
      */
     fun saveResolutionSettings(context: Context, settings: SessionSettings) {
         if (settings == lastSavedResolutionSettings) return
@@ -177,6 +179,7 @@ object SessionPreferences {
                 putBoolean(KEY_CONTROL_PANEL_ENABLED, settings.controlPanelEnabled)
                 putString(KEY_CONTROL_PANEL_ENTRY, settings.controlPanelEntry.name)
                 putBoolean(KEY_ORIENTATION_LOCK_ENABLED, settings.orientationLockEnabled)
+                putBoolean(KEY_PREVENT_GESTURE_EXIT, settings.preventGestureExit)
             }
             .apply()
         lastSavedResolutionSettings = settings
@@ -219,6 +222,19 @@ object SessionPreferences {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ORIENTATION_LOCK_ENABLED, enabled)
+            .apply()
+    }
+
+    /**
+     * Persist the requested preference, not active gesture-exit protection status.
+     *
+     * @param context Context providing the session preferences.
+     * @param enabled Whether the user requests gesture-exit prevention.
+     */
+    fun savePreventGestureExit(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PREVENT_GESTURE_EXIT, enabled)
             .apply()
     }
 
