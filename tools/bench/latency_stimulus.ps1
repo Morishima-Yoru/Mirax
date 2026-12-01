@@ -7,7 +7,9 @@ param(
     [double]$UibcWindowSeconds = 24.0,
     [int]$SelfPulses = 15,
     [int]$SelfIntervalMs = 1200,
-    [int]$HoldMs = 220
+    [int]$HoldMs = 220,
+    [switch]$RequireSecondary,
+    [string]$ExpectedDeviceName = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,8 +51,21 @@ public class LatencyForm : Form {
 $screens = [System.Windows.Forms.Screen]::AllScreens
 $screenCount = $screens.Count
 $targetIndex = 0
-for ($i = 0; $i -lt $screens.Count; $i++) {
-    if (-not $screens[$i].Primary) { $targetIndex = $i; break }
+if ($RequireSecondary) {
+    $targetIndex = -1
+    for ($i = 0; $i -lt $screens.Count; $i++) {
+        if (-not $screens[$i].Primary) {
+            if ($ExpectedDeviceName -ne '' -and $screens[$i].DeviceName -ne $ExpectedDeviceName) { continue }
+            $targetIndex = $i; break
+        }
+    }
+    if ($targetIndex -lt 0 -or $screenCount -lt 2) {
+        throw "RequireSecondary: non-primary Miracast display not found (screens=$screenCount, expected=$ExpectedDeviceName)"
+    }
+} else {
+    for ($i = 0; $i -lt $screens.Count; $i++) {
+        if (-not $screens[$i].Primary) { $targetIndex = $i; break }
+    }
 }
 $target = $screens[$targetIndex]
 $bounds = $target.Bounds
@@ -112,6 +127,8 @@ function Write-LatencyJson {
         qpc_frequency = $script:freq
         screen_count = $screenCount
         target_screen_index = $targetIndex
+        target_device_name = $target.DeviceName
+        target_is_primary = [bool]$target.Primary
         target_bounds = [ordered]@{ x = $bounds.X; y = $bounds.Y; width = $w; height = $h }
         uibc_events = $script:uibcEvents
         self_events = $script:selfEvents

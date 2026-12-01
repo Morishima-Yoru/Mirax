@@ -41,6 +41,8 @@ LIVE_BENCH: Final[Path] = Path(
     "C:/Users/User/AppData/Local/Temp/opencode/mirax/"
     "live-bench-20261129")
 CAST_SCRIPT: Final[Path] = LIVE_BENCH / "cast_connect.ps1"
+EXTEND_SCRIPT: Final[Path] = (
+    Path(__file__).resolve().parent / "miracast_extend.ps1")
 PS_WIN: Final[str] = (
     "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
 UI_DUMP: Final[str] = "/sdcard/mirax_ui.xml"
@@ -966,12 +968,131 @@ def _write_json(path: Path, payload: object) -> None:
                     encoding="utf-8")
 
 
-def live_run(label: str, expected_sha: str) -> Path:
+MODE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(\d+)x(\d+)@(\d+)$")
+
+
+def parse_target_mode(spec: str) -> tuple[int, int, int]:
+    """Parse WxH@Hz into a width/height/refresh triple.
+
+    Args:
+        spec: Mode string like 1920x1200@60.
+
+    Returns:
+        Width, height, and refresh tuple.
+    """
+    match = MODE_RE.match(spec.strip())
+    if match is None:
+        raise ValueError(f"invalid mode: {spec}")
+    return (int(match.group(1)), int(match.group(2)),
+            int(match.group(3)))
+
+
+def _run_extend(args: list[str], timeout: float) -> tuple[int, str]:
+    """Run miracast_extend.ps1 capturing stdout.
+
+    Args:
+        args: Extra script arguments after -File.
+        timeout: Command timeout in seconds.
+
+    Returns:
+        Return code and stdout text.
+    """
+    done = subprocess.run(
+        [PS_WIN, "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", str(EXTEND_SCRIPT), *args],
+        capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=timeout, check=False)
+    return done.returncode, done.stdout
+
+
+def _save_extend_json(run_dir: Path, name: str,
+                      text: str) -> dict[str, object]:
+    """Save extend stdout as JSON file, returning parsed dict.
+
+    Args:
+        run_dir: Run directory receiving the file.
+        name: JSON file name.
+        text: Raw stdout text.
+
+    Returns:
+        Parsed JSON dict.
+
+    Raises:
+        LiveError: When stdout is not a JSON object.
+    """
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise LiveError("extend output not JSON") from error
+    if not isinstance(payload, dict):
+        raise LiveError("extend output not JSON")
+    (run_dir / name).write_text(
+        json.dumps(payload, indent=2, sort_keys=True),
+        encoding="utf-8")
+    return payload
+
+
+def _extend_miracast(
+    run_dir: Path, target_mode: tuple[int, int, int] | None,
+) -> str:
+    """Extend to Miracast, apply mode, return device name.
+
+    Args:
+        run_dir: Run directory receiving result files.
+        target_mode: Optional (w, h, hz) to apply.
+
+    Returns:
+        Miracast GDI device name.
+    """
+    time.sleep(1.5)
+    rc, out = _run_extend(
+        ["-Action", "Extend", "-AllowDisplaySwitchFallback",
+         "-WaitSeconds", "8"], timeout=60)
+    payload = _save_extend_json(run_dir, "extend_result.json", out)
+    miracast = payload.get("miracast")
+    if rc != 0 or not isinstance(miracast, dict):
+        raise LiveError("extend failed: no Miracast target")
+    if bool(miracast.get("primary")) is True:
+        raise LiveError("extend failed: Miracast is primary")
+    dev = miracast.get("deviceName")
+    if not isinstance(dev, str) or not dev:
+        raise LiveError("extend failed: no Miracast target")
+    if target_mode is not None:
+        cur = miracast.get("currentMode")
+        want = (target_mode[0], target_mode[1], target_mode[2])
+        have: tuple[int, int, int] | None = None
+        if isinstance(cur, dict):
+            try:
+                have = (int(cur["width"]), int(cur["height"]),
+                        int(cur["refresh"]))
+            except (KeyError, TypeError, ValueError):
+                have = None
+        if have != want:
+            w, h, hz = want
+            rc2, out2 = _run_extend(
+                ["-Action", "SetMode", "-Width", str(w),
+                 "-Height", str(h), "-RefreshHz", str(hz)],
+                timeout=60)
+            _save_extend_json(run_dir, "setmode_result.json",
+                              out2)
+            time.sleep(2.0)
+            if rc2 != 0:
+                raise LiveError("setmode failed")
+    return dev
+
+
+def live_run(label: str, expected_sha: str, *,
+             extend_mode: bool = False,
+             target_mode: tuple[int, int, int] | None = None,
+             ) -> Path:
     """Run one guarded latency trial and return latency_report.json.
 
     Args:
         label: Human label recorded in outputs.
         expected_sha: Required base APK SHA-256.
+        extend_mode: Enable Extend topology control.
+        target_mode: Optional (w, h, hz) Miracast mode.
 
     Returns:
         Path to latency_report.json.
@@ -1006,7 +1127,16 @@ def live_run(label: str, expected_sha: str) -> Path:
 
     worker = threading.Thread(target=accept, daemon=True)
     p2p_group_formed = False
+    snap_saved = False
+    miracast_dev = ""
     try:
+        if extend_mode:
+            pre = run_dir / "topology_pre.json"
+            src, _ = _run_extend(["-Action", "Snapshot", "-SnapshotPath",
+                                  str(pre)], timeout=60)
+            if src != 0 or not pre.is_file():
+                raise LiveError("topology snapshot failed")
+            snap_saved = True
         adb_quiet("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         adb_quiet("shell", "wm", "dismiss-keyguard")
         adb_quiet("shell", "am", "force-stop", PACKAGE)
@@ -1076,6 +1206,8 @@ def live_run(label: str, expected_sha: str) -> Path:
                    timeout=30)
         (run_dir / "logcat_handshake.txt").write_text(hand,
                                                       encoding="utf-8")
+        if extend_mode:
+            miracast_dev = _extend_miracast(run_dir, target_mode)
         center = surface_center()
         if center is not None:
             cx, cy = center
@@ -1093,11 +1225,15 @@ def live_run(label: str, expected_sha: str) -> Path:
         stim = run_dir / "stimulus.json"
         ready = run_dir / "stimulus.ready"
         script = Path(__file__).resolve().parent / "latency_stimulus.ps1"
+        stim_args = [PS_WIN, "-NoProfile", "-STA", "-ExecutionPolicy",
+                     "Bypass", "-File", str(script), "-OutJson",
+                     str(stim), "-ReadyFile", str(ready),
+                     "-UibcWindowSeconds", "24", "-SelfPulses", "15"]
+        if extend_mode:
+            stim_args += ["-RequireSecondary", "-ExpectedDeviceName",
+                          miracast_dev]
         proc = subprocess.Popen(
-            [PS_WIN, "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
-             "-File", str(script), "-OutJson", str(stim), "-ReadyFile",
-             str(ready), "-UibcWindowSeconds", "24", "-SelfPulses",
-             "15"],
+            stim_args,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             start = time.monotonic()
@@ -1157,6 +1293,10 @@ def live_run(label: str, expected_sha: str) -> Path:
                    "prefs_unchanged": (dev_pre["prefs_sha256"]
                                        == dev_post["prefs_sha256"]),
                    "p2p_group_formed": p2p_group_formed}
+        if extend_mode:
+            summary["extend_mode"] = True
+            if target_mode is not None:
+                summary["target_mode"] = list(target_mode)
         _write_json(run_dir / "summary.json", summary)
         try:
             traced = trace_summary.summarize(run_dir)
@@ -1169,6 +1309,16 @@ def live_run(label: str, expected_sha: str) -> Path:
             encoding="utf-8")
         return run_dir / "latency_report.json"
     finally:
+        if snap_saved:
+            try:
+                _, rout = _run_extend(
+                    ["-Action", "Restore", "-SnapshotPath",
+                     str(run_dir / "topology_pre.json")],
+                    timeout=60)
+                _save_extend_json(run_dir, "topology_restore.json",
+                                  rout)
+            except (LiveError, OSError, subprocess.SubprocessError):
+                pass
         server.close()
 
 
@@ -1178,6 +1328,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--analyze-only", type=Path, default=None)
     parser.add_argument("--label", type=str, default=None)
     parser.add_argument("--expected-apk-sha", type=str, default=None)
+    parser.add_argument("--extend-mode", action="store_true")
+    parser.add_argument("--target-mode", type=str, default=None)
     args = parser.parse_args(argv)
     if args.analyze_only is not None:
         report = analyze_run_dir(args.analyze_only)
@@ -1186,8 +1338,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.label or not args.expected_apk_sha:
         parser.error("live mode requires --label and --expected-apk-sha")
+    mode: tuple[int, int, int] | None = None
+    if args.target_mode is not None:
+        try:
+            mode = parse_target_mode(args.target_mode)
+        except ValueError:
+            parser.error(f"invalid --target-mode: {args.target_mode}")
     try:
-        out = live_run(args.label, args.expected_apk_sha)
+        out = live_run(args.label, args.expected_apk_sha,
+                       extend_mode=args.extend_mode,
+                       target_mode=mode)
     except LiveError as error:
         print(f"live failed: {error}", file=sys.stderr)
         return 1

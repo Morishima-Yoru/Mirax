@@ -11,10 +11,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from latency_probe import (  # noqa: E402
+    LiveError,
     PesFrame,
     QpcPing,
     UibcWriteEvent,
     WinPresentEvent,
+    _save_extend_json,
     analyze_run_dir,
     calibrate_qpc_to_trace_clock,
     compute_clock_anchor,
@@ -23,6 +25,7 @@ from latency_probe import (  # noqa: E402
     match_uibc_rtt,
     match_win_calibrated_oneway,
     parse_monotonic_logcat,
+    parse_target_mode,
 )
 
 
@@ -330,6 +333,45 @@ class CalibrationTests(unittest.TestCase):
         self.assertIsNone(payload["panel_photon_ms"])
         self.assertEqual(payload["panel_photon_status"],
                          "N/A (software timestamps only; no camera)")
+
+
+class TargetModeTests(unittest.TestCase):
+    """Target mode parsing rejects malformed specs."""
+
+    def test_valid_spec(self) -> None:
+        self.assertEqual(parse_target_mode("1920x1200@60"),
+                         (1920, 1200, 60))
+
+    def test_invalid_specs_raise(self) -> None:
+        for spec in ["1920x1080", "1920x@60", "axbxc", ""]:
+            with self.assertRaises(ValueError, msg=spec):
+                parse_target_mode(spec)
+
+
+class ExtendHelperTests(unittest.TestCase):
+    """Extend JSON helper saves and validates stdout."""
+
+    def test_save_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            got = _save_extend_json(
+                run, "extend_result.json",
+                '{"miracast": {"deviceName": "X"}}')
+            self.assertEqual(got["miracast"],
+                             {"deviceName": "X"})
+            back = json.loads(
+                (run / "extend_result.json").read_text(
+                    encoding="utf-8"))
+            self.assertEqual(back, got)
+
+    def test_non_json_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(LiveError):
+                _save_extend_json(Path(directory), "x.json",
+                                  "not json")
+            with self.assertRaises(LiveError):
+                _save_extend_json(Path(directory), "y.json",
+                                  "[1, 2]")
 
 
 if __name__ == "__main__":

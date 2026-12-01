@@ -1,0 +1,28 @@
+# UX-Improve 01 (#78): Autonomous Extend Baseline 1920x1200@60 (2026-12-01)
+
+Spec `#77`, Ticket `#78`. Autonomous Windows 11 Extend switch + Miracast-only mode control + `@b27f4dc` APK deploy on TCL `9469X` (`FILFVGGQGAF6WSSW`; `HA1CSQTM` untouched). Numbers copied verbatim from receipts; no hand-derived main metrics. `UNKNOWN` is not `PASS`; `N/A` is not `PASS`.
+
+## Pins & Preflight
+
+- **APK deployed**: `@b27f4dc` debug APK SHA-256 `410611e41374a3bd6994bee324257c405f1b3dcbab8f93fea0d6c23c8ec3c0a6` (backup of prior `7c2b925a229ba81debbceef02ab682ac37270db08caa4008078c5f19c727c707` verified at `%TEMP%/opencode/mirax/backups/base-7c2b925a-20261201.apk`; prefs backup `mirax_session-pre-ux-20261201.xml`).
+- **Powercfg AC**: `VIDEOIDLE=0x00000000`, `STANDBYIDLE=0x00000000`, `HIBERNATEIDLE=0x00000000`.
+- **Host**: Windows 11 24H2 Build `26100.6584`, `Intel(R) HD Graphics 620`.
+- **Frozen workload**: `workload_v1.mp4` (`1920x1200@60`, 45 s, 2700 frames, `137,606,957` bytes) regenerated via `tools/bench/playback_source.py` + `imageio-ffmpeg` with byte-exact SHA-256 `aef846dadb9166147b75e4ad66206c98b23f61cd7789bc111ecc53c47649c9ee`.
+- **Root-cause finding on prior `modes=4`**: TCL `shared_prefs/mirax_session.xml` previously had only `1440x900@60/@30` checked and portrait `1440x2200@60` preferred (`1920x1200@60` was unchecked). Checking `1920x1200@60` and setting `preferred_mode=1920x1200@60` + switching Windows to Extend immediately negotiated `1920x1200@60` with zero mismatch.
+- **Offline tool checks**: `miracast_extend.ps1 -SelfTest` OK (PS5 & pwsh), `Snapshot` + `Restore -ValidateOnly` status `0`, `test_latency_probe.py` 16/16 OK, `flake8` clean.
+
+## Live Receipts (All Autonomous, Topology Restored `status=0`)
+
+| Run ID | Label | Target / M4 Negotiated | Source (`play_workload` / `stimulus`) | Key Metrics (verbatim) | Restore / P2P Post |
+|---|---|---|---|---|---|
+| `mirax_smoke_fa3d4bef56b9f017aa5f534b527381d9` | `ux01-extend-1920x1200-60-v1` | `\\.\DISPLAY46` (`baseTechnology=15`, `primary=false`, `1920x1200@60`); M4 `source selected 1920x1200@60` (**0 mismatch**); `c2.mtk.avc.decoder`; SPS `100/51`; peak bitrate `11,055 kbps` | `screens=3`, `target_device_name=\\.\DISPLAY46`, `target_is_primary=false`, `rendered=2695`, `dropped=3`, `corrupted=0`, `playback_ms=45086`, `is_ended=true` | `pes_pts_delta_ms` p50 `16.667` / **p95 `16.667`**; `pes->codec` med `3.528` / p95 `8.181` / over100 `0`; `decode_dwell` p50 `18.766` / p95 `23.669`; `present_dwell` p50 `4.718` / p95 `11.803`; `render_fps` `54.456` (`span_s=61.04`, `render_interval` p50 `15.912` / p95 `32.241` / p99 `134.587`, `over_26=335`, `burst_suppressed=17`); RTP `47,263/0/0/0` | `restore status=0`, `activePaths=1`; `group_formed=false`, `mgroup_null=true`, `prefs_unchanged=true` |
+| `mirax_smoke_c4ae8f144f1ea487b18dfff62311ea2b` | `ux01-extend-1920x1200-60-latency` | `\\.\DISPLAY46` (`baseTechnology=15`, `primary=false`, `1920x1200@60`) | `screen_count=2`, `target_device_name=\\.\DISPLAY46`, `target_is_primary=false`, `15/15` pulses | `win_present_to_surface_rendered_ms` p50 **`128.529`** / p95 **`141.663`** (`±8.789 ms` unc, `0.212 ms` drift); `rx_pipeline_stage0_to_6_ms` p50 **`84.111`** / p95 **`93.594`**; `present_dwell_ms` (spikes) p50 **`7.009`** / p95 **`19.914`**; `pes->codec` med **`3.525`** / p95 **`8.703`**; `uibc_rtt` `win_uibc_input_not_received` (31 writes / 0 Win) | `restore status=0`, `activePaths=1`; `p2p_group_formed=true` during run, `prefs_unchanged=true`, `status=complete`, `errors=[]` |
+| `mirax_smoke_e7fdf3f24902cc585971b2e7b4f4a55e` | `ux01-extend-2200x1440-60-probe` | Preferred `2200x1440@60` (`custom_modes=2200x1440@60`, EDID `2200x1440@60`); Win11 `26100.6584` `availableModes` exposed only `[1920x1200@60/@30, 1440x900@60/@30]`; M4 selected `1920x1200@60 (mismatch: preferred 2200x1440@60)` | `screens=3`, `target_device_name=\\.\DISPLAY47`, `target_is_primary=false`, `rendered=2694`, `dropped=3`, `corrupted=0`, `is_ended=true` | `pes_pts_delta_ms` p50 `16.667` / p95 `18.967`; `render_fps` `51.948` (`span_s=61.042`); `decode_dwell` p50 `19.114` / p95 `23.771`; `present_dwell` p50 `4.856` / p95 `11.527`; RTP `43,156/0/0/1` | `restore status=0`, `activePaths=1`; `group_formed=false`, `mgroup_null=true`, `prefs_unchanged=true` |
+
+## Key Findings Feeding `#79`
+
+1. **Extend eliminates Duplicate's p95 source PTS skips**: `pes_pts_delta_ms` p95 dropped from `31.289–31.678 ms` (Duplicate `1440x900@60`) to **`16.667 ms`** (Extend `1920x1200@60` in `fa3d4bef`), and runtime bitrate climbed from `7.5–8.5 Mbps` to **`11,055 kbps`**.
+2. **Clockwork ~307 ms RTP gaps exposed in `fa3d4bef/logcat.txt:165-227`**: During 12 uninterrupted seconds (`22:01:50–22:02:02`, 771 AUs), `out` incremented by 59–60 frames/s with 0 gaps. Then periodic `RTP gap_ms=103–135 ms` hit every **~307 ms** (`au_since=18–19`), matching 3× 102.4 ms Wi-Fi beacon intervals (MCC / NoA / scan) and crashing bitrate from `11,055` down to `7,253 kbps` — primary focus for `#79`.
+3. **WinForms DPI virtualization note**: On `\\.\DISPLAY46` (`1920x1200` native), WinForms reported `960x600` (200% DPI) while covering the full extended screen; Media Foundation and `latency_stimulus.ps1` rendered fullscreen on the non-primary Miracast display.
+4. **`2200x1440@60` custom mode limit**: On Windows 11 Build `26100.6584` with standard `1920x1200@60` also checked, `EnumDisplaySettingsExW` exposed only the standard VESA modes (`1920x1200`, `1440x900`) and M4 selected `1920x1200@60`. Custom-only negotiation behavior will be isolated in `#88`.
+5. **Limits**: `displayed_pixels_verified=false` (panel photon `N/A`), `uibc_rtt` `win_uibc_input_not_received` (addressed in `#87`).
