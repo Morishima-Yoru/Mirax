@@ -40,6 +40,7 @@ import android.graphics.RectF
 import me.trinitrix.mirax.gesture.PictureGestureProtection
 import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
 import me.trinitrix.mirax.gesture.ProtectionCloseRequest
+import me.trinitrix.mirax.host.SessionPlatformBinding
 import me.trinitrix.mirax.session.PicturePlacement
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureContactState
@@ -96,6 +97,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var controlPanelDebugOverlaySwitch: MaterialSwitch
     private lateinit var controlPanelTouchEnabledSwitch: MaterialSwitch
     private lateinit var controlPanelCameraCutoutSwitch: MaterialSwitch
+    private lateinit var controlPanelPreventGestureExitSwitch: MaterialSwitch
     private lateinit var controlPanelEndButton: MaterialButton
     private val scaleButtons = mutableMapOf<PictureScale, MaterialButton>()
     private var lockedDirectionIsLandscape: Boolean = true
@@ -1054,6 +1056,17 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         })
 
+        settingsPage.addView(createSwitchRow(getString(R.string.prevent_gesture_exit)) { switch ->
+            controlPanelPreventGestureExitSwitch = switch
+            switch.setOnCheckedChangeListener { _, isChecked ->
+                if (isChecked) {
+                    SessionPlatformBinding.platform.requestShizukuPermission(this@PictureActivity)
+                }
+                val snapshot = SessionHost.setPreventGestureExit(this@PictureActivity, isChecked)
+                applySession(snapshot)
+            }
+        })
+
         controlsColumn.addView(primarySettings)
         if (!isLandscape) {
             columnsLayout.addView(controlsColumn)
@@ -1613,6 +1626,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         if (::controlPanelCameraCutoutSwitch.isInitialized && controlPanelCameraCutoutSwitch.isChecked != snapshot.cameraCutoutAffectsLayout) {
             controlPanelCameraCutoutSwitch.isChecked = snapshot.cameraCutoutAffectsLayout
+        }
+        if (::controlPanelPreventGestureExitSwitch.isInitialized && controlPanelPreventGestureExitSwitch.isChecked != snapshot.preventGestureExit) {
+            controlPanelPreventGestureExitSwitch.isChecked = snapshot.preventGestureExit
         }
         controlPanelRoot.visibility = if (snapshot.controlPanelExpanded) View.VISIBLE else View.GONE
         updateGestureExclusion()

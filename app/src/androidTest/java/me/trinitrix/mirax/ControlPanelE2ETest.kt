@@ -491,6 +491,7 @@ class ControlPanelE2ETest {
                 lateinit var debugLabel: String
                 lateinit var touchLabel: String
                 lateinit var cutoutLabel: String
+                lateinit var pgeLabel: String
                 scenario.onActivity { activity ->
                     endLabel = activity.getString(R.string.end_connection_confirm_action)
                     statusLabel = activity.getString(R.string.control_panel_casting_status)
@@ -500,6 +501,7 @@ class ControlPanelE2ETest {
                     debugLabel = activity.getString(R.string.control_panel_debug_overlay)
                     touchLabel = activity.getString(R.string.control_panel_touch_input)
                     cutoutLabel = activity.getString(R.string.control_panel_avoid_cutout)
+                    pgeLabel = activity.getString(R.string.prevent_gesture_exit)
                 }
                 val endButton = waitForObject(By.text(endLabel), launchTimeoutMs)
                 val status = waitForObject(By.text(statusLabel), launchTimeoutMs)
@@ -534,6 +536,7 @@ class ControlPanelE2ETest {
                 }
                 waitForObject(By.text(touchLabel), launchTimeoutMs)
                 waitForObject(By.text(cutoutLabel), launchTimeoutMs)
+                waitForObject(By.text(pgeLabel), launchTimeoutMs)
                 assertThat(waitForObject(By.text(endLabel), launchTimeoutMs).visibleBounds).isEqualTo(buttonBounds)
                 device.pressBack()
                 waitForObject(By.text(scaleLabel), launchTimeoutMs)
