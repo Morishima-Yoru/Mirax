@@ -43,6 +43,8 @@ LIVE_BENCH: Final[Path] = Path(
 CAST_SCRIPT: Final[Path] = LIVE_BENCH / "cast_connect.ps1"
 EXTEND_SCRIPT: Final[Path] = (
     Path(__file__).resolve().parent / "miracast_extend.ps1")
+CAST_INPUT_SCRIPT: Final[Path] = (
+    Path(__file__).resolve().parent / "cast_enable_input.ps1")
 PS_WIN: Final[str] = (
     "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
 UI_DUMP: Final[str] = "/sdcard/mirax_ui.xml"
@@ -1082,9 +1084,33 @@ def _extend_miracast(
     return dev
 
 
+def _enable_cast_input(run_dir: Path) -> dict[str, object]:
+    """Toggle Cast input permission checkbox via UIA/OCR and save receipt."""
+    png = run_dir / "cast_pane.png"
+    done = subprocess.run(
+        [PS_WIN, "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+         "-File", str(CAST_INPUT_SCRIPT), "-TimeoutSeconds", "12",
+         "-DebugPngPath", str(png)],
+        capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=35, check=False)
+    raw = done.stdout.strip()
+    try:
+        payload = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        payload = {"raw": raw, "stderr": done.stderr.strip()}
+    if not isinstance(payload, dict):
+        payload = {"raw": raw}
+    payload["returncode"] = done.returncode
+    (run_dir / "cast_input_result.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True),
+        encoding="utf-8")
+    return payload
+
+
 def live_run(label: str, expected_sha: str, *,
              extend_mode: bool = False,
              target_mode: tuple[int, int, int] | None = None,
+             enable_cast_input: bool = False,
              ) -> Path:
     """Run one guarded latency trial and return latency_report.json.
 
@@ -1208,6 +1234,9 @@ def live_run(label: str, expected_sha: str, *,
                                                       encoding="utf-8")
         if extend_mode:
             miracast_dev = _extend_miracast(run_dir, target_mode)
+        if enable_cast_input:
+            _enable_cast_input(run_dir)
+            time.sleep(0.8)
         center = surface_center()
         if center is not None:
             cx, cy = center
@@ -1330,6 +1359,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-apk-sha", type=str, default=None)
     parser.add_argument("--extend-mode", action="store_true")
     parser.add_argument("--target-mode", type=str, default=None)
+    parser.add_argument("--enable-cast-input", action="store_true")
     args = parser.parse_args(argv)
     if args.analyze_only is not None:
         report = analyze_run_dir(args.analyze_only)
@@ -1347,7 +1377,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         out = live_run(args.label, args.expected_apk_sha,
                        extend_mode=args.extend_mode,
-                       target_mode=mode)
+                       target_mode=mode,
+                       enable_cast_input=args.enable_cast_input)
     except LiveError as error:
         print(f"live failed: {error}", file=sys.stderr)
         return 1
