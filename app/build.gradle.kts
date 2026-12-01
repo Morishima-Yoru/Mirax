@@ -43,13 +43,6 @@ android {
         aidl = true
     }
 
-    sourceSets {
-        getByName("main") {
-            // Shared shell-UID WFD beacon and helper entry (also packaged via helper/build.ps1).
-            java.srcDir("${rootDir}/helper/src")
-        }
-    }
-
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
@@ -80,6 +73,7 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("io.reactivex.rxjava3:rxjava:3.1.6")
     implementation("com.google.code.gson:gson:2.10.1")
+    implementation(project(":wfd-helper"))
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.google.truth:truth:1.4.4")

@@ -6,10 +6,12 @@ import me.trinitrix.mirax.session.WfdOwner
 /**
  * Common deep interface for privileged WFD owners.
  *
- * Implements the architecture principle: "two adapters = real seam".
  * Adapters:
  * - [ShizukuOwnerAdapter] (Binder IPC)
- * - [SocketHelperAdapter] (LocalSocket ASCII)
+ * - [RootSocketHelperAdapter] (`su`-launched UID 0 helper over `@mirax-helper`)
+ * - [ManualAdbSocketHelperAdapter] (externally started manual ADB helper over `@mirax-helper`)
+ *
+ * [SocketHelperAdapter] is the shared LocalSocket ASCII base for both helper adapters.
  */
 interface WfdOwnerTransport {
     val owner: WfdOwner

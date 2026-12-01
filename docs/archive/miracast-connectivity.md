@@ -30,7 +30,7 @@ Mirax 的 `PAIRED` 是 app 在觀察到 group formed 後設定的狀態，不是
 
 - [`P2pNetworkBinder.kt`](../../app/src/main/java/me/trinitrix/mirax/wfd/P2pNetworkBinder.kt) 掃描名稱含 `p2p` 的介面，優先選擇同時有 IPv4 且 `isUp` 的介面；若 Java 尚未回報 link-up，仍保留有非 loopback IPv4 的 P2P 介面作為候選。`bind()` 明確回報成功或失敗。
 - [`SinkConnectionController.kt`](../../app/src/main/java/me/trinitrix/mirax/wfd/SinkConnectionController.kt) 只在 pairing state 是 `PAIRING` 時等待 `PAIRED`；等待期間若 group 掉線、狀態回到 `UNPAIRED` 或逾時，就略過 RTSP dial。RTSP dial 每次 timeout 為 3 秒，整體重試視窗為 20 秒；到達 PLAY 後啟動 RTP listener，並記錄第一個封包。
-- [`PrimarySinkBeacon.java`](../../helper/src/me/trinitrix/mirax/wfd/PrimarySinkBeacon.java) 在看到 group formed 時把 app pairing state 設為 `PAIRED`。`UNPAIRED` 的一般 admission 路徑不註冊 external approver，`PAIRED` 才為 persistent-group reinvocation 註冊 approver。`startWpsPbc()` 仍存在於 approver callback 的分支，但不在 group-formed handler 中；因此「移除 group formed 後的 app-side 第二次 WPS 呼叫」不等於「Android framework 不會執行 WPS」。
+- [`PrimarySinkBeacon.java`](../../wfd-helper/src/main/java/me/trinitrix/mirax/wfd/PrimarySinkBeacon.java) 在看到 group formed 時把 app pairing state 設為 `PAIRED`。`UNPAIRED` 的一般 admission 路徑不註冊 external approver，`PAIRED` 才為 persistent-group reinvocation 註冊 approver。`startWpsPbc()` 仍存在於 approver callback 的分支，但不在 group-formed handler 中；因此「移除 group formed 後的 app-side 第二次 WPS 呼叫」不等於「Android framework 不會執行 WPS」。
 - 同一 beacon 會反射呼叫 `WifiP2pWfdInfo.setWpsConfigMethodsSupported()` 設定 PBC + Keypad；session handoff 記錄目標韌體未提供此方法。這是能力限制紀錄，尚未證明它是此次或先前連線失敗的原因。
 
 ## Android P2P / WPS 判讀

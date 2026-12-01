@@ -13,7 +13,7 @@ class ShizukuOwnerAdapter(
     override fun advertise(command: WfdAdvertiseCommand): Boolean {
         val service = serviceProvider() ?: return false
         return try {
-            service.advertise(command.broadcastName, WfdOwnerBridge.encodeModes(command.modes))
+            service.advertise(command.broadcastName, WfdOwnerWire.encodeModes(command.modes))
             true
         } catch (err: Exception) {
             Log.w(TAG, "Shizuku advertise failed", err)

@@ -1,6 +1,6 @@
 # 研究紀錄
 
-現行有效的研究結論。目前的 Android 接收端程式在 `app/`，shell helper 在 `helper/`。
+現行有效的研究結論。目前的 Android 接收端程式在 `app/`，shell helper 在 `wfd-helper/`。
 
 指筆正式路徑及現況驗證界線另見 [HIDC 現況規格](../spec/miracast-hid-input-as-built.md)。
 

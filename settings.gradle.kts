@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Mirax"
 include(":app")
+include(":wfd-helper")

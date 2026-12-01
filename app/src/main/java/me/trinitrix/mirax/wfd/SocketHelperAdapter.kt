@@ -8,13 +8,45 @@ import me.trinitrix.mirax.session.WfdAdvertiseCommand
 import me.trinitrix.mirax.session.WfdOwner
 import java.io.IOException
 
-class SocketHelperAdapter(
+/**
+ * `su`-launched UID 0 helper over `@mirax-helper`.
+ *
+ * Same wire as the manual ADB helper; identity only selects which adapter
+ * the bridge records when [me.trinitrix.mirax.host.RootHelper.availableCached] is true.
+ *
+ * @param helperAllowed trial gate; mirrors [helperPathsAllowed]
+ * @param groupExchange test seam for V2 group commands
+ */
+class RootSocketHelperAdapter(
+    helperAllowed: () -> Boolean = ::helperPathsAllowed,
+    groupExchange: ((String) -> String?)? = null,
+) : SocketHelperAdapter(helperAllowed, groupExchange) {
+    val pathName = "root"
+}
+
+/**
+ * Externally started manual ADB helper over `@mirax-helper`.
+ *
+ * Same wire as the root helper; used when the root observation is inactive.
+ *
+ * @param helperAllowed trial gate; mirrors [helperPathsAllowed]
+ * @param groupExchange test seam for V2 group commands
+ */
+class ManualAdbSocketHelperAdapter(
+    helperAllowed: () -> Boolean = ::helperPathsAllowed,
+    groupExchange: ((String) -> String?)? = null,
+) : SocketHelperAdapter(helperAllowed, groupExchange) {
+    val pathName = "manual-adb"
+}
+
+open class SocketHelperAdapter(
+    private val helperAllowed: () -> Boolean = ::helperPathsAllowed,
     private val groupExchange: ((String) -> String?)? = null,
 ) : WfdOwnerTransport {
     override val owner: WfdOwner = WfdOwner.HELPER
 
     override fun advertise(command: WfdAdvertiseCommand): Boolean {
-        val line = "ADVERTISE\t${sanitizeName(command.broadcastName)}\t${WfdOwnerBridge.encodeModes(command.modes)}"
+        val line = "ADVERTISE\t${WfdOwnerWire.sanitizeName(command.broadcastName)}\t${WfdOwnerWire.encodeModes(command.modes)}"
         return exchangeHelper(line) == "OK"
     }
 
@@ -67,7 +99,7 @@ class SocketHelperAdapter(
                 null
             }
         }
-        if (!helperPathsAllowed()) return null
+        if (!helperAllowed()) return null
         return try {
             HelperClient.exchangeBounded(command, GROUP_IO_TIMEOUT_MS, GROUP_RESPONSE_LIMIT).also { response ->
                 if (response.startsWith("ERR")) Log.w(TAG, "helper rejected $command: $response")
@@ -82,7 +114,7 @@ class SocketHelperAdapter(
     }
 
     private fun exchangeHelper(command: String, readAll: Boolean = false): String? {
-        if (!helperPathsAllowed()) return null
+        if (!helperAllowed()) return null
         return try {
             HelperClient.exchange(command, readAll, GROUP_IO_TIMEOUT_MS).also { response ->
                 if (response.startsWith("ERR")) Log.w(TAG, "helper rejected $command: $response")
@@ -95,8 +127,6 @@ class SocketHelperAdapter(
             null
         }
     }
-
-    private fun sanitizeName(name: String): String = name.replace('\t', ' ').replace('\n', ' ')
 
     companion object {
         private const val TAG = "SocketHelperAdapter"

@@ -33,8 +33,8 @@
 ## 模組架構地圖
 
 - `app/`：sink UI、接收路徑、`PictureActivity`、投放控制面板。
-- `helper/`：特權 WFD beacon / helper 入口（Shizuku user-service、root `app_process`、手動 ADB 三路共用）。
+- `wfd-helper/`：特權 WFD beacon / helper 入口（Shizuku user-service、root `app_process`、手動 ADB 三路共用）。
 - `scripts/`：現行 Win+K 輔助（E2E 兩層架構過渡中，`#95` owned-by-C4）。
 - `docs/spec/`：現行協定與行為規格；`docs/research/`：現行研究；`docs/archive/`：歷史紀錄。
 
-> 套件層級對照表的精確更新由 `#91`（C1）、`#92`（C3）、`#93`（C2）在各步內同步擁有。
+> 套件層級對照表的精確更新由 `#92`（C3）、`#93`（C2）在各步內同步擁有。

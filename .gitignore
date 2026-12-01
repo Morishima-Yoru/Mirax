@@ -43,7 +43,6 @@ receiver/
 # Compiled leftovers
 *.class
 *.dex
-helper/classes/
 *.jar
 !gradle/wrapper/gradle-wrapper.jar
 

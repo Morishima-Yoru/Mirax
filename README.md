@@ -45,14 +45,12 @@ Supported paths in priority order: **Shizuku** (shell UID 2000) -> **Rooted** (`
 To start the manual ADB helper from the repository root:
 
 ```powershell
-.\helper\build.ps1
-adb push .\helper\mirax-helper.jar /data/local/tmp/mirax-helper.jar
+.\gradlew.bat :wfd-helper:packageHelperJar
+adb push .\wfd-helper\build\outputs\helper\mirax-helper.jar /data/local/tmp/mirax-helper.jar
 adb shell "CLASSPATH=/data/local/tmp/mirax-helper.jar app_process /system/bin me.trinitrix.mirax.helper.Helper"
 ```
 
 Leave the ADB shell command running while Mirax uses the helper. Mirax prefers authorized Shizuku, then its root-started helper, then this manual ADB helper.
-
-> Transition note: the manual `helper/build.ps1` flow is transitioning to the `:wfd-helper` Gradle task in `#91` (owned-by-C1).
 
 ## Build from source
 
@@ -65,7 +63,7 @@ Output: `app/build/outputs/apk/release/`.
 ## Code layout
 
 - [`app/`](app/) — Android sink UI and receive path
-- [`helper/`](helper/) — Privileged WFD beacon / helper entry (also compiled into the app for Shizuku user-service and root `app_process`)
+- [`wfd-helper/`](wfd-helper/) — Standalone Gradle module for the privileged WFD beacon and helper entry (embedded into `:app` for Shizuku user-service and root `app_process`, and packaged via `:wfd-helper:packageHelperJar` for manual ADB)
 - [`scripts/`](scripts/) — Win+K helpers (transitioning to the two-tier E2E harness in `#95`, owned-by-C4)
 - [`docs/research/`](docs/research/) — Key research notes
 
