@@ -286,20 +286,30 @@ public final class PrimarySinkBeacon {
         return null;
     }
 
+    static boolean shouldPollPeers(boolean groupFormed) {
+        return !groupFormed;
+    }
+
+    static boolean shouldPauseListenOnGroupForm(boolean wasGroupFormed, boolean nowGroupFormed) {
+        return !wasGroupFormed && nowGroupFormed;
+    }
+
     private void pollOnce() {
         if (manager == null || channel == null) {
             return;
         }
         try {
             manager.requestConnectionInfo(channel, this::onConnectionInfo);
-            manager.requestPeers(channel, peers -> {
-                if (peers == null) {
-                    return;
-                }
-                for (WifiP2pDevice device : peers.getDeviceList()) {
-                    watchPeer(device);
-                }
-            });
+            if (shouldPollPeers(groupFormed)) {
+                manager.requestPeers(channel, peers -> {
+                    if (peers == null) {
+                        return;
+                    }
+                    for (WifiP2pDevice device : peers.getDeviceList()) {
+                        watchPeer(device);
+                    }
+                });
+            }
         } catch (Throwable err) {
             Log.w(TAG, "poll failed", err);
         }
@@ -325,9 +335,15 @@ public final class PrimarySinkBeacon {
             }
             return;
         }
-        if (!groupFormed) {
+        if (shouldPauseListenOnGroupForm(groupFormed, true)) {
             groupFormed = true;
             groupState = GROUP_PENDING;
+            // Pause P2P listen channel while streaming to avoid off-channel dwell hits.
+            try {
+                manager.stopListening(channel, logged("stopListening-connected"));
+            } catch (Throwable err) {
+                Log.w(TAG, "stopListening on groupFormed failed", err);
+            }
             Log.i(TAG, "P2P group up phoneIsOwner=" + info.isGroupOwner
                     + " owner=" + info.groupOwnerAddress);
             if (pairingState != PairingState.PAIRED) {
@@ -547,10 +563,15 @@ public final class PrimarySinkBeacon {
 
             @Override
             public void onFailure(int reason) {
-                if (announce) {
+                if (!groupFormed) {
                     advertising = false;
+                    lastArmedAt = 0L;
+                }
+                if (announce) {
                     Log.e(TAG, "startListening failed reason=" + reason);
                     notifyArmFailed("startListening failed reason=" + reason);
+                } else {
+                    Log.w(TAG, "startListening refresh failed reason=" + reason);
                 }
             }
         });
