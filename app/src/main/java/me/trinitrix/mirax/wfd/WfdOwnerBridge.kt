@@ -62,7 +62,7 @@ object WfdOwnerBridge {
     private val mainHandler = Handler(Looper.getMainLooper())
     /** PLY-015 clock seam for the bounded helper reply deadline; production unchanged. */
     internal var ownerClockMs: () -> Long = { SystemClock.elapsedRealtime() }
-    private data class OwnerBinding(
+    internal data class OwnerBinding(
         val owner: WfdOwner,
         val service: IMiraxShellService?,
         val readGeneration: Long,
@@ -70,6 +70,14 @@ object WfdOwnerBridge {
 
     private val lastCommand = AtomicReference<WfdAdvertiseCommand?>(null)
     private val ownerBinding = AtomicReference(OwnerBinding(WfdOwner.NONE, null, 0L))
+    // PLY-015 AC8: one outstanding SHIZUKU query max. Per-call daemon thread,
+    // never pooled; stale worker self-clears via CAS, generation change clears.
+    private val shizukuQueryWorker = AtomicReference<Thread?>(null)
+    // PLY-015 AC8 seams: 250 ms wait per attempt, 1,000 ms total request deadline.
+    internal var groupReadTimeoutMs: Long = OWNER_READ_TIMEOUT_MS.toLong()
+    internal var groupReadQuantumNanos: (attemptIndex: Int) -> Long = {
+        TimeUnit.MILLISECONDS.toNanos(groupReadTimeoutMs)
+    }
     private val armWatchGeneration = AtomicInteger(0)
     private var boundArgs: Shizuku.UserServiceArgs? = null
     private var pendingShizukuCommand: WfdAdvertiseCommand? = null
@@ -79,14 +87,54 @@ object WfdOwnerBridge {
         ownerBinding.updateAndGet {
             it.copy(service = service, readGeneration = it.readGeneration + 1)
         }
+        // PLY-015 AC8: service death/disconnect releases any stuck in-flight query.
+        shizukuQueryWorker.set(null)
     }
 
-    internal fun replaceOwner(owner: WfdOwner): WfdOwner = ownerBinding.getAndUpdate {
-        if (it.owner == owner) it
-        else it.copy(owner = owner, readGeneration = it.readGeneration + 1)
-    }.owner
+    internal fun replaceOwner(owner: WfdOwner): WfdOwner {
+        val previous = ownerBinding.getAndUpdate {
+            if (it.owner == owner) it
+            else it.copy(owner = owner, readGeneration = it.readGeneration + 1)
+        }.owner
+        // PLY-015 AC8: only a real owner change releases the outstanding query.
+        if (previous != owner) shizukuQueryWorker.set(null)
+        return previous
+    }
 
+    /**
+     * Current read generation, sampled before each bounded owner query.
+     *
+     * @return the current owner/service read generation.
+     */
     internal fun groupReadGeneration(): Long = ownerBinding.get().readGeneration
+
+    /**
+     * Test-only: replace the current binding snapshot.
+     *
+     * Args:
+     *     owner: Owner to publish for the test.
+     *     service: Service to publish for the test.
+     *
+     * Returns:
+     *     the previous binding snapshot.
+     */
+    internal fun setBindingForTest(owner: WfdOwner, service: IMiraxShellService?): OwnerBinding {
+        val previous = ownerBinding.get()
+        ownerBinding.set(OwnerBinding(owner, service, previous.readGeneration + 1))
+        shizukuQueryWorker.set(null)
+        return previous
+    }
+
+    /**
+     * Test-only: restore a binding snapshot taken by [setBindingForTest].
+     *
+     * Args:
+     *     binding: Snapshot to restore.
+     */
+    internal fun restoreBindingForTest(binding: OwnerBinding) {
+        ownerBinding.set(binding)
+        shizukuQueryWorker.set(null)
+    }
 
     private val userServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -186,20 +234,95 @@ object WfdOwnerBridge {
     /**
      * Current P2P group state from the owner: `DOWN`, `PENDING`, or `UP <source>`.
      * Safe to call off the main thread.
+     *
+     * PLY-015 AC8: the SHIZUKU path bounds each synchronous Binder call with the
+     * same frozen budgets as the helper path: one 250 ms wait per attempt and a
+     * 1,000 ms total request deadline. One outstanding query max; a slow query
+     * never parks the caller past the deadline. Returns null on timeout so the
+     * existing non-Up pump path terminates.
      */
     fun groupState(): String? {
         val binding = ownerBinding.get()
         return when (binding.owner) {
-            WfdOwner.SHIZUKU -> try {
-                binding.service?.groupState()
-            } catch (err: Exception) {
-                Log.d(TAG, "groupState via Shizuku failed", err)
-                null
-            }
+            WfdOwner.SHIZUKU -> queryShizukuBounded(binding) { it.groupState() }
             WfdOwner.HELPER -> exchangeHelper("GROUP")
             WfdOwner.NONE -> null
         }
     }
+
+    /**
+     * Runs one synchronous Binder getter on a per-call daemon thread and waits
+     * at most the frozen helper budget (250 ms per wait, 1,000 ms total).
+     *
+     * Exit: timeout or worker failure/interrupt returns null; only release the
+     * in-flight slot via CAS on the thread this call created. No pool, no join
+     * on teardown; the thread exits when Binder returns. A stuck worker remains
+     * registered until it returns or the binding changes (owner/service change).
+     */
+    internal fun <T> queryShizukuBounded(
+        binding: OwnerBinding,
+        requestClockNanos: () -> Long = System::nanoTime,
+        workerFactory: (Runnable) -> Thread = { task ->
+            Thread(task, "mirax-shizuku-query").apply { isDaemon = true }
+        },
+        query: (IMiraxShellService) -> T?,
+    ): T? {
+        val service = binding.service ?: return null
+        val startedAtNanos = requestClockNanos()
+        val deadlineNanos = startedAtNanos + TimeUnit.MILLISECONDS.toNanos(OWNER_REPLY_DEADLINE_MS)
+        val answer = AtomicReference<ResultBox<T>>()
+        val done = Object()
+        val worker = workerFactory {
+            try {
+                val value = query(service)
+                answer.compareAndSet(null, ResultBox(value))
+            } catch (err: Exception) {
+                Log.d(TAG, "query via Shizuku failed", err)
+                answer.compareAndSet(null, ResultBox(null))
+            } finally {
+                synchronized(done) { done.notifyAll() }
+                shizukuQueryWorker.compareAndSet(Thread.currentThread(), null)
+            }
+        }
+        if (!shizukuQueryWorker.compareAndSet(null, worker)) return null
+        try {
+            worker.start()
+        } catch (err: Exception) {
+            shizukuQueryWorker.compareAndSet(worker, null)
+            Log.d(TAG, "Shizuku query worker start failed", err)
+            return null
+        }
+        var attempt = 0
+        while (true) {
+            val remainingNanos = deadlineNanos - requestClockNanos()
+            if (remainingNanos <= 0) return null
+            val quantumNanos = groupReadQuantumNanos(attempt)
+                .coerceAtMost(remainingNanos)
+                .coerceAtLeast(1L)
+            val waitMs = (quantumNanos + 999_999L) / 1_000_000L
+            attempt++
+            synchronized(done) {
+                if (answer.get() == null) {
+                    try {
+                        done.wait(waitMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return null
+                    }
+                }
+            }
+            val boxed = answer.get()
+            if (boxed != null) {
+                shizukuQueryWorker.compareAndSet(worker, null)
+                return boxed.value
+            }
+            if (requestClockNanos() - startedAtNanos >= TimeUnit.MILLISECONDS.toNanos(OWNER_REPLY_DEADLINE_MS)) {
+                return null
+            }
+        }
+    }
+
+    private class ResultBox<T>(val value: T?)
 
     /** End the current connection's P2P group; the owner keeps advertising. */
     fun endSession() {
