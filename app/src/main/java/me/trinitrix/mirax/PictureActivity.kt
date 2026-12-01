@@ -42,6 +42,7 @@ import me.trinitrix.mirax.session.PictureTouchMap
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionSnapshot
+import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.DebugOverlayView
 import me.trinitrix.mirax.wfd.H264SurfaceDecoder
 import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
@@ -209,10 +210,16 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             insets
         }
 
-        SinkConnectionController.decoder.onFormat = { w, h, _ ->
+        SinkConnectionController.decoder.onFormat = { w, h, fps ->
             val generation = MiraxApp.instance.session.selectedModeGeneration
             runOnUiThread {
                 if (generation != MiraxApp.instance.session.selectedModeGeneration) return@runOnUiThread
+                val session = MiraxApp.instance.session
+                val snapshot = session.snapshot()
+                if (!snapshot.showPicture) return@runOnUiThread
+                val refreshHz = if (fps > 0) fps else snapshot.selectedMode?.refreshHz ?: 60
+                session.handle(SessionAction.SourceSelectedMode(VideoMode(w, h, refreshHz)))
+                if (snapshot.touchEnabled) UibcTouchChannel.setPictureSize(w, h)
                 bufferW = w
                 bufferH = h
                 layoutPicture()
