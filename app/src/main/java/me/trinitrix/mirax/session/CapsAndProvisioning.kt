@@ -127,7 +127,8 @@ internal class CapsAndProvisioning(
         val checked = checkedStandardModes.intersect(
             StandardVideoModes.catalog(maxVideoBitrateBps).toSet(),
         )
-        return checked + customModes.toSet() + listOfNotNull(preferredMode).toSet()
+        val customs = (customModes + listOfNotNull(preferredMode)).filter { H264Level51.fits(it) }.toSet()
+        return checked + customs
     }
 
     companion object {

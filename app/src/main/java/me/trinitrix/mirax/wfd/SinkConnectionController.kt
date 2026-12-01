@@ -1344,7 +1344,7 @@ object SinkConnectionController {
     /**
      * Keep width/height; cap refresh at [INTERACTIVE_MAX_FPS] for touch sessions.
      */
-    private fun remappedInteractiveRefresh(mode: VideoMode): VideoMode {
+    private fun remappedInteractiveRefresh(mode: VideoMode): VideoMode? {
         val remapped = if (mode.refreshHz <= INTERACTIVE_MAX_FPS) {
             mode
         } else {
@@ -1354,13 +1354,13 @@ object SinkConnectionController {
             remapped.width, remapped.height, remapped.refreshHz
         )
         return level51Compliant ?: run {
-            Log.w(TAG, "interactive remap ${mode.format()} exceeds Level 5.1, keeping original")
-            mode
+            Log.w(TAG, "interactive remap ${mode.format()} exceeds Level 5.1, dropping")
+            null
         }
     }
 
     private fun remappedInteractiveRefresh(modes: Set<VideoMode>): Set<VideoMode> =
-        modes.map(::remappedInteractiveRefresh).toSet()
+        modes.mapNotNull(::remappedInteractiveRefresh).toSet()
 
     /**
      * Read wm size and freeze the M3 offer on the main thread before RTSP.
