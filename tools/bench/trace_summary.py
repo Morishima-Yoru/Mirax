@@ -51,6 +51,327 @@ def _gap_summary(timestamps_ns: list[int]) -> dict[str, int | float | None]:
     }
 
 
+def _span_fps(n: int, first: int | None,
+              last: int | None) -> tuple[float, float]:
+    """Return rounded span seconds and fps from frame bounds."""
+    if n < 2 or first is None or last is None or last <= first:
+        return 0.0, 0.0
+    span = round((last - first) / 1e9, 3)
+    if span <= 0:
+        return 0.0, 0.0
+    return span, round((n - 1) / span, 3)
+
+
+def _pct(vals: list[float], pct: float) -> float | None:
+    """Return percentile from sorted values, None when empty."""
+    if not vals:
+        return None
+    return vals[math.ceil(len(vals) * pct) - 1]
+
+
+def _detect_active(pes: list[int], renders: list[int]
+                   ) -> tuple[bool, int | None, int | None]:
+    """Find longest >=40 PES/s run, refine to render bounds."""
+    if not renders:
+        return False, None, None
+    whole_first = min(renders)
+    whole_last = max(renders)
+    if not pes:
+        return False, whole_first, whole_last
+    origin = min(pes)
+    counts: dict[int, int] = {}
+    for clk in pes:
+        idx = (clk - origin) // 1_000_000_000
+        if idx >= 0:
+            counts[idx] = counts.get(idx, 0) + 1
+    if not counts:
+        return False, whole_first, whole_last
+    best_start = -1
+    best_len = 0
+    cur_start = -1
+    cur_len = 0
+    for idx in range(max(counts) + 1):
+        if counts.get(idx, 0) >= 40:
+            if cur_start < 0:
+                cur_start = idx
+                cur_len = 1
+            else:
+                cur_len += 1
+            if cur_len > best_len:
+                best_len = cur_len
+                best_start = cur_start
+        else:
+            cur_start = -1
+            cur_len = 0
+    if best_len == 0:
+        return False, whole_first, whole_last
+    b_start = origin + best_start * 1_000_000_000
+    b_end = origin + (best_start + best_len) * 1_000_000_000
+    inside = [r for r in renders if b_start <= r < b_end]
+    if not inside:
+        return False, whole_first, whole_last
+    return True, min(inside), max(inside)
+
+
+def _source_skips(pes_pts: list[tuple[int, int]], start: int | None,
+                  end: int | None, span: float) -> dict[str, object]:
+    """Summarize 33-bit wrapped source PTS jumps inside window."""
+    empty: dict[str, object] = {
+        "samples": 0, "p50_ms": None, "p95_ms": None,
+        "max_ms": None, "over_25ms_count": 0,
+        "estimated_skipped_frames": 0, "estimated_fps_loss": 0.0,
+    }
+    if start is None or end is None:
+        return empty
+    seq = [pts for clk, pts in pes_pts if start <= clk <= end]
+    mask = (1 << 33) - 1
+    deltas: list[float] = []
+    for prev, cur in zip(seq, seq[1:]):
+        dist = (cur - prev) & mask
+        if 0 < dist < 90000:
+            deltas.append(dist / 90.0)
+    if not deltas:
+        return empty
+    ordered = sorted(deltas)
+    over = [x for x in ordered if x > 25.0]
+    skipped = sum(max(0, round(x / (1000.0 / 60.0)) - 1)
+                  for x in over)
+    p95 = _pct(ordered, 0.95)
+    return {
+        "samples": len(ordered),
+        "p50_ms": round(median(ordered), 3),
+        "p95_ms": round(p95, 3) if p95 is not None else None,
+        "max_ms": round(ordered[-1], 3),
+        "over_25ms_count": len(over),
+        "estimated_skipped_frames": skipped,
+        "estimated_fps_loss": (round(skipped / span, 3)
+                               if span > 0 else 0.0),
+    }
+
+
+def _seq_stats(seqs: list[int]) -> tuple[int, int, int]:
+    """Count missing/reordered/duplicate with 16-bit rolling high-water."""
+    known = [s & 0xFFFF for s in seqs if s >= 0]
+    if not known:
+        return 0, 0, 0
+    high = known[0]
+    missing = 0
+    reorder = 0
+    dup = 0
+    for seq in known[1:]:
+        diff = (seq - high) & 0xFFFF
+        if diff == 0:
+            dup += 1
+        elif diff < 0x8000:
+            if diff > 1:
+                missing += diff - 1
+            high = seq
+        else:
+            reorder += 1
+    return missing, reorder, dup
+
+
+def _wire_gaps(packets: list[tuple[int, int]], start: int | None,
+               end: int | None) -> dict[str, object]:
+    """Summarize >=80ms arrival gaps and 16-bit seq stats."""
+    if start is None or end is None:
+        return {"packets": 0, "missing_seq_count": 0,
+                "reordered_count": 0, "duplicate_count": 0,
+                "count_ge_80ms": 0, "total_gap_ms": 0.0,
+                "max_gap_ms": None, "median_gap_ms": None,
+                "onset_period_median_ms": None}
+    filt = [(clk, seq) for clk, seq in packets
+            if start <= clk <= end]
+    miss, reord, dup = _seq_stats([seq for _, seq in filt])
+    gaps: list[float] = []
+    onsets: list[int] = []
+    for (prev, _), (cur, _) in zip(filt, filt[1:]):
+        gap = (cur - prev) / 1e6
+        if gap >= 80.0:
+            gaps.append(gap)
+            onsets.append(cur)
+    if not gaps:
+        return {"packets": len(filt), "missing_seq_count": miss,
+                "reordered_count": reord, "duplicate_count": dup,
+                "count_ge_80ms": 0, "total_gap_ms": 0.0,
+                "max_gap_ms": None, "median_gap_ms": None,
+                "onset_period_median_ms": None}
+    ordered = sorted(gaps)
+    if len(onsets) < 2:
+        onset_med = None
+    else:
+        diffs = sorted((cur - prev) / 1e6
+                       for prev, cur in zip(onsets, onsets[1:]))
+        onset_med = round(median(diffs), 3)
+    return {"packets": len(filt), "missing_seq_count": miss,
+            "reordered_count": reord, "duplicate_count": dup,
+            "count_ge_80ms": len(gaps),
+            "total_gap_ms": round(sum(gaps), 3),
+            "max_gap_ms": round(ordered[-1], 3),
+            "median_gap_ms": round(median(ordered), 3),
+            "onset_period_median_ms": onset_med}
+
+
+def _fifo_dwell(ins: list[tuple[int, int, int]],
+                outs: list[tuple[int, int, int]],
+                start: int | None, end: int | None) -> list[float]:
+    """Match inputs to window outputs once, return dwell ms."""
+    if start is None or end is None:
+        return []
+    outs_in = [o for o in outs if start <= o[0] <= end]
+    if not outs_in or not ins:
+        return []
+    gen_map: dict[tuple[int, int], list[int]] = {}
+    pts_map: dict[int, list[int]] = {}
+    for idx, (_, gen, pts) in enumerate(outs_in):
+        gen_map.setdefault((gen, pts), []).append(idx)
+        pts_map.setdefault(pts, []).append(idx)
+    gen_ptr: dict[tuple[int, int], int] = {}
+    pts_ptr: dict[int, int] = {}
+    used: set[int] = set()
+    dwells: list[float] = []
+    for in_clk, in_gen, in_pts in ins:
+        picked: int | None = None
+        key = (in_gen, in_pts)
+        lst = gen_map.get(key, [])
+        ptr = gen_ptr.get(key, 0)
+        while ptr < len(lst):
+            cand = lst[ptr]
+            ptr += 1
+            if cand not in used:
+                picked = cand
+                break
+        gen_ptr[key] = ptr
+        if picked is None:
+            lst2 = pts_map.get(in_pts, [])
+            ptr2 = pts_ptr.get(in_pts, 0)
+            while ptr2 < len(lst2):
+                cand2 = lst2[ptr2]
+                ptr2 += 1
+                if cand2 not in used:
+                    picked = cand2
+                    break
+            pts_ptr[in_pts] = ptr2
+        if picked is None:
+            continue
+        used.add(picked)
+        dwell = (outs_in[picked][0] - in_clk) / 1e6
+        if dwell >= 0:
+            dwells.append(dwell)
+    return dwells
+
+
+def _dwell_stats(vals: list[float]) -> dict[str, object]:
+    """Summarize dwell ms with samples/p50/p95/max."""
+    if not vals:
+        return {"samples": 0, "p50": None, "p95": None,
+                "max": None}
+    ordered = sorted(vals)
+    p95 = _pct(ordered, 0.95)
+    return {"samples": len(ordered),
+            "p50": round(median(ordered), 3),
+            "p95": round(p95, 3) if p95 is not None else None,
+            "max": round(ordered[-1], 3)}
+
+
+def _receiver_stats(
+        renders: list[int], burst: list[int], invalid: list[int],
+        starved: list[int], in3: list[tuple[int, int, int]],
+        out4: list[tuple[int, int, int]],
+        rend6: list[tuple[int, int, int]],
+        start: int | None, end: int | None) -> dict[str, object]:
+    """Summarize render jitter, drops and decode/present dwell."""
+    filt_r = sorted(r for r in renders
+                    if start is not None and end is not None
+                    and start <= r <= end)
+    diffs = sorted((cur - prev) / 1e6
+                   for prev, cur in zip(filt_r, filt_r[1:]))
+    if diffs:
+        p95 = _pct(diffs, 0.95)
+        p99 = _pct(diffs, 0.99)
+        intervals: dict[str, object] = {
+            "p50": round(median(diffs), 3),
+            "p95": round(p95, 3) if p95 is not None else None,
+            "p99": round(p99, 3) if p99 is not None else None,
+            "max": round(diffs[-1], 3),
+            "over_16_67ms": sum(x > 16.67 for x in diffs),
+            "over_26ms": sum(x > 26.0 for x in diffs),
+        }
+    else:
+        intervals = {"p50": None, "p95": None, "p99": None,
+                     "max": None, "over_16_67ms": 0,
+                     "over_26ms": 0}
+
+    def _inside(vals: list[int]) -> int:
+        """Count clocks inside the active window."""
+        if start is None or end is None:
+            return 0
+        return sum(start <= c <= end for c in vals)
+
+    decode = _dwell_stats(_fifo_dwell(in3, out4, start, end))
+    present = _dwell_stats(_fifo_dwell(out4, rend6, start, end))
+    return {"render_interval_ms": intervals,
+            "burst_suppressed_count": _inside(burst),
+            "invalid_config_count": _inside(invalid),
+            "input_starved_count": _inside(starved),
+            "decode_dwell_ms": decode,
+            "present_dwell_ms": present}
+
+
+def _fps_awareness(
+        renders: list[int], pes: list[int],
+        pes_pts: list[tuple[int, int]],
+        packets: list[tuple[int, int]], burst: list[int],
+        invalid: list[int], starved: list[int],
+        in3: list[tuple[int, int, int]],
+        out4: list[tuple[int, int, int]],
+        rend6: list[tuple[int, int, int]]) -> dict[str, object]:
+    """Build additive 60Hz awareness from trace.csv alone."""
+    whole_first = min(renders) if renders else None
+    whole_last = max(renders) if renders else None
+    whole_span, whole_fps = _span_fps(len(renders), whole_first,
+                                      whole_last)
+    whole = {"render_frames": len(renders), "span_s": whole_span,
+             "render_fps": whole_fps}
+    detected, a_start, a_end = _detect_active(pes, renders)
+    if a_start is None or a_end is None:
+        a_span, a_fps = 0.0, 0.0
+        a_frames = 0
+        pes_count = 0
+        pes_fps = 0.0
+    else:
+        a_inside = [r for r in renders if a_start <= r <= a_end]
+        a_frames = len(a_inside)
+        a_span, a_fps = _span_fps(a_frames, a_start, a_end)
+        pes_count = sum(a_start <= c <= a_end for c in pes)
+        pes_fps = round(pes_count / a_span, 3) if a_span > 0 else 0.0
+    active = {"detected": detected, "start_ns": a_start,
+              "end_ns": a_end, "span_s": a_span,
+              "render_frames": a_frames, "render_fps": a_fps,
+              "pes_count": pes_count, "pes_fps": pes_fps}
+    if detected and a_span > 0:
+        delta: float | None = round(a_fps - whole_fps, 3)
+    else:
+        delta = None
+    if (detected and a_start is not None and a_end is not None
+            and whole_first is not None and whole_last is not None):
+        head = round((a_start - whole_first) / 1e9, 3)
+        tail = round((whole_last - a_end) / 1e9, 3)
+    else:
+        head = 0.0
+        tail = 0.0
+    dilution = {"whole_vs_active_fps_delta": delta,
+                "excluded_head_s": head, "excluded_tail_s": tail}
+    return {"whole_trace": whole, "active_window": active,
+            "static_dilution": dilution,
+            "source_pts_skips": _source_skips(pes_pts, a_start,
+                                              a_end, a_span),
+            "wire_rtp_gaps": _wire_gaps(packets, a_start, a_end),
+            "receiver_jitter_drops": _receiver_stats(
+                renders, burst, invalid, starved, in3, out4,
+                rend6, a_start, a_end)}
+
+
 def summarize(
     run_dir: Path,
     *,
@@ -130,6 +451,16 @@ def summarize(
     win_max_queue_depth: int | None = None
     win_outputs_ns: list[int] = []
     win_releases_ns: list[int] = []
+    fps_renders: list[int] = []
+    fps_pes: list[int] = []
+    fps_pes_pts: list[tuple[int, int]] = []
+    fps_packets: list[tuple[int, int]] = []
+    fps_burst: list[int] = []
+    fps_invalid: list[int] = []
+    fps_starved: list[int] = []
+    fps_in3: list[tuple[int, int, int]] = []
+    fps_out4: list[tuple[int, int, int]] = []
+    fps_rend6: list[tuple[int, int, int]] = []
     count = 0
     with trace.open(newline="", encoding="ascii") as source:
         for row in csv.reader(source):
@@ -167,6 +498,7 @@ def summarize(
                     raise ValueError("nonmonotonic packet observation clock")
                 first_packet = clock if first_packet is None else first_packet
                 last_packet = clock
+                fps_packets.append((clock, values[7]))
             if stage == 1 and reason == 0 and values[6] >= 0:
                 if first_pes is None:
                     first_pes = clock
@@ -176,13 +508,23 @@ def summarize(
                 assembled_at[key] = clock
                 if in_win:
                     win_pes_keys.append(key)
+            if stage == 1 and reason == 0:
+                fps_pes.append(clock)
+                if values[12] >= 0:
+                    fps_pes_pts.append((clock, values[12]))
             if stage == 3 and reason != 0 and in_win:
                 win_failed_inputs += 1
+            if stage == 2 and reason == 12:
+                fps_invalid.append(clock)
+            if stage == 3 and reason == 4:
+                fps_starved.append(clock)
             if stage == 3 and reason == 0:
                 if first_codec_input is None:
                     first_codec_input = clock
                 if in_win:
                     win_successful_inputs += 1
+                if values[16] >= 0:
+                    fps_in3.append((clock, values[17], values[16]))
                 if values[6] < 0:
                     unmatched_inputs += 1
                     if in_win:
@@ -222,6 +564,8 @@ def summarize(
                 last_codec_output = clock
                 if in_win:
                     win_outputs_ns.append(clock)
+                if values[8] >= 0:
+                    fps_out4.append((clock, values[17], values[8]))
             if stage == 5:
                 if (last_output_released is not None
                         and clock < last_output_released):
@@ -231,10 +575,16 @@ def summarize(
                 if in_win:
                     win_render_requests += values[20]
                     win_releases_ns.append(clock)
+                if reason == 10:
+                    fps_burst.append(clock)
             if stage == 6:
                 callbacks_with_zero_clock += clock == 0
                 callbacks_echoing_pts += (values[8] >= 0
                                           and clock == values[8] * 1000)
+                if clock > 0:
+                    fps_renders.append(clock)
+                if reason == 0 and values[8] >= 0:
+                    fps_rend6.append((clock, values[17], values[8]))
             count += 1
     if count == 0 or (first_packet is not None and last_packet < first_packet):
         raise ValueError("empty or nonmonotonic packet trace")
@@ -293,6 +643,10 @@ def summarize(
         },
         "displayed_pixels_verified": False,
         "callback_timebase_verified": callback_timebase_verified,
+        "fps_60hz_awareness": _fps_awareness(
+            fps_renders, fps_pes, fps_pes_pts, fps_packets,
+            fps_burst, fps_invalid, fps_starved, fps_in3,
+            fps_out4, fps_rend6),
     }
     if window_start_ns is not None and window_end_ns is not None:
         report["playback_window"] = {
@@ -330,10 +684,10 @@ def summarize(
             "output_released_gaps_ms": _gap_summary(win_releases_ns),
             "excluded_surface_rendered_callbacks_whole_trace": stages[
                 "surface_rendered"],
-            # Panel-visible pixels still need device-side evidence, so this stays
-            # false. The callback timebase, however, is a trace-wide property we can
-            # now decide: it holds only when render callbacks carry the receiver's own
-            # monotonic clock rather than an echo of the output PTS.
+            # Panel pixels still need device-side evidence, so this
+            # stays false. The callback timebase is trace-wide: it
+            # holds only when renders carry the receiver clock, not
+            # an echo of the output PTS.
             "displayed_pixels_verified": False,
             "callback_timebase_verified": callback_timebase_verified,
         }

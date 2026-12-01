@@ -194,12 +194,14 @@ class TraceSummaryTests(unittest.TestCase):
                 self.assertEqual(report["callback_zero_timestamps"], 1)
                 self.assertFalse(report["callback_timebase_verified"])
 
-    def test_callback_timebase_verified_only_when_clock_is_independent(self) -> None:
+    def test_callback_timebase_verified_only_when_clock_is_independent(
+            self) -> None:
         """A clean receiver clock is verifiable; a PTS echo never is.
 
-        After the decoder patch the render callback records its own System.nanoTime
-        reading, so monoNanos no longer equals outputPtsUs * 1000 and PLY-005's
-        presentation-interval metric becomes computable. Field run ddc27632 had
+        After the decoder patch the render callback records its
+        own System.nanoTime reading, so monoNanos no longer equals
+        outputPtsUs * 1000 and PLY-005's presentation-interval
+        metric becomes computable. Field run ddc27632 had
         4,091/4,091 echoing rows, which must stay unverifiable.
         """
         with tempfile.TemporaryDirectory() as directory:
@@ -217,13 +219,14 @@ class TraceSummaryTests(unittest.TestCase):
                 (5, 0, 1_300_000_000, -1, 0, 1),
             ]
             lines = []
-            for ordinal, (stage, reason, clock, pes, queue, render) in enumerate(rows):
+            for ordinal, evt in enumerate(rows):
+                stage, reason, clock, pes, queue, render = evt
                 record = [0] * 22
                 record[0:7] = [ordinal, 1, 2, stage, reason, clock, pes]
                 record[9] = queue
                 record[20] = render
                 lines.append(",".join(map(str, record)))
-            # Two render callbacks whose clock is NOT a scaled PTS and is nonzero.
+            # Two render callbacks whose clock is NOT scaled PTS.
             for ordinal, clock in enumerate((1_310_000_000, 1_326_000_000)):
                 record = [0] * 22
                 record[0] = len(rows) + ordinal
@@ -532,6 +535,228 @@ class TraceSummaryTests(unittest.TestCase):
                         trace_summary.summarize(
                             run, window_start_ns=2_000_000_000,
                             window_end_ns=2_500_000_000)
+
+
+def _mk_run(root: Path, name: str) -> Path:
+    """Create a completed run dir under root."""
+    run = root / name
+    run.mkdir()
+    (run / "summary.json").write_text(
+        json.dumps({"status": "complete", "errors": []}),
+        encoding="utf-8")
+    return run
+
+
+def _write_full(run: Path,
+                rows: list[dict[int, int]]) -> None:
+    """Write 22-col rows from col-index dicts; ordinal/session fixed."""
+    lines: list[str] = []
+    for ordinal, cols in enumerate(rows):
+        rec = [0] * 22
+        rec[0:3] = [ordinal, 1, 2]
+        rec[6] = -1
+        rec[8] = -1
+        rec[12] = -1
+        rec[16] = -1
+        rec[17] = -1
+        for idx, val in cols.items():
+            rec[idx] = val
+        lines.append(",".join(map(str, rec)))
+    (run / "trace.csv").write_text(
+        "\n".join(lines) + "\n", encoding="ascii")
+
+
+def _row(stage: int, clock: int, reason: int = 0,
+         cols: dict[int, int] | None = None) -> dict[int, int]:
+    """Build a col-dict row with stage/clock/reason preset."""
+    out: dict[int, int] = {3: stage, 4: reason, 5: clock}
+    out.update(cols or {})
+    return out
+
+
+class Fps60HzAwarenessTests(unittest.TestCase):
+    """Additive fps_60hz_awareness keeps old keys untouched."""
+
+    def test_active_trim_removes_sparse_tails(self) -> None:
+        """5fps head/tail cut around 60fps core; delta > 0."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = _mk_run(root, "mirax_smoke_fps_trim")
+            rows: list[dict[int, int]] = []
+            rows.append(_row(0, 0))
+            pes_seq = 0
+            base = 0
+            # Sparse head: 5 PES/s for 2 s.
+            for sec in range(2):
+                for k in range(5):
+                    t = base + sec * 1_000_000_000 + k * 200_000_000
+                    rows.append(_row(1, t, cols={6: pes_seq}))
+                    pes_seq += 1
+            # Dense core: 60 PES/s for 2 s.
+            core0 = base + 2_000_000_000
+            for k in range(120):
+                t = core0 + k * 16_666_666
+                rows.append(_row(1, t, cols={6: pes_seq}))
+                pes_seq += 1
+            # Sparse tail: 5 PES/s for 2 s.
+            tail0 = base + 4_000_000_000
+            for sec in range(2):
+                for k in range(5):
+                    t = tail0 + sec * 1_000_000_000 + k * 200_000_000
+                    rows.append(_row(1, t, cols={6: pes_seq}))
+                    pes_seq += 1
+            # Renders: 5fps head/tail, 60fps core.
+            renders: list[int] = []
+            for sec in range(2):
+                for k in range(5):
+                    renders.append(
+                        base + sec * 1_000_000_000 + k * 200_000_000)
+            for k in range(120):
+                renders.append(core0 + k * 16_666_666)
+            for sec in range(2):
+                for k in range(5):
+                    renders.append(
+                        tail0 + sec * 1_000_000_000 + k * 200_000_000)
+            for t in sorted(renders):
+                rows.append(_row(6, t, cols={6: -1}))
+            rows.append(_row(0, 6_000_000_000))
+            _write_full(run, rows)
+            with patch.object(trace_summary, "TEMP_ROOT", root):
+                rep = trace_summary.summarize(run)
+            fps = rep["fps_60hz_awareness"]
+            self.assertTrue(fps["active_window"]["detected"])
+            self.assertGreater(
+                fps["static_dilution"][
+                    "whole_vs_active_fps_delta"], 0)
+            self.assertGreater(
+                fps["static_dilution"]["excluded_head_s"], 0)
+            self.assertGreater(
+                fps["static_dilution"]["excluded_tail_s"], 0)
+            # Old keys intact.
+            self.assertIn("sha256", rep)
+            self.assertIn("pes_assembly_to_codec_input", rep)
+
+    def test_source_pts_skips_counted(self) -> None:
+        """33.333ms PTS jumps land in over_25ms and skipped."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = _mk_run(root, "mirax_smoke_fps_pts")
+            rows: list[dict[int, int]] = []
+            rows.append(_row(0, 0))
+            pts = 0
+            # 50 dense PES in one bucket forces detection.
+            for k in range(50):
+                t = 100_000_000 + k * 16_666_666
+                if 10 <= k < 14:
+                    pts += 3000  # 33.333 ms skip x4
+                else:
+                    pts += 1500  # 16.667 ms nominal
+                rows.append(_row(1, t, cols={6: k, 12: pts}))
+                rows.append(_row(6, t + 5_000_000, cols={6: -1}))
+            rows.append(_row(0, 2_000_000_000))
+            _write_full(run, rows)
+            with patch.object(trace_summary, "TEMP_ROOT", root):
+                rep = trace_summary.summarize(run)
+            skips = rep["fps_60hz_awareness"][
+                "source_pts_skips"]
+            self.assertEqual(skips["over_25ms_count"], 4)
+            self.assertEqual(
+                skips["estimated_skipped_frames"], 4)
+            self.assertGreater(skips["estimated_fps_loss"], 0)
+
+    def test_wire_rtp_gaps_periodic(self) -> None:
+        """Periodic ~307ms >=80ms gaps; onset median ~307."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = _mk_run(root, "mirax_smoke_fps_wire")
+            rows: list[dict[int, int]] = []
+            rows.append(_row(0, 0))
+            seq = 0
+            # 60 dense PES to force detection.
+            for k in range(60):
+                t = 100_000_000 + k * 16_666_666
+                rows.append(_row(1, t, cols={6: k}))
+                rows.append(_row(6, t + 5_000_000, cols={6: -1}))
+            # Wire packets: clusters every ~307ms with gaps.
+            base = 100_000_000
+            t = base
+            for burst in range(4):
+                for k in range(3):
+                    t += 5_000_000
+                    rows.append(_row(0, t, cols={7: seq}))
+                    seq += 1
+                if burst < 3:
+                    t += 292_000_000  # ~307ms onset gap
+            rows.append(_row(0, 3_000_000_000))
+            _write_full(run, rows)
+            with patch.object(trace_summary, "TEMP_ROOT", root):
+                rep = trace_summary.summarize(run)
+            wire = rep["fps_60hz_awareness"]["wire_rtp_gaps"]
+            self.assertGreaterEqual(wire["count_ge_80ms"], 3)
+            self.assertGreater(wire["total_gap_ms"], 0)
+            med = wire["onset_period_median_ms"]
+            self.assertIsNotNone(med)
+            assert med is not None
+            self.assertAlmostEqual(med, 307.0, delta=30.0)
+            self.assertEqual(wire["missing_seq_count"], 0)
+            self.assertEqual(wire["reordered_count"], 0)
+            self.assertEqual(wire["duplicate_count"], 0)
+
+    def test_receiver_jitter_and_drops(self) -> None:
+        """Burst/starved/dwell metrics counted in window."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = _mk_run(root, "mirax_smoke_fps_rx")
+            rows: list[dict[int, int]] = []
+            base = 100_000_000
+            rows.append(_row(0, 0))
+            for k in range(50):
+                t = base + k * 16_666_666
+                rows.append(_row(1, t, cols={6: k}))
+            # Renders with one big jitter gap (no dwell renders
+            # interleaved before the gap).
+            rt = base + 5_000_000
+            rows.append(_row(6, rt, cols={6: -1}))
+            rt += 16_666_666
+            rows.append(_row(6, rt, cols={6: -1}))
+            rt += 50_000_000  # over 26ms
+            rows.append(_row(6, rt, cols={6: -1}))
+            rt += 100_000_000
+            rows.append(_row(6, rt, cols={6: -1}))
+            # Decode dwell: input -> output matched on pts.
+            for k in range(4):
+                it = rt + 50_000_000 + k * 16_666_666
+                rows.append(_row(
+                    3, it, cols={6: 100 + k, 16: 5000, 17: 1}))
+                rows.append(_row(4, it + 8_000_000,
+                                 cols={8: 5000, 17: 1}))
+                rows.append(_row(6, it + 20_000_000,
+                                 cols={8: 5000, 17: 1}))
+            # Drops inside window.
+            rows.append(_row(5, base + 10_000_000, 10))
+            rows.append(_row(2, base + 11_000_000, 12))
+            rows.append(_row(3, base + 12_000_000, 4,
+                             cols={6: -1}))
+            rows.append(_row(0, 3_000_000_000))
+            _write_full(run, rows)
+            with patch.object(trace_summary, "TEMP_ROOT", root):
+                rep = trace_summary.summarize(run)
+            rx = rep["fps_60hz_awareness"][
+                "receiver_jitter_drops"]
+            self.assertEqual(rx["burst_suppressed_count"], 1)
+            self.assertEqual(rx["invalid_config_count"], 1)
+            self.assertEqual(rx["input_starved_count"], 1)
+            self.assertGreaterEqual(
+                rx["render_interval_ms"]["over_26ms"], 1)
+            self.assertGreater(
+                rx["decode_dwell_ms"]["samples"], 0)
+            self.assertGreater(
+                rx["present_dwell_ms"]["samples"], 0)
+
+    def test_seq_stats_handles_16bit_rollover(self) -> None:
+        """More than 65,536 contiguous packets report 0 duplicates."""
+        seqs = [i & 0xFFFF for i in range(70_000)]
+        self.assertEqual(trace_summary._seq_stats(seqs), (0, 0, 0))
 
 
 if __name__ == "__main__":
