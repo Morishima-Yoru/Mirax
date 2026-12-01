@@ -63,6 +63,17 @@ object WfdVideoFormatCodec {
         VideoMode(848, 480, 30), VideoMode(848, 480, 60),
     )
 
+    /** MS-WFDPE §2.7.1.2.1 48-bit Surface 3:2 table (bits 0..20, p30/p60/p24 triples). */
+    private val MICROSOFT: Array<VideoMode> = arrayOf(
+        VideoMode(1920, 1280, 30), VideoMode(1920, 1280, 60), VideoMode(1920, 1280, 24),
+        VideoMode(2160, 1440, 30), VideoMode(2160, 1440, 60), VideoMode(2160, 1440, 24),
+        VideoMode(2256, 1504, 30), VideoMode(2256, 1504, 60), VideoMode(2256, 1504, 24),
+        VideoMode(2736, 1824, 30), VideoMode(2736, 1824, 60), VideoMode(2736, 1824, 24),
+        VideoMode(3000, 2000, 30), VideoMode(3000, 2000, 60), VideoMode(3000, 2000, 24),
+        VideoMode(3240, 2160, 30), VideoMode(3240, 2160, 60), VideoMode(3240, 2160, 24),
+        VideoMode(4500, 3000, 30), VideoMode(4500, 3000, 60), VideoMode(4500, 3000, 24),
+    )
+
     private val STANDARD_LOOKUP: Set<VideoMode> =
         (CEA + VESA + HH).toSet()
 
@@ -110,6 +121,24 @@ object WfdVideoFormatCodec {
     fun vesaMask(modes: Collection<VideoMode>): Long = maskFor(modes, VESA)
 
     fun hhMask(modes: Collection<VideoMode>): Long = maskFor(modes, HH)
+
+    fun microsoftMask(modes: Collection<VideoMode>): Long = maskFor(modes, MICROSOFT)
+
+    fun encodeMicrosoftHex(modes: Collection<VideoMode>): String =
+        String.format("%012X", microsoftMask(modes))
+
+    fun fromMicrosoftBitmapValue(value: String?): VideoMode? {
+        val raw = value?.trim()?.takeIf { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
+            ?: return null
+        val token = raw.split(Regex("\\s+")).firstOrNull { it.matches(Regex("[0-9A-Fa-f]{1,12}")) }
+            ?: return null
+        val mask = try {
+            token.toLong(16)
+        } catch (_: NumberFormatException) {
+            return null
+        }
+        return best(mask, MICROSOFT)
+    }
 
     private fun maskFor(modes: Collection<VideoMode>, table: Array<VideoMode>): Long {
         var mask = 0L
@@ -167,6 +196,18 @@ object WfdVideoFormatCodec {
         } else {
             "0000 00 0003 00$H264_LEVEL_51 $cea $vesa $hh 00 0000 0000 00 0000 0000"
         }
+    }
+
+    /**
+     * WFD R2.1 (§6.1.22) 48-bit video format reply: 12-hex CEA/VESA/HH masks and
+     * single-bit-per-tuple H.264 CHP (04) + CBP (01) at Level 5.1.
+     */
+    fun wfd2VideoFormats(modes: Set<VideoMode>): String {
+        val cea = String.format("%012X", ceaMask(modes))
+        val vesa = String.format("%012X", vesaMask(modes))
+        val hh = String.format("%012X", hhMask(modes))
+        return "00 01 04 00$H264_LEVEL_51 $cea $vesa $hh 00 0000 0000 00, " +
+            "01 01 00$H264_LEVEL_51 $cea $vesa $hh 00 0000 0000 00 00"
     }
 
     fun clientRtpPorts(): String =

@@ -171,9 +171,7 @@ object SinkConnectionController {
      * on device, so the interactive floor/cap sit higher.
      */
     private const val INTERACTIVE_BITRATE_FLOOR_BPS = 12_000_000L
-    private const val INTERACTIVE_BITRATE_CAP_BPS = 20_000_000L
-    /** Interactive refresh ceiling — resolution stays Settings/wm-owned. */
-    private const val INTERACTIVE_MAX_FPS = 30
+    private const val INTERACTIVE_BITRATE_CAP_BPS = StandardVideoModes.BITRATE_CAP_BPS
     /**
      * Gap since the previous UIBC input before a touch may request one IDR.
      * Idle-only: mid-gesture IDR was ~500ms Windows RTT and caused cursor drift
@@ -602,16 +600,8 @@ object SinkConnectionController {
         var lastLatencyMode = ""
         val fallbackPreferred = advertisementSnapshot?.takeIf { it.first.hasSameAdvertisement(command) }?.second
         val offer = connectionOffer(command, fallbackPreferred)
-        // Settings own resolution. Interactive only remaps refresh >30 → 30 so
-        // Win11 cannot pick *@60 (that path pinned ~550 ms bursts + sub‑Mbps ABR
-        // on HA1CSQTM). Do not inject or lock width/height.
+        // Respect user-selected resolutions and refresh rates without injecting unrequested @30 modes.
         val advertiseModes = offer.modes
-            .plus(if (offer.touchEnabled) {
-                remappedInteractiveRefresh(offer.modes)
-            } else {
-                emptySet()
-            })
-            .toSet()
         val advertisePreferred = offer.preferred
         val advertiseBitrate = if (offer.touchEnabled) {
             maxOf(offer.maxVideoBitrateBps, INTERACTIVE_BITRATE_FLOOR_BPS)
@@ -1340,27 +1330,6 @@ object SinkConnectionController {
         val touchEnabled: Boolean,
         val maxVideoBitrateBps: Long,
     )
-
-    /**
-     * Keep width/height; cap refresh at [INTERACTIVE_MAX_FPS] for touch sessions.
-     */
-    private fun remappedInteractiveRefresh(mode: VideoMode): VideoMode? {
-        val remapped = if (mode.refreshHz <= INTERACTIVE_MAX_FPS) {
-            mode
-        } else {
-            VideoMode(mode.width, mode.height, INTERACTIVE_MAX_FPS)
-        }
-        val level51Compliant = PreferredModeCorrection.correct(
-            remapped.width, remapped.height, remapped.refreshHz
-        )
-        return level51Compliant ?: run {
-            Log.w(TAG, "interactive remap ${mode.format()} exceeds Level 5.1, dropping")
-            null
-        }
-    }
-
-    private fun remappedInteractiveRefresh(modes: Set<VideoMode>): Set<VideoMode> =
-        modes.mapNotNull(::remappedInteractiveRefresh).toSet()
 
     /**
      * Read wm size and freeze the M3 offer on the main thread before RTSP.

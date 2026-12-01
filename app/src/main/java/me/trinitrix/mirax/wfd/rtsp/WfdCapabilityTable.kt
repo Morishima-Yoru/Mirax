@@ -26,10 +26,10 @@ class WfdCapabilityTable(
     fun valueFor(name: String): String {
         return when (name) {
             "wfd_video_formats" -> WfdVideoFormatCodec.wfdVideoFormats(modes, preferred)
-            "wfdx_video_formats", "wfd2_video_formats" ->
-                WfdVideoFormatCodec.wfdxVideoFormats(modes, preferred)
+            "wfdx_video_formats" -> WfdVideoFormatCodec.wfdxVideoFormats(modes, preferred)
+            "wfd2_video_formats" -> WfdVideoFormatCodec.wfd2VideoFormats(modes)
             "microsoft_custom_video_formats" -> WfdVideoFormatCodec.encodeCustomFormats(modes)
-            "microsoft_video_formats" -> "000000000000"
+            "microsoft_video_formats" -> WfdVideoFormatCodec.encodeMicrosoftHex(modes)
             "wfd_audio_codecs", "wfd2_audio_codecs" -> WfdVideoFormatCodec.audioCodecs()
             "wfd_client_rtp_ports" -> WfdVideoFormatCodec.clientRtpPorts()
             "wfd_display_edid" -> {

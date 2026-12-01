@@ -375,6 +375,12 @@ fun handle(message: String?): List<String> {
                         customSelected = true
                     }
                 }
+                "microsoft_video_formats" -> {
+                    val mode = WfdVideoFormatCodec.fromMicrosoftBitmapValue(value)
+                    if (mode != null && admitSelectedMode(mode)) {
+                        customSelected = true
+                    }
+                }
                 "wfd_video_formats", "wfd2_video_formats", "wfdx_video_formats" -> {
                     if (!customSelected) {
                         val mode = WfdVideoFormatCodec.fromBitmapValue(value)

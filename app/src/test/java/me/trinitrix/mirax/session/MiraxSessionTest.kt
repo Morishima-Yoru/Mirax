@@ -1686,9 +1686,9 @@ class MiraxSessionTest {
     }
 
     @Test
-    fun touchEnabled_freezeAdds30HzRemap_admitsRemappedSourceSelection() {
+    fun touchEnabled_freezeDoesNotInjectUnrequested30HzRemap() {
         val preferred = VideoMode(2176, 1812, 60)
-        val remapped = VideoMode(2176, 1812, 30)
+        val unrequested30 = VideoMode(2176, 1812, 30)
         val session = MiraxSession(
             SessionSettings(
                 advertisingEnabled = true,
@@ -1700,20 +1700,26 @@ class MiraxSessionTest {
         )
         session.report(PrivilegeReport(helperRunning = true))
         session.handle(SessionAction.FreezeConnectionOffer(null))
-        assertThat(session.snapshot().connectionOfferModes).contains(remapped)
+        assertThat(session.snapshot().connectionOfferModes).contains(preferred)
+        assertThat(session.snapshot().connectionOfferModes).doesNotContain(unrequested30)
 
         val generationBefore = session.selectedModeGeneration
-        session.handle(SessionAction.SourceSelectedMode(remapped))
-        assertThat(session.snapshot().selectedMode).isEqualTo(remapped)
+        session.handle(SessionAction.SourceSelectedMode(unrequested30))
+        assertThat(session.snapshot().selectedMode).isNull()
+        assertThat(session.selectedModeGeneration).isEqualTo(generationBefore)
+
+        session.handle(SessionAction.SourceSelectedMode(preferred))
+        assertThat(session.snapshot().selectedMode).isEqualTo(preferred)
         assertThat(session.selectedModeGeneration).isEqualTo(generationBefore + 1)
     }
 
     @Test
-    fun touchEnabled_becameDiscoverable_contains30HzRemap() {
+    fun touchEnabled_becameDiscoverable_keepsExactAdvertisedModesWithout30HzInjection() {
         val session = sessionWithBroadcast()
         session.handle(SessionAction.CommitPreferredModeText("2176×1812@60"))
         session.handle(SessionAction.BecameDiscoverable)
-        assertThat(session.snapshot().connectionOfferModes).contains(VideoMode(2176, 1812, 30))
+        assertThat(session.snapshot().connectionOfferModes).contains(VideoMode(2176, 1812, 60))
+        assertThat(session.snapshot().connectionOfferModes).doesNotContain(VideoMode(2176, 1812, 30))
     }
 
     @Test

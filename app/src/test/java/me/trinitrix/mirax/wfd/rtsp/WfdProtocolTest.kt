@@ -490,6 +490,40 @@ class WfdProtocolTest {
     }
 
     @Test
+    fun microsoftVideoFormats_encodesAndAdmits2160x1440At60() {
+        val surfaceMode = VideoMode(2160, 1440, 60)
+        val modes = setOf(VideoMode(1920, 1200, 60), surfaceMode)
+        assertThat(WfdVideoFormatCodec.encodeMicrosoftHex(modes)).isEqualTo("000000000010")
+        assertThat(WfdVideoFormatCodec.fromMicrosoftBitmapValue("000000000010"))
+            .isEqualTo(surfaceMode)
+
+        val caps = WfdCapabilityTable(modes, surfaceMode, "Mirax", touchEnabled = true, maxBitrateBps = 40_000_000L)
+        assertThat(caps.valueFor("microsoft_video_formats")).isEqualTo("000000000010")
+        assertThat(caps.valueFor("microsoft_max_bitrate")).isEqualTo("40000000")
+
+        val session = RtspSinkSession(caps)
+        session.handle("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
+        session.handle("RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER\r\n\r\n")
+        val m3 = session.handle(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\n\r\n" +
+                "wfd_video_formats\r\nwfd2_video_formats\r\nmicrosoft_video_formats\r\n",
+        )
+        assertThat(m3[0]).contains("microsoft_video_formats: 000000000010\r\n")
+        val wfd2Line = m3[0].split("\r\n").single { it.startsWith("wfd2_video_formats:") }
+        assertThat(wfd2Line).contains(" 01 04 0040 000000000000 000020000000 000000000000 ")
+        assertThat(wfd2Line).contains(", 01 01 0040 000000000000 000020000000 000000000000 ")
+
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\nContent-Type: text/parameters\r\n\r\n" +
+                "wfd2_video_formats: 00 01 04 0040 000000000000 000000000000 000000000000 00 0000 0000 00 00\r\n" +
+                "microsoft_video_formats: 000000000010\r\n" +
+                "wfd_presentation_URL: rtsp://192.168.137.1/wfd1.0/streamid=0 none\r\n" +
+                "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 19000 0 mode=play\r\n",
+        )
+        assertThat(session.selectedMode).isEqualTo(surfaceMode)
+    }
+
+    @Test
     fun rtpReassemblesPesAcrossPackets() {
         val payload = ByteArray(200) { i -> (i * 3 + 1).toByte() }
         val pes = pesPacket(payload)
