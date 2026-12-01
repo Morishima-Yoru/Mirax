@@ -418,13 +418,17 @@ fun handle(message: String?): List<String> {
     }
 
     /**
-     * Admit one source-selected mode, rejecting over-limit sizes in place.
+     * Admit one source-selected mode inside the advertised set and decoder limits.
      *
      * The reply stays 200 OK; only selection is gated, so PLAY can still proceed on the old mode.
      *
      * @return true only when [mode] was admitted as the new selection
      */
     private fun admitSelectedMode(mode: VideoMode): Boolean {
+        if (mode !in capabilities.modes) {
+            Log.w(TAG, "source selected ${mode.width}x${mode.height}@${mode.refreshHz} not in advertised set, ignoring")
+            return false
+        }
         if (!H264Level51.fits(mode)) {
             Log.w(TAG, "source selected ${mode.width}x${mode.height}@${mode.refreshHz} exceeds Level 5.1, ignoring")
             return false

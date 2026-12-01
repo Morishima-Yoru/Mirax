@@ -157,11 +157,11 @@ class MiraxSession(
             }
             is SessionAction.SourceSelectedMode -> {
                 val mode = action.mode
-                // Validate Level 5.1 before accepting; Windows may pick oversized modes.
+                // Accept only modes inside the frozen advertised set and decoder limits.
                 if (!H264Level51.fits(mode)) {
                     Log.w(TAG, "SourceSelectedMode ${mode.format()} exceeds Level 5.1, rejecting")
                 } else {
-                    activeConnection.onSourceSelectedMode(mode, caps.resolveNextAdvertisementModes())
+                    activeConnection.onSourceSelectedMode(mode)
                 }
             }
             SessionAction.EnteredPlay, SessionAction.ConnectionEstablished -> {
@@ -534,10 +534,18 @@ fun snapshot(): SessionSnapshot {
         } else {
             null
         }
-        val finalOfferedModes = if (caps.autoAddWmSizeOnConnect && injectedMode != null) {
+        val baseOfferedModes = if (caps.autoAddWmSizeOnConnect && injectedMode != null) {
             caps.resolveNextAdvertisementModes() + injectedMode
         } else {
             caps.resolveNextAdvertisementModes()
+        }
+        // Mirror SinkConnectionController remappedInteractiveRefresh with INTERACTIVE_MAX_FPS=30 so frozen set equals M3 answer.
+        val finalOfferedModes = if (display.touchEnabled) {
+            baseOfferedModes + baseOfferedModes.filter { it.refreshHz > 30 }.mapNotNull {
+                PreferredModeCorrection.correct(it.width, it.height, 30)
+            }.toSet()
+        } else {
+            baseOfferedModes
         }
         val preferredMode = configuredPreferred ?: injectedMode
         activeConnection.freezeOffer(

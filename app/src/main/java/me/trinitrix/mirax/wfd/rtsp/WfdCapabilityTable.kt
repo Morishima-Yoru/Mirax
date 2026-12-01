@@ -10,7 +10,7 @@ import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
  * Advertises UIBC HIDC only when [touchEnabled] is true. Does not open the UIBC socket.
  */
 class WfdCapabilityTable(
-    private val modes: Set<VideoMode>,
+    val modes: Set<VideoMode>,
     private val preferred: VideoMode?,
     private val friendlyName: String,
     private val touchEnabled: Boolean = false,

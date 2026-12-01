@@ -117,16 +117,23 @@ internal class ActiveConnectionState {
         connectionPreferredModeInternal = null
     }
 
-    fun onSourceSelectedMode(mode: VideoMode, fallbackModes: Set<VideoMode>) {
-        connectionAdvertisedModesInternal = fallbackModes
+    /**
+     * Admit one source-selected mode when it belongs to the frozen advertisement set.
+     *
+     * Rejects without mutating selection, generation, or advertised set otherwise.
+     *
+     * @param mode source-selected mode
+     */
+    fun onSourceSelectedMode(mode: VideoMode) {
+        val allowed = connectionAdvertisedModesInternal
+        if (allowed == null || mode !in allowed) {
+            Log.w(TAG, "SourceSelectedMode ${mode.format()} not in advertised set, rejecting")
+            return
+        }
         if (_selectedMode != mode) {
             _selectedModeGeneration++
         }
         _selectedMode = mode
-        val allowed = connectionAdvertisedModesInternal
-        if (allowed != null && mode !in allowed) {
-            connectionAdvertisedModesInternal = allowed + mode
-        }
     }
 
     fun enterPlay(): Boolean {

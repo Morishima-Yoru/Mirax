@@ -1109,19 +1109,20 @@ class MiraxSessionTest {
     }
 
     @Test
-    fun sourceSelectedMode_alwaysAcceptsNegotiatedMode_andLatchesOffer() {
+    fun sourceSelectedMode_rejectsNonAdvertisedButFits_keepsFrozenSet() {
         val session = sessionWithBroadcast()
         session.handle(SessionAction.CommitPreferredModeText("2176×1812@60"))
         val advertised = session.snapshot().nextAdvertisementModes
         assertThat(advertised).contains(VideoMode(2176, 1812, 60))
         assertThat(advertised).doesNotContain(VideoMode(2560, 1440, 60))
+        assertThat(H264Level51.fits(VideoMode(2560, 1440, 60))).isTrue()
 
         session.handle(SessionAction.BecameDiscoverable)
-        // Windows may pick a mode outside the saved checklist (interactive remap);
-        // still accept so UIBC/picture axes stay valid.
+        val generationBefore = session.selectedModeGeneration
         session.handle(SessionAction.SourceSelectedMode(VideoMode(2560, 1440, 60)))
-        assertThat(session.snapshot().selectedMode).isEqualTo(VideoMode(2560, 1440, 60))
-        assertThat(session.snapshot().connectionOfferModes).contains(VideoMode(2560, 1440, 60))
+        assertThat(session.snapshot().selectedMode).isNull()
+        assertThat(session.selectedModeGeneration).isEqualTo(generationBefore)
+        assertThat(session.snapshot().connectionOfferModes).isEqualTo(advertised)
 
         session.handle(SessionAction.SourceSelectedMode(VideoMode(2176, 1812, 60)))
         assertThat(session.snapshot().selectedMode).isEqualTo(VideoMode(2176, 1812, 60))
@@ -1148,7 +1149,8 @@ class MiraxSessionTest {
     @Test
     fun connectionEnded_keepsBroadcastOn_returnsToAdvertising() {
         val session = sessionWithBroadcast()
-        session.handle(SessionAction.SourceSelectedMode(VideoMode(1280, 720, 60)))
+        session.handle(SessionAction.BecameDiscoverable)
+        session.handle(SessionAction.SourceSelectedMode(VideoMode(1920, 1080, 60)))
         session.handle(SessionAction.EnteredPlay)
         assertThat(session.snapshot().phase).isEqualTo(ScreenPhase.CONNECTED)
 
@@ -1183,6 +1185,7 @@ class MiraxSessionTest {
         session.handle(SessionAction.CommitPreferredModeText("2176×1812@60"))
         val modes = session.snapshot().nextAdvertisementModes
         assertThat(modes).contains(VideoMode(2176, 1812, 60))
+        session.handle(SessionAction.BecameDiscoverable)
         session.handle(SessionAction.SourceSelectedMode(VideoMode(2176, 1812, 60)))
         assertThat(session.snapshot().selectedMode).isEqualTo(VideoMode(2176, 1812, 60))
     }
@@ -1242,6 +1245,7 @@ class MiraxSessionTest {
         )
         session.report(PrivilegeReport(helperRunning = true))
         session.handle(SessionAction.BeaconListening)
+        session.handle(SessionAction.BecameDiscoverable)
         session.handle(SessionAction.SourceSelectedMode(VideoMode(1920, 1080, 60)))
         session.handle(SessionAction.EnteredPlay)
         session.handle(SessionAction.SystemBack)
@@ -1270,6 +1274,7 @@ class MiraxSessionTest {
         session.handle(SessionAction.ConnectionEnded)
         assertThat(session.snapshot().phase).isEqualTo(ScreenPhase.ADVERTISING)
 
+        session.handle(SessionAction.BecameDiscoverable)
         session.handle(SessionAction.SourceSelectedMode(VideoMode(1920, 1080, 60)))
         session.handle(SessionAction.EnteredPlay)
         assertThat(session.snapshot().phase).isEqualTo(ScreenPhase.CONNECTED)
@@ -1385,6 +1390,7 @@ class MiraxSessionTest {
         session.report(PrivilegeReport(helperRunning = true))
         session.handle(SessionAction.BeaconListening)
         session.report(OverlayPermissionReport(granted = true))
+        session.handle(SessionAction.BecameDiscoverable)
         session.handle(SessionAction.SourceSelectedMode(VideoMode(1920, 1080, 60)))
         session.handle(SessionAction.EnteredPlay)
 
@@ -1441,7 +1447,8 @@ class MiraxSessionTest {
         session.report(PrivilegeReport(helperRunning = true))
         session.handle(SessionAction.BeaconListening)
         session.report(OverlayPermissionReport(granted = true))
-        session.handle(SessionAction.SourceSelectedMode(VideoMode(1280, 720, 60)))
+        session.handle(SessionAction.BecameDiscoverable)
+        session.handle(SessionAction.SourceSelectedMode(VideoMode(1920, 1080, 60)))
         session.handle(SessionAction.EnteredPlay)
         session.handle(SessionAction.LeftProjectionToHome)
         assertThat(session.snapshot().showFloatingBall).isTrue()
@@ -1675,6 +1682,29 @@ class MiraxSessionTest {
         val snap = session.snapshot()
         assertThat(snap.selectedMode).isEqualTo(selected30)
         assertThat(snap.connectionPreferredMode).isEqualTo(preferred)
+    }
+
+    @Test
+    fun touchEnabled_freezeAdds30HzRemap_admitsRemappedSourceSelection() {
+        val preferred = VideoMode(2176, 1812, 60)
+        val remapped = VideoMode(2176, 1812, 30)
+        val session = MiraxSession(
+            SessionSettings(
+                advertisingEnabled = true,
+                preferredMode = preferred,
+                touchEnabled = true,
+                autoAddWmSizeOnConnect = false,
+            ),
+            TestConnectionHistory(),
+        )
+        session.report(PrivilegeReport(helperRunning = true))
+        session.handle(SessionAction.FreezeConnectionOffer(null))
+        assertThat(session.snapshot().connectionOfferModes).contains(remapped)
+
+        val generationBefore = session.selectedModeGeneration
+        session.handle(SessionAction.SourceSelectedMode(remapped))
+        assertThat(session.snapshot().selectedMode).isEqualTo(remapped)
+        assertThat(session.selectedModeGeneration).isEqualTo(generationBefore + 1)
     }
 
     @Test
@@ -1988,6 +2018,7 @@ class MiraxSessionTest {
 
     private fun connectedSession(): MiraxSession {
         val session = sessionWithBroadcast()
+        session.handle(SessionAction.BecameDiscoverable)
         session.handle(SessionAction.SourceSelectedMode(VideoMode(1920, 1080, 60)))
         session.handle(SessionAction.EnteredPlay)
         assertThat(session.snapshot().phase).isEqualTo(ScreenPhase.CONNECTED)

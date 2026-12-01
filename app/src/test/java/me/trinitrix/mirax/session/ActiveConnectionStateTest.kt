@@ -249,16 +249,21 @@ class ActiveConnectionStateTest {
         setupPlayingState(state)
         assertThat(state.selectedModeGeneration).isEqualTo(0L)
 
-        val modes = setOf(VideoMode(1920, 1080, 60), VideoMode(1280, 720, 60))
-        state.onSourceSelectedMode(VideoMode(1920, 1080, 60), modes)
+        state.freezeOffer(
+            offeredModes = setOf(VideoMode(1920, 1080, 60), VideoMode(1280, 720, 60)),
+            preferredMode = VideoMode(1920, 1080, 60),
+            touchEnabled = true,
+            rotationDegrees = 0
+        )
+        state.onSourceSelectedMode(VideoMode(1920, 1080, 60))
         assertThat(state.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
         assertThat(state.selectedModeGeneration).isEqualTo(1L)
 
         // Repeating the same mode is not a new generation.
-        state.onSourceSelectedMode(VideoMode(1920, 1080, 60), modes)
+        state.onSourceSelectedMode(VideoMode(1920, 1080, 60))
         assertThat(state.selectedModeGeneration).isEqualTo(1L)
 
-        state.onSourceSelectedMode(VideoMode(1280, 720, 60), modes)
+        state.onSourceSelectedMode(VideoMode(1280, 720, 60))
         assertThat(state.selectedModeGeneration).isEqualTo(2L)
 
         state.onConnectionEnded()

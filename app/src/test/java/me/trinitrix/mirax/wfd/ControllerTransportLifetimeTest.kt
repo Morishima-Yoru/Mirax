@@ -349,7 +349,7 @@ class ControllerTransportLifetimeTest {
         val command = WfdAdvertiseCommand(
             owner = WfdOwner.HELPER,
             broadcastName = "Mirax attempt mode",
-            modes = setOf(VideoMode(1920, 1200, 60)),
+            modes = setOf(VideoMode(1920, 1200, 60), VideoMode(1920, 1080, 60)),
         )
         val selectedMode = VideoMode(1920, 1080, 60)
 

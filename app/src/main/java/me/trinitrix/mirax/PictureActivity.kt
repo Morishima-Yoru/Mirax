@@ -218,7 +218,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val snapshot = session.snapshot()
                 if (!snapshot.showPicture) return@runOnUiThread
                 val refreshHz = if (fps > 0) fps else snapshot.selectedMode?.refreshHz ?: 60
-                session.handle(SessionAction.SourceSelectedMode(VideoMode(w, h, refreshHz)))
+                val mode = VideoMode(w, h, refreshHz)
+                if (snapshot.connectionOfferModes != null && mode !in snapshot.connectionOfferModes) {
+                    Log.w("PictureActivity", "decoder format ${mode.format()} not in advertised set, ignoring")
+                    return@runOnUiThread
+                }
+                session.handle(SessionAction.SourceSelectedMode(mode))
                 if (snapshot.touchEnabled) UibcTouchChannel.setPictureSize(w, h)
                 bufferW = w
                 bufferH = h
