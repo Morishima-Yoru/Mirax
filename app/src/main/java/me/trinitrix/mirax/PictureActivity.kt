@@ -211,9 +211,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         SinkConnectionController.decoder.onFormat = { w, h, fps ->
-            val generation = MiraxApp.instance.session.selectedModeGeneration
             runOnUiThread {
-                if (generation != MiraxApp.instance.session.selectedModeGeneration) return@runOnUiThread
+                val decoder = SinkConnectionController.decoder
+                if (w != decoder.inputWidth || h != decoder.inputHeight) return@runOnUiThread
                 val session = MiraxApp.instance.session
                 val snapshot = session.snapshot()
                 if (!snapshot.showPicture) return@runOnUiThread
