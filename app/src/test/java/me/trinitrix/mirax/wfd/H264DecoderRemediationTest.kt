@@ -48,6 +48,8 @@ class H264DecoderRemediationTest {
         }
 
         override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+            // Drain thread uses blocking timeout; script serves submit path only.
+            if (timeoutUs != 0L) return -1
             if (oneOutputLeft <= 0) return -1
             oneOutputLeft--
             info.set(0, 4, 0L, 0)

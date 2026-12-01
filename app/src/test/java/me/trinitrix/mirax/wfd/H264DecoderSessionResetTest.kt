@@ -116,6 +116,10 @@ class H264DecoderSessionResetTest {
         val delegate = H264DecoderCodecInputSeamTest.TestAvcCodecInput()
         val codec = object : AvcCodecInput by delegate {
             override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+                // Drain thread uses blocking timeout; script serves submit path only.
+                if (timeoutUs != 0L) {
+                    return -1
+                }
                 val next = scripted.removeFirstOrNull() ?: return -1
                 info.offset = 0
                 info.size = 4
@@ -164,6 +168,10 @@ class H264DecoderSessionResetTest {
         val delegate = H264DecoderCodecInputSeamTest.TestAvcCodecInput()
         val codec = object : AvcCodecInput by delegate {
             override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+                // Drain thread uses blocking timeout; script serves submit path only.
+                if (timeoutUs != 0L) {
+                    return -1
+                }
                 val next = scripted.removeFirstOrNull() ?: return -1
                 info.offset = 0
                 info.size = 4

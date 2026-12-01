@@ -159,6 +159,10 @@ class H264DecoderCodecInputSeamTest {
         val delegate = TestAvcCodecInput()
         val failing = object : AvcCodecInput by delegate {
             override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+                // Drain thread uses blocking timeout; count submit-path dequeues only.
+                if (timeoutUs != 0L) {
+                    return -1
+                }
                 dequeues++
                 if (failDequeue) {
                     throw IllegalStateException("injected output failure")
@@ -211,12 +215,16 @@ class H264DecoderCodecInputSeamTest {
     /** One dequeued output is still released exactly once before the codec retires. */
     @Test
     fun singleDequeuedOutput_releasedOnceBeforeRetire() {
-        val calls = ArrayList<String>()
+        val calls = java.util.Collections.synchronizedList(ArrayList<String>())
         var failDequeue = false
         var returnNext = false
         val delegate = TestAvcCodecInput()
         val failing = object : AvcCodecInput by delegate {
             override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+                // Drain thread uses blocking timeout; submit path uses 0.
+                if (timeoutUs != 0L) {
+                    return -1
+                }
                 calls.add("dequeue")
                 if (returnNext) {
                     returnNext = false
@@ -701,6 +709,10 @@ class H264DecoderCodecInputSeamTest {
         val delegate = TestAvcCodecInput()
         val codec = object : AvcCodecInput by delegate {
             override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+                // Drain thread uses blocking timeout; script serves submit path only.
+                if (timeoutUs != 0L) {
+                    return -1
+                }
                 val next = scripted.removeFirstOrNull() ?: return -1
                 // BufferInfo.set is a no-op under unitTests.returnDefaultValues; assign fields directly.
                 info.offset = 0

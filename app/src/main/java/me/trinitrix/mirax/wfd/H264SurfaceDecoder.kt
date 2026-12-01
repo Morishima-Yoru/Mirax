@@ -12,6 +12,8 @@ import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import me.trinitrix.mirax.session.H264Level51
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.rtsp.SpsParser
@@ -100,17 +102,39 @@ class H264SurfaceDecoder internal constructor(
             get() = (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
     }
 
+    /**
+     * Per-codec handle with strict lock hierarchy (`this` -> `outputLock`).
+     *
+     * Drain thread holds only `outputLock` during blocking dequeue/release,
+     * never acquiring `this` while holding it. Stop path holds `this` then
+     * `outputLock`, guaranteeing deadlock freedom.
+     *
+     * @param codec Active codec wrapper.
+     * @param generation Codec generation at creation.
+     */
+    private class CodecHandle(
+        val codec: AvcCodecInput,
+        val generation: Long,
+    ) {
+        val outputLock = ReentrantLock()
+        @Volatile
+        var retired: Boolean = false
+    }
+
     private val pending = ArrayDeque<PendingUnit>()
     private val parameterStore = AvcParameterStore()
     // The scan result is consumed before callbacks can reenter submitAccessUnit.
     private val nalBounds = IntArray(3)
     private val inFlightConfigs = ArrayDeque<AvcParameterStore.ActiveConfig>()
+    // Drain thread only, under outputLock. Submit path uses scratch info.
     private val outputBufferInfo = MediaCodec.BufferInfo()
     private var idleOutputBatch: ArrayList<DequeuedOutput>? = null
     private var lastConfiguredGeneration: Long = TRACE_UNKNOWN
     private var lastConfiguredSpsVersion: Long = TRACE_UNKNOWN
     private var lastConfiguredPpsVersion: Long = TRACE_UNKNOWN
+    @Volatile
     private var traceSessionId: Long = TRACE_UNKNOWN
+    @Volatile
     private var traceGeneration: Long = TRACE_UNKNOWN
     private var codecGeneration: Long = 0L
     private var renderCodecGeneration: Long = TRACE_UNKNOWN
@@ -118,7 +142,12 @@ class H264SurfaceDecoder internal constructor(
     private var renderSessionGeneration: Long = TRACE_UNKNOWN
     private var renderThread: HandlerThread? = null
     private var codec: AvcCodecInput? = null
+    @Volatile
     private var surface: Surface? = null
+    @Volatile
+    private var surfaceValid: Boolean = false
+    @Volatile
+    private var activeHandle: CodecHandle? = null
     private var videoW: Int = 0
     private var videoH: Int = 0
     private var videoFps: Int = 60
@@ -344,6 +373,7 @@ class H264SurfaceDecoder internal constructor(
             val ready = surface != null && surface.isValid
             if (!ready) {
                 this.surface = null
+                surfaceValid = false
                 stopCodec()
                 if (videoW > 0) {
                     awaitingKeyframe = true
@@ -353,6 +383,7 @@ class H264SurfaceDecoder internal constructor(
             }
             val next = surface
             this.surface = next
+            surfaceValid = true
             if (next === previous && codec != null) {
                 drainPending()
                 return
@@ -854,6 +885,8 @@ class H264SurfaceDecoder internal constructor(
                 active.start()
                 codec = active
                 codecGeneration++
+                val handle = CodecHandle(active, codecGeneration)
+                activeHandle = handle
                 traceMilestone(TraceStage.CODEC_STARTED)
                 frames = 0
                 submitted = 0
@@ -1058,7 +1091,36 @@ class H264SurfaceDecoder internal constructor(
 
 
     private fun releaseOutput(codec: AvcCodecInput) {
-        val info = outputBufferInfo
+        // Submit path: tryLock avoids blocking submit AND guarantees at most one
+        // thread calls dequeueOutputBuffer/releaseOutputBuffer on MediaCodec.
+        val handle = activeHandle ?: return
+        if (handle.codec !== codec || handle.retired) {
+            return
+        }
+        if (!handle.outputLock.tryLock()) {
+            return
+        }
+        try {
+            if (handle.retired || activeHandle !== handle) {
+                return
+            }
+            drainLocked(codec, MediaCodec.BufferInfo(), handle.generation)
+        } finally {
+            handle.outputLock.unlock()
+        }
+    }
+
+    /**
+     * Non-blocking dequeue + release pass.
+     *
+     * Caller holds decoder monitor only; uses scratch info to avoid sharing
+     * drain-only state. Never waits on outputLock so submit never blocks.
+     *
+     * @param codec Codec to drain.
+     * @param info Scratch BufferInfo owned by this call.
+     * @param generation Codec generation owning the outputs.
+     */
+    private fun drainLocked(codec: AvcCodecInput, info: MediaCodec.BufferInfo, generation: Long) {
         // Gather every ready output first. MTK often dumps a burst in one go;
         // rendering only the last of a large burst made visual FPS swing
         // (e.g. one present / many decoded) even while content kept changing.
@@ -1115,12 +1177,12 @@ class H264SurfaceDecoder internal constructor(
                 )
                 val batch = outputs ?: takeIdleOutputBatch().also { outputs = it }
                 batch.add(output)
-                traceOutput(output)
+                traceOutput(output, generation)
             }
             val ready = outputs ?: return
             checkedOut = ready
             outputs = null
-            releaseBatch(codec, ready)
+            releaseBatch(codec, ready, generation)
         } finally {
             val batch = checkedOut ?: outputs
             if (batch != null) {
@@ -1133,8 +1195,8 @@ class H264SurfaceDecoder internal constructor(
     }
 
     /** Caller holds the decoder monitor and owns [ready] until this returns. */
-    private fun releaseBatch(codec: AvcCodecInput, ready: ArrayList<DequeuedOutput>) {
-        val canShow = surface?.isValid == true
+    private fun releaseBatch(codec: AvcCodecInput, ready: ArrayList<DequeuedOutput>, generation: Long = codecGeneration) {
+        val canShow = surface?.isValid == true && surfaceValid
         // Always show the newest decoded frame — never queue decoded frames for
         // smoothness; that traded the 1s hitch for constant hundreds of ms lag.
         // A trailing CSD slot is not a frame: it never becomes the render pick.
@@ -1157,7 +1219,7 @@ class H264SurfaceDecoder internal constructor(
                     !canShow -> TraceReason.SURFACE_INVALID
                     else -> TraceReason.BURST_SUPPRESSED
                 }
-                traceRelease(output, show, reason)
+                traceRelease(output, show, reason, generation)
             } catch (err: Exception) {
                 Log.e(TAG, "release output failed", err)
                 traceDrop(
@@ -1171,7 +1233,7 @@ class H264SurfaceDecoder internal constructor(
                 for (j in (i + 1) until ready.size) {
                     try {
                         codec.releaseOutputBuffer(ready[j].index, false)
-                        traceRelease(ready[j], false, TraceReason.CODEC_ERROR)
+                        traceRelease(ready[j], false, TraceReason.CODEC_ERROR, generation)
                     } catch (releaseErr: Exception) {
                         Log.w(TAG, "failed to release pending output buffer", releaseErr)
                         traceDrop(
@@ -1304,6 +1366,22 @@ class H264SurfaceDecoder internal constructor(
      */
     internal fun drainSleepMs(progressed: Boolean): Long =
         if (progressed) 0L else DRAIN_SLEEP_MS
+
+    /**
+     * Drain result carried from unlocked Phase 1 to locked Phase 2.
+     *
+     * Phase 1 dequeues and releases under `outputLock` only; Phase 2 applies
+     * accounting under the decoder monitor. No phase holds both locks.
+     */
+    private data class DrainPass(
+        val releasedFrames: Int,
+        val showedFrame: Boolean,
+        val readyCount: Int,
+        val formatChanged: Boolean,
+        val codecError: Boolean,
+        val waitElapsedNs: Long,
+    )
+
     private fun startDrainThread() {
         if (drainAlive) {
             return
@@ -1311,35 +1389,292 @@ class H264SurfaceDecoder internal constructor(
         drainAlive = true
         drainThread = Thread({
             while (drainAlive) {
-                var progressed = false
+                // Phase 1: unlocked bounded-blocking dequeue + immediate release.
+                val handle = activeHandle
+                if (handle == null) {
+                    try {
+                        Thread.sleep(drainSleepMs(false))
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+                val pass = drainHandlePass(handle)
+                // Phase 2: locked accounting only after outputLock is released.
+                var movedPending = false
                 synchronized(this@H264SurfaceDecoder) {
-                    val active = codec
-                    if (active != null) {
-                        val framesBefore = frames
-                        val pendingBefore = pending.size
-                        releaseOutput(active)
-                        // Sparse Windows encode can leave AUs parked in pending while
-                        // input buffers are full; keep trying to feed after each drain.
-                        drainPending()
-                        maybeNudgeStalledPipeline()
-                        maybeLogStats("drain")
-                        // Only re-poll immediately when this pass actually moved
-                        // something. An idle pass then sleeps the full interval instead
-                        // of re-taking this monitor at 500 Hz, which is what contended
-                        // with the receive path on every submitted frame.
-                        progressed = frames != framesBefore || pending.size != pendingBefore
+                    if (activeHandle === handle && !handle.retired) {
+                        movedPending = applyDrainPass(handle, pass)
                     }
                 }
-                try {
-                    Thread.sleep(drainSleepMs(progressed))
-                } catch (_: InterruptedException) {
-                    break
+                val progressed = pass.releasedFrames > 0 || movedPending ||
+                    pass.formatChanged || pass.codecError || pass.waitElapsedNs >= 1_000_000L
+                if (!progressed) {
+                    try {
+                        Thread.sleep(drainSleepMs(false))
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
             }
         }, "mirax-h264-out").also {
             it.isDaemon = true
             it.start()
         }
+    }
+
+    /**
+     * Phase 1: dequeue and release one batch without the decoder monitor.
+     *
+     * Holds only `handle.outputLock`. First dequeue blocks up to
+     * [DEQUEUE_OUTPUT_TIMEOUT_US] so frames wake the drain immediately;
+     * burst extras use non-blocking dequeues. Batch is released right here.
+     *
+     * @param handle Codec handle to drain.
+     * @return Batch outcome for Phase 2 accounting.
+     */
+    private fun drainHandlePass(handle: CodecHandle): DrainPass {
+        handle.outputLock.withLock {
+            if (handle.retired || !drainAlive) {
+                return DrainPass(0, false, 0, false, false, 0L)
+            }
+            val info = outputBufferInfo
+            val batch = ArrayList<DequeuedOutput>(8)
+            val waitStartNs = System.nanoTime()
+            val first = try {
+                handle.codec.dequeueOutputBuffer(info, DEQUEUE_OUTPUT_TIMEOUT_US)
+            } catch (err: Exception) {
+                Log.e(TAG, "dequeue output failed", err)
+                traceDrop(
+                    TraceStage.CODEC_OUTPUT,
+                    TraceReason.CODEC_ERROR,
+                    traceSessionId,
+                    traceGeneration,
+                    TRACE_UNKNOWN,
+                    System.nanoTime(),
+                )
+                return DrainPass(0, false, 0, false, true, System.nanoTime() - waitStartNs)
+            }
+            val waitElapsedNs = System.nanoTime() - waitStartNs
+            if (first == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                return DrainPass(0, false, 0, true, false, waitElapsedNs)
+            }
+            if (first == MediaCodec.INFO_TRY_AGAIN_LATER || first < 0) {
+                return DrainPass(0, false, 0, false, false, waitElapsedNs)
+            }
+            batch.add(
+                DequeuedOutput(
+                    index = first,
+                    ptsUs = info.presentationTimeUs,
+                    flags = info.flags,
+                    size = info.size,
+                    dequeuedNanos = System.nanoTime(),
+                ),
+            )
+            traceOutput(batch.last(), handle.generation)
+            // Drain burst extras non-blocking.
+            while (true) {
+                val next = try {
+                    handle.codec.dequeueOutputBuffer(info, 0L)
+                } catch (err: Exception) {
+                    Log.e(TAG, "dequeue output failed", err)
+                    traceDrop(
+                        TraceStage.CODEC_OUTPUT,
+                        TraceReason.CODEC_ERROR,
+                        traceSessionId,
+                        traceGeneration,
+                        TRACE_UNKNOWN,
+                        System.nanoTime(),
+                    )
+                    releaseBatchUnlocked(handle, batch)
+                    return DrainPass(
+                        releasedFrames = batch.count { !it.isCodecConfig },
+                        showedFrame = false,
+                        readyCount = batch.size,
+                        formatChanged = false,
+                        codecError = true,
+                        waitElapsedNs = waitElapsedNs,
+                    )
+                }
+                if (next == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    releaseBatchUnlocked(handle, batch)
+                    return DrainPass(
+                        releasedFrames = batch.count { !it.isCodecConfig },
+                        showedFrame = false,
+                        readyCount = batch.size,
+                        formatChanged = true,
+                        codecError = false,
+                        waitElapsedNs = waitElapsedNs,
+                    )
+                }
+                if (next < 0) {
+                    break
+                }
+                batch.add(
+                    DequeuedOutput(
+                        index = next,
+                        ptsUs = info.presentationTimeUs,
+                        flags = info.flags,
+                        size = info.size,
+                        dequeuedNanos = System.nanoTime(),
+                    ),
+                )
+                traceOutput(batch.last(), handle.generation)
+            }
+            val outcome = releaseBatchUnlocked(handle, batch)
+            return DrainPass(
+                releasedFrames = batch.count { !it.isCodecConfig },
+                showedFrame = outcome.first,
+                readyCount = batch.size,
+                formatChanged = false,
+                codecError = outcome.second,
+                waitElapsedNs = waitElapsedNs,
+            )
+        }
+    }
+
+    /**
+     * Releases one batch under `outputLock` without the decoder monitor.
+     *
+     * Identical burst-suppression policy to [releaseBatch]: newest non-config
+     * frame renders, the rest drop visibly.
+     *
+     * @param handle Codec handle owning [ready].
+     * @param ready Dequeued outputs to release.
+     * @return Pair of (showedFrame, codecError).
+     */
+    private fun releaseBatchUnlocked(handle: CodecHandle, ready: ArrayList<DequeuedOutput>): Pair<Boolean, Boolean> {
+        val canShow = surfaceValid && surface?.isValid == true
+        var renderIndex = ready.size - 1
+        while (renderIndex >= 0 && ready[renderIndex].isCodecConfig) {
+            renderIndex--
+        }
+        var showed = false
+        for (i in ready.indices) {
+            val output = ready[i]
+            val isConfig = output.isCodecConfig
+            val show = canShow && i == renderIndex
+            try {
+                handle.codec.releaseOutputBuffer(output.index, show)
+                val reason = when {
+                    isConfig -> TraceReason.NONE
+                    show -> TraceReason.NONE
+                    !canShow -> TraceReason.SURFACE_INVALID
+                    else -> TraceReason.BURST_SUPPRESSED
+                }
+                traceRelease(output, show, reason, handle.generation)
+            } catch (err: Exception) {
+                Log.e(TAG, "release output failed", err)
+                traceDrop(
+                    TraceStage.OUTPUT_RELEASED,
+                    TraceReason.CODEC_ERROR,
+                    traceSessionId,
+                    traceGeneration,
+                    TRACE_UNKNOWN,
+                    System.nanoTime(),
+                )
+                for (j in (i + 1) until ready.size) {
+                    try {
+                        handle.codec.releaseOutputBuffer(ready[j].index, false)
+                        traceRelease(ready[j], false, TraceReason.CODEC_ERROR, handle.generation)
+                    } catch (releaseErr: Exception) {
+                        Log.w(TAG, "failed to release pending output buffer", releaseErr)
+                        traceDrop(
+                            TraceStage.OUTPUT_RELEASED,
+                            TraceReason.CODEC_ERROR,
+                            traceSessionId,
+                            traceGeneration,
+                            TRACE_UNKNOWN,
+                            System.nanoTime(),
+                        )
+                    }
+                }
+                return showed to true
+            }
+            if (!isConfig && show) {
+                showed = true
+            }
+        }
+        return showed to false
+    }
+
+    /**
+     * Phase 2: applies one drain batch under the decoder monitor.
+     *
+     * Caller holds the decoder monitor and verified `activeHandle === handle`.
+     * Mirrors [releaseBatch] accounting 1:1 for frames, rate window, hitch
+     * log, and lag logs, then feeds parked AUs.
+     *
+     * @param handle Verified active handle.
+     * @param pass Phase 1 batch outcome.
+     * @return true when pending depth moved.
+     */
+    private fun applyDrainPass(handle: CodecHandle, pass: DrainPass): Boolean {
+        if (pass.codecError) {
+            repeat(pass.releasedFrames) {
+                inFlightConfigs.pollFirst()?.unpin(parameterStore)
+            }
+            stopCodec()
+            awaitingKeyframe = true
+            requestKeyframeSoon()
+            return false
+        }
+        if (pass.formatChanged) {
+            repeat(pass.releasedFrames) {
+                inFlightConfigs.pollFirst()?.unpin(parameterStore)
+            }
+            if (applyOutputSize(lastSpsWidth, lastSpsHeight)) {
+                stopCodec()
+                awaitingKeyframe = true
+                requestKeyframeSoon()
+            }
+            return false
+        }
+        if (pass.releasedFrames <= 0) {
+            val pendingBefore = pending.size
+            if (pending.isNotEmpty()) {
+                drainPending()
+            }
+            maybeNudgeStalledPipeline()
+            maybeLogStats("drain")
+            return pending.size != pendingBefore
+        }
+        repeat(pass.releasedFrames) {
+            inFlightConfigs.pollFirst()?.unpin(parameterStore)
+        }
+        frames += pass.releasedFrames
+        if (pass.showedFrame) {
+            val nowElapsed = elapsedRealtimeMillis.asLong
+            val gap = if (lastFrameElapsedRealtimeMs > 0L) {
+                nowElapsed - lastFrameElapsedRealtimeMs
+            } else {
+                0L
+            }
+            rateWindowFrames++
+            lastFrameElapsedRealtimeMs = nowElapsed
+            if (gap >= PRESENT_HITCH_MS) {
+                val nowUp = SystemClock.uptimeMillis()
+                if (nowUp - lastPresentGapLogMs >= 200L) {
+                    lastPresentGapLogMs = nowUp
+                    Log.w(
+                        TAG,
+                        "present hitch gap_ms=$gap ready=${pass.readyCount} " +
+                            "pending=${pending.size} in=$submitted out=$frames",
+                    )
+                }
+            }
+            maybeLogTouchToFrameLag()
+        }
+        repeat(pass.releasedFrames) {
+            maybeLogSubmitToFrameLag()
+        }
+        val pendingBefore = pending.size
+        if (pending.isNotEmpty()) {
+            drainPending()
+        }
+        maybeNudgeStalledPipeline()
+        maybeLogStats("drain")
+        return pending.size != pendingBefore
     }
 
 
@@ -1447,21 +1782,28 @@ class H264SurfaceDecoder internal constructor(
 
 
     private fun stopCodec() {
+        val oldHandle = activeHandle
+        activeHandle = null
+        oldHandle?.retired = true
         stopRenderListenerLocked()
         stopDrainThread()
         while (inFlightConfigs.isNotEmpty()) {
             inFlightConfigs.removeFirst().unpin(parameterStore)
         }
-        val hadCodec = codec != null
-        try {
-            codec?.stop()
-        } catch (err: Exception) {
-            Log.w(TAG, "decoder stop failed", err)
-        }
-        try {
-            codec?.release()
-        } catch (err: Exception) {
-            Log.w(TAG, "decoder release failed", err)
+        if (oldHandle != null) {
+            // Strict order this -> outputLock; drain never holds outputLock while taking this.
+            oldHandle.outputLock.withLock {
+                try {
+                    oldHandle.codec.stop()
+                } catch (err: Exception) {
+                    Log.w(TAG, "decoder stop failed", err)
+                }
+                try {
+                    oldHandle.codec.release()
+                } catch (err: Exception) {
+                    Log.w(TAG, "decoder release failed", err)
+                }
+            }
         }
         codec = null
     }
@@ -1707,8 +2049,9 @@ class H264SurfaceDecoder internal constructor(
      * output never auto-pairs to a PES sample.
      *
      * @param output Dequeued output with copied fields.
+     * @param generation Codec generation owning the output.
      */
-    private fun traceOutput(output: DequeuedOutput) {
+    private fun traceOutput(output: DequeuedOutput, generation: Long = codecGeneration) {
         if (!TraceBridge.isEnabled()) {
             return
         }
@@ -1720,7 +2063,7 @@ class H264SurfaceDecoder internal constructor(
             output.ptsUs,
             output.flags,
             output.size,
-            codecGeneration,
+            generation,
         )
     }
 
@@ -1733,8 +2076,9 @@ class H264SurfaceDecoder internal constructor(
      * @param output Dequeued output being released.
      * @param show Release render intent.
      * @param reason Exact decision reason captured at release.
+     * @param generation Codec generation owning the output.
      */
-    private fun traceRelease(output: DequeuedOutput, show: Boolean, reason: TraceReason) {
+    private fun traceRelease(output: DequeuedOutput, show: Boolean, reason: TraceReason, generation: Long = codecGeneration) {
         if (!TraceBridge.isEnabled()) {
             return
         }
@@ -1746,7 +2090,7 @@ class H264SurfaceDecoder internal constructor(
             reason,
             TRACE_UNKNOWN,
             output.ptsUs,
-            codecGeneration,
+            generation,
         )
     }
 
@@ -1781,6 +2125,8 @@ class H264SurfaceDecoder internal constructor(
         /** In-flight AUs that count as a codec wedge (not sparse-park). */
         private const val OUTPUT_WEDGE_IN_FLIGHT = 6
         private const val DRAIN_SLEEP_MS = 2L
+        /** Bounded blocking wait for drain dequeue; wakes immediately on frame. */
+        private const val DEQUEUE_OUTPUT_TIMEOUT_US = 10_000L
         private const val STATS_INTERVAL_MS = 1_000L
         private const val TOUCH_LAG_LOG_INTERVAL_MS = 500L
         private const val SUBMIT_LAG_LOG_INTERVAL_MS = 500L
