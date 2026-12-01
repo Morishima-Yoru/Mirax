@@ -191,4 +191,51 @@ class PicturePlacementTest {
         val applied = checkNotNull(frames.admit(mode))
         assertThat(applied.pixelX(500f)).isEqualTo(500)
     }
+
+    @Test
+    fun inputFrame_pixelForAdmitsOnlyCurrentGenerationCoords() {
+        val frames = PictureTouchMap.AppliedFrameState()
+        val oldMode = VideoMode(width = 1000, height = 1000, refreshHz = 60)
+        frames.publish(
+            PictureTouchMap.AppliedFrame(oldMode, left = 0, top = 0, width = 1000, height = 1000),
+        )
+        frames.layoutApplied(width = 1000, height = 1000)
+        val oldGeneration = frames.appliedGeneration()
+        // Picture width 1000, local x=500 on a 1000-wide view maps to 500.
+        assertThat(frames.pixelFor(oldGeneration, 500f, 500f)).isEqualTo(500 to 500)
+
+        val newMode = VideoMode(width = 2000, height = 2000, refreshHz = 60)
+        assertThat(frames.publish(
+            PictureTouchMap.AppliedFrame(newMode, left = 0, top = 0, width = 2000, height = 2000),
+        )).isTrue()
+        // Layout pending: old generation no longer maps once the new layout applies.
+        frames.layoutApplied(width = 2000, height = 2000)
+        val newGeneration = frames.appliedGeneration()
+        assertThat(newGeneration).isNotEqualTo(oldGeneration)
+        // Same local point under the new 2000-wide span maps to 500 through the new mode.
+        assertThat(frames.pixelFor(newGeneration, 500f, 500f)).isEqualTo(500 to 500)
+        // Stale generation coords are dropped, not remapped through the new spans.
+        assertThat(frames.pixelFor(oldGeneration, 500f, 500f)).isNull()
+    }
+
+    @Test
+    fun inputFrame_mismatchedLayoutDoesNotAdvanceGeneration() {
+        val frames = PictureTouchMap.AppliedFrameState()
+        val mode = VideoMode(width = 2000, height = 2000, refreshHz = 60)
+        frames.publish(
+            PictureTouchMap.AppliedFrame(mode, left = 0, top = 0, width = 2000, height = 2000),
+        )
+        assertThat(frames.appliedGeneration()).isEqualTo(0L)
+        assertThat(frames.pixelFor(0L, 500f, 500f)).isNull()
+
+        // Old actual size cannot complete the new frame: generation stays 0, no mapping.
+        frames.layoutApplied(width = 1000, height = 1000)
+        assertThat(frames.admit(mode)).isNull()
+        assertThat(frames.appliedGeneration()).isEqualTo(0L)
+        assertThat(frames.pixelFor(0L, 500f, 500f)).isNull()
+
+        frames.layoutApplied(width = 2000, height = 2000)
+        assertThat(frames.appliedGeneration()).isEqualTo(1L)
+        assertThat(frames.pixelFor(1L, 500f, 500f)).isEqualTo(500 to 500)
+    }
 }

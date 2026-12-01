@@ -49,6 +49,8 @@ class MiraxSession(
     private var sourceDeviceName: String? = null
     var sourceNameGeneration: Long = 0L
         private set
+    val selectedModeGeneration: Long
+        get() = activeConnection.selectedModeGeneration
     private var miraxDisplayId: Int = 0
     private var pictureRotationDegrees: Int = 0
     private var overlayGranted: Boolean = false

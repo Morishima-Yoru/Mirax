@@ -12,6 +12,8 @@ import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
+import me.trinitrix.mirax.session.H264Level51
+import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.rtsp.SpsParser
 import me.trinitrix.mirax.wfd.trace.TraceBridge
 import me.trinitrix.mirax.wfd.trace.TraceReason
@@ -194,6 +196,8 @@ class H264SurfaceDecoder internal constructor(
 
     private var lastSpsProfileIdc = -1
     private var lastSpsLevelIdc = -1
+    private var lastSpsWidth = 0
+    private var lastSpsHeight = 0
 
     /** One mode's AVC candidates; re-enumerated only after a mode or session change. */
     private val modeCandidates = H264CodecSelector.ModeCandidates(
@@ -598,6 +602,8 @@ class H264SurfaceDecoder internal constructor(
             traceGeneration = TRACE_UNKNOWN
             lastSpsProfileIdc = -1
             lastSpsLevelIdc = -1
+            lastSpsWidth = 0
+            lastSpsHeight = 0
             modeCandidates.invalidate()
             videoW = 0
             videoH = 0
@@ -1005,6 +1011,11 @@ class H264SurfaceDecoder internal constructor(
 
     /** Logs stream SPS profile/level when it changes; the store already parsed it. */
     private fun noteSps(sps: SpsParser.SpsInfo) {
+        // Cache visible geometry for output format changes; profile/level gating below stays unchanged.
+        if (sps.width > 0 && sps.height > 0) {
+            lastSpsWidth = sps.width
+            lastSpsHeight = sps.height
+        }
         if (sps.profileIdc == lastSpsProfileIdc && sps.levelIdc == lastSpsLevelIdc) {
             return
         }
@@ -1013,6 +1024,36 @@ class H264SurfaceDecoder internal constructor(
         val line = "stream sps profile_idc=${sps.profileIdc} level_idc=${sps.levelIdc}"
         Log.i(TAG, line)
         onStatus?.invoke(line)
+    }
+
+    /**
+     * Apply a mid-stream codec size within one generation; caller holds the decoder monitor.
+     *
+     * Updates video state and publishes one onFormat; the caller retires the codec so the
+     * next drain recreates it for the new size. Out-of-limit sizes are rejected without
+     * touching video state, candidates, or callbacks.
+     *
+     * @param width visible width from the validated bitstream SPS, or 0 when unknown
+     * @param height visible height from the validated bitstream SPS, or 0 when unknown
+     * @return true only when a new size was accepted and published
+     */
+    private fun applyOutputSize(width: Int, height: Int): Boolean {
+        if (videoW <= 0 || width <= 0 || height <= 0) {
+            return false
+        }
+        if (width == videoW && height == videoH) {
+            return false
+        }
+        if (H264Level51.fits(VideoMode(width, height, videoFps))) {
+            videoW = width
+            videoH = height
+            onFormat?.invoke(videoW, videoH, videoFps)
+            modeCandidates.invalidate()
+            awaitingKeyframe = true
+            return true
+        }
+        Log.w(TAG, "output size ${width}x${height} exceeds Level 5.1, ignoring")
+        return false
     }
 
 
@@ -1048,6 +1089,16 @@ class H264SurfaceDecoder internal constructor(
                     return
                 }
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (applyOutputSize(lastSpsWidth, lastSpsHeight)) {
+                        val gathered = outputs
+                        if (gathered != null) {
+                            releaseGathered(codec, gathered)
+                        }
+                        stopCodec()
+                        awaitingKeyframe = true
+                        requestKeyframeSoon()
+                        return
+                    }
                     continue
                 }
                 if (index < 0) {
@@ -1737,7 +1788,6 @@ class H264SurfaceDecoder internal constructor(
         private const val RATE_EMA_ALPHA = 0.2f
         /** Hold last non-zero overlay rate across brief gaps (not multi-second stalls). */
         private const val RATE_HOLD_MS = 1500L
-
     }
 }
 

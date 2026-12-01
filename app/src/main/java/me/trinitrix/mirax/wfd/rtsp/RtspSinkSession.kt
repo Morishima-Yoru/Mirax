@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.wfd.rtsp
 
 import android.util.Log
+import me.trinitrix.mirax.session.H264Level51
 import me.trinitrix.mirax.session.VideoMode
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -370,9 +371,7 @@ fun handle(message: String?): List<String> {
             when (name) {
                 "microsoft_custom_video_formats" -> {
                     val mode = WfdVideoFormatCodec.parseCustomResolution(value)
-                    if (mode != null) {
-                        selectedMode = mode
-                        formatChosen = true
+                    if (mode != null && admitSelectedMode(mode)) {
                         customSelected = true
                     }
                 }
@@ -380,8 +379,7 @@ fun handle(message: String?): List<String> {
                     if (!customSelected) {
                         val mode = WfdVideoFormatCodec.fromBitmapValue(value)
                         if (mode != null) {
-                            selectedMode = mode
-                            formatChosen = true
+                            admitSelectedMode(mode)
                         }
                     }
                 }
@@ -417,6 +415,23 @@ fun handle(message: String?): List<String> {
             }
         }
         return trigger
+    }
+
+    /**
+     * Admit one source-selected mode, rejecting over-limit sizes in place.
+     *
+     * The reply stays 200 OK; only selection is gated, so PLAY can still proceed on the old mode.
+     *
+     * @return true only when [mode] was admitted as the new selection
+     */
+    private fun admitSelectedMode(mode: VideoMode): Boolean {
+        if (!H264Level51.fits(mode)) {
+            Log.w(TAG, "source selected ${mode.width}x${mode.height}@${mode.refreshHz} exceeds Level 5.1, ignoring")
+            return false
+        }
+        selectedMode = mode
+        formatChosen = true
+        return true
     }
 
     private fun applyUibc(value: String) {

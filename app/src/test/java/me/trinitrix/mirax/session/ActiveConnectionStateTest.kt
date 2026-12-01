@@ -242,4 +242,37 @@ class ActiveConnectionStateTest {
         val result = state.onSystemBack()
         assertThat(result).isEqualTo(ActiveConnectionState.BackResult.ArmedSecondBack)
     }
+
+    @Test
+    fun selectedModeGeneration_advancesOncePerNewMode() {
+        val state = freshState()
+        setupPlayingState(state)
+        assertThat(state.selectedModeGeneration).isEqualTo(0L)
+
+        val modes = setOf(VideoMode(1920, 1080, 60), VideoMode(1280, 720, 60))
+        state.onSourceSelectedMode(VideoMode(1920, 1080, 60), modes)
+        assertThat(state.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
+        assertThat(state.selectedModeGeneration).isEqualTo(1L)
+
+        // Repeating the same mode is not a new generation.
+        state.onSourceSelectedMode(VideoMode(1920, 1080, 60), modes)
+        assertThat(state.selectedModeGeneration).isEqualTo(1L)
+
+        state.onSourceSelectedMode(VideoMode(1280, 720, 60), modes)
+        assertThat(state.selectedModeGeneration).isEqualTo(2L)
+
+        state.onConnectionEnded()
+        assertThat(state.selectedMode).isNull()
+    }
+
+    @Test
+    fun enterMockConnected_countsFirstModeAsOneGeneration() {
+        val state = freshState()
+        state.enterMockConnected(VideoMode(1920, 1080, 60))
+        assertThat(state.selectedModeGeneration).isEqualTo(1L)
+        state.enterMockConnected(VideoMode(1920, 1080, 60))
+        assertThat(state.selectedModeGeneration).isEqualTo(1L)
+        state.enterMockConnected(VideoMode(1280, 720, 60))
+        assertThat(state.selectedModeGeneration).isEqualTo(2L)
+    }
 }

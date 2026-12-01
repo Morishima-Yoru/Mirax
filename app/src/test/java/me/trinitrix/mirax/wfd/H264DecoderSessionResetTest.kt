@@ -1,6 +1,12 @@
 package me.trinitrix.mirax.wfd
 
+import android.graphics.SurfaceTexture
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.os.Handler
+import android.view.Surface
 import com.google.common.truth.Truth.assertThat
+import me.trinitrix.mirax.wfd.rtsp.SpsParser
 import org.junit.Test
 
 /** JVM regressions for session-owned decoder state across a real reset. */
@@ -101,6 +107,97 @@ class H264DecoderSessionResetTest {
             assertThat(decoder.inputFps).isEqualTo(30)
             assertThat(decoder.onFormat).isSameInstanceAs(onFormat)
             assertThat(decoder.onNeedKeyframe).isSameInstanceAs(onNeedKeyframe)
+        }
+    }
+
+    @Test
+    fun outputFormatChanged_appliesNewInLimitSizeOnce() {
+        val scripted = ArrayDeque<Int>()
+        val delegate = H264DecoderCodecInputSeamTest.TestAvcCodecInput()
+        val codec = object : AvcCodecInput by delegate {
+            override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+                val next = scripted.removeFirstOrNull() ?: return -1
+                info.offset = 0
+                info.size = 4
+                info.presentationTimeUs = 0L
+                info.flags = 0
+                return next
+            }
+        }
+        val decoder = H264SurfaceDecoder(
+            requestUptimeMillis = { 10_000L },
+            createCodecInput = { codec },
+        )
+        val formats = mutableListOf<Triple<Int, Int, Int>>()
+        decoder.onFormat = { w, h, fps -> formats.add(Triple(w, h, fps)) }
+        val surface = object : Surface(SurfaceTexture(0)) {
+            override fun isValid(): Boolean = true
+        }
+        try {
+            decoder.setFormat(1920, 1080, 60)
+            decoder.attachSurface(surface)
+            val fixture = javaClass.getResourceAsStream("/avc/baseline_id0_16x16.h264")!!.use { it.readBytes() }
+            decoder.submitAccessUnit(fixture.copyOfRange(0, 35), traceSessionId = 1L, traceGeneration = 1L, pesSequence = 1L)
+            decoder.submitAccessUnit(fixture.copyOfRange(35, 224), traceSessionId = 1L, traceGeneration = 1L, pesSequence = 2L)
+            formats.clear()
+            // Validated 48x32 SPS arrives mid-stream; the codec reports the size change next.
+            decoder.submitAccessUnit(AvcTestBytes.au(AvcTestBytes.sps(0, widthMbs = 3, heightMbs = 2), AvcTestBytes.pps(0, 0)))
+            scripted.addAll(listOf(MediaCodec.INFO_OUTPUT_FORMAT_CHANGED, -1))
+            decoder.submitAccessUnit(fixture.copyOfRange(35, 224), traceSessionId = 1L, traceGeneration = 1L, pesSequence = 3L)
+            assertThat(formats).containsExactly(Triple(48, 32, 60)).inOrder()
+            assertThat(decoder.inputWidth).isEqualTo(48)
+            assertThat(decoder.inputHeight).isEqualTo(32)
+            // Same SPS again: no second generation for an unchanged size.
+            scripted.addAll(listOf(MediaCodec.INFO_OUTPUT_FORMAT_CHANGED, -1))
+            decoder.submitAccessUnit(fixture.copyOfRange(35, 224), traceSessionId = 1L, traceGeneration = 1L, pesSequence = 4L)
+            assertThat(formats).hasSize(1)
+            assertThat(SpsParser.parseSps(AvcTestBytes.body(AvcTestBytes.sps(0, widthMbs = 3, heightMbs = 2)), 0, AvcTestBytes.body(AvcTestBytes.sps(0, widthMbs = 3, heightMbs = 2)).size)!!.width).isEqualTo(48)
+        } finally {
+            decoder.reset()
+            surface.release()
+        }
+    }
+
+    @Test
+    fun outputFormatChanged_rejectsOverLimitSizeWithoutPublishing() {
+        val scripted = ArrayDeque<Int>()
+        val delegate = H264DecoderCodecInputSeamTest.TestAvcCodecInput()
+        val codec = object : AvcCodecInput by delegate {
+            override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+                val next = scripted.removeFirstOrNull() ?: return -1
+                info.offset = 0
+                info.size = 4
+                info.presentationTimeUs = 0L
+                info.flags = 0
+                return next
+            }
+        }
+        val decoder = H264SurfaceDecoder(
+            requestUptimeMillis = { 10_000L },
+            createCodecInput = { codec },
+        )
+        val formats = mutableListOf<Triple<Int, Int, Int>>()
+        decoder.onFormat = { w, h, fps -> formats.add(Triple(w, h, fps)) }
+        val surface = object : Surface(SurfaceTexture(0)) {
+            override fun isValid(): Boolean = true
+        }
+        try {
+            decoder.setFormat(1920, 1080, 60)
+            decoder.attachSurface(surface)
+            val fixture = javaClass.getResourceAsStream("/avc/baseline_id0_16x16.h264")!!.use { it.readBytes() }
+            decoder.submitAccessUnit(fixture.copyOfRange(0, 35), traceSessionId = 1L, traceGeneration = 1L, pesSequence = 1L)
+            decoder.submitAccessUnit(fixture.copyOfRange(35, 224), traceSessionId = 1L, traceGeneration = 1L, pesSequence = 2L)
+            formats.clear()
+            // 4096x2304@60 exceeds the Level 5.1 macroblock rate; must not publish.
+            decoder.submitAccessUnit(AvcTestBytes.au(AvcTestBytes.sps(0, widthMbs = 256, heightMbs = 144, levelIdc = 51), AvcTestBytes.pps(0, 0)))
+            scripted.addAll(listOf(MediaCodec.INFO_OUTPUT_FORMAT_CHANGED, -1))
+            decoder.submitAccessUnit(fixture.copyOfRange(35, 224), traceSessionId = 1L, traceGeneration = 1L, pesSequence = 3L)
+            assertThat(formats).isEmpty()
+            assertThat(decoder.inputWidth).isEqualTo(1920)
+            assertThat(decoder.inputHeight).isEqualTo(1080)
+        } finally {
+            decoder.reset()
+            surface.release()
         }
     }
 

@@ -259,4 +259,46 @@ class PictureContactStateTest {
         assertThat(contacts.touchSlot(1)).isNull()
         assertThat(contacts.touchSlot(2)).isEqualTo(1)
     }
+
+    @Test
+    fun layoutGenerationChangeEndsContactsAndRequiresNewGenerationCoords() {
+        val contacts = PictureContactState(2)
+        contacts.touchDown(1, insidePicture = true)
+        contacts.penDown(2, insidePicture = true)
+        assertThat(contacts.hasContacts()).isTrue()
+
+        val frames = PictureTouchMap.AppliedFrameState()
+        val firstMode = VideoMode(width = 1000, height = 1000, refreshHz = 60)
+        frames.publish(
+            PictureTouchMap.AppliedFrame(firstMode, left = 0, top = 0, width = 1000, height = 1000),
+        )
+        frames.layoutApplied(width = 1000, height = 1000)
+        val firstGeneration = frames.appliedGeneration()
+        assertThat(frames.pixelFor(firstGeneration, 500f, 500f)).isEqualTo(500 to 500)
+
+        // Rectangle change: all unfinished contacts end; old pointers cannot re-enter.
+        val secondMode = VideoMode(width = 2000, height = 2000, refreshHz = 60)
+        frames.publish(
+            PictureTouchMap.AppliedFrame(secondMode, left = 0, top = 0, width = 2000, height = 2000),
+        )
+        contacts.endAll()
+        assertThat(contacts.hasContacts()).isFalse()
+        assertThat(contacts.touchMove(1, insidePicture = true, 10f, 10f)).isNull()
+        assertThat(contacts.penMove(2, insidePicture = true, 10f, 10f)).isFalse()
+
+        frames.layoutApplied(width = 2000, height = 2000)
+        val secondGeneration = frames.appliedGeneration()
+        assertThat(secondGeneration).isNotEqualTo(firstGeneration)
+        // Only new-generation coords map; old generation stays dropped.
+        assertThat(frames.pixelFor(firstGeneration, 500f, 500f)).isNull()
+        assertThat(frames.pixelFor(secondGeneration, 500f, 500f)).isEqualTo(500 to 500)
+
+        // Lifted pointers may start fresh on the new layout.
+        contacts.touchUp(1)
+        contacts.penUp(2)
+        contacts.touchDown(1, insidePicture = true)
+        contacts.penDown(2, insidePicture = true)
+        assertThat(contacts.touchSlot(1)).isEqualTo(0)
+        assertThat(contacts.penActive(2)).isTrue()
+    }
 }

@@ -574,6 +574,48 @@ class WfdProtocolTest {
         assertThat(Arrays.equals(byteArrayOf(0x11), demux.poll())).isTrue()
     }
 
+    @Test
+    fun overLimitCustomMode_keepsOldSelectionAndStays200() {
+        val session = RtspSinkSession(WfdCapabilityTable(defaults, foldPreferred, "Mirax"))
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n" +
+                "Content-Type: text/parameters\r\n\r\n" +
+                "microsoft_custom_video_formats: 0880 0714 003C\r\n",
+        )
+        assertThat(session.selectedMode).isEqualTo(foldPreferred)
+        assertThat(session.formatChosen).isTrue()
+
+        // 4096x2304@60 exceeds Level 5.1 macroblocks: rejected in place, reply still 200.
+        val replies = session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n" +
+                "Content-Type: text/parameters\r\n\r\n" +
+                "microsoft_custom_video_formats: 1000 0900 003C\r\n",
+        )
+        assertThat(replies.single()).startsWith("RTSP/1.0 200 OK")
+        assertThat(session.selectedMode).isEqualTo(foldPreferred)
+        assertThat(session.formatChosen).isTrue()
+    }
+
+    @Test
+    fun rejectedOverLimitCustomMode_doesNotBlockLaterStandardMode() {
+        val session = RtspSinkSession(WfdCapabilityTable(defaults, foldPreferred, "Mirax"))
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n" +
+                "Content-Type: text/parameters\r\n\r\n" +
+                "microsoft_custom_video_formats: 1000 0900 003C\r\n",
+        )
+        assertThat(session.selectedMode).isNull()
+        assertThat(session.formatChosen).isFalse()
+
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n" +
+                "Content-Type: text/parameters\r\n\r\n" +
+                "wfd_video_formats: 00 01 04 0080 000000000100 000000000000 000000000000 00 0000 0000 00 00\r\n",
+        )
+        assertThat(session.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
+        assertThat(session.formatChosen).isTrue()
+    }
+
     /**
      * Extract the CSeq from a generated RTSP request.
      *

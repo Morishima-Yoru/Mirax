@@ -23,6 +23,10 @@ internal class ActiveConnectionState {
     val selectedMode: VideoMode?
         get() = _selectedMode
 
+    private var _selectedModeGeneration: Long = 0L
+    val selectedModeGeneration: Long
+        get() = _selectedModeGeneration
+
     private var connectionAdvertisedModesInternal: Set<VideoMode>? = null
     val connectionAdvertisedModes: Set<VideoMode>?
         get() = connectionAdvertisedModesInternal
@@ -115,6 +119,9 @@ internal class ActiveConnectionState {
 
     fun onSourceSelectedMode(mode: VideoMode, fallbackModes: Set<VideoMode>) {
         connectionAdvertisedModesInternal = fallbackModes
+        if (_selectedMode != mode) {
+            _selectedModeGeneration++
+        }
         _selectedMode = mode
         val allowed = connectionAdvertisedModesInternal
         if (allowed != null && mode !in allowed) {
@@ -130,6 +137,9 @@ internal class ActiveConnectionState {
     /** Enter a connected session for debug verification with [mode]. */
     fun enterMockConnected(mode: VideoMode = VideoMode(1920, 1080, 60)) {
         _phase = ConnectionPhase.PLAYING
+        if (_selectedMode != mode) {
+            _selectedModeGeneration++
+        }
         _selectedMode = mode
         connectionPreferredModeInternal = mode
         connectionAdvertisedModesInternal = setOf(mode)

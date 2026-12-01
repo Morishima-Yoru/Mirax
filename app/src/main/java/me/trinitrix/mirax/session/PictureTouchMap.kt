@@ -66,6 +66,10 @@ object PictureTouchMap {
     internal class AppliedFrameState {
         private var pending: AppliedFrame? = null
         private var applied: AppliedFrame? = null
+        private var geometryGeneration: Long = 0L
+
+        /** @return layout generation that advances only when a new frame is applied. */
+        fun appliedGeneration(): Long = geometryGeneration
 
         /**
          * Publish the frame requested by the current session snapshot.
@@ -98,10 +102,31 @@ object PictureTouchMap {
          */
         fun layoutApplied(width: Int, height: Int) {
             val frame = pending ?: return
-            applied = if (frame.width == width && frame.height == height) frame else null
+            val matched = frame.width == width && frame.height == height
+            applied = if (matched) frame else null
+            if (matched) {
+                geometryGeneration++
+            }
         }
 
         /** @return the applied frame only when it still matches the current mode. */
         fun admit(mode: VideoMode?): AppliedFrame? = applied?.takeIf { it.mode == mode }
+
+        /**
+         * Map a local point only when [generation] is the current applied layout.
+         *
+         * shortcut: no prod caller until #72 wires, remove if unused.
+         *
+         * @return picture pixels, or null when the layout is stale or unapplied
+         */
+        fun pixelFor(generation: Long, localX: Float, localY: Float): Pair<Int, Int>? {
+            val frame = applied ?: return null
+            if (generation != geometryGeneration) {
+                return null
+            }
+            val x = frame.pixelX(localX) ?: return null
+            val y = frame.pixelY(localY) ?: return null
+            return x to y
+        }
     }
 }
