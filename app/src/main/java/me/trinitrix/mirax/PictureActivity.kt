@@ -210,7 +210,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         SinkConnectionController.decoder.onFormat = { w, h, _ ->
+            val generation = MiraxApp.instance.session.selectedModeGeneration
             runOnUiThread {
+                if (generation != MiraxApp.instance.session.selectedModeGeneration) return@runOnUiThread
                 bufferW = w
                 bufferH = h
                 layoutPicture()
@@ -1325,6 +1327,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         observeInputGeneration()
         val snapshot = MiraxApp.instance.session.snapshot()
         val frame = pictureInputFrames.admit(snapshot.pictureGeometryMode)
+        val generation = pictureInputFrames.appliedGeneration()
         val inputAllowed = canForwardPictureInput(snapshot)
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
@@ -1344,8 +1347,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         Log.v("PictureHover", "hover: action=${event.actionMasked} barrel=$barrel eraser=$isEraser")
         when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
-                val x = frame.pixelX(event.getX(index)) ?: return
-                val y = frame.pixelY(event.getY(index)) ?: return
+                val pixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index)) ?: return
+                val x = pixel.first
+                val y = pixel.second
                 if (!pictureContacts.penHover(
                         isInsideVisiblePicture(event.getX(index), event.getY(index)),
                         event.getX(index), event.getY(index),
@@ -1371,8 +1375,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (!wasHovering) {
                     return
                 }
-                val x = frame.pixelX(event.getX(index)) ?: 0
-                val y = frame.pixelY(event.getY(index)) ?: 0
+                val pixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index))
+                val x = pixel?.first ?: 0
+                val y = pixel?.second ?: 0
                 UibcTouchChannel.submitPen(
                     UibcPenContact(
                         x = x,
@@ -1392,6 +1397,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         observeInputGeneration()
         val snapshot = MiraxApp.instance.session.snapshot()
         val frame = pictureInputFrames.admit(snapshot.pictureGeometryMode)
+        val generation = pictureInputFrames.appliedGeneration()
         val inputAllowed = canForwardPictureInput(snapshot)
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
@@ -1417,8 +1423,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val pointerId = event.getPointerId(index)
                 val isTarget = event.actionIndex == index
                 val insidePicture = isInsideVisiblePicture(event.getX(index), event.getY(index))
-                val x = frame.pixelX(event.getX(index))
-                val y = frame.pixelY(event.getY(index))
+                val pixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index))
+                val x = pixel?.first
+                val y = pixel?.second
                 if (x != null && y != null) {
                     if (isTarget && (event.actionMasked == MotionEvent.ACTION_DOWN ||
                             event.actionMasked == MotionEvent.ACTION_POINTER_DOWN)) {
@@ -1450,12 +1457,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         UibcTouchChannel.touchSlotLimit(),
                     )
                 }
-                submitContacts(event, frame, liftingPointerId = null)
+                submitContacts(event, generation, liftingPointerId = null)
             }
-            MotionEvent.ACTION_MOVE -> submitContacts(event, frame, liftingPointerId = null)
+            MotionEvent.ACTION_MOVE -> submitContacts(event, generation, liftingPointerId = null)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val pointerId = event.getPointerId(event.actionIndex)
-                submitContacts(event, frame, liftingPointerId = pointerId)
+                submitContacts(event, generation, liftingPointerId = pointerId)
                 pictureContacts.touchUp(pointerId)
                 finishPictureGesture(event)
             }
@@ -1522,15 +1529,16 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun submitContacts(event: MotionEvent, frame: PictureTouchMap.AppliedFrame, liftingPointerId: Int?) {
+    private fun submitContacts(event: MotionEvent, generation: Long, liftingPointerId: Int?) {
         val contacts = ArrayList<UibcContact>()
         for (index in 0 until event.pointerCount) {
             if (isStylus(event, index)) {
                 continue
             }
             val pointerId = event.getPointerId(index)
-            val x = frame.pixelX(event.getX(index)) ?: continue
-            val y = frame.pixelY(event.getY(index)) ?: continue
+            val pixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index)) ?: continue
+            val x = pixel.first
+            val y = pixel.second
             val insidePicture = isInsideVisiblePicture(event.getX(index), event.getY(index))
             val slot = pictureContacts.touchMove(pointerId, insidePicture, event.getX(index), event.getY(index))
                 ?: continue

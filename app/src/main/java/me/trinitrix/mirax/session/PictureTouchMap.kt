@@ -115,8 +115,6 @@ object PictureTouchMap {
         /**
          * Map a local point only when [generation] is the current applied layout.
          *
-         * shortcut: no prod caller until #72 wires, remove if unused.
-         *
          * @return picture pixels, or null when the layout is stale or unapplied
          */
         fun pixelFor(generation: Long, localX: Float, localY: Float): Pair<Int, Int>? {
