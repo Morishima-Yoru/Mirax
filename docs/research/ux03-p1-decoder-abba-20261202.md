@@ -46,3 +46,9 @@ Spec `#77`, Ticket `#80` (P1). Single variable: `H264SurfaceDecoder.kt` unlocked
 ## Verdict (P1 Core)
 
 **ACCEPTED (retain P1 unlocked blocking drain).** Strictly passed `A1-B1-B2-A2` on `1→3` (`pes_assembly_to_codec_input` p95 improved **`-2.59 to -3.70 ms`** across all 4 pairs in both 45 s workload and latency-probe traces, well above `delta`), reduced 45 s active `over_26ms` (`274 → 197–222`) and `present_dwell` p50 (`4.53 → 3.99–4.15 ms`), with zero crashes, zero unmatched inputs, and 753/753 unit tests green. `displayed_pixels_verified=false` (photon `N/A`).
+
+## Isolated Sub-Experiment: `PictureActivity` `preferredDisplayModeId=1` (120 Hz Panel Lock)
+
+- **A1** (`mirax_smoke_ddb3dd75a6331f557b5422a11cfc20bd`, APK `6a588cae`): `active_fps=59.160`, `over_26ms=169`, `burst_suppressed=0`, `pes->codec` `3.218 / 5.266 ms`, `present_dwell` active **`3.932 / 7.854 ms`**, `decode_dwell` `17.577 / 21.099 ms`.
+- **B1** (`mirax_smoke_983a8577752a47c38e29518656649862`, APK `977e5a9b`, logcat `:8` confirmed `preferredDisplayModeId=1 (120.00001Hz)`): `active_fps=58.155`, `present_dwell` active **`3.918 / 8.310 ms`** (indistinguishable from A1 because TCL landscape `mOverrideDisplayInfo` already defaults to `mode 1 = 120.00001 Hz`), while `input_starved=135` / `over_100_ms=71` appeared.
+- **Verdict**: **`performance-not-accepted`** — `PictureActivity.kt` reverted cleanly, accepted P1 APK `6a588cae` restored and verified on TCL `9469X`.
