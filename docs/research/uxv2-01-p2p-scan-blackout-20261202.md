@@ -1,13 +1,14 @@
-# UX-V2 01 (#101): S1 P2P Listen / Peer-Poll Pause While Streaming & 307.3 ms Blackout Attribution (2026-12-02)
+# UX-V2 01 (#101): S1 P2P Listen / Peer-Poll Pause Experiment (2026-12-02)
 
-Spec `#100`, Ticket `#101` (`S1`). Single variable: `helper/src/me/trinitrix/mirax/wfd/PrimarySinkBeacon.java` pauses P2P `stopListening()` on `groupFormed = true`, gates 1 s `requestPeers()` behind `!groupFormed`, and resets `advertising` / `lastArmedAt` when `startListening(announce=false)` fails while disconnected.
+Spec `#100`, Ticket `#101` (`S1`). B changed `helper/src/me/trinitrix/mirax/wfd/PrimarySinkBeacon.java` to call `stopListening()` when `groupFormed` becomes true, gate the 1 s `requestPeers()` poll on `!groupFormed`, and reset `advertising` / `lastArmedAt` on listen failure while disconnected, including `startListening(announce=false)` refreshes.
 
 ## Pins & Offline Gate
 
 - **A APK (baseline P1 `@5e84c0a`)**: `6a588cae3cdde54233586c6179db0b5c440f930c37ed3c25fc6f6abfd9ef6286`
 - **B APK (S1 candidate)**: `3b930b4c92a4b4eac1b76d97cc54945df4f9b58b96589413426fbf71e241c656`
-- **Offline unit tests**: `./gradlew :app:testDebugUnitTest --offline --no-daemon` → **754 tests, 0 failures, 0 errors, 100%** (added `SinkConnectionWireTest.beaconStreamingPolicy_gatesPeerPollAndPausesListenOnGroupForm`).
-- **Preflight**: `powercfg` AC `VIDEOIDLE / STANDBYIDLE / HIBERNATEIDLE == 0x00000000`, TCL `9469X` (`FILFVGGQGAF6WSSW`; `HA1CSQTM` untouched), Extend `1920x1200@60` (`restore status=0`, `mGroup null` every run).
+- **Candidate offline unit tests (historical)**: `./gradlew :app:testDebugUnitTest --offline --no-daemon` → **754 tests, 0 failures, 0 errors, 100%** (added `SinkConnectionWireTest.beaconStreamingPolicy_gatesPeerPollAndPausesListenOnGroupForm`).
+- **Batch setup**: TCL `9469X` (`FILFVGGQGAF6WSSW`; `HA1CSQTM` untouched), Extend `1920x1200@60`. Power preflight was reported at batch level: `powercfg` AC `VIDEOIDLE / STANDBYIDLE / HIBERNATEIDLE == 0x00000000`. This is not a per-arm power receipt.
+- **Per-arm run receipts**: Run IDs and `trace.csv` SHA prefixes are in the table below. `restore status=0` and `mGroup null` were reported for every run.
 - **Beacon runtime proof (`B1` & `B2` device logcat)**:
   - `B1`: `06:13:50.412 I MiraxWfdBeacon: stopListening-connected success` → `06:15:04.530 I MiraxWfdBeacon: P2P group down`
   - `B2`: `06:16:08.831 I MiraxWfdBeacon: stopListening-connected success` → clean consecutive reconnect in `2.7 s`.
@@ -23,8 +24,17 @@ Spec `#100`, Ticket `#101` (`S1`). Single variable: `helper/src/me/trinitrix/mir
 
 ## Delta Gate & Attribution Verdict
 
-- **Strict A-B-B-A perf delta gate**:
-  - Active FPS: `v = |59.055 - 59.415| = 0.360 fps` (`delta = 0.360`). Both pairs trended positive (`B1 - A1 = +0.165`, `B2 - A2 = +0.273`) and `over_26ms` / `burst_suppressed` improved on both pairs (`168→131`, `113→93`; `2→0`, `1→0`), but deltas did not exceed `v` → **strict perf-gain gate NOT claimed** (`performance-not-accepted` as a headline throughput claim).
-- **Definitive `307.3 ms / 123 ms` scan-blackout attribution**:
-  - Even with `stopListening-connected success` and zero `requestPeers()` during `groupFormed=true`, `B1` still observed two `~108.6 ms` wire gaps (`217.15 ms` total). Combined with `#79` (`dumpsys wifiscanner = 0 scans` on TCL, SCC `5785 MHz`), the intermittent `307.3 ms` multi-second scan storm is **host-side Windows `WLAN AutoConfig` background scanning on `Intel Dual Band Wireless-AC 3168`**, not Android `PrimarySinkBeacon`.
-- **Code retention decision**: **Retained as verified zero-regression P2P hygiene & reconnect-resilience fix** (per `#101` AC3): zero reconnect regressions across consecutive sessions (`B1→B2` 2.6–2.7 s), eliminates useless 1 Hz P2P peer polling and open listen channel during active streaming, fixes stale `advertising` state on `startListening(false)` failure, and keeps 754/754 unit tests green. `displayed_pixels_verified=false` (photon `N/A`).
+- **Strict A-B-B-A verdict: `performance-not-accepted`.**
+  - Active FPS: `v = |59.055 - 59.415| = 0.360 fps` (`delta = 0.360 fps`). The paired improvements `B1 - A1 = +0.165 fps` and `B2 - A2 = +0.273 fps` both fail the strict `> 0.360 fps` threshold. `over_26ms` and `burst_suppressed` improved in both pairs (`168→131`, `113→93`; `2→0`, `1→0`), but do not override the gate.
+  - `wire_rtp_gaps >=80ms`: B1 worsened vs. A1 in both count (`1→2`) and total (`108.37→217.15 ms`). B2 tied A2 in both (`0→0`, `0.0→0.0 ms`). Both gap count and total fail the strict paired improvement gate.
+- **Reconnects**: The reported B reconnects (2.6–2.7 s) were between sessions. They neither demonstrate same-session rediscovery nor waive the performance gate. `displayed_pixels_verified=false` (photon `N/A`).
+- **`307.3 ms / 123 ms` blackout attribution: UNKNOWN.** B1 recorded two isolated `~108.6 ms` wire gaps (`217.15 ms` total) despite `stopListening-connected success`. Those gaps and the historical TCL scanner result from `#79` (`dumpsys wifiscanner = 0 scans`, SCC `5785 MHz`) do not establish the cause of the earlier blackout. They neither rule out Android P2P activity nor establish Windows `WLAN AutoConfig` scanning on `Intel Dual Band Wireless-AC 3168` as the cause.
+
+## Rollback Binding
+
+`performance-not-accepted` requires reverting all candidate production and test changes from `3e9a3fe6528e4cb83b0c6c935e36a7d4dbd09a3d`, including the disconnected listen-failure change. The rollback restores these exact blobs from source baseline `c99be20904fcd45885fb6dadec277c05f97aa964`:
+
+- `helper/src/me/trinitrix/mirax/wfd/PrimarySinkBeacon.java`: `5483e7f3de1026078c51641dbd50a3e721f1a63e`
+- `app/src/test/java/me/trinitrix/mirax/wfd/SinkConnectionWireTest.kt`: `96470a0e7c015d789c1098d6a9bbe928fb5d7a44`
+
+The A/B APK hashes above identify the original runs. No APK was rebuilt and no tests or device runs were repeated for this rollback.

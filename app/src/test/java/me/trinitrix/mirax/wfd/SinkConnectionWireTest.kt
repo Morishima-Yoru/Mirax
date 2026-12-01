@@ -46,16 +46,6 @@ class SinkConnectionWireTest {
     }
 
     @Test
-    fun beaconStreamingPolicy_gatesPeerPollAndPausesListenOnGroupForm() {
-        assertThat(PrimarySinkBeacon.shouldPollPeers(false)).isTrue()
-        assertThat(PrimarySinkBeacon.shouldPollPeers(true)).isFalse()
-        assertThat(PrimarySinkBeacon.shouldPauseListenOnGroupForm(false, true)).isTrue()
-        assertThat(PrimarySinkBeacon.shouldPauseListenOnGroupForm(true, true)).isFalse()
-        assertThat(PrimarySinkBeacon.shouldPauseListenOnGroupForm(true, false)).isFalse()
-        assertThat(PrimarySinkBeacon.shouldPauseListenOnGroupForm(false, false)).isFalse()
-    }
-
-    @Test
     fun rtspBuffer_yieldsMessagesSplitAcrossReads() {
         val m1 = "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n"
         val body = "wfd_video_formats\r\nwfd_client_rtp_ports\r\n"
