@@ -9,7 +9,8 @@ import android.graphics.Typeface
 
 /**
  * Unit tests for RogHardlineScene verifying ROG stream physics and quadratic acceleration
- * according to Prototype Theme E (design/big-standby-e-scene.js and verify-d-streams.cjs).
+ * according to archived Prototype Theme E (`design/big-standby-e-scene.js` and
+ * `design/verify-d-streams.cjs` at `8d58c242730dd3e87720fece4da519d451146138`).
  */
 class RogHardlineSceneTest {
 

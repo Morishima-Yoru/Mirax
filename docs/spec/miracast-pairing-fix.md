@@ -22,7 +22,7 @@ Make Mirax compliant with Wi-Fi Display specification for trust pairing by:
 
 1. As a Mirax user, I want Windows to remember my phone as a trusted display device, so that subsequent connections don't require re-pairing
 2. As a Mirax user, I want the first connection to complete WPS pairing automatically, so that Windows firewall allows the RTSP connection
-3. As a Mirax user, I want to see "Renathan's Z Fold5" in Windows Connect panel with a "Paired" indicator, so that I know trust is established
+3. As a Mirax user, I want to see my phone name in Windows Connect panel with a "Paired" indicator, so that I know trust is established
 4. As a Mirax user, I want to optionally forget a paired device, so that I can reset the trust relationship
 5. As a developer, I want the pairing logic to be testable without physical Windows hardware, so that CI can verify compliance
 

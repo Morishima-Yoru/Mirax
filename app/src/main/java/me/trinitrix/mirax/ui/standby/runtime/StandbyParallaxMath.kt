@@ -3,8 +3,8 @@ package me.trinitrix.mirax.ui.standby.runtime
 import kotlin.math.exp
 
 /**
- * Pure port of the web parallax math (`design/big-standby-c-parallax.js`
- * lines 4, 44-63), DOM/SVG writes stripped.
+ * Pure port of the archived web parallax math (`design/big-standby-c-parallax.js`
+ * at `8d58c242730dd3e87720fece4da519d451146138`, lines 4, 44-63), DOM/SVG writes stripped.
  *
  * Normalizes raw inputs to [-1, 1], advances two exponential smoothing
  * histories (fast canvas layer, slow information layer), then scales by the

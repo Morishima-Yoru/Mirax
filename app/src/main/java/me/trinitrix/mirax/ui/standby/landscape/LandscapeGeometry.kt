@@ -13,7 +13,8 @@ import kotlin.math.sqrt
 /**
  * Pure geometry for the Landscape background candidate.
  *
- * Ports only observable prototype values from `design/big-standby-prototype.html`:
+ * Ports only observable archived prototype values from
+ * `design/big-standby-prototype.html` at `8d58c242730dd3e87720fece4da519d451146138`:
  * `#landscape` `1600x1000` `xMidYMid slice` stage (line 668), sky/near/mist/light
  * gradients (lines 670-673), ridge/bank/foot polygons (lines 687-693), celestial
  * pivots `1110,204` / glow `1110,220 rx380 ry290` / sun `r30` (lines 677-679),

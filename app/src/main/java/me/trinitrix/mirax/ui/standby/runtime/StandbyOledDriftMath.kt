@@ -7,10 +7,12 @@ import kotlin.math.sin
 /**
  * Pure port of OLED drift and compensation math.
  *
- * C random walk: `design/big-standby-c-oled-drift.js` lines 15-36
+ * C random walk: archived `design/big-standby-c-oled-drift.js` at
+ * `8d58c242730dd3e87720fece4da519d451146138`, lines 15-36
  * (`pickTarget` in [-3, 3]px, `duration = max(150, hypot * 75)`,
  * per-frame clamp 0.25s, smootherstep blend, retarget on arrival).
- * Legacy burn compensation: `design/big-standby-prototype.html` lines
+ * Legacy burn compensation: archived `design/big-standby-prototype.html` at
+ * `8d58c242730dd3e87720fece4da519d451146138`, lines
  * 2698-2707 (`applyXPlaneTransform` adds the shared shift to caller motion
  * through the CTM unit) and lines 2724-2725 (sinusoidal burn offsets).
  * DOM, CSS variables, and SVG writes stripped; no Android APIs.

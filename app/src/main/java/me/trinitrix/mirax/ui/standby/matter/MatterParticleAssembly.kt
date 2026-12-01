@@ -7,8 +7,9 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
- * Pure double-precision port of the approved web prototype
- * `MiraxCParticleAssembly` (`design/big-standby-c-particle-assembly.js`).
+ * Pure double-precision port of the approved archived web prototype
+ * `MiraxCParticleAssembly` (`design/big-standby-c-particle-assembly.js` at
+ * `8d58c242730dd3e87720fece4da519d451146138`).
  *
  * Covers only the assembly math: contour targets, deterministic per-index
  * parameters, 6s gather / 8s release easing with mid-flight reversal, and the

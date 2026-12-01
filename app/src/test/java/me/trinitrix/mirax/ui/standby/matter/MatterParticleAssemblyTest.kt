@@ -5,7 +5,8 @@ import org.junit.Test
 
 /**
  * Cross-checks [MatterParticleAssembly] against concrete vectors produced by
- * the approved JS prototype (`design/big-standby-c-particle-assembly.js`).
+ * the approved archived JS prototype (`design/big-standby-c-particle-assembly.js`
+ * at `8d58c242730dd3e87720fece4da519d451146138`).
  *
  * Vector source: a throwaway `node` process instantiating
  * `MiraxCParticleAssembly(1800)` and calling `setBroadcast`/`progress`/`project`

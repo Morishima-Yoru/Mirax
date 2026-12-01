@@ -119,10 +119,10 @@ class StandbyViewportScaleTest {
     fun matterTextScale_dampsSquareStages_preservesTallWideAndRotations() {
         fun v(w: Int, h: Int, d: Float) = StandbyViewportScale(w, h, density = d)
         // Reported display dims as representative fixture (not actual stage): ratio ~1.2009, AREA ~1.3185.
-        val fold5 = v(1812, 2176, 2.625f)
-        assertEquals(2176f / 1812f, fold5.logicalHeight / fold5.logicalWidth, 0.0001f)
-        assertEquals(1.3185f, fold5.scale, 0.001f)
-        assertEquals(1f, fold5.matterTextScale, 0.0001f)
+        val tall65 = v(1812, 2176, 2.625f)
+        assertEquals(2176f / 1812f, tall65.logicalHeight / tall65.logicalWidth, 0.0001f)
+        assertEquals(1.3185f, tall65.scale, 0.001f)
+        assertEquals(1f, tall65.matterTextScale, 0.0001f)
         // ~5:6 square portrait fixture damped to reference; dpi equivalence holds.
         val nearSquare = v(1000, 1200, 1f)
         assertEquals(1.9094f, nearSquare.scale, 0.001f)

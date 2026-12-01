@@ -64,7 +64,8 @@ class RogHardlineScene internal constructor(
     }
 
     /**
-     * Prototype responsive channel placement, from `design/big-standby-e.css:175-189`.
+     * Prototype responsive channel placement, from archived
+     * `design/big-standby-e.css` at `8d58c242730dd3e87720fece4da519d451146138`, lines 175-189.
      *
      * @param originXRatio channel origin X as a fraction of the stage width.
      * @param originYRatio channel origin Y as a fraction of the stage height.
