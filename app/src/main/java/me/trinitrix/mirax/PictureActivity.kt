@@ -1298,9 +1298,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (cursorView.visibility != View.VISIBLE || cursorBitmapW <= 0 || cursorBitmapH <= 0) {
             return
         }
-        val mode = MiraxApp.instance.session.snapshot().pictureGeometryMode ?: return
-        val pictureW = mode.width
-        val pictureH = mode.height
+        val frame = pictureInputFrames.admit(MiraxApp.instance.session.snapshot().pictureGeometryMode) ?: return
+        val pictureW = frame.mode.width
+        val pictureH = frame.mode.height
         val surfaceW = surfaceView.width
         val surfaceH = surfaceView.height
         if (pictureW <= 0 || pictureH <= 0 || surfaceW <= 0 || surfaceH <= 0) {
@@ -1624,17 +1624,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         debugOverlay.updateFrameTree(frameTree)
         debugOverlay.updateLayout(stage.width, stage.height, snapshot.pictureScale.name)
 
-        // Crop rect from picture placement
-        val picture = snapshot.pictureGeometryMode
-        if (picture != null) {
-            val rect = PicturePlacement.place(
-                pictureWidth = picture.width,
-                pictureHeight = picture.height,
-                panelWidth = stage.width - stage.paddingLeft - stage.paddingRight,
-                panelHeight = stage.height - stage.paddingTop - stage.paddingBottom,
-                scale = snapshot.pictureScale,
-            )
-            debugOverlay.updateCrop(rect)
+        // Crop rect from admitted applied frame only; null clears stale.
+        val frame = pictureInputFrames.admit(snapshot.pictureGeometryMode)
+        if (frame != null) {
+            debugOverlay.updateCrop(PicturePlacement.Rect(frame.left, frame.top, frame.width, frame.height))
+        } else {
+            debugOverlay.updateCrop(null)
         }
     }
 
