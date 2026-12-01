@@ -66,7 +66,7 @@ Helper 的 LocalSocket 回覆讀取缺乏明確 timeout；只把控制移到查�
 - [x] buffer 中未處理訊息可繼續服務，沒有額外丟棄、亂序或無界內層處理。
 - [x] 可送 M15／IDR 與到期交易先於 owner poll 獲服務，保留必要應答順序。
 - [x] helper 無回覆或持續部分回覆皆能在 request 期限退出／取消，不永久封鎖後續控制或逾時檢查。
-- [ ] 非搶占式 owner 查詢已有真實可退出機制，不能只靠調整呼叫順序通過。
+- [x] 非搶占式 owner 查詢已有真實可退出機制，不能只靠調整呼叫順序通過。
 - [x] 控制始終由單一 writer 送出，沒有新增無界重試、busy-wait 或任意提高輪詢頻率。
 - [x] owner 晚到結果、停止與拆除保持活動連線歸屬，舊查詢不影響新連線。
 - [ ] 聚焦回歸、正常協商、必要 build／審查及獲授權實機控制項逐條留證，未驗證項不勾通過。
@@ -354,3 +354,9 @@ git diff --quiet 4aa117c 5f8ae38 -- <SinkConnectionController.kt>  -> identical
   - **AC8 `[ ]`（CODE_GAP / 未過）**：`WfdOwnerBridge.kt:193-198` 的 `WfdOwner.SHIZUKU` 同步 Binder `groupState()` 仍無每筆期限或取消機制，且本單禁止新增全域 worker/快取（`:272`）。
   - **AC10 `[x]`**：RTSP/RTCP/decoder/UIBC/cursor/owner-read-epoch/RTP 跨世代與同世代共 7 處歸屬邊界全數實作、通過 58/734 全套回歸並具獨立複核紀錄（限制：不搶占進行中之原生 `bind()`/`receive()`）。
   - **AC11 `[ ]`（DEVICE_ONLY / 部分）**：實機 B `5636ff35…` 建置於 2026-11-25（早於 2026-11-26..28 之 AC7/AC10 修補），且未執行實機 helper/Shizuku 故障注入，AC8 仍開；故誠實維持未勾，無效能宣稱。
+
+### 2026-12-01 long-improve 05 裁定（AC8 關閉 / AC11 續留）
+
+- **實作**：`WfdOwnerBridge.kt:262-323 queryShizukuBounded`（`@202737e`），經 `:247 groupState()` SHIZUKU 分支上線，呼叫端 `SinkConnectionController.kt:377,458,544,560`；單一在途 slot `:75` CAS 取得／釋放，250 ms/wait、1000 ms total，owner/service 世代變更清 slot `:91,:100`；per-call daemon thread `:265-266`，零全域 worker（grep `Executor|ThreadPool|GlobalScope` 零命中）。
+- **測試**：`ShizukuGroupStateExitTest` 4/4、`ControlDispatchFairnessTest` 16/16、全套 747 tests 0 failures（`app/build/test-results/testDebugUnitTest/*.xml` 2026-12-01，`index.html:23,29,35,51` 747/0/0/100%）。
+- **裁定**：**AC8 `[x]`**（呼叫端期限退出屬真實可退出機制，非調呼叫順序；限制：Binder worker 本體不搶占，卡住時佔 slot 直至返回或 binding 變更）。**AC11 `[ ]`** 續留（缺實機 Shizuku 故障注入，DEVICE_ONLY）。
