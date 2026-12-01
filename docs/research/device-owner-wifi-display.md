@@ -45,7 +45,7 @@ AOSP `packages/Shell/AndroidManifest.xml` 宣告了 `android:sharedUserId="andro
 
 ## 和 Knox 的界線
 
-Knox Device Owner 若能打開 Samsung 自己的元件，跑的是 Samsung 已持有的簽章。專案自己的行程仍是 Device Owner 那個 UID，仍然沒有 `CONFIGURE_WIFI_DISPLAY`。見 [privileged-entrypoints.md](privileged-entrypoints.md)。
+Knox Device Owner 若能打開 Samsung 自己的元件，跑的是 Samsung 已持有的簽章。專案自己的行程仍是 Device Owner 那個 UID，仍然沒有 `CONFIGURE_WIFI_DISPLAY`。見 [privileged-entrypoints.md](../archive/privileged-entrypoints.md)。
 
 完全受管註冊可能清除手機。這份結論不需要做那次註冊。
 

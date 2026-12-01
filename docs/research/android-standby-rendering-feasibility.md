@@ -24,7 +24,7 @@
 
 本次只新增／更新此研究檔。Android、HTML、JS、ADR、原型 TODO 均唯讀；沒有建置、裝置測試、瀏覽器自動化、server 操作、依賴變更或評價 JSON 寫入。
 
-初讀時窗約 **08:39 至 08:58（UTC+08:00）**；**09:06 依使用者確認的 v13 重新查核 HTML、感測器 JS、Parallax、ADR 0006 與 `design/standby-prototype-todo.md`，以下交集以 v13 為準**。HTML SHA-256 前綴由初讀 `ad86bfaa6961`、08:58 的 `eae324a438bc`，變為 09:06 的 `a4d3035b255b`。主代理同時調整原型，故不是原子快照，不聲稱稍後工作樹仍相同；舊固定校準中心、隨機 HUD 與 C 預設關閉不再是最新需求。原型已落地不等同 Android 已實作或本研究已完成實機驗收。
+初讀時窗約 **08:39 至 08:58（UTC+08:00）**；**09:06 依使用者確認的 v13 重新查核 HTML、感測器 JS、Parallax、ADR 0009 與 `design/standby-prototype-todo.md`，以下交集以 v13 為準**。HTML SHA-256 前綴由初讀 `ad86bfaa6961`、08:58 的 `eae324a438bc`，變為 09:06 的 `a4d3035b255b`。主代理同時調整原型，故不是原子快照，不聲稱稍後工作樹仍相同；舊固定校準中心、隨機 HUD 與 C 預設關閉不再是最新需求。原型已落地不等同 Android 已實作或本研究已完成實機驗收。
 
 | 現況 | 證據 |
 | --- | --- |
@@ -38,7 +38,7 @@
 | 投放有獨立顯示與輸入路徑 | `PictureActivity` 的 `SurfaceView`／觸控轉送；`H264SurfaceDecoder` 將 MediaCodec 配置到輸出 Surface。`PictureActivity` 已設 `FLAG_KEEP_SCREEN_ON` |
 | 感測器／WebView 尚無原生接線 | 定點搜尋 `app/src/main` 未見 `SensorManager`、`SensorEventListener`、Compose、WebView、RuntimeShader、RenderNode 或 RenderEffect 使用；未見強制 software layer／停用硬體加速設定。這是源碼查核，不是實機 GPU 證據 |
 
-另讀 `docs/CONTEXT.md`、`docs/adr/0006-c-standby-gyroscope-parallax.md`、指定 HTML／三個 C JS，以及 `ic_mirax_mark.xml`；補讀感測器 JS 的輸入處理。未展開全 repo 或全部 D studies。
+另讀 `docs/CONTEXT.md`、`docs/adr/0009-c-standby-gyroscope-parallax.md`、指定 HTML／三個 C JS，以及 `ic_mirax_mark.xml`；補讀感測器 JS 的輸入處理。未展開全 repo 或全部 D studies。
 
 ## 已實現交集與尚未完成的要求
 
@@ -835,7 +835,7 @@ The Android/build, C helper JS, original geometry, studies, fixtures and other d
 | Opening status / "觀察範圍與證據" describe a v13 snapshot dated 2026-10-29 | Historical only. Use this chapter's exact v40 inputs for current Android readiness; old source observations are retained but rechecked below. |
 | "已實現交集與尚未完成的要求": C 10-second assembly and start-response TODO | Current helper uses six-second exponential ease-out assembly, eight-second release and continuous reversal. Do not port the old 10/8 timing (`design/big-standby-c-particle-assembly.js:54-77`). |
 | Same table: perspective, rotation, scale, 30 degrees/second, shared smoothing 8 | Superseded by translation-only short-edge 1.89%/1%, independent smoothing 4/2; normalization is 90 degrees/second, idle 150ms, gap rejection 250ms (`design/big-standby-c-parallax.js:37-65`; `design/big-standby-c-gyroscope.js:175-202`). |
-| Old manual-enable-only sensor / C preview-override / reduced-motion statements | Browser behavior changed repeatedly through v23-v34. Current browser wiring is not an Android sensor implementation or approval to override native accessibility preferences. ADR 0006 is accepted for the prototype, not proof of native integration. |
+| Old manual-enable-only sensor / C preview-override / reduced-motion statements | Browser behavior changed repeatedly through v23-v34. Current browser wiring is not an Android sensor implementation or approval to override native accessibility preferences. ADR 0009 is accepted for the prototype, not proof of native integration. |
 | "待決事項": only two prototype TODOs, A day/night not implemented, environment has no `gh` | Not a current backlog or environment assertion. A now uses broadcast-driven day/night. This task did not inspect GitHub tooling, synchronize issues or infer missing work from the old two-item list. |
 | Old dependency summary names only JUnit/Truth as testing support | Incomplete as a current inventory: AndroidX instrumentation runner/rules, test-ext JUnit, Espresso and UiAutomator are also directly declared. Their declaration is not a device-test PASS. |
 | Old full-browser PASS statements for earlier versions, or any reading of v40 as whole PASS | Version-scoped historical evidence remains valid in its original scope. The latest v40 targeted PASS does not close the pending whole-v40 suite or any Android/device gate. |

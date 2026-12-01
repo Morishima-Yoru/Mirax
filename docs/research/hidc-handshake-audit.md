@@ -250,7 +250,7 @@ Controller lines 431-435 flush RTSP responses before lines 452-468 propagate UIB
 ## 7. Audit Completion Path
 
 This report was written to:
-C:/Users/Leviana/Documents/workspace/mirax-touch/docs/research/hidc-handshake-audit.md
+docs/research/hidc-handshake-audit.md
 
 **Method:** Independent read of all cited local source files (wfd.txt, wire-dump.txt, RtspSinkSession.kt, SinkConnectionController.kt, UibcTouchChannel.kt, UibcPackets.kt) before writing. No production code edits performed. No devices, builds, or git operations run.
 

@@ -2,7 +2,7 @@
 
 結論：平行視界在 Google 的對應是 Jetpack WindowManager 的 activity embedding。它以 Activity 為單位：寬時左右分欄，窄時後開的 Activity 疊在上面。但 Google 寫明它是給「難以改成單一 Activity 的多 Activity 舊 App」用的。Mirax 的設定頁在 `MainActivity` 裡，要用它得先把頁拆成 Activity。單一 Activity 的 Views App，官方的兩窗格元件是 `SlidingPaneLayout`，同樣是寬時並排、窄時疊上。推論：這是 Mirax 最小的官方做法，理由在〈對 Mirax 的推論〉。另有兩點會影響設計：依 README 的 420 dpi 換算，Fold 5 內螢幕約 829×690 dp，橫直都是 Medium 寬度；M3 Expressive 已不建議 navigation drawer。
 
-詞彙以 [CONTEXT.md](../../CONTEXT.md) 為準。這份筆記講 App 自己的版面：「頁」是 App 的一頁，「視窗」是 App 視窗，「窗格」是分欄後的一欄。「畫面」仍只指 Windows 桌面那塊。
+詞彙以 [CONTEXT.md](../CONTEXT.md) 為準。這份筆記講 App 自己的版面：「頁」是 App 的一頁，「視窗」是 App 視窗，「窗格」是分欄後的一欄。「畫面」仍只指 Windows 桌面那塊。
 
 研究日期：2026-09-30。版本與日期照當天的頁面記錄。
 

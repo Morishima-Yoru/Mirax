@@ -1,6 +1,8 @@
 # Mirax
 
-Use a supported Android device as a Windows Miracast second screen. Windows stays on the built-in **Win+K** flow. The device owns the sink: discovery, RTSP, decode, and UIBC touch/pen input.
+Use a general Android 14+ device (`minSdk = 34`) as a Windows 11 Miracast second screen. Windows stays on inbox Win+K; zero Windows driver or software. The device owns the sink: discovery, RTSP, decode, and UIBC touch/pen input.
+
+Compatibility depends on privilege availability. This is not a blanket guarantee for all stock OEM Android devices.
 
 Vocabulary: [`docs/CONTEXT.md`](docs/CONTEXT.md). Design: [`docs/design.md`](docs/design.md).
 
@@ -8,11 +10,19 @@ Vocabulary: [`docs/CONTEXT.md`](docs/CONTEXT.md). Design: [`docs/design.md`](doc
 
 | Item | Detail |
 |------|--------|
-| Device | Android 14 (API 34)+, Wi‑Fi available |
+| Device | Android 14 (API 34)+, Wi-Fi available |
 | PC | Windows 11 with inbox Win+K Miracast |
-| Privilege | Needs a supported privilege path, e.g. Shizuku (see below) |
+| Privilege | One supported privilege path below |
 
-Miracast sink advertising calls `WifiP2pManager.setWfdInfo()`, which requires `CONFIGURE_WIFI_DISPLAY` (signature / known-signer). A normal Play-signed APK alone is **not** enough.
+## Privilege mechanism
+
+Miracast sink advertising calls `WifiP2pManager.setWfdInfo()`, which requires `CONFIGURE_WIFI_DISPLAY`.
+
+Starting in Android 14, AOSP defines `CONFIGURE_WIFI_DISPLAY` as `signature|knownSigner` (`knownCerts="@array/wifi_known_signers"`, empty by default in AOSP; OEM opt-in only) and grants it to `com.android.shell` (UID 2000) via the platform `privapp-permissions-platform.xml` CTS allowlist (`ConcurrencyTest#testP2pSetWfdInfo`).
+
+A normal Play or sideloaded APK cannot call it directly. Elevated paths work via shell UID 2000 or UID 0, with no GMS requirement and no `UiAutomation` involvement.
+
+Supported paths in priority order: **Shizuku** (shell UID 2000) -> **Rooted** (`su` helper, UID 0) -> **Manual ADB helper**. Stock OEM builds granting `CONFIGURE_WIFI_DISPLAY` neither to shell nor to sideloaded APKs (without root) are out of scope.
 
 ## Install (Shizuku path, recommended)
 
@@ -23,15 +33,14 @@ Miracast sink advertising calls `WifiP2pManager.setWfdInfo()`, which requires `C
 5. On Windows, press **Win+K**, pick the device, and allow input from the device when you want touch or pen input. Enable Touch in Mirax's Picture settings, then interact with the projected Windows content; pen availability depends on the device.
 
 > The Release APK is signed with the Android debug keystore for sideload/testing only. It is not a Play Store signing key.
-> The v0.0.5 APK has a different signing certificate from v0.0.1. Android cannot update v0.0.1 in place; uninstalling the old APK first deletes its local app data.
 
 ## Other privilege paths
 
 | Privilege path | How Mirax gets the privilege |
 |--------|------------------------------|
-| **Shizuku** | Install Shizuku and authorize Mirax. Shell UID 2000 can call `setWfdInfo` on builds that still grant that permission to `com.android.shell`. |
+| **Shizuku** | Install Shizuku and authorize Mirax. Shell UID 2000 can call `setWfdInfo` on builds that grant that permission to `com.android.shell`. |
 | **Rooted** | Magisk / KernelSU / `su`. Mirax starts the helper entry as UID 0 so the sink beacon runs with full WFD permission. |
-| **Manual ADB shell** | Build and launch the helper JAR from a connected PC. This is the fallback when Shizuku and root are unavailable. |
+| **Manual ADB helper** | Build and launch the helper JAR from a connected PC. This is the fallback when Shizuku and root are unavailable. |
 
 To start the manual ADB helper from the repository root:
 
@@ -43,7 +52,7 @@ adb shell "CLASSPATH=/data/local/tmp/mirax-helper.jar app_process /system/bin me
 
 Leave the ADB shell command running while Mirax uses the helper. Mirax prefers authorized Shizuku, then its root-started helper, then this manual ADB helper.
 
-Stock OEM devices that grant `CONFIGURE_WIFI_DISPLAY` neither to shell nor to a sideloaded APK (and are not rooted) are **out of scope**.
+> Transition note: the manual `helper/build.ps1` flow is transitioning to the `:wfd-helper` Gradle task in `#91` (owned-by-C1).
 
 ## Build from source
 
@@ -57,8 +66,20 @@ Output: `app/build/outputs/apk/release/`.
 
 - [`app/`](app/) — Android sink UI and receive path
 - [`helper/`](helper/) — Privileged WFD beacon / helper entry (also compiled into the app for Shizuku user-service and root `app_process`)
-- [`scripts/`](scripts/) — Win+K helpers
+- [`scripts/`](scripts/) — Win+K helpers (transitioning to the two-tier E2E harness in `#95`, owned-by-C4)
 - [`docs/research/`](docs/research/) — Key research notes
+
+## Documentation map
+
+| Document | Purpose |
+|----------|---------|
+| [`docs/design.md`](docs/design.md) | Current architecture (Traditional Chinese) |
+| [`docs/CONTEXT.md`](docs/CONTEXT.md) | Normative vocabulary |
+| [`docs/adr/README.md`](docs/adr/README.md) | Architecture decision records |
+| [`docs/spec/`](docs/spec/) | As-built protocol and behavior specs |
+| [`docs/research/README.md`](docs/research/README.md) | Active research notes |
+| [`docs/archive/README.md`](docs/archive/README.md) | Historical Fold 5 / Samsung PoC records |
+| [`AGENTS.md`](AGENTS.md) / [`.agents/AGENTS.md`](.agents/AGENTS.md) | Agent working agreements |
 
 ## For agents
 

@@ -1,5 +1,7 @@
 # E2E Testing & Verification Guide
 
+> Transition note: this guide covers current Android app-side `adb` + `UiAutomator` procedures. It will be finalized for the Two-Tier E2E architecture (Tier 1 Synthetic Miracast Source + Tier 2 Real Win11 HITL checklist) in `#95` (owned-by-C4).
+
 This guide outlines the End-to-End (E2E) testing procedures for the Mirax application using `adb` and `UiAutomator`. It replaces legacy desktop GUI automation with reliable Android app-level automation.
 
 ---
@@ -62,9 +64,9 @@ When the stream is active and `PictureActivity` is in the foreground, assert the
 
 ### Via direct ADB Dump (Fallback)
 ```pwsh
-adb shell "uiautomator dump /sdcard/dump.xml && cat /sdcard/dump.xml" | Select-String "bounds.*\[848"
+adb shell "uiautomator dump /sdcard/dump.xml && cat /sdcard/dump.xml" | Select-String "DebugOverlayView"
 ```
-*Expected*: A node containing bounds around `[848,24][1256,776]` must be present, indicating `DebugOverlayView` is successfully drawn and not hidden.
+*Expected*: A `DebugOverlayView` (or expected debug-overlay) node must exist with visible, non-empty bounds, indicating the overlay is successfully drawn and not hidden. Never assert hardcoded single-device pixel bounds.
 
 ### Via Python UIAutomator2 (Preferred)
 Example validation script pattern:

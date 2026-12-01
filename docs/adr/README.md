@@ -1,0 +1,14 @@
+# Architecture Decision Records
+
+| ADR | Title | Status |
+| --- | --- | --- |
+| [0001](0001-standalone-sink.md) | 手機自製 Miracast Sink | 接受 |
+| [0002](0002-visible-picture-axes.md) | 偏好尺寸跟着看見的畫面 | 接受 |
+| [0003](0003-picture-scale.md) | 四種縮放，預設等比 | 接受 |
+| [0004](0004-session-decomposition.md) | Session God Module Decomposition | 接受 |
+| [0005](0005-projection-orientation-lock.md) | 投放期間才套用接收端轉向鎖定 | 接受 |
+| [0006](0006-projection-control-entry.md) | 投放控制面板使用明確入口 | 接受 |
+| [0007](0007-prevent-gesture-exit.md) | 選擇性防止系統手勢退出投放 | 提議 |
+| [0008](0008-microsoft-video-formats-support.md) | 支援微軟擴充視訊格式作為備援模式 | 接受 |
+| [0009](0009-c-standby-gyroscope-parallax.md) | C 待機主題以前後景共同視差保留內容可讀性 | 接受（Prototype） |
+| [0010](0010-standby-theme-names-and-localization.md) | Standby Formal Theme Names and Localization Policy | Accepted （native locale/layout acceptance pending） |

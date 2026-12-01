@@ -15,7 +15,7 @@ ADB 是取得 shell 身分的通道。程序若在 ADB client 關閉後仍存活
 | 平台簽章或韌體整合的 system app | 可以 | 必須由 OEM / 韌體授予。裝進 `priv-app` 本身不等於通過 `signature` 檢查 |
 | Root 或自訂系統映像 | 工程上可行 | 成本與維護最高，不是一般 APK 的發布方式 |
 
-本機 SmartMirroring manifest 自己宣告了 `CONFIGURE_WIFI_DISPLAY`，所以原廠套件具備當權限持有者的條件。沒有證據證明它提供普通 App 可穩定呼叫的公開 broker。見 [app-entrypoints.md](app-entrypoints.md)。
+本機 SmartMirroring manifest 自己宣告了 `CONFIGURE_WIFI_DISPLAY`，所以原廠套件具備當權限持有者的條件。沒有證據證明它提供普通 App 可穩定呼叫的公開 broker。見 [app-entrypoints.md](../archive/app-entrypoints.md)。
 
 當時的建議是先留在 shell UID，為 `app_process` 做可靠的脫離與重啟入口，分別驗證「關掉 ADB client 後仍在」和「重開機後如何啟動」。不要先把整套搬進普通 APK。若硬性要求不依賴 ADB、root 或韌體簽章，下一題是 Samsung 自己的元件能否打開 Sink，而不是讓一般 APK 假裝擁有 shell 權限。
 

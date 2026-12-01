@@ -1,4 +1,4 @@
-# ADR 0007: Standby Formal Theme Names and Localization Policy
+# ADR 0010: Standby Formal Theme Names and Localization Policy
 
 Status: Accepted for product naming, multilingual policy, scale units, and the extreme-inset layout policy below; complete native locale/layout acceptance remains pending.
 Date: 2026-11-01
@@ -143,7 +143,7 @@ In the 540 × 1200 px portrait **Landscape** layout at density 1.5, fontScale 1 
   Agent-written completion claims are not per-item human approval.
 - **Accessibility and proportional layout**: Actual minimum 48dp hit targets and user fontScale remain
   independent of visual-art scaling; never stretch/shrink text or shrink targets to hide failures.
-  Preserve the [proportional-layout guideline](../../.scratch/big-standby/spec.md) (line 150): with the same
+  Preserve the proportional-layout guideline (`big-standby/spec.md` scratch archive, line 150): with the same
   aspect ratio, fontScale, content, and proportionally equivalent safe areas, resolution or DPI alone must
   not change visible geometry proportions or cause reflow beyond pixel-quantization boundary effects.
   Fixed physical stage bounds with changed context
@@ -153,8 +153,7 @@ In the 540 × 1200 px portrait **Landscape** layout at density 1.5, fontScale 1 
   This criterion does not claim current Landscape/Hardline pass all DPI/resolution cases or promise universal
   fit for incompatible inputs; current stress failures remain open.
 - **No whole-foreground scrolling fallback**: The latest user decision prohibits whole-page foreground
-  scrolling. It does not delete the [limited notice exception](../../.scratch/big-standby/verification.md)
-  (line 762): FAILED/explanatory notices may move right of the broadcast button and scroll vertically only
+  scrolling. It does not delete the limited notice exception (`big-standby/verification.md` scratch archive, line 762): FAILED/explanatory notices may move right of the broadcast button and scroll vertically only
   when they cannot fit above. The notice exception does not move the dock or authorize other content to scroll.
   Outside the two collision layouts approved above, preserve normal prototype hierarchy and anchors. Further overflow behavior needs approval.
 - **Current Matter authorization and evidence limits**: Under [#38](https://github.com/Morishima-Yoru/Mirax/issues/38),
@@ -180,7 +179,7 @@ In the 540 × 1200 px portrait **Landscape** layout at density 1.5, fontScale 1 
   English under language switching, app restart, follow-system, and fallback scenarios; layout
   validation across portrait, landscape, and foldable postures; TalkBack / DPAD accessibility
   navigation; and verification of zero untranslated semantic strings.
-- **Scope Boundaries**: ADR 0006 remains historical prototype scope; its parallax motion math and
+- **Scope Boundaries**: ADR 0009 (formerly duplicate 0006) remains historical prototype scope; its parallax motion math and
   calibration are preserved. Native work follows separately approved slices; this ADR does not authorize
   new language additions, RTL layouts, or third-party rendering libraries.
 - **Copy contract**: the frozen prototype document renders its own phase copy while the native
