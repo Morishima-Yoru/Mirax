@@ -11,10 +11,17 @@ import android.util.Log;
 import me.trinitrix.mirax.shell.ShellContext;
 import me.trinitrix.mirax.wfd.PrimarySinkBeacon;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
@@ -49,8 +56,8 @@ public final class Helper {
                 return thread;
             });
 
-    /** Maximum concurrent clients; the fifth connection is rejected instead of queued. */
-    static final int MAX_CLIENTS = 4;
+    /** Maximum concurrent clients; the ninth connection is rejected instead of queued. */
+    static final int MAX_CLIENTS = 8;
     /** Cap for subprocess output; keeps a rogue child from growing the helper heap. */
     static final int PROCESS_OUTPUT_LIMIT_BYTES = 8 * 1024;
     /** Bounded wait for one privileged subprocess before the child is killed. */
@@ -73,6 +80,7 @@ public final class Helper {
             });
     private static final AtomicBoolean RUNNING = new AtomicBoolean(true);
     private static PrimarySinkBeacon beacon;
+    private static final GestureLeaseRegistry GESTURE_REGISTRY = new GestureLeaseRegistry();
 
     private Helper() {}
 
@@ -297,6 +305,38 @@ public final class Helper {
      * @throws Exception when command execution or response writing fails
      */
     static void handleCommand(String line, OutputStream out, Runnable showProjection) throws Exception {
+        handleCommand(line, out, showProjection, GESTURE_REGISTRY);
+    }
+
+    /**
+     * Dispatches one authorized frame with an injectable gesture registry for unit tests.
+     *
+     * @param line complete command frame without the newline
+     * @param out response stream
+     * @param showProjection fixed no-argument launcher
+     * @param gestures gesture lease registry for spawn and kill commands
+     * @throws Exception when command execution or response writing fails
+     */
+    static void handleCommand(String line, OutputStream out, Runnable showProjection,
+            GestureLeaseRegistry gestures) throws Exception {
+        if (line.equals("SPAWN_GESTURE_LEASE") || line.startsWith("SPAWN_GESTURE_LEASE\t")) {
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 4) {
+                writeLine(out, "ERR invalid gesture spawn");
+                return;
+            }
+            writeLine(out, gestures.spawn(fields[1], fields[2], fields[3]));
+            return;
+        }
+        if (line.equals("KILL_GESTURE_LEASE") || line.startsWith("KILL_GESTURE_LEASE\t")) {
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 2) {
+                writeLine(out, "ERR invalid gesture tag");
+                return;
+            }
+            writeLine(out, gestures.kill(fields[1]));
+            return;
+        }
         if ("UID".equals(line)) {
             writeLine(out, Integer.toString(android.os.Process.myUid()));
             return;
@@ -551,6 +591,10 @@ public final class Helper {
     private static void stopProcess() {
         RUNNING.set(false);
         try {
+            GESTURE_REGISTRY.killAll();
+        } catch (Throwable ignored) {
+        }
+        try {
             beacon.stopAdvertising();
         } catch (Throwable ignored) {
         }
@@ -568,5 +612,245 @@ public final class Helper {
     private static void writeLine(OutputStream out, String text) throws Exception {
         out.write((text + "\n").getBytes(StandardCharsets.UTF_8));
         out.flush();
+    }
+
+    /**
+     * Tracks a bounded set of gesture lease child processes.
+     *
+     * <p>Stateless with respect to PGE protection: child termination never touches
+     * the helper beacon or any armed state, and the registry only reaps zombies
+     * and prunes dead entries under lock.
+     */
+    static final class GestureLeaseRegistry {
+        /** Maximum tracked gesture children; spawn beyond this is rejected. */
+        static final int MAX_GESTURE_CHILDREN = 4;
+        private static final String GESTURE_MAIN_CLASS = "me.trinitrix.mirax.gesture.GestureLeaseSpawner";
+        private static final int TAG_MAX_LENGTH = 80;
+        private static final int NONCE_MIN_LENGTH = 32;
+        private static final int NONCE_MAX_LENGTH = 64;
+
+        /**
+         * Launches one gesture lease child process.
+         */
+        interface GestureChildLauncher {
+            /**
+             * Starts a gesture lease child for the given slot.
+             *
+             * @param slot {@code "A"} or {@code "B"}
+             * @param tag validated caller tag, never part of argv
+             * @param nonce validated lease nonce, passed via stdin only
+             * @return started child process
+             * @throws IOException when the child cannot start
+             */
+            Process launch(String slot, String tag, String nonce) throws IOException;
+        }
+
+        private final GestureChildLauncher launcher;
+        private final Map<String, Process> children = new HashMap<>();
+        private final Set<String> reservations = new HashSet<>();
+
+        GestureLeaseRegistry() {
+            this(GestureLeaseRegistry::launchProductionChild);
+        }
+
+        GestureLeaseRegistry(GestureChildLauncher launcher) {
+            this.launcher = launcher;
+        }
+
+        /**
+         * Spawns one gesture lease child for the given slot and tag.
+         *
+         * @param slot {@code "A"} or {@code "B"}
+         * @param tag caller tag, 1..80 chars of {@code [A-Za-z0-9._-]}
+         * @param nonce lowercase hex lease secret, 32..64 chars, stdin only
+         * @return {@code "OK"} or an {@code "ERR ..."} line
+         */
+        String spawn(String slot, String tag, String nonce) {
+            if (!isValidSlot(slot) || !isValidTag(tag) || !isValidNonce(nonce)) {
+                return "ERR invalid gesture spawn";
+            }
+            synchronized (this) {
+                pruneLocked();
+                Process existing = children.get(tag);
+                if ((existing != null && existing.isAlive()) || reservations.contains(tag)) {
+                    return "ERR duplicate gesture tag";
+                }
+                if (children.size() + reservations.size() >= MAX_GESTURE_CHILDREN) {
+                    return "ERR gesture limit";
+                }
+                reservations.add(tag);
+            }
+            Process child;
+            try {
+                child = launcher.launch(slot, tag, nonce);
+            } catch (IOException err) {
+                synchronized (this) {
+                    reservations.remove(tag);
+                }
+                Log.w(TAG, "gesture spawn failed tag=" + tag, err);
+                return "ERR gesture spawn failed";
+            }
+            synchronized (this) {
+                reservations.remove(tag);
+                children.put(tag, child);
+            }
+            Thread reaper = new Thread(() -> {
+                try {
+                    child.waitFor();
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                synchronized (GestureLeaseRegistry.this) {
+                    if (children.get(tag) == child) {
+                        children.remove(tag);
+                    }
+                }
+            }, "mirax-gesture-reaper-" + tag);
+            reaper.setDaemon(true);
+            reaper.start();
+            return "OK";
+        }
+
+        /**
+         * Kills only the child tracked under the given tag.
+         *
+         * @param tag caller tag to remove
+         * @return {@code "OK"} always; unknown or dead tags are idempotent
+         */
+        String kill(String tag) {
+            if (!isValidTag(tag)) {
+                return "ERR invalid gesture tag";
+            }
+            Process removed;
+            synchronized (this) {
+                removed = children.remove(tag);
+            }
+            if (removed != null) {
+                removed.destroyForcibly();
+            }
+            return "OK";
+        }
+
+        /** Kills every tracked gesture child. */
+        void killAll() {
+            List<Process> snapshot;
+            synchronized (this) {
+                snapshot = new ArrayList<>(children.values());
+                children.clear();
+            }
+            for (Process child : snapshot) {
+                try {
+                    child.destroyForcibly();
+                } catch (RuntimeException err) {
+                    Log.w(TAG, "gesture killAll failed", err);
+                }
+            }
+        }
+
+        /**
+         * Builds the production argv for a gesture lease child.
+         *
+         * @param slot {@code "A"} or {@code "B"}
+         * @param classpath resolved helper classpath
+         * @return fixed argv with caller nonce never included
+         */
+        static String[] buildGestureSpawnCommand(String slot, String classpath) {
+            String niceName = "me.trinitrix.mirax:gesture_lease_" + ("A".equals(slot) ? "a" : "b");
+            return new String[] {
+                    "app_process",
+                    "-Djava.class.path=" + classpath,
+                    "/system/bin",
+                    "--nice-name=" + niceName,
+                    GESTURE_MAIN_CLASS,
+            };
+        }
+
+        /**
+         * Starts one gesture lease child for the validated slot.
+         *
+         * @param slot {@code "A"} or {@code "B"}
+         * @param tag validated caller tag, passed via stdin only
+         * @param nonce validated lease nonce, passed via stdin only
+         * @return started child process
+         * @throws IOException when the child cannot start or rejects the payload
+         */
+        private static Process launchProductionChild(String slot, String tag, String nonce)
+                throws IOException {
+            String classpath = System.getenv("CLASSPATH");
+            if (classpath == null || classpath.isEmpty()) {
+                classpath = System.getProperty("java.class.path");
+            }
+            if (classpath == null || classpath.isEmpty()) {
+                throw new IOException("gesture spawn missing classpath");
+            }
+            Process child = new ProcessBuilder(buildGestureSpawnCommand(slot, classpath))
+                    .redirectInput(ProcessBuilder.Redirect.PIPE)
+                    .redirectOutput(new File("/dev/null"))
+                    .redirectError(new File("/dev/null"))
+                    .start();
+            String payload = slot + "\t" + nonce + "\n";
+            try (OutputStream stdin = child.getOutputStream()) {
+                stdin.write(payload.getBytes(StandardCharsets.UTF_8));
+                stdin.flush();
+            } catch (IOException err) {
+                child.destroyForcibly();
+                throw err;
+            }
+            return child;
+        }
+
+        /**
+         * @param slot candidate slot name
+         * @return whether it is exactly {@code "A"} or {@code "B"}
+         */
+        private static boolean isValidSlot(String slot) {
+            return "A".equals(slot) || "B".equals(slot);
+        }
+
+        /**
+         * @param tag candidate caller tag
+         * @return whether it is 1..80 chars of {@code [A-Za-z0-9._-]}
+         */
+        private static boolean isValidTag(String tag) {
+            if (tag == null || tag.isEmpty() || tag.length() > TAG_MAX_LENGTH) {
+                return false;
+            }
+            for (int index = 0; index < tag.length(); index++) {
+                char value = tag.charAt(index);
+                boolean word = (value >= 'A' && value <= 'Z')
+                        || (value >= 'a' && value <= 'z')
+                        || (value >= '0' && value <= '9')
+                        || value == '.' || value == '_' || value == '-';
+                if (!word) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * @param nonce candidate lease nonce
+         * @return whether it is 32..64 lowercase hex chars
+         */
+        private static boolean isValidNonce(String nonce) {
+            if (nonce == null || nonce.length() < NONCE_MIN_LENGTH
+                    || nonce.length() > NONCE_MAX_LENGTH) {
+                return false;
+            }
+            for (int index = 0; index < nonce.length(); index++) {
+                char value = nonce.charAt(index);
+                boolean hex = (value >= '0' && value <= '9')
+                        || (value >= 'a' && value <= 'f');
+                if (!hex) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /** Drops tracked children that already exited; caller must hold the registry monitor. */
+        private void pruneLocked() {
+            children.entrySet().removeIf(entry -> !entry.getValue().isAlive());
+        }
     }
 }

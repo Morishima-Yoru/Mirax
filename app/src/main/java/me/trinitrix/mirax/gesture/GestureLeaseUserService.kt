@@ -20,7 +20,7 @@ import kotlin.system.exitProcess
 import me.trinitrix.mirax.gesture.GestureLeaseState.CloseReason
 
 /**
- * Dedicated shell-only Shizuku lease watchdog, not an AMS Service or the shared WFD UserService.
+ * Dedicated privileged-UID lease watchdog, not an AMS Service or the shared WFD UserService.
  *
  * Later binding must use its own component/tag, non-daemon mode, and process suffix. No client binding
  * exists yet. This process owns no windows/InputChannels and does not indicate protection is active.
@@ -29,15 +29,27 @@ import me.trinitrix.mirax.gesture.GestureLeaseState.CloseReason
  * Future native ownership must make this process's death invalidate only its own tokens/callbacks.
  *
  * @param context Package Context supplied by Shizuku API v13's Context-constructor contract.
+ * @param allowedServiceUids Service UIDs accepted as this process and its destroy caller.
  */
-class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeaseService.Stub() {
+class GestureLeaseUserService internal constructor(
+    context: Context,
+    private val allowedServiceUids: Set<Int>,
+) : IGestureLeaseService.Stub() {
+    /**
+     * Shizuku Context-constructor contract entry; production allows privileged UIDs {0, 2000}.
+     *
+     * @param context Package Context supplied by Shizuku API v13's Context-constructor contract.
+     */
+    @Keep
+    constructor(context: Context) : this(context, ALLOWED_SERVICE_UIDS)
+
     private val packageContext = context
     private val packageManager = context.packageManager
     private val trustedAppUid: Int
 
     init {
-        if (Process.myUid() != SHELL_UID || context.packageName != APP_PACKAGE) {
-            reject("constructor requires dedicated shell UID and expected package Context")
+        if (Process.myUid() !in allowedServiceUids || context.packageName != APP_PACKAGE) {
+            reject("constructor requires dedicated privileged UID and expected package Context")
         }
         trustedAppUid = try {
             packageManager.getApplicationInfo(APP_PACKAGE, 0).uid
@@ -70,6 +82,12 @@ class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeas
         onEnabledLost = { retire(CloseReason.DESTROYED) },
         releaseHold = ::releaseWakeHold,
     )
+    private val hostDeath = AtomicReference<HostDeathLink?>(null)
+
+    /** One H-process death link attached by the privileged spawner before arm. */
+    private data class HostDeathLink(val binder: IBinder, val recipient: IBinder.DeathRecipient) {
+        val linked = AtomicBoolean(true)
+    }
 
     /**
      * One immutable Binder capability/owner pair; registration never spans the lease state's lock.
@@ -120,15 +138,15 @@ class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeas
         }
     }
 
-    /** Rejects callers before unmarshalling; reserved destroy requires shell UID and the oneway bit. */
+    /** Rejects callers before unmarshalling; reserved destroy requires privileged UID and the oneway bit. */
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
         when (code) {
             IBinder.INTERFACE_TRANSACTION -> {
-                if (Binder.getCallingUid() != SHELL_UID) enforceAppCaller()
+                if (Binder.getCallingUid() !in allowedServiceUids) enforceAppCaller()
             }
             DESTROY_TRANSACTION -> {
-                if (!permitsStockDestroy(Binder.getCallingUid(), flags)) {
-                    reject("stock destroy requires shell UID 2000 and oneway")
+                if (!permitsStockDestroy(Binder.getCallingUid(), flags, allowedServiceUids)) {
+                    reject("stock destroy requires privileged UID {0, 2000} and oneway")
                 }
             }
             else -> {
@@ -439,8 +457,46 @@ class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeas
 
     /** Retires only this helper, even before arm; onTransact separately enforces the oneway bit. */
     override fun destroy() {
-        if (Binder.getCallingUid() != SHELL_UID) reject("destroy caller is not shell UID 2000")
+        if (Binder.getCallingUid() !in allowedServiceUids) reject("destroy caller is not privileged UID {0, 2000}")
         retire(CloseReason.DESTROYED)
+    }
+
+    /**
+     * Attaches the H process-death Binder from the rendezvous publish, once, before arm.
+     *
+     * @param hostDeath Remote H death token; a local Binder or an already-retired state is rejected.
+     * @return Whether the death link is attached to a live host.
+     */
+    internal fun attachHostDeath(hostDeath: IBinder): Boolean {
+        if (hostDeath is Binder) return false
+        if (retired.get()) return false
+        val recipient = IBinder.DeathRecipient { if (!retired.get()) retire(CloseReason.OWNER_DIED) }
+        val link = HostDeathLink(hostDeath, recipient)
+        if (!this.hostDeath.compareAndSet(null, link)) return false
+        try {
+            hostDeath.linkToDeath(recipient, 0)
+        } catch (_ignored: RemoteException) {
+            unlinkHostDeath(link)
+            this.hostDeath.compareAndSet(link, null)
+            retire(CloseReason.OWNER_DIED)
+            return false
+        } catch (_ignored: RuntimeException) {
+            unlinkHostDeath(link)
+            this.hostDeath.compareAndSet(link, null)
+            return false
+        }
+        if (!hostDeath.isBinderAlive) {
+            unlinkHostDeath(link)
+            this.hostDeath.compareAndSet(link, null)
+            retire(CloseReason.OWNER_DIED)
+            return false
+        }
+        if (retired.get()) {
+            unlinkHostDeath(link)
+            this.hostDeath.compareAndSet(link, null)
+            return false
+        }
+        return true
     }
 
     /** @return Whether the fixed expected App UID still maps solely to the fixed App package. */
@@ -577,6 +633,7 @@ class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeas
         // Watchdog checkExpiry stays armed while clear() runs, bounding any stalled status-bar IPC.
         current?.disableLease?.clear()
         watchdog.removeCallbacksAndMessages(null)
+        hostDeath.getAndSet(null)?.let(::unlinkHostDeath)
         current?.let {
             it.managed.get()?.let { managed -> unlinkManagedOwner(managed) }
             unlinkRegisteredRoute(it)
@@ -585,7 +642,7 @@ class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeas
         if (snapshot != null) logState("retire", snapshot)
         else Log.i(TAG, "retire reason=$reason now=${SystemClock.elapsedRealtime()} hostDeadline=-1 " +
             "managedMainDeadline=null effectiveDeadline=-1 activeDeadline=-1")
-        // Only this dedicated shell helper exits. No App, WFD, Shizuku server or foreign cleanup.
+        // Only this dedicated privileged helper exits. No App, WFD, Shizuku server or foreign cleanup.
         val exitPosted = watchdog.post { exitProcess(0) }
         if (!exitPosted) {
             Log.e(TAG, "watchdog unavailable; exiting own helper after terminal publication")
@@ -598,8 +655,8 @@ class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeas
     /**
      * Builds the one status-bar disable lifecycle bound to this owner's exact Binder token.
      *
-     * @param current Owner whose shell UID and token authorize the disable record.
-     * @return Lease applying `disableForUser`/`disable2ForUser` under shell identity.
+     * @param current Owner whose privileged UID and token authorize the disable record.
+     * @return Lease applying `disableForUser`/`disable2ForUser` under privileged identity.
      */
     private fun statusBarDisableLease(current: Owner): StatusBarDisableLease =
         StatusBarDisableLease(
@@ -631,7 +688,7 @@ class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeas
         return false
     }
 
-    /** One reflective `IStatusBarService.disable(2)ForUser` call under shell identity. */
+    /** One reflective `IStatusBarService.disable(2)ForUser` call under privileged identity. */
     private fun setStatusBarDisable(current: Owner, mask: Int, secondary: Boolean) {
         val name = if (secondary) "disable2ForUser" else "disableForUser"
         val userId = current.uid / 100_000
@@ -664,7 +721,7 @@ class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeas
     }
 
     /**
-     * Builds and awaits the one partial wake lock as UID 2000, outside the lease lock and watchdog.
+     * Builds and awaits the one partial wake lock as a privileged UID {0, 2000}, outside the lease lock and watchdog.
      *
      * @param created Activation already linked to H. The H caller check stays outside this clear.
      * @return Whether the enabled ack still matches this live lease.
@@ -734,6 +791,16 @@ class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeas
         }
     }
 
+    /** @param link Cancels the H-process death registration at most once, outside state locks. */
+    private fun unlinkHostDeath(link: HostDeathLink) {
+        if (!link.linked.compareAndSet(true, false)) return
+        try {
+            if (!link.binder.unlinkToDeath(link.recipient, 0)) Log.d(TAG, "host death registration already gone")
+        } catch (error: NoSuchElementException) {
+            Log.d(TAG, "host death registration already unlinked", error)
+        }
+    }
+
     /** @param snapshot Actual server clock/deadline and first terminal reason, never a client estimate. */
     private fun logState(event: String, snapshot: GestureLeaseState.Snapshot) {
         Log.i(TAG, "event=$event now=${snapshot.nowMs} hostDeadline=${snapshot.hostDeadlineMs} " +
@@ -750,19 +817,22 @@ class GestureLeaseUserService @Keep constructor(context: Context) : IGestureLeas
     internal companion object {
         private const val TAG = "MiraxGestureLease"
         private const val APP_PACKAGE = "me.trinitrix.mirax"
+        private const val ROOT_UID = 0
         private const val SHELL_UID = 2000
         private const val FIRST_APP_UID = 10_000
         private const val DESTROY_TRANSACTION = 16_777_115
+        internal val ALLOWED_SERVICE_UIDS = setOf(ROOT_UID, SHELL_UID)
 
         /**
-         * Oneway has no reliable sender PID; another shell process holding this private Binder is
+         * Oneway has no reliable sender PID; another privileged process holding this private Binder is
          * indistinguishable from the stock manager. No descriptor history authenticates its identity.
          *
          * @param callerUid Actual Binder caller UID, not a client-supplied identity.
          * @param flags Actual Binder transaction flags; other bits do not replace the oneway bit.
+         * @param allowedUids Service UIDs accepted as the stock destroy caller.
          * @return Whether this transaction may request retirement of this dedicated helper only.
          */
-        internal fun permitsStockDestroy(callerUid: Int, flags: Int): Boolean =
-            callerUid == SHELL_UID && flags and IBinder.FLAG_ONEWAY != 0
+        internal fun permitsStockDestroy(callerUid: Int, flags: Int, allowedUids: Set<Int> = ALLOWED_SERVICE_UIDS): Boolean =
+            callerUid in allowedUids && flags and IBinder.FLAG_ONEWAY != 0
     }
 }

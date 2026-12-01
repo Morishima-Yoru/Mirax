@@ -204,8 +204,8 @@
     <string name="status_prevent_gesture_exit_permission_required">無法使用 · 需要 Shizuku 權限</string>
     <string name="status_prevent_gesture_exit_unsupported_sdk">無法使用 · 不支援的 Android 版本</string>
     <string name="status_prevent_gesture_exit_contract_unsupported">無法使用 · 無法在此裝置啟動保護</string>
-    <string name="status_prevent_gesture_exit_manager_unavailable">無法使用 · Shizuku 服務未執行</string>
-    <string name="status_prevent_gesture_exit_wrong_uid">無法使用 · Shizuku 必須以 shell（UID 2000）執行</string>
+    <string name="status_prevent_gesture_exit_manager_unavailable">無法使用 · 保護服務未執行</string>
+    <string name="status_prevent_gesture_exit_wrong_uid">無法使用 · 保護服務須以 UID 0 或 2000 執行</string>
     <string name="status_prevent_gesture_exit_root_failed">無法使用 · 無法取得系統視窗能力</string>
     <string name="status_prevent_gesture_exit_binding_lost">無法使用 · 特權服務已中斷</string>
     <string name="status_prevent_gesture_exit_cleanup_failed">無法使用 · 保護視窗清理失敗</string>

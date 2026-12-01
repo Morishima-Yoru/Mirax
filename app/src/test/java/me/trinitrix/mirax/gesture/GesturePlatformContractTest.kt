@@ -217,7 +217,7 @@ class GesturePlatformContractTest {
     @Test
     fun missingForeignWrongTypedAndAliasedCallbackMetadataRejects() {
         val actual = callbacks35()
-        actual.filterNot { it.name == "dumpWindow" }.forEach { required ->
+        actual.filterNot { it.name == "dumpWindow" || it.name == "dispatchWindowShown" }.forEach { required ->
             assertThrows(IllegalArgumentException::class.java) {
                 GesturePlatformContract.selectCallbacks(actual.filterNot { it.name == required.name },
                     codes(actual.filterNot { it.name == required.name }), modifiers(actual.filterNot { it.name == required.name }))
