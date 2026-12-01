@@ -193,6 +193,27 @@ class PicturePlacementTest {
     }
 
     @Test
+    fun inputFrame_refreshOnlySameSizeCommitsOnMatchingLayout() {
+        val frames = PictureTouchMap.AppliedFrameState()
+        val mode60 = VideoMode(width = 2176, height = 1812, refreshHz = 60)
+        val mode30 = VideoMode(width = 2176, height = 1812, refreshHz = 30)
+        frames.publish(
+            PictureTouchMap.AppliedFrame(mode60, left = 0, top = 0, width = 2176, height = 1812),
+        )
+        frames.layoutApplied(width = 2176, height = 1812)
+        assertThat(frames.admit(mode60)).isNotNull()
+
+        assertThat(frames.publish(
+            PictureTouchMap.AppliedFrame(mode30, left = 0, top = 0, width = 2176, height = 1812),
+        )).isTrue()
+        assertThat(frames.admit(mode30)).isNull()
+
+        frames.layoutApplied(width = 2176, height = 1812)
+        assertThat(frames.admit(mode30)).isNotNull()
+        assertThat(frames.pixelFor(frames.appliedGeneration(), 500f, 500f)).isNotNull()
+    }
+
+    @Test
     fun inputFrame_pixelForAdmitsOnlyCurrentGenerationCoords() {
         val frames = PictureTouchMap.AppliedFrameState()
         val oldMode = VideoMode(width = 1000, height = 1000, refreshHz = 60)

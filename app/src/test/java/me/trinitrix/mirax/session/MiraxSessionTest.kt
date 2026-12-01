@@ -1118,11 +1118,12 @@ class MiraxSessionTest {
         assertThat(H264Level51.fits(VideoMode(2560, 1440, 60))).isTrue()
 
         session.handle(SessionAction.BecameDiscoverable)
+        val frozen = session.snapshot().connectionOfferModes
         val generationBefore = session.selectedModeGeneration
         session.handle(SessionAction.SourceSelectedMode(VideoMode(2560, 1440, 60)))
         assertThat(session.snapshot().selectedMode).isNull()
         assertThat(session.selectedModeGeneration).isEqualTo(generationBefore)
-        assertThat(session.snapshot().connectionOfferModes).isEqualTo(advertised)
+        assertThat(session.snapshot().connectionOfferModes).isEqualTo(frozen)
 
         session.handle(SessionAction.SourceSelectedMode(VideoMode(2176, 1812, 60)))
         assertThat(session.snapshot().selectedMode).isEqualTo(VideoMode(2176, 1812, 60))
@@ -1705,6 +1706,14 @@ class MiraxSessionTest {
         session.handle(SessionAction.SourceSelectedMode(remapped))
         assertThat(session.snapshot().selectedMode).isEqualTo(remapped)
         assertThat(session.selectedModeGeneration).isEqualTo(generationBefore + 1)
+    }
+
+    @Test
+    fun touchEnabled_becameDiscoverable_contains30HzRemap() {
+        val session = sessionWithBroadcast()
+        session.handle(SessionAction.CommitPreferredModeText("2176×1812@60"))
+        session.handle(SessionAction.BecameDiscoverable)
+        assertThat(session.snapshot().connectionOfferModes).contains(VideoMode(2176, 1812, 30))
     }
 
     @Test

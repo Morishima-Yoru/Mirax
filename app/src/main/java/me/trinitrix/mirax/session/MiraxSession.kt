@@ -150,10 +150,10 @@ class MiraxSession(
                     >()
             }
             SessionAction.BecameDiscoverable -> {
-                activeConnection.freezeConnectionAdvertisedModes(caps.resolveNextAdvertisementModes())
+                activeConnection.freezeConnectionAdvertisedModes(advertisementModesWithTouchRemap(caps.resolveNextAdvertisementModes()))
             }
             SessionAction.PrePlayProgress -> {
-                activeConnection.onPrePlayProgress(caps.resolveNextAdvertisementModes())
+                activeConnection.onPrePlayProgress(advertisementModesWithTouchRemap(caps.resolveNextAdvertisementModes()))
             }
             is SessionAction.SourceSelectedMode -> {
                 val mode = action.mode
@@ -173,7 +173,7 @@ class MiraxSession(
             is SessionAction.BeginConnectionRun -> {
                 sourceNameGeneration++
                 sourceDeviceName = null
-                activeConnection.onPrePlayProgress(caps.resolveNextAdvertisementModes())
+                activeConnection.onPrePlayProgress(advertisementModesWithTouchRemap(caps.resolveNextAdvertisementModes()))
                 diagnostics.beginRun(action.remoteHost, configurationBackup())
                 connectionHistory.start(action.remoteHost, configurationBackup())
             }
@@ -540,13 +540,7 @@ fun snapshot(): SessionSnapshot {
             caps.resolveNextAdvertisementModes()
         }
         // Mirror SinkConnectionController remappedInteractiveRefresh with INTERACTIVE_MAX_FPS=30 so frozen set equals M3 answer.
-        val finalOfferedModes = if (display.touchEnabled) {
-            baseOfferedModes + baseOfferedModes.filter { it.refreshHz > 30 }.mapNotNull {
-                PreferredModeCorrection.correct(it.width, it.height, 30)
-            }.toSet()
-        } else {
-            baseOfferedModes
-        }
+        val finalOfferedModes = advertisementModesWithTouchRemap(baseOfferedModes)
         val preferredMode = configuredPreferred ?: injectedMode
         activeConnection.freezeOffer(
             offeredModes = finalOfferedModes,
@@ -554,6 +548,17 @@ fun snapshot(): SessionSnapshot {
             touchEnabled = display.touchEnabled,
             rotationDegrees = pictureRotationDegrees,
         )
+    }
+
+    /**
+     * Add interactive @30 remap variants so the frozen set equals the M3 answer.
+     * Mirrors SinkConnectionController remappedInteractiveRefresh with INTERACTIVE_MAX_FPS=30.
+     */
+    private fun advertisementModesWithTouchRemap(base: Set<VideoMode>): Set<VideoMode> {
+        if (!display.touchEnabled) return base
+        return base + base.filter { it.refreshHz > 30 }.mapNotNull {
+            PreferredModeCorrection.correct(it.width, it.height, 30)
+        }.toSet()
     }
 
     private fun modeFromWmSize(

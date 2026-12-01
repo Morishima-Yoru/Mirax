@@ -39,6 +39,7 @@ import me.trinitrix.mirax.session.PictureContactState
 import me.trinitrix.mirax.session.PictureRotationReport
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.PictureTouchMap
+import me.trinitrix.mirax.session.H264Level51
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionSnapshot
@@ -223,8 +224,17 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     Log.w("PictureActivity", "decoder format ${mode.format()} not in advertised set, ignoring")
                     return@runOnUiThread
                 }
+                if (!H264Level51.fits(mode)) {
+                    Log.w("PictureActivity", "decoder format ${mode.format()} exceeds Level 5.1, ignoring")
+                    return@runOnUiThread
+                }
                 session.handle(SessionAction.SourceSelectedMode(mode))
-                if (snapshot.touchEnabled) UibcTouchChannel.setPictureSize(w, h)
+                val after = session.snapshot()
+                if (after.selectedMode != mode) {
+                    Log.w("PictureActivity", "decoder format ${mode.format()} rejected by session, ignoring")
+                    return@runOnUiThread
+                }
+                if (after.touchEnabled) UibcTouchChannel.setPictureSize(w, h)
                 bufferW = w
                 bufferH = h
                 layoutPicture()
@@ -1186,6 +1196,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         } else if (newLayout) {
             // Same-size placement changes still need a real layout callback before input resumes.
             surfaceView.requestLayout()
+            // Same-size refresh-only needs immediate commit, view size unchanged so safe.
+            pictureInputFrames.layoutApplied(targetW, targetH)
         }
         val fixedW = if (bufferW > 0) bufferW else pictureW
         val fixedH = if (bufferH > 0) bufferH else pictureH
@@ -1387,9 +1399,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (!wasHovering) {
                     return
                 }
-                val pixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index))
-                val x = pixel?.first ?: 0
-                val y = pixel?.second ?: 0
+                val pixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index)) ?: return
+                val x = pixel.first
+                val y = pixel.second
                 UibcTouchChannel.submitPen(
                     UibcPenContact(
                         x = x,
@@ -1464,10 +1476,13 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val index = event.actionIndex
                 if (!isStylus(event, index)) {
-                    pictureContacts.touchDown(
-                        event.getPointerId(index), isInsideVisiblePicture(event.getX(index), event.getY(index)),
-                        UibcTouchChannel.touchSlotLimit(),
-                    )
+                    val downPixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index))
+                    if (downPixel != null) {
+                        pictureContacts.touchDown(
+                            event.getPointerId(index), isInsideVisiblePicture(event.getX(index), event.getY(index)),
+                            UibcTouchChannel.touchSlotLimit(),
+                        )
+                    }
                 }
                 submitContacts(event, generation, liftingPointerId = null)
             }

@@ -1395,6 +1395,7 @@ object SinkConnectionController {
             }
         }
         if (!latch.await(2, TimeUnit.SECONDS) || box.get() == null) {
+            Log.w(TAG, "connection offer fallback diverged from frozen session set")
             val preferred = fallbackPreferred?.takeIf { it in fallback.modes }
                 ?: fallback.modes.firstOrNull { !WfdVideoFormatCodec.isStandardMode(it) }
             return ConnectionOffer(
