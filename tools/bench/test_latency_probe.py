@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -19,6 +21,7 @@ from latency_probe import (  # noqa: E402
     _save_extend_json,
     analyze_run_dir,
     calibrate_qpc_to_trace_clock,
+    check_powercfg,
     compute_clock_anchor,
     detect_visual_spikes,
     extract_pes_frames,
@@ -372,6 +375,65 @@ class ExtendHelperTests(unittest.TestCase):
             with self.assertRaises(LiveError):
                 _save_extend_json(Path(directory), "y.json",
                                   "[1, 2]")
+
+
+class PowercfgTests(unittest.TestCase):
+    """Check the read-only power guard without invoking pwsh."""
+
+    def setUp(self) -> None:
+        kernel32 = self.enterContext(
+            patch("latency_probe.ctypes.windll", create=True)).kernel32
+        kernel32.GetConsoleOutputCP.return_value = 950
+
+    def test_accepts_zero_ac_in_english_and_traditional_chinese(self) -> None:
+        english = ("    Current AC Power Setting Index: 0x00000000\r\n"
+                   "    Current DC Power Setting Index: 0x0000012c\r\n")
+        zh_tw = ("    目前的 AC 電源設定索引: 0x00000000\r\n"
+                 "    目前的 DC 電源設定索引: 0x00000078\r\n")
+        with patch("latency_probe.subprocess.run", side_effect=[
+            CompletedProcess([], 0, output.encode("cp950"))
+            for output in (english, zh_tw, english)
+        ]) as run:
+            check_powercfg()
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["pwsh", "-NoProfile", "-Command",
+             "powercfg /query SCHEME_CURRENT SUB_VIDEO VIDEOIDLE"],
+            ["pwsh", "-NoProfile", "-Command",
+             "powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE"],
+            ["pwsh", "-NoProfile", "-Command",
+             "powercfg /query SCHEME_CURRENT SUB_SLEEP HIBERNATEIDLE"],
+        ])
+        self.assertEqual([call.kwargs for call in run.call_args_list],
+                         [{"capture_output": True, "timeout": 15,
+                           "check": False}] * 3)
+
+    def test_rejects_unsafe_or_failed_query_without_repair(self) -> None:
+        ac = b"    Current AC Power Setting Index:"
+        zero = ac + b" 0x00000000\n"
+        dc_zero = b"    Current DC Power Setting Index: 0x00000000\n"
+        other_zeros = b"    Minimum Possible Setting: 0x00000000\n" + dc_zero
+        for case, code, output in (
+            ("nonzero", 0, ac + b" 0x00000078\n" + dc_zero),
+            ("missing", 0, other_zeros),
+            ("ambiguous", 0, zero + zero + other_zeros),
+            ("malformed duplicate", 0, zero + ac + b"\n" + other_zeros),
+            ("split line", 0, ac + b"\n0x00000000\n" + other_zeros),
+            ("trailing text", 0, ac + b" 0x00000000 junk\n" + other_zeros),
+            ("unknown label", 0,
+             b"    Minimum AC: 0x00000000\n" + other_zeros),
+            ("invalid CP950", 0, zero + b"\xa5"),
+            ("failed", 1, zero),
+        ):
+            with self.subTest(case=case), patch(
+                "latency_probe.subprocess.run",
+                return_value=CompletedProcess([], code, output),
+            ) as run:
+                with self.assertRaisesRegex(LiveError, r"\bVIDEOIDLE\b"):
+                    check_powercfg()
+                self.assertEqual([call.args[0] for call in run.call_args_list],
+                                 [["pwsh", "-NoProfile", "-Command",
+                                   "powercfg /query SCHEME_CURRENT "
+                                   "SUB_VIDEO VIDEOIDLE"]])
 
 
 if __name__ == "__main__":

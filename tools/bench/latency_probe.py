@@ -849,32 +849,43 @@ POWERCFG_KEYS: Final[tuple[tuple[str, str, str], ...]] = (
     ("SUB_SLEEP", "STANDBYIDLE", "standby"),
     ("SUB_SLEEP", "HIBERNATEIDLE", "hibernate"),
 )
+POWERCFG_AC_ZERO_RE: Final[re.Pattern[str]] = re.compile(
+    r"\s*(?:Current AC Power Setting Index|目前(?:的)?\s*AC\s*電源設定索引)"
+    r"\s*[:：]\s*0x00000000\s*", re.IGNORECASE)
 
 
 def _powercfg_ac_zero(sub: str, key: str) -> bool:
-    """Check the AC value line of one powercfg query is zero."""
-    out = run_cmd(["pwsh", "-NoProfile", "-Command",
-                   f"powercfg /query SCHEME_CURRENT {sub} {key}"],
-                  timeout=15)
-    lines = out.splitlines()
-    for idx, line in enumerate(lines):
-        if re.search(r"\bAC\b", line, re.IGNORECASE) is not None:
-            window = "\n".join(lines[idx:idx + 3])
-            if "0x00000000" in window:
-                return True
-            return False
-    return "0x00000000" in out
+    """Require one unambiguous current AC index of zero from a query."""
+    try:
+        done = subprocess.run(
+            ["pwsh", "-NoProfile", "-Command",
+             f"powercfg /query SCHEME_CURRENT {sub} {key}"],
+            capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise LiveError(f"powercfg {key} query unavailable") from error
+    if done.returncode != 0:
+        raise LiveError(f"powercfg {key} query exit code {done.returncode}")
+    # Native powercfg output follows the console code page, not pwsh UTF-8.
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    code_page = kernel32.GetConsoleOutputCP() or kernel32.GetOEMCP()
+    try:
+        out = done.stdout.decode(f"cp{code_page}")
+    except (LookupError, UnicodeDecodeError) as error:
+        raise LiveError(
+            f"powercfg {key}: invalid CP{code_page} output") from error
+    # Count malformed AC lines too, so a valid row cannot mask ambiguity.
+    ac_lines = [line for line in out.splitlines()
+                if re.search(r"\bAC\b", line, re.ASCII | re.IGNORECASE)]
+    return (len(ac_lines) == 1
+            and POWERCFG_AC_ZERO_RE.fullmatch(ac_lines[0]) is not None)
 
 
 def check_powercfg() -> None:
-    """Require AC VIDEO/STANDBY/HIBERNATE idle == 0, else set AC 0."""
+    """Require AC VIDEO/STANDBY/HIBERNATE idle == 0 without repairs."""
     for sub, key, _ in POWERCFG_KEYS:
-        if _powercfg_ac_zero(sub, key):
-            continue
-        run_cmd(["pwsh", "-NoProfile", "-Command",
-                 f"powercfg /change {key.lower()} 0"], timeout=15)
         if not _powercfg_ac_zero(sub, key):
-            raise LiveError("powercfg AC idle must be 0 (never)")
+            raise LiveError(
+                f"powercfg {key}: expected one current AC index of 0x00000000")
 
 
 def make_run_dir() -> Path:
