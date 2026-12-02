@@ -43,6 +43,9 @@ SCRIPT: Final[Path] = Path(__file__).resolve(
 ).parents[2] / "scripts" / "click-phh-evidence.ps1"
 SENTINEL: Final[str] = "files/trace_next_session"
 RESERVATION_DIR: Final[str] = "files/.trace_reservation"
+_RESERVATION_UNAVAILABLE: Final[str] = (
+    "--reservation unavailable: the debug APK requires a regular "
+    f"{SENTINEL} file")
 BOUNDS: Final[re.Pattern[str]] = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 TOKEN: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{32}\n?")
 CAST_GUARD_REASONS: Final[tuple[str, ...]] = tuple(dict.fromkeys(
@@ -1098,10 +1101,13 @@ def passive_reverse_rows(device: PassiveDevice) -> list[list[str]]:
     return [row for row in rows if TRACE_ENDPOINT in row[1:]]
 
 
-def require_free_sentinel(device: PassiveDevice) -> None:
-    """Require an absent sentinel, not an empty file or a dangling link."""
-    device.private_shell(f"test ! -L files && test ! -e {SENTINEL} "
-                         f"&& test ! -L {SENTINEL}")
+def require_free_sentinel(device: PassiveDevice, *,
+                          reservation: bool = False) -> None:
+    """Refuse prior entries, including dangling links, for this mode."""
+    script = f"test ! -L files && {reservation_absent(SENTINEL)}"
+    if reservation:
+        script += f" && {reservation_absent(RESERVATION_DIR)}"
+    device.private_shell(script)
 
 
 def cleanup_passive_sentinel(device: PassiveDevice, stage: str,
@@ -1196,8 +1202,9 @@ class PassiveReservation:
         """Publish only an exclusive root, exact token, and empty ready."""
         self.root_attempted = True
         output = device.private_shell(
-            f"umask 077 && {RESERVATION_PARENT} && mkdir {RESERVATION_DIR} && "
-            f"test ! -L {SENTINEL} && test -d {SENTINEL} && "
+            f"umask 077 && {RESERVATION_PARENT} && "
+            f"mkdir -- {RESERVATION_DIR} && test ! -L {RESERVATION_DIR} && "
+            f"test -d {RESERVATION_DIR} && "
             f"{reservation_stat(RESERVATION_DIR)}")
         self.root = self.dir_stamp(output)
         path = RESERVATION_TOKEN
@@ -1228,16 +1235,6 @@ class PassiveReservation:
             f"test ! -L {path} && test -d {path} && {reservation_stat(path)}",
             input_text=token)
         self.ready = self.dir_stamp(output)
-
-        # App contract: the sentinel is a REGULAR file of exactly 32
-        # lowercase hex bytes, never a directory and never a symlink
-        # (TraceControl.consumeNextSession rejects both silently).
-        device.private_shell(
-            f"umask 077; {self.root_guard()}; "
-            f"if test -e {SENTINEL}; then exit 1; fi; "
-            f"cat > {SENTINEL}; test -f {SENTINEL}; test ! -L {SENTINEL}; "
-            f"test \"$(wc -c < {SENTINEL})\" -eq 32; cmp {SENTINEL} -",
-            input_text=token)
 
     def verify_ready(self, device: PassiveDevice) -> None:
         """Check all three identities after the final mkdir acknowledgment."""
@@ -1278,7 +1275,7 @@ class PassiveReservation:
             else:
                 steps.append(f"if ! ({absent}); then "
                              f"{guard} || exit 1; {remove} -- {path}; fi")
-        steps.extend((f"{root_guard} || exit 1", f"rmdir {RESERVATION_DIR}",
+        steps.extend((f"{root_guard} || exit 1", f"rmdir -- {RESERVATION_DIR}",
                       reservation_absent(RESERVATION_DIR)))
         device.private_shell("; ".join(steps), input_text=self.body)
 
@@ -1386,9 +1383,9 @@ def reap_passive_token(run_dir: Path, token_file: Path | None,
 def run_passive(serial: str, expected: str, run_dir: Path,
                 transport_id: str | None = None, *,
                 reservation: bool = False) -> Path:
-    """Arm one next session on a fixed, operator-serialized transport."""
-    if reservation and transport_id is None:
-        raise SmokeError("reservation requires the Parent transport lease")
+    """Arm one next session through the supported regular sentinel."""
+    if reservation:
+        raise SmokeError(_RESERVATION_UNAVAILABLE)
     deadline = time.monotonic() + PASSIVE_SECONDS
     started_utc = datetime.now(UTC)
     lease = (TransportLease.create(run_dir) if transport_id is None else
@@ -1398,22 +1395,22 @@ def run_passive(serial: str, expected: str, run_dir: Path,
         fixed = lease.verify(serial, transport_id, deadline)
         device = PassiveDevice(serial, deadline, lease=lease,
                                transport_id=fixed)
-        return capture_passive(device, lease, fixed, expected, run_dir,
-                               started_utc, reservation=reservation)
+        return _capture_passive(device, lease, fixed, expected, run_dir,
+                                started_utc)
     finally:
         lease.close()
 
 
-def capture_passive(device: PassiveDevice, lease: TransportLease, fixed: str,
-                    expected: str, run_dir: Path, started_utc: datetime, *,
-                    reservation: bool = False) -> Path:
-    """Keep capture resources exclusive; only the app consumes the sentinel."""
+def _capture_passive(device: PassiveDevice, lease: TransportLease, fixed: str,
+                     expected: str, run_dir: Path, started_utc: datetime, *,
+                     reservation: bool = False) -> Path:
+    """Capture exclusively; reservation is exercised only by offline tests."""
     deadline = device.deadline
     try:
         passive_run_directory(run_dir)
         uid = verify_passive_apk(device, expected)
         device.require_idle()
-        require_free_sentinel(device)
+        require_free_sentinel(device, reservation=reservation)
         if passive_reverse_rows(device):
             raise SmokeError("trace reverse port already owned")
         time_left(deadline, PASSIVE_SECONDS)
@@ -1476,7 +1473,7 @@ def capture_passive(device: PassiveDevice, lease: TransportLease, fixed: str,
         if len(listed) != 1 or listed[0][1:] != [TRACE_ENDPOINT] * 2:
             raise SmokeError("created reverse mapping not verified")
         reverse = listed
-        require_free_sentinel(device)
+        require_free_sentinel(device, reservation=reservation)
         if reserved is not None:
             reserved.arm(device, token)
         else:
@@ -1493,11 +1490,12 @@ def capture_passive(device: PassiveDevice, lease: TransportLease, fixed: str,
                 input_text=token)
             if body != token:
                 raise SmokeError("staged sentinel verification failed")
+            # Publish the app's regular file without replacing prior entries.
             sentinel_attempted = True
             device.private_shell(
                 f"set -e; test ! -L files; test ! -L {stage}; "
                 f"test ! -L {staged}; test -f {staged}; "
-                f"set -C; cat {staged} > {SENTINEL}")
+                f"ln -T -- {staged} {SENTINEL}")
             readback = (
                 f"test ! -L files && test ! -L {SENTINEL} && "
                 f"test -f {SENTINEL} && test {SENTINEL} -ef {staged} && "
@@ -1557,7 +1555,7 @@ def capture_passive(device: PassiveDevice, lease: TransportLease, fixed: str,
                 reserved.cleanup(device)
             except (Exception, KeyboardInterrupt) as error:
                 record(error, "reservation cleanup unverified; possible "
-                       f"residue at {SENTINEL}: ")
+                       f"residue at {RESERVATION_DIR}: ")
         if cleanup_allowed and stage is not None:
             if sentinel_attempted and token is not None:
                 try:
@@ -1682,10 +1680,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--transport-id", help="attach to the parent's lease")
     parser.add_argument("--reservation", action="store_true",
-                        help="opt into directory arming and Parent HMAC grant")
+                        help="directory arming and Parent HMAC grant "
+                             "(unavailable with the current debug APK)")
     args = parser.parse_args(argv)
-    if args.reservation and (not args.passive or args.transport_id is None):
-        parser.error("--reservation requires --passive and --transport-id")
+    if args.reservation:
+        parser.error(_RESERVATION_UNAVAILABLE)
     if args.passive:
         if (not args.run or not args.serial or not args.serial.strip()
                 or not args.expected_apk_sha256
@@ -1701,8 +1700,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--transport-id requires a canonical positive uint64")
         try:
             path = run_passive(args.serial, args.expected_apk_sha256,
-                               args.run_dir, args.transport_id,
-                               reservation=args.reservation)
+                               args.run_dir, args.transport_id)
             print(f"summary: {path}")
         except SmokeError as error:
             print(f"INCOMPLETE: {error}", file=sys.stderr)

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import hashlib
+from collections.abc import Callable
+from contextlib import closing
+from datetime import UTC, datetime
 from io import StringIO
 import os
 import re
@@ -1011,6 +1014,7 @@ class PassiveTests(unittest.TestCase):
         self.addressed: list[str] = []
         self.sent: list[tuple[str, ...]] = []
         self.sentinel: str | None = None
+        self.sentinel_linked = False
         self.reservation_case: str | None = None
         self.reservation_root: str | None = None
         self.reservation_body: bytes | None = None
@@ -1026,7 +1030,7 @@ class PassiveTests(unittest.TestCase):
         self.stage_dir: str | None = None
         self.stage_body: str | None = None
         self.interrupt_stage_write = False
-        self.foreign_sentinel_on_publish = False
+        self.foreign_sentinel_on_publish: str | None = None
         self.withhold_ready = False
         self.extra_token = False
         self.changed_after_ready = False
@@ -1151,7 +1155,8 @@ class PassiveTests(unittest.TestCase):
                 self.events.append("observed")
                 activity = "PictureActivity" if self.picture else activity
                 if not self.stall:
-                    self.sentinel = None  # Only the fake app consumes it.
+                    # Only the fake app consumes it.
+                    self.sentinel, self.sentinel_linked = None, False
             result = (f"  mCurrentFocus=Window{{1 u0 "
                       f"{smoke.PACKAGE}/.{activity}}}")
         elif request == ("reverse", "--list"):
@@ -1164,6 +1169,8 @@ class PassiveTests(unittest.TestCase):
             self.assertFalse(self.ready.exists())
             self.events.append("reverse create")
             self.reverse = self.PAIR
+            if self.reservation_case == "late sentinel":
+                self.sentinel = "foreign"
             self.replace_at("after reverse")
             if self.lost_reverse_ack:
                 raise subprocess.TimeoutExpired(args, timeout)
@@ -1175,7 +1182,9 @@ class PassiveTests(unittest.TestCase):
                 self.reverse = ""
         elif request[:2] == ("shell", "-T") and len(request) == 3:
             script = request[2]
+            sentinel = smoke.SENTINEL
             self.assertIn(f"run-as {smoke.PACKAGE} sh -c ", script)
+            self.assertNotIn(f"> {sentinel}", script)
             if self.reservation_case is not None:
                 return self.reservation_shell(args, script, input, timeout)
             stage = self.STAGING.search(script)
@@ -1187,31 +1196,39 @@ class PassiveTests(unittest.TestCase):
                 self.assertEqual(self.stage_dir, stage[0])
                 self.stage_dir = self.stage_body = None
             elif stage and "ln -T --" in script:
+                staged = f"{stage[0]}/token"
+                self.assertTrue(script.endswith(f"ln -T -- {staged} "
+                                                f"{sentinel}'"), script)
+                self.assertIn(f"test ! -L {staged}; test -f {staged};", script)
                 self.assertEqual(self.stage_dir, stage[0])
                 self.assertEqual(self.stage_body, self.TOKEN)
-                if self.foreign_sentinel_on_publish:
-                    self.sentinel = "foreign"
+                if self.foreign_sentinel_on_publish is not None:
+                    self.sentinel = self.foreign_sentinel_on_publish
+                    self.sentinel_linked = False
                     code = 1
                 else:
                     self.assertIsNone(self.sentinel)
-                    self.sentinel = self.stage_body
+                    self.sentinel, self.sentinel_linked = self.stage_body, True
                     self.events.append("sentinel create")
-            elif "set -C" in script:
+            elif stage and "set -C" in script:
                 self.assertFalse(self.ready.exists())
                 self.assertEqual(self.reverse, self.PAIR)
                 self.assertIsNone(self.sentinel)
                 self.assertEqual(input, self.TOKEN.encode())
-                body = self.TOKEN[:5] if self.interrupt_stage_write else (
-                    self.TOKEN)
-                if stage:
-                    self.assertEqual(self.stage_dir, stage[0])
-                    self.stage_body = result = body
-                else:
-                    self.sentinel = body
-                    self.events.append("sentinel create")
+                self.assertEqual(self.stage_dir, stage[0])
+                self.assertIn(f"cat > {stage[0]}/token", script)
+                self.stage_body = result = (self.TOKEN[:5]
+                                            if self.interrupt_stage_write
+                                            else self.TOKEN)
                 if self.interrupt_stage_write:
                     raise subprocess.TimeoutExpired(args, timeout)
-            elif "rm --" in script:
+            elif stage and f"rm -- {sentinel}" in script:
+                self.assertIn(f"test ! -L {sentinel}; test -f {sentinel};",
+                              script)
+                self.assertIn(f"test {sentinel} -ef {stage[0]}/token;", script)
+                self.assertIn(f'test "$(wc -c < {sentinel})" -eq 32;', script)
+                self.assertIn(f'test "$(cat {sentinel})" = "$expected"; '
+                              f"rm -- {sentinel}", script)
                 self.assertEqual(input, self.TOKEN.encode())
                 self.events.append("sentinel cleanup check")
                 if self.observation_peer is not None:
@@ -1224,17 +1241,25 @@ class PassiveTests(unittest.TestCase):
                             except smoke.SmokeError as error:
                                 self.disarmed_at_cleanup = (
                                     str(error) == "passive capture not armed")
-                if self.sentinel in (None, self.TOKEN):
-                    self.sentinel = None
+                if self.sentinel_linked and self.sentinel == self.TOKEN:
+                    self.sentinel, self.sentinel_linked = None, False
                 else:
-                    code = 1
-            elif "cat " + smoke.SENTINEL in script:
+                    code = int(self.sentinel is not None)
+            elif stage and f"cat {sentinel}" in script:
+                self.assertIn(f"test ! -L {sentinel} && test -f {sentinel} && "
+                              f"test {sentinel} -ef {stage[0]}/token", script)
+                self.assertIn(f'test "$(wc -c < {sentinel})" -eq 32', script)
                 self.assertFalse(self.ready.exists())
                 self.events.append("sentinel verified")
                 self.replace_at("before ready")
+                code = int(not self.sentinel_linked)
                 result = self.sentinel or ""
             else:
-                code = int(self.sentinel is not None)
+                path = stage[0] if stage else sentinel
+                self.assertTrue(script.endswith(f"test ! -e {path} && "
+                                                f"test ! -L {path}'"), script)
+                code = int((self.stage_dir if stage else self.sentinel)
+                           is not None)
         else:
             self.fail(f"Unexpected subprocess command: {request!r}")
         return subprocess.CompletedProcess(args, code, result.encode(),
@@ -1263,6 +1288,8 @@ class PassiveTests(unittest.TestCase):
         elif f"mkdir -- {root}" in script:
             self.events.append("reservation mkdir")
             self.assertIn("umask 077", script)
+            self.assertIn(f"mkdir -- {root} && test ! -L {root} && "
+                          f"test -d {root} && stat -c", script)
             if case is not None and case.startswith("race "):
                 self.reservation_root = case
                 rc = 1
@@ -1313,8 +1340,13 @@ class PassiveTests(unittest.TestCase):
                     self.reservation_root = self.reservation_body = None
                     self.reservation_marker = False
         else:
-            self.assertIn(f"test ! -e {root} && test ! -L {root}", script)
-            rc = int(self.reservation_root is not None)
+            sentinel = smoke.SENTINEL
+            self.assertTrue(script.endswith(
+                f"test ! -L files && test ! -e {sentinel} && "
+                f"test ! -L {sentinel} && test ! -e {root} && "
+                f"test ! -L {root}'"), script)
+            rc = int(self.reservation_root is not None or
+                     self.sentinel is not None)
         return subprocess.CompletedProcess(args, rc, output, b"")
 
     def launch(self, args: list[str], *, stdin: int, stdout: BinaryIO,
@@ -1350,7 +1382,7 @@ class PassiveTests(unittest.TestCase):
             self.replace_at("before cleanup")
             if self.changed_after_ready:
                 self.reverse = f"UsbFfs {self.PORT} tcp:36999\n"
-                self.sentinel = "af" * 16
+                self.sentinel, self.sentinel_linked = "af" * 16, False
                 self.token_file.write_text(self.sentinel, encoding="ascii")
             path = self.token_file.with_suffix(".csv")
             if self.artifact != "missing":
@@ -1408,18 +1440,31 @@ class PassiveTests(unittest.TestCase):
                           self.child.terminate, self.child.kill):
             forbidden.assert_not_called()
 
-    def reservation_argv(self, case: str
-                         ) -> tuple[list[str], smoke.TransportLease]:
-        """Use the candidate via an attached lease, not a legacy fallback."""
+    def reservation_fixture(
+        self, case: str
+    ) -> tuple[Callable[[], Path], smoke.TransportLease]:
+        """Exercise the directory protocol below the public entry guards."""
         self.reservation_case = case
-        argv = self.argv + ["--transport-id", self.FIXED, "--reservation"]
-        return argv, self.parent_lease()
+        parent = self.parent_lease()
 
-    def test_reservation_candidate_arms_only_by_directory_publication(
-            self) -> None:
-        """The hardlink path cannot satisfy the new readiness contract."""
-        argv, parent = self.reservation_argv("complete")
-        self.assertEqual(smoke.main(argv), 0, self.stderr.getvalue())
+        def capture() -> Path:
+            """Run the internal seam with an independent child lease."""
+            deadline = self.clock + smoke.PASSIVE_SECONDS
+            started_utc = datetime.now(UTC)
+            with closing(smoke.TransportLease.attach(self.run_dir)) as child:
+                fixed = child.verify(self.SERIAL, self.FIXED, deadline)
+                device = smoke.PassiveDevice(
+                    self.SERIAL, deadline, lease=child, transport_id=fixed)
+                return smoke._capture_passive(
+                    device, child, fixed, self.APK, self.run_dir, started_utc,
+                    reservation=True)
+
+        return capture, parent
+
+    def test_reservation_seam_publishes_only_directory(self) -> None:
+        """Exercise directory publication without claiming APK support."""
+        capture, parent = self.reservation_fixture("complete")
+        self.assertEqual(capture(), self.run_dir / "summary.json")
         self.assertTrue(json.loads(self.ready.read_text())["reservation"])
         scripts = "\n".join(row[-1] for row in self.sent
                             if row[:2] == ("shell", "-T"))
@@ -1433,15 +1478,16 @@ class PassiveTests(unittest.TestCase):
 
     def test_reservation_accepts_crlf_stat_with_exact_token(self) -> None:
         """Parse the metadata separator without normalizing the token."""
-        argv, _ = self.reservation_argv("crlf")
-        self.assertEqual(smoke.main(argv), 0, self.stderr.getvalue())
+        capture, _ = self.reservation_fixture("crlf")
+        self.assertEqual(capture(), self.run_dir / "summary.json")
         self.assertTrue(self.ready.is_file())
         self.assertIn("reservation verified", self.events)
 
     def test_reservation_refuses_short_write_and_cleans_owned_entries(
             self) -> None:
-        argv, parent = self.reservation_argv("short")
-        self.assertEqual(smoke.main(argv), 1)
+        capture, parent = self.reservation_fixture("short")
+        with self.assertRaises(smoke.SmokeError):
+            capture()
         self.assertFalse(self.ready.exists())
         self.assertNotIn("reservation publish", self.events)
         self.assertIn("short reservation token write", self.report()["errors"])
@@ -1454,13 +1500,29 @@ class PassiveTests(unittest.TestCase):
         for kind in ("file", "dir", "link"):
             with self.subTest(kind=kind):
                 self.set_next_directory(kind)
-                argv, _ = self.reservation_argv(kind)
+                capture, _ = self.reservation_fixture(kind)
                 self.reservation_root = kind
-                self.assertEqual(smoke.main(argv), 1)
+                with self.assertRaisesRegex(smoke.SmokeError,
+                                            "command failed: adb"):
+                    capture()
                 self.assertEqual(self.reservation_root, kind)
                 self.assertFalse(self.ready.exists())
         self.collector.assert_not_called()
         self.assertFalse(self.events)
+
+    def test_reservation_rechecks_sentinel_before_mkdir(self) -> None:
+        """Refuse a sentinel that appeared after the first preflight."""
+        capture, parent = self.reservation_fixture("late sentinel")
+        with self.assertRaises(smoke.SmokeError):
+            capture()
+        self.assertEqual(self.sentinel, "foreign")
+        self.assertIsNone(self.reservation_root)
+        self.assertFalse(self.ready.exists())
+        self.assertEqual(self.events, ["collector launched", "reverse create",
+                                       "reverse remove"])
+        parent.check()
+        with self.assertRaisesRegex(smoke.SmokeError, "not armed"):
+            parent.require_capture_ready()
 
     def test_reservation_preserves_conflicts_and_unknowns(self) -> None:
         cases = (("race file", "root creation unacknowledged"),
@@ -1475,8 +1537,9 @@ class PassiveTests(unittest.TestCase):
                 self.events.clear()
                 self.reservation_root = self.reservation_body = None
                 self.reservation_marker = False
-                argv, parent = self.reservation_argv(case)
-                self.assertEqual(smoke.main(argv), 1)
+                capture, parent = self.reservation_fixture(case)
+                with self.assertRaises(smoke.SmokeError):
+                    capture()
                 self.assertFalse(self.ready.exists())
                 self.assertIsNotNone(self.reservation_root)
                 self.assertIn(failure, str(self.report()["errors"]))
@@ -1499,9 +1562,10 @@ class PassiveTests(unittest.TestCase):
                     parent.require_capture_ready()
 
     def test_reservation_abort_releases_owned_root(self) -> None:
-        argv, parent = self.reservation_argv("abort")
+        capture, parent = self.reservation_fixture("abort")
         self.observation_peer = parent
-        self.assertEqual(smoke.main(argv), 1)
+        with self.assertRaises(smoke.SmokeError):
+            capture()
         self.assertTrue(self.ready.is_file())
         self.assertIsNone(self.reservation_root)
         self.assertIsNone(self.reservation_body)
@@ -1747,6 +1811,36 @@ class PassiveTests(unittest.TestCase):
         self.legacy.assert_not_called()
         self.assertFalse(self.run_dir.exists())
 
+    def test_reservation_is_unavailable_before_side_effects(self) -> None:
+        """Reject CLI and direct requests without falling back to passive."""
+        reason = "--reservation unavailable"
+        with (patch.object(smoke.TransportLease, "create") as create,
+              patch.object(smoke.TransportLease, "attach") as attach):
+            with self.assertRaises(SystemExit) as help_exit:
+                smoke.main(["--help"])
+            self.assertEqual(help_exit.exception.code, 0)
+            self.assertIn("(unavailable with the current debug APK)",
+                          " ".join(self.stdout.getvalue().split()))
+            for transport_id in (None, self.FIXED):
+                with self.subTest(transport_id=transport_id):
+                    argv = self.argv + ["--reservation"]
+                    if transport_id is not None:
+                        argv += ["--transport-id", transport_id]
+                    before = self.stderr.tell()
+                    with self.assertRaises(SystemExit) as error:
+                        smoke.main(argv)
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn(reason, self.stderr.getvalue()[before:])
+                    with self.assertRaisesRegex(smoke.SmokeError, reason):
+                        smoke.run_passive(self.SERIAL, self.APK, self.run_dir,
+                                          transport_id, reservation=True)
+            create.assert_not_called()
+            attach.assert_not_called()
+        self.command.assert_not_called()
+        self.collector.assert_not_called()
+        self.legacy.assert_not_called()
+        self.assertFalse(self.run_dir.exists())
+
     def test_idle_guard_accepts_only_known_empty_service_dumps(self) -> None:
         """Exercise the guard directly with the recorded TCL idle output."""
         empty = ("ACTIVITY MANAGER SERVICES (dumpsys activity services)\n"
@@ -1871,12 +1965,19 @@ class PassiveTests(unittest.TestCase):
 
     def test_foreign_sentinel_at_publish_is_not_replaced(self) -> None:
         """A foreign entry blocks the atomic link and survives cleanup."""
-        self.foreign_sentinel_on_publish = True
-        self.assertEqual(smoke.main(self.argv), 1)
-        self.assertFalse(self.ready.exists())
-        self.assertEqual(self.sentinel, "foreign")
-        self.assertIsNone(self.stage_dir)
-        self.assertEqual(self.reverse, "")
+        for name, body in (("different bytes", "foreign"),
+                           ("same bytes", self.TOKEN)):
+            with self.subTest(name=name):
+                self.set_next_directory(name.replace(" ", "_"))
+                self.events.clear()
+                self.sentinel = None
+                self.foreign_sentinel_on_publish = body
+                self.assertEqual(smoke.main(self.argv), 1)
+                self.assertFalse(self.ready.exists())
+                self.assertEqual(self.sentinel, body)
+                self.assertIn("sentinel cleanup check", self.events)
+                self.assertIsNone(self.stage_dir)
+                self.assertEqual(self.reverse, "")
 
     def test_reaped_child_token_before_readiness_is_removed(self) -> None:
         """An exclusive child can create its token before the handshake."""
