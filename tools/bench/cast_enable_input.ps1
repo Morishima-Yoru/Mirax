@@ -59,12 +59,77 @@ function Match-CastInputControl($name, $automationId, $controlType, $className =
     return ($t -match 'input|mouse|keyboard|allow|uibc|touch|pen|輸入|滑鼠|鍵盤|觸控|手寫筆|允許')
 }
 
-# OCR line matcher: same keywords, minus chrome lines.
+# OCR line matcher: same keywords, minus chrome and notification toast lines.
 function Test-OcrInputLine([string]$text) {
     if ([string]::IsNullOrWhiteSpace($text)) { return $false }
     $compact = $text -replace '\s+', ''
-    if ($compact -match 'Windows|尋找其他裝置|中斷連線|Disconnect|中斷線') { return $false }
-    return ($compact -match 'input|mouse|keyboard|allow|touch|pen|輸入|滑鼠|鍵盤|觸控|手寫筆|允許')
+    if ($compact -match 'Windows|尋找其他裝置|中斷連線|Disconnect|中斷線|點選這裡|以啟用|建議|通知|Parsec|不要執行此動作') { return $false }
+    if ($compact -match '允許|Allow') {
+        return ($compact -match 'input|mouse|keyboard|touch|pen|輸入|滑鼠|鍵盤|觸控|手寫筆|裝置')
+    }
+    return ($compact -match 'input|mouse|keyboard|touch|pen|滑鼠|鍵盤|觸控|手寫筆')
+}
+
+function Test-RectOverlap($a, $b) {
+    if ($null -eq $a -or $null -eq $b) { return $false }
+    return ($a.X -lt ($b.X + $b.W) -and ($a.X + $a.W) -gt $b.X -and $a.Y -lt ($b.Y + $b.H) -and ($a.Y + $a.H) -gt $b.Y)
+}
+
+function Test-NotificationToastWindow([string]$className, [string]$name) {
+    if ($className -ne 'Windows.UI.Core.CoreWindow') { return $false }
+    return ($name -match '新通知|New notification')
+}
+
+# Dismiss Windows notification toast popups overlapping the Cast flyout without changing OS settings.
+function Dismiss-OverlappingToasts($ocrRect, $paneHandle) {
+    if ($null -eq $ocrRect) { return 0 }
+    $dismissed = 0
+    for ($round = 0; $round -lt 4; $round++) {
+        $didOne = $false
+        try {
+            $top = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+                [System.Windows.Automation.TreeScope]::Children,
+                [System.Windows.Automation.Condition]::TrueCondition)
+            foreach ($el in $top) {
+                try {
+                    $c = $el.Current
+                    if (-not (Test-NotificationToastWindow ([string]$c.ClassName) ([string]$c.Name))) { continue }
+                    if ($null -ne $paneHandle -and $c.NativeWindowHandle -eq [int]$paneHandle) { continue }
+                    $r = $c.BoundingRectangle
+                    if (-not (Test-FiniteRect $r)) { continue }
+                    $tr = @{ X = [int]$r.X; Y = [int]$r.Y; W = [int]$r.Width; H = [int]$r.Height }
+                    if (-not (Test-RectOverlap $tr $ocrRect)) { continue }
+                    $clicked = $false
+                    $nodes = @(Get-CastControls $el 80) + @(Get-RawViewControls $el 120)
+                    foreach ($it in $nodes) {
+                        if ($it.controlType -ne 'Button') { continue }
+                        $isDismiss = ($it.automationId -match 'Dismiss|Close') -or ($it.name -match '關閉通知|關閉這則通知|略過|忽略|Dismiss|Close notification')
+                        if (-not $isDismiss) { continue }
+                        try {
+                            $ip = $null
+                            if ($it.Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+                                ([System.Windows.Automation.InvokePattern]$ip).Invoke()
+                                $clicked = $true
+                                break
+                            }
+                        } catch {}
+                    }
+                    if (-not $clicked) {
+                        # Fallback to the top-right dismiss 'X' icon of the toast card (never the bottom action buttons).
+                        $dx = [int]($tr.X + $tr.W - [Math]::Min(44, [Math]::Max(20, [int]($tr.W * 0.08))))
+                        $dy = [int]($tr.Y + [Math]::Min(36, [Math]::Max(18, [int]($tr.H * 0.14))))
+                        [CastWin]::ClickAt($dx, $dy)
+                    }
+                    $dismissed++
+                    $didOne = $true
+                    Start-Sleep -Milliseconds 300
+                    break
+                } catch {}
+            }
+        } catch { break }
+        if (-not $didOne) { break }
+    }
+    return $dismissed
 }
 
 function Get-ToggleState($el) {
@@ -416,35 +481,60 @@ function Count-CheckboxAccentPixels($x, $y, $w, $h) {
 }
 
 # OCR scan + idempotent click on the input-permission label. Returns @{ Lines; Hit; InitialState; FinalState; Method }.
-function Invoke-CastOcrFallback($paneRoot, $ocrRect, $savePath) {
-    $res = @{ Lines = @(); Hit = $null; InitialState = 'unknown'; FinalState = 'unknown'; Method = 'none'; AccentBefore = 0; AccentAfter = 0 }
-    try {
-        $ocrRes = Invoke-OcrRect $ocrRect.X $ocrRect.Y $ocrRect.W $ocrRect.H $savePath
-        foreach ($ln in $ocrRes.Lines) {
-            $txt = ([string]$ln.Text).Trim()
-            if ($txt) { $res.Lines += $txt }
-            if ($null -ne $res.Hit) { continue }
-            if (-not (Test-OcrInputLine $txt)) { continue }
-            $x1 = [double]::MaxValue; $y1 = [double]::MaxValue
-            $x2 = [double]::MinValue; $y2 = [double]::MinValue
-            foreach ($word in $ln.Words) {
-                $b = $word.BoundingRect
-                $x1 = [Math]::Min($x1, $b.X / 2.0)
-                $y1 = [Math]::Min($y1, $b.Y / 2.0)
-                $x2 = [Math]::Max($x2, ($b.X + $b.Width) / 2.0)
-                $y2 = [Math]::Max($y2, ($b.Y + $b.Height) / 2.0)
-            }
-            if ($x1 -ne [double]::MaxValue) {
-                $cx = [int]($ocrRect.X + ($x1 + $x2) / 2.0)
-                $cy = [int]($ocrRect.Y + ($y1 + $y2) / 2.0)
-                $boxX = [int]([Math]::Max($ocrRect.X, $ocrRect.X + $x1 - 56))
-                $boxY = [int]([Math]::Max($ocrRect.Y, $ocrRect.Y + $y1 - 8))
-                $boxW = [int]([Math]::Max(8, ($ocrRect.X + $x1 - 4) - $boxX))
-                $boxH = [int]([Math]::Max(20, ($y2 - $y1) + 16))
-                $res.Hit = [pscustomobject]@{ Text = $txt; X = $cx; Y = $cy; BoxX = $boxX; BoxY = $boxY; BoxW = $boxW; BoxH = $boxH }
-            }
+function Invoke-CastOcrFallback($paneRoot, $ocrRect, $savePath, $paneHandle = $null) {
+    $res = @{ Lines = @(); Hit = $null; InitialState = 'unknown'; FinalState = 'unknown'; Method = 'none'; AccentBefore = 0; AccentAfter = 0; DismissedToasts = 0 }
+    $res.DismissedToasts = Dismiss-OverlappingToasts $ocrRect $paneHandle
+    if ($res.DismissedToasts -gt 0) {
+        Start-Sleep -Milliseconds 350
+        $fgAfter = Get-ForegroundClass
+        if ($fgAfter.Class -ne 'ControlCenterWindow' -and $fgAfter.Class -ne 'Windows.UI.Core.CoreWindow') {
+            try { Start-Process 'ms-settings-connectabledevices:devicediscovery' } catch { [CastWin]::SendWinK() }
+            Start-Sleep -Milliseconds 1200
         }
-    } catch { return $res }
+    }
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        $res.Lines = @()
+        $res.Hit = $null
+        $fallbackHit = $null
+        try {
+            $ocrRes = Invoke-OcrRect $ocrRect.X $ocrRect.Y $ocrRect.W $ocrRect.H $savePath
+            foreach ($ln in $ocrRes.Lines) {
+                $txt = ([string]$ln.Text).Trim()
+                if ($txt) { $res.Lines += $txt }
+                if (-not (Test-OcrInputLine $txt)) { continue }
+                $x1 = [double]::MaxValue; $y1 = [double]::MaxValue
+                $x2 = [double]::MinValue; $y2 = [double]::MinValue
+                foreach ($word in $ln.Words) {
+                    $b = $word.BoundingRect
+                    $x1 = [Math]::Min($x1, $b.X / 2.0)
+                    $y1 = [Math]::Min($y1, $b.Y / 2.0)
+                    $x2 = [Math]::Max($x2, ($b.X + $b.Width) / 2.0)
+                    $y2 = [Math]::Max($y2, ($b.Y + $b.Height) / 2.0)
+                }
+                if ($x1 -ne [double]::MaxValue) {
+                    $cx = [int]($ocrRect.X + ($x1 + $x2) / 2.0)
+                    $cy = [int]($ocrRect.Y + ($y1 + $y2) / 2.0)
+                    $boxX = [int]([Math]::Max($ocrRect.X, $ocrRect.X + $x1 - 56))
+                    $boxY = [int]([Math]::Max($ocrRect.Y, $ocrRect.Y + $y1 - 8))
+                    $boxW = [int]([Math]::Max(8, ($ocrRect.X + $x1 - 4) - $boxX))
+                    $boxH = [int]([Math]::Max(20, ($y2 - $y1) + 16))
+                    $cand = [pscustomobject]@{ Text = $txt; X = $cx; Y = $cy; BoxX = $boxX; BoxY = $boxY; BoxW = $boxW; BoxH = $boxH }
+                    if (($txt -replace '\s+', '') -match '允許|Allow') {
+                        if ($null -eq $res.Hit) { $res.Hit = $cand }
+                    } elseif ($null -eq $fallbackHit) {
+                        $fallbackHit = $cand
+                    }
+                }
+            }
+        } catch { return $res }
+        if ($null -eq $res.Hit) { $res.Hit = $fallbackHit }
+        if ($null -ne $res.Hit) { break }
+        if ($attempt -eq 0) {
+            $extra = Dismiss-OverlappingToasts $ocrRect $paneHandle
+            $res.DismissedToasts += $extra
+            Start-Sleep -Milliseconds 600
+        }
+    }
     if ($null -eq $res.Hit) { return $res }
     $before = Count-CheckboxAccentPixels $res.Hit.BoxX $res.Hit.BoxY $res.Hit.BoxW $res.Hit.BoxH
     $res.AccentBefore = $before
@@ -493,6 +583,9 @@ if ($SelfTest) {
         @('Allow mouse, keyboard, touch, and pen input from this device', $true),
         @('允許來自此裝置的滑鼠輸入', $true),
         @('允 許 來 自 此 裝 置 上 的 滑 鼠 、 鍵 盤 及 其 他 翰 入', $true),
+        @('一 般 其 他 輸 入', $false),
+        @('以 啟 用 9469X 上 的 滑 鼠 、 鍵 盤 、 觸 控 與 手 寫', $false),
+        @('parsec 的 通 知 ?', $false),
         @('尋找其他裝置', $false),
         @('中斷連線', $false),
         @('Disconnect', $false),
@@ -503,6 +596,11 @@ if ($SelfTest) {
         $got = Test-OcrInputLine $c[0]
         if ($got -ne $c[1]) { Write-Output ('SELFTEST FAIL: ocr="{0}"' -f $c[0]); exit 1 }
     }
+    if (-not (Test-NotificationToastWindow 'Windows.UI.Core.CoreWindow' '新通知')) { Write-Output 'SELFTEST FAIL: toast zh'; exit 1 }
+    if (-not (Test-NotificationToastWindow 'Windows.UI.Core.CoreWindow' 'New notification')) { Write-Output 'SELFTEST FAIL: toast en'; exit 1 }
+    if (Test-NotificationToastWindow 'ControlCenterWindow' '新通知') { Write-Output 'SELFTEST FAIL: toast class'; exit 1 }
+    if (-not (Test-RectOverlap @{X=0;Y=0;W=100;H=100} @{X=50;Y=50;W=100;H=100})) { Write-Output 'SELFTEST FAIL: overlap true'; exit 1 }
+    if (Test-RectOverlap @{X=0;Y=0;W=100;H=100} @{X=100;Y=0;W=100;H=100}) { Write-Output 'SELFTEST FAIL: overlap false'; exit 1 }
     Write-Output 'SELFTEST OK'
     exit 0
 }
@@ -618,7 +716,7 @@ try {
         # UIA missed the island control; try OCR click on the label text.
         $ocrRect = Get-CastOcrRect $pane.Handle $items
         if ($null -ne $ocrRect) {
-            $ocr = Invoke-CastOcrFallback $pane.Root $ocrRect $DebugPngPath
+            $ocr = Invoke-CastOcrFallback $pane.Root $ocrRect $DebugPngPath $pane.Handle
             $ocrLines = $ocr.Lines
             if ($null -ne $ocr.Hit) {
                 $isOn = ($ocr.FinalState -eq 'On')
@@ -627,6 +725,7 @@ try {
                     matched = $true; matchedBy = 'ocr'; name = $ocr.Hit.Text; automationId = ''
                     initialState = $ocr.InitialState; finalState = $ocr.FinalState; method = $ocr.Method
                     accentBefore = $ocr.AccentBefore; accentAfter = $ocr.AccentAfter
+                    dismissedToasts = $ocr.DismissedToasts
                     enabled = $isOn; controls = $summ; ocrLines = $ocrLines
                 }
                 Write-Output ($o | ConvertTo-Json -Compress -Depth 4)
@@ -687,18 +786,20 @@ try {
         # UIA toggle failed; fall back to OCR click on the label text.
         $ocrRect = Get-CastOcrRect $pane.Handle $items
         if ($null -ne $ocrRect) {
-            $ocr = Invoke-CastOcrFallback $pane.Root $ocrRect $DebugPngPath
+            $ocr = Invoke-CastOcrFallback $pane.Root $ocrRect $DebugPngPath $pane.Handle
             $ocrLines = $ocr.Lines
             if ($null -ne $ocr.Hit) {
-                if ($ocr.FinalState -eq 'On') { $final = $ocr.FinalState }
+                $isOn = ($ocr.FinalState -eq 'On')
+                if ($isOn) { $final = $ocr.FinalState }
                 $o = [pscustomobject]@{
                     utc = (Get-Date).ToUniversalTime().ToString('o'); windowClass = $pane.Class
                     matched = $true; matchedBy = 'ocr'; name = $ocr.Hit.Text; automationId = $match.automationId
                     initialState = $initial; finalState = $final; method = 'OcrClick'
-                    enabled = $true; controls = $summ; ocrLines = $ocrLines
+                    dismissedToasts = $ocr.DismissedToasts
+                    enabled = $isOn; controls = $summ; ocrLines = $ocrLines
                 }
                 Write-Output ($o | ConvertTo-Json -Compress -Depth 4)
-                exit 0
+                if ($isOn) { exit 0 } else { exit 1 }
             }
         }
     }
