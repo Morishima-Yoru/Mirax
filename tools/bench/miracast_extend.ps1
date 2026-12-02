@@ -24,6 +24,11 @@ using System.Runtime.InteropServices;
 public static class MiracastExtendControl
 {
     private const uint QdcFlags = 0x12;
+    private const uint QdcDatabaseCurrent = 0x4;
+    private const uint QdcDatabaseFlags = 0x14;
+    private const uint PathSupportVirtualMode = 0x8;
+    private const uint ClassicModeInvalid = 0xFFFFFFFF;
+    private const uint VirtualModeInvalid = 0xFFFF;
     private const int InsufficientBuffer = 122;
     private const uint MaximumCount = 128;
     private const uint SdcTopologyExtend = 0x4;
@@ -209,6 +214,37 @@ public static class MiracastExtendControl
         public CurrentModeInfo current { get; set; }
         public ModeTriple[] availableModes { get; set; }
     }
+    public sealed class DatabaseModeRef
+    {
+        public uint rawModeIndex { get; set; }
+        public uint modeIndex { get; set; }
+        public uint modeId { get; set; }
+        public int infoType { get; set; }
+    }
+    public sealed class DatabasePathRef
+    {
+        public int pathIndex { get; set; }
+        public uint pathFlags { get; set; }
+        public uint sourceId { get; set; }
+        public DatabaseModeRef sourceMode { get; set; }
+        public uint targetId { get; set; }
+        public DatabaseModeRef targetMode { get; set; }
+        public int technology { get; set; }
+        public int baseTechnology { get; set; }
+        public bool isMiracast { get; set; }
+        public string adapterLow { get; set; }
+        public string adapterHigh { get; set; }
+    }
+    public sealed class DatabaseInspect
+    {
+        public int sizeStatus { get; set; }
+        public int? queryStatus { get; set; }
+        public int attempts { get; set; }
+        public int? topologyId { get; set; }
+        public int? pathCount { get; set; }
+        public int? modeCount { get; set; }
+        public DatabasePathRef[] paths { get; set; }
+    }
 
     [DllImport("user32.dll")]
     private static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
@@ -309,13 +345,20 @@ public static class MiracastExtendControl
         SortModes(list);
         return list.ToArray();
     }
-    private static SnapshotData QueryRawInternal(out Path[] pathsOut)
+    private static IntPtr AllocTopologyPointer()
+    {
+        IntPtr ptr = Marshal.AllocHGlobal(sizeof(int));
+        Marshal.WriteInt32(ptr, -1);
+        return ptr;
+    }
+    private static SnapshotData QueryRawWithFlags(uint flags, out Path[] pathsOut, out int? topologyIdOut)
     {
         pathsOut = null;
+        topologyIdOut = null;
         for (int attempt = 1; attempt <= 3; attempt++)
         {
             uint pathCap, modeCap;
-            int sizeStatus = GetDisplayConfigBufferSizes(QdcFlags, out pathCap, out modeCap);
+            int sizeStatus = GetDisplayConfigBufferSizes(flags, out pathCap, out modeCap);
             if (sizeStatus != 0)
             {
                 if (sizeStatus == InsufficientBuffer && attempt < 3) continue;
@@ -335,6 +378,8 @@ public static class MiracastExtendControl
             }
             IntPtr pathPtr = IntPtr.Zero;
             IntPtr modePtr = IntPtr.Zero;
+            IntPtr topologyPtr = IntPtr.Zero;
+            bool usesDatabase = (flags & QdcDatabaseCurrent) != 0;
             try
             {
                 int pathStride = Marshal.SizeOf(typeof(Path));
@@ -343,9 +388,10 @@ public static class MiracastExtendControl
                 uint allocModes = modeCap == 0 ? 1 : modeCap;
                 pathPtr = Marshal.AllocHGlobal(checked((int)allocPaths * pathStride));
                 modePtr = Marshal.AllocHGlobal(checked((int)allocModes * modeStride));
+                if (usesDatabase) topologyPtr = AllocTopologyPointer();
                 uint retPaths = pathCap;
                 uint retModes = modeCap;
-                int queryStatus = QueryDisplayConfig(QdcFlags, ref retPaths, pathPtr, ref retModes, modePtr, IntPtr.Zero);
+                int queryStatus = QueryDisplayConfig(flags, ref retPaths, pathPtr, ref retModes, modePtr, topologyPtr);
                 if (queryStatus == InsufficientBuffer && attempt < 3) continue;
                 SnapshotData d = new SnapshotData();
                 d.sizeStatus = sizeStatus; d.queryStatus = queryStatus; d.attempts = attempt;
@@ -362,6 +408,7 @@ public static class MiracastExtendControl
                     d.pathBytes = new byte[0]; d.modeBytes = new byte[0];
                     return d;
                 }
+                if (usesDatabase) topologyIdOut = Marshal.ReadInt32(topologyPtr);
                 int pathLen = checked((int)retPaths * pathStride);
                 int modeLen = checked((int)retModes * modeStride);
                 byte[] pb = new byte[pathLen];
@@ -380,11 +427,102 @@ public static class MiracastExtendControl
             {
                 if (pathPtr != IntPtr.Zero) Marshal.FreeHGlobal(pathPtr);
                 if (modePtr != IntPtr.Zero) Marshal.FreeHGlobal(modePtr);
+                if (topologyPtr != IntPtr.Zero) Marshal.FreeHGlobal(topologyPtr);
             }
         }
         throw new InvalidOperationException("Unreachable CCD retry state.");
     }
+    private static SnapshotData QueryRawInternal(out Path[] pathsOut)
+    {
+        int? ignored;
+        return QueryRawWithFlags(QdcFlags, out pathsOut, out ignored);
+    }
     public static SnapshotData QuerySnapshot() { Path[] ignored; return QueryRawInternal(out ignored); }
+    public static uint UnpackModeIndex(uint raw, bool virtualMode)
+    {
+        if (!virtualMode) return raw;
+        uint high = (raw >> 16) & 0xFFFF;
+        return high == VirtualModeInvalid ? ClassicModeInvalid : high;
+    }
+    public static DatabaseInspect InspectDatabaseCurrent()
+    {
+        Path[] paths;
+        int? topologyId;
+        SnapshotData snap = QueryRawWithFlags(QdcDatabaseFlags, out paths, out topologyId);
+        DatabaseInspect r = new DatabaseInspect();
+        r.sizeStatus = snap.sizeStatus; r.queryStatus = snap.queryStatus; r.attempts = snap.attempts;
+        r.topologyId = snap.queryStatus != null && snap.queryStatus.Value == 0 ? topologyId : (int?)null;
+        if (snap.sizeStatus != 0 || snap.queryStatus == null || snap.queryStatus.Value != 0 || paths == null)
+        {
+            r.pathCount = null; r.modeCount = null; r.paths = null;
+            return r;
+        }
+        Dictionary<uint, Mode> modes = new Dictionary<uint, Mode>();
+        int modeStride = Marshal.SizeOf(typeof(Mode));
+        if (snap.modeBytes != null && modeStride > 0)
+        {
+            GCHandle handle = GCHandle.Alloc(snap.modeBytes, GCHandleType.Pinned);
+            try
+            {
+                IntPtr basePtr = handle.AddrOfPinnedObject();
+                for (uint i = 0; (ulong)i < (ulong)snap.modeBytes.Length / (ulong)modeStride; i++)
+                    modes[i] = (Mode)Marshal.PtrToStructure(IntPtr.Add(basePtr, checked((int)i * modeStride)), typeof(Mode));
+            }
+            finally { try { handle.Free(); } catch { } }
+        }
+        List<DatabasePathRef> list = new List<DatabasePathRef>();
+        for (int i = 0; i < paths.Length; i++)
+        {
+            bool virtualMode = (paths[i].Flags & PathSupportVirtualMode) != 0;
+            DatabasePathRef p = new DatabasePathRef();
+            p.pathIndex = i;
+            p.pathFlags = paths[i].Flags;
+            p.sourceId = paths[i].SourceInfo.Id;
+            p.targetId = paths[i].TargetInfo.Id;
+            p.technology = paths[i].TargetInfo.Technology;
+            p.baseTechnology = -1;
+            try
+            {
+                TargetBaseType bt = new TargetBaseType();
+                bt.Header.Type = GetTargetBaseType;
+                bt.Header.Size = (uint)Marshal.SizeOf(typeof(TargetBaseType));
+                bt.Header.AdapterId = paths[i].TargetInfo.Adapter;
+                bt.Header.Id = paths[i].TargetInfo.Id;
+                if (GetDeviceInfoBaseType(ref bt) == 0) p.baseTechnology = bt.BaseOutputTechnology;
+            }
+            catch { p.baseTechnology = -1; }
+            p.isMiracast = (p.baseTechnology == MiracastTechnology);
+            p.adapterLow = paths[i].TargetInfo.Adapter.LowPart.ToString("X8");
+            p.adapterHigh = paths[i].TargetInfo.Adapter.HighPart.ToString("X8");
+            DatabaseModeRef sourceMode = new DatabaseModeRef();
+            sourceMode.rawModeIndex = paths[i].SourceInfo.ModeIndex;
+            sourceMode.modeIndex = UnpackModeIndex(paths[i].SourceInfo.ModeIndex, virtualMode);
+            sourceMode.modeId = ClassicModeInvalid;
+            sourceMode.infoType = -1;
+            Mode sourceEntry;
+            if (sourceMode.modeIndex != ClassicModeInvalid && modes.TryGetValue(sourceMode.modeIndex, out sourceEntry))
+            {
+                sourceMode.modeId = sourceEntry.Id;
+                sourceMode.infoType = sourceEntry.InfoType;
+            }
+            p.sourceMode = sourceMode;
+            DatabaseModeRef targetMode = new DatabaseModeRef();
+            targetMode.rawModeIndex = paths[i].TargetInfo.ModeIndex;
+            targetMode.modeIndex = UnpackModeIndex(paths[i].TargetInfo.ModeIndex, virtualMode);
+            targetMode.modeId = ClassicModeInvalid;
+            targetMode.infoType = -1;
+            Mode targetEntry;
+            if (targetMode.modeIndex != ClassicModeInvalid && modes.TryGetValue(targetMode.modeIndex, out targetEntry))
+            {
+                targetMode.modeId = targetEntry.Id;
+                targetMode.infoType = targetEntry.InfoType;
+            }
+            p.targetMode = targetMode;
+            list.Add(p);
+        }
+        r.pathCount = snap.pathCount; r.modeCount = snap.modeCount; r.paths = list.ToArray();
+        return r;
+    }
     public static InspectResult Inspect()
     {
         Path[] paths;
@@ -569,6 +707,8 @@ public static class MiracastExtendControl
         Check(ShouldRefusePrimaryMutation(true, 1920, 0, 2) && ShouldRefusePrimaryMutation(false, 0, 0, 2) && ShouldRefusePrimaryMutation(false, 1920, 0, 1) && !ShouldRefusePrimaryMutation(false, 1920, 0, 2), "primary guard");
         Check(ModesEqual(1920, 1080, 60, 1920, 1080, 60) && !ModesEqual(1920, 1080, 60, 1920, 1080, 59) && !ModesEqual(1280, 720, 60, 1920, 1080, 60), "mode match");
         Check(ShouldRefuseEmptySnapshot(0, 0, null, null) && ShouldRefuseEmptySnapshot(1, 1, new byte[72], new byte[10]) && ShouldRefuseEmptySnapshot(1, 1, null, new byte[64]) && !ShouldRefuseEmptySnapshot(1, 1, new byte[72], new byte[64]), "empty snapshot");
+        Check(QdcDatabaseFlags == 0x14 && (QdcDatabaseFlags & QdcDatabaseCurrent) != 0 && QdcDatabaseFlags != QdcFlags, "db flags");
+        Check(UnpackModeIndex(0x0001FFFFu, true) == 1u && UnpackModeIndex(0xFFFF0002u, true) == ClassicModeInvalid && UnpackModeIndex(1u, false) == 1u && UnpackModeIndex(ClassicModeInvalid, false) == ClassicModeInvalid, "virtual mode unpack");
     }
 }
 '@ -ErrorAction Stop
@@ -620,6 +760,9 @@ public static class MiracastExtendControl
         exit 0
     }
     if ($Action -eq 'Extend') {
+        $preInspect = [MiracastExtendControl]::Inspect()
+        $preDatabase = [MiracastExtendControl]::InspectDatabaseCurrent()
+        $preDatabaseFailed = ($preDatabase.queryStatus -eq $null -or $preDatabase.queryStatus -ne 0)
         $setStatus = [MiracastExtendControl]::SetExtend()
         $usedFallback = $false
         $insp = [MiracastExtendControl]::Inspect()
@@ -649,10 +792,31 @@ public static class MiracastExtendControl
                 baseTechnology = $insp.miracast.baseTechnology; primary = $insp.miracast.primary
             }
         }
+        $preMiracast = $null
+        if ($preInspect.miracast -ne $null) {
+            $preMiracast = [ordered]@{
+                gdiName = $preInspect.miracast.gdiName; friendlyName = $preInspect.miracast.friendlyName
+                source = $preInspect.miracast.source; currentMode = $preInspect.miracast.currentMode
+                availableModes = $preInspect.miracast.availableModes
+                baseTechnology = $preInspect.miracast.baseTechnology; primary = $preInspect.miracast.primary
+            }
+        }
+        $preDatabaseOut = [ordered]@{
+            flags = 20; sizeStatus = $preDatabase.sizeStatus; queryStatus = $preDatabase.queryStatus
+            attempts = $preDatabase.attempts; topologyId = $preDatabase.topologyId
+            pathCount = $preDatabase.pathCount; modeCount = $preDatabase.modeCount
+            unknown = $preDatabaseFailed; dbResolutionUnknown = $true; paths = $preDatabase.paths
+        }
         $record = [ordered]@{
             utc = [DateTime]::UtcNow.ToString('o'); setStatus = $setStatus; usedFallback = $usedFallback
             activePaths = $insp.activePaths; distinctSources = $insp.distinctSources; distinctTargets = $insp.distinctTargets
             miracast = $miracastOut; allPaths = $insp.paths
+            preExtendActive = [ordered]@{
+                sizeStatus = $preInspect.sizeStatus; queryStatus = $preInspect.queryStatus; attempts = $preInspect.attempts
+                activePaths = $preInspect.activePaths; distinctSources = $preInspect.distinctSources
+                distinctTargets = $preInspect.distinctTargets; paths = $preInspect.paths
+            }
+            preExtendMiracast = $preMiracast; preExtendDatabaseCurrent = $preDatabaseOut
         }
         [Console]::Out.WriteLine((ConvertTo-Json -InputObject $record -Compress -Depth 10))
         $hasExtend = ($insp.distinctSources -ne $null -and $insp.distinctSources -ge 2 -and $insp.miracast -ne $null -and -not $insp.miracast.primary)
