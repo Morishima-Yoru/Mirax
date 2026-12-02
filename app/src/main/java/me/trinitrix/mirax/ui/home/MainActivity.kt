@@ -1,4 +1,4 @@
-package me.trinitrix.mirax
+package me.trinitrix.mirax.ui.home
 
 import android.content.DialogInterface
 import android.content.Intent
@@ -65,8 +65,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.R
+import me.trinitrix.mirax.SessionHost
+import me.trinitrix.mirax.SessionPreferences
 import me.trinitrix.mirax.data.standby.theme.StandbyLanguage
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.ui.standby.settings.LanguagePersistenceException
 import me.trinitrix.mirax.ui.standby.settings.StandbySettingsPanelModel
 import me.trinitrix.mirax.ui.standby.settings.StandbySettingsPanelView

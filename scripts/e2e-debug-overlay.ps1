@@ -62,7 +62,7 @@ Write-Log "Logcat cleared"
 
 # 2. Open Mirax app and enable debug overlay
 Write-Log "Opening Mirax app..."
-Adb shell "am start -n me.trinitrix.mirax/.MainActivity"
+Adb shell "am start -n me.trinitrix.mirax/.ui.home.MainActivity"
 Start-Sleep -Seconds 3
 
 # Navigate to Advanced settings and enable debug overlay

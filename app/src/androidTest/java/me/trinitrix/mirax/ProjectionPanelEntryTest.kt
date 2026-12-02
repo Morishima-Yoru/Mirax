@@ -15,6 +15,7 @@ import android.view.SurfaceView
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import androidx.core.view.children
+import androidx.core.view.descendants
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -25,6 +26,7 @@ import com.google.common.truth.Truth.assertWithMessage
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.SessionAction
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.wfd.DebugOverlayView
 import java.io.File
 import org.junit.Test
@@ -213,7 +215,7 @@ class ProjectionPanelEntryTest {
                 val dump = device.executeShellCommand("dumpsys SurfaceFlinger")
                 File(artifacts, "layers-$index.txt").writeText(dump)
                 val windowLayer = checkNotNull(Regex(
-                    "(?s)- Output Layer[^\\n]*\\(me\\.trinitrix\\.mirax/me\\.trinitrix\\.mirax\\.PictureActivity#\\d+\\)(.*?)(?=\\n\\s*- Output Layer|\\z)",
+                    "(?s)- Output Layer[^\\n]*\\(me\\.trinitrix\\.mirax/me\\.trinitrix\\.mirax\\.ui\\.projection\\.PictureActivity#\\d+\\)(.*?)(?=\\n\\s*- Output Layer|\\z)",
                 ).find(dump)) { "Projection window output layer missing from SurfaceFlinger" }.value
                 // displayFrame uses physical panel coordinates; this region follows the logical display rotation.
                 val region = checkNotNull(Regex(
@@ -783,7 +785,9 @@ class ProjectionPanelEntryTest {
                 scenario.onActivity { activity ->
                     val content = activity.findViewById<FrameLayout>(android.R.id.content)
                     val stage = content.getChildAt(0) as FrameLayout
-                    assertThat(stage.children.filter { it.javaClass == FrameLayout::class.java }.single().isShown).isFalse()
+                    val closeLabel = activity.getString(R.string.control_panel_close)
+                    val closeButton = stage.descendants.single { it.contentDescription == closeLabel }
+                    assertThat(closeButton.isShown).isFalse()
                     val surface = stage.children.filterIsInstance<SurfaceView>().single()
                     val x: Float
                     val y: Float

@@ -1,7 +1,7 @@
 package me.trinitrix.mirax.broadcast
 
 import android.content.Context
-import me.trinitrix.mirax.PictureActivity
+import me.trinitrix.mirax.ui.projection.PictureActivity
 
 /**
  * Confirmation before dropping the active Miracast session. Prefer the visible

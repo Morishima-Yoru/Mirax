@@ -73,6 +73,7 @@ import me.trinitrix.mirax.session.SinkAttemptSource
 import me.trinitrix.mirax.session.StandbyDestination
 import me.trinitrix.mirax.session.StandbyNavigationState
 import me.trinitrix.mirax.standbyprobe.media.StandbyMediaProbeFixtures
+import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.ui.standby.BigStandbyHost
 import me.trinitrix.mirax.ui.standby.StandbyHostLease
 import me.trinitrix.mirax.ui.standby.StandbyMediaEdit

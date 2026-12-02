@@ -36,7 +36,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import me.trinitrix.mirax.MainActivity
+import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.data.standby.StandbyActive

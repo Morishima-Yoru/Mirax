@@ -18,6 +18,8 @@ import me.trinitrix.mirax.host.OverlayPermission
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionEffect
 import me.trinitrix.mirax.session.WfdOwner
+import me.trinitrix.mirax.ui.home.MainActivity
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.wfd.WfdOwnerBridge
 import org.junit.Assume.assumeTrue
 import org.junit.Test

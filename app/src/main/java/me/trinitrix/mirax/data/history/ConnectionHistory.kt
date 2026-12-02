@@ -1,4 +1,4 @@
-package me.trinitrix.mirax.session
+package me.trinitrix.mirax.data.history
 
 import android.util.Log
 import androidx.datastore.core.DataStore
@@ -27,6 +27,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import me.trinitrix.mirax.session.ConnectionRun
+import me.trinitrix.mirax.session.ConnectionRunFact
 
 /**
  * ConnectionHistory interface defining the contract for connection run storage.

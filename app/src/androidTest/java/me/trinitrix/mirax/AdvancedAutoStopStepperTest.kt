@@ -16,6 +16,7 @@ import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlin.math.abs
 import me.trinitrix.mirax.session.SessionAction
+import me.trinitrix.mirax.ui.home.MainActivity
 import org.junit.Test
 import org.junit.runner.RunWith
 

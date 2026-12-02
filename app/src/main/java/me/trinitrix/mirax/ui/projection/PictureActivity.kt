@@ -1,4 +1,4 @@
-package me.trinitrix.mirax
+package me.trinitrix.mirax.ui.projection
 
 import android.util.Log
 import android.content.res.ColorStateList
@@ -37,6 +37,12 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import android.graphics.Rect
 import android.graphics.RectF
+import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.MiraxUi
+import me.trinitrix.mirax.ProjectionControlButton
+import me.trinitrix.mirax.ProjectionControlsLayer
+import me.trinitrix.mirax.R
+import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.gesture.PictureGestureProtection
 import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
 import me.trinitrix.mirax.gesture.ProtectionCloseRequest
@@ -51,6 +57,7 @@ import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.wfd.DebugOverlayView
 import me.trinitrix.mirax.wfd.H264SurfaceDecoder
 import me.trinitrix.mirax.wfd.MicrosoftCursorChannel

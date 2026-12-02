@@ -25,6 +25,7 @@ import me.trinitrix.mirax.ui.standby.StandbyMediaEdit
 import me.trinitrix.mirax.ui.standby.StandbyMediaEditStatus
 import me.trinitrix.mirax.ui.standby.foreground.StandbyForegroundTags
 import me.trinitrix.mirax.ui.standby.framing.StandbyFramingEditorView
+import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.ui.standby.media.StandbyFramingControlsModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

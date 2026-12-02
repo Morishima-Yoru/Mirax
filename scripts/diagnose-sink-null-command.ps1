@@ -33,7 +33,7 @@ Write-Log "=== diagnose sink null-command ==="
 Write-Log "serial=$Serial"
 
 function Ensure-StartBroadcast {
-    Adb shell "am start -n me.trinitrix.mirax/.MainActivity" | Out-Null
+    Adb shell "am start -n me.trinitrix.mirax/.ui.home.MainActivity" | Out-Null
     Start-Sleep -Seconds 2
     Adb shell "uiautomator dump /sdcard/dump.xml" | Out-Null
     $xml = Adb shell "cat /sdcard/dump.xml"

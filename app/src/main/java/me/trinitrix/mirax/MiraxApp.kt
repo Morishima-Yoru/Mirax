@@ -15,8 +15,8 @@ import me.trinitrix.mirax.data.standby.theme.StandbyThemeSettings
 import me.trinitrix.mirax.host.HostEnvironment
 import me.trinitrix.mirax.gesture.GestureSessionProcess
 import me.trinitrix.mirax.host.SessionPlatformBinding
-import me.trinitrix.mirax.session.ConnectionHistory
-import me.trinitrix.mirax.session.ConnectionHistoryFactory
+import me.trinitrix.mirax.data.history.ConnectionHistory
+import me.trinitrix.mirax.data.history.ConnectionHistoryFactory
 import me.trinitrix.mirax.session.DeviceNameReport
 import me.trinitrix.mirax.session.MiraxSession
 import me.trinitrix.mirax.session.SystemLocaleReport
@@ -91,6 +91,7 @@ class MiraxApp : Application() {
         session.report(DeviceNameReport(HostEnvironment.readDeviceName(this)))
         session.report(SessionPlatformBinding.platform.reportWifi(this))
         HostEnvironment.applyAppLanguage(session.snapshot().appLanguage)
+        SessionHost.bindBridge()
         SessionHost.commit(this)
     }
 

@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicReference
 import me.trinitrix.mirax.session.ConnectionRunFact
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.StandbyDestination
+import me.trinitrix.mirax.ui.home.MainActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

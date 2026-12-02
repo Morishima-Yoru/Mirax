@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import me.trinitrix.mirax.MiraxApp
-import me.trinitrix.mirax.PictureActivity
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
 import me.trinitrix.mirax.gesture.GestureProtectionController.Cleanup

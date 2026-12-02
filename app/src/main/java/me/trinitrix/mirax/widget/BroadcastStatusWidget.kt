@@ -8,7 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.widget.RemoteViews
-import me.trinitrix.mirax.MainActivity
+import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.session.SessionSnapshot

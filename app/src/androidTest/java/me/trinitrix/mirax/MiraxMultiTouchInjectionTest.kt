@@ -25,6 +25,7 @@ import me.trinitrix.mirax.wfd.P2pNetworkBinder
 import me.trinitrix.mirax.wfd.UibcContact
 import me.trinitrix.mirax.wfd.UibcPackets
 import me.trinitrix.mirax.wfd.UibcPenContact
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.wfd.UibcTouchChannel
 import org.junit.After
 import org.junit.Assert.assertTrue

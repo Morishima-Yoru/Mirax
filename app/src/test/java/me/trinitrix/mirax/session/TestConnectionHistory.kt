@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.session
 
 import io.reactivex.rxjava3.core.Completable
+import me.trinitrix.mirax.data.history.ConnectionHistory
 
 /**
  * In-memory implementation of [ConnectionHistory] for testing.

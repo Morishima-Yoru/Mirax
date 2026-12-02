@@ -20,8 +20,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import me.trinitrix.mirax.MainActivity
-import me.trinitrix.mirax.PictureActivity
+import me.trinitrix.mirax.ui.home.MainActivity
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.wfd.UibcTouchChannel

@@ -20,6 +20,7 @@ import androidx.test.uiautomator.UiObject2
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.SessionAction
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import org.junit.After
 import org.junit.Before
 import org.junit.Test

@@ -442,8 +442,8 @@ public final class Helper {
     static String[] projectionLaunchCommand() {
         return new String[] {
                 "/system/bin/am", "start", "--user", "current",
-                "-n", "me.trinitrix.mirax/.MainActivity",
-                // NEW_TASK | SINGLE_TOP | REORDER_TO_FRONT; PictureActivity remains internal.
+                "-n", "me.trinitrix.mirax/.ui.home.MainActivity",
+                // NEW_TASK | SINGLE_TOP | REORDER_TO_FRONT; ui.projection.PictureActivity remains internal.
                 "-f", "0x30020000",
         };
     }

@@ -71,6 +71,7 @@ import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.session.StandbyDestination
 import me.trinitrix.mirax.session.StandbyNavigationState
 import me.trinitrix.mirax.session.WfdOwner
+import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.ui.standby.BigStandbyHost
 import me.trinitrix.mirax.ui.standby.StandbyHostLease
 import me.trinitrix.mirax.ui.standby.StandbyMediaOwner

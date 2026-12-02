@@ -26,7 +26,7 @@ function Test-OnGeneral([string]$xml) {
     return ($xml -match 'class="android.widget.EditText"') -and ($xml -match 'text="General"')
 }
 
-Invoke-Adb shell am start -n me.trinitrix.mirax/.MainActivity | Out-Null
+Invoke-Adb shell am start -n me.trinitrix.mirax/.ui.home.MainActivity | Out-Null
 Start-Sleep -Milliseconds 800
 $xml = Dump-Ui
 

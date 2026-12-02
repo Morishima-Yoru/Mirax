@@ -20,6 +20,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import me.trinitrix.mirax.data.history.ConnectionHistory
+import me.trinitrix.mirax.data.history.ConnectionHistoryImpl
 import org.junit.Test
 import java.io.IOException
 import java.util.concurrent.TimeUnit

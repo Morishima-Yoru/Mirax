@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.session
 
 import android.util.Log
+import me.trinitrix.mirax.data.history.ConnectionHistory
 
 /**
  * Mirax product session facade: the single external test seam preserving

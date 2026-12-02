@@ -9,6 +9,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.session.ControlPanelEntry
+import me.trinitrix.mirax.ui.home.MainActivity
 import org.junit.Test
 import org.junit.runner.RunWith
 

@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import me.trinitrix.mirax.data.history.ConnectionHistory
+import me.trinitrix.mirax.data.history.ConnectionHistoryImpl
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder

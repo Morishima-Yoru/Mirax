@@ -16,6 +16,7 @@ import com.google.common.truth.Truth.assertWithMessage
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionSnapshot
+import me.trinitrix.mirax.ui.home.MainActivity
 import org.junit.Test
 import org.junit.runner.RunWith
 

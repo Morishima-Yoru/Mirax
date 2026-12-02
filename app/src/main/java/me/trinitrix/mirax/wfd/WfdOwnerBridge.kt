@@ -8,7 +8,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
-import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.host.HelperClient
 import me.trinitrix.mirax.host.HelperUnavailableException
 import me.trinitrix.mirax.host.RootHelper
@@ -83,6 +82,8 @@ object WfdOwnerBridge {
     internal var shizukuAdvertiser: (Context, WfdAdvertiseCommand) -> Boolean = ::advertiseViaShizuku
     internal var shizukuProjectionLauncher: () -> Unit = ::launchProjectionViaShizuku
     internal var rootHelperActive: () -> Boolean = { RootHelper.availableCached() }
+    internal var hostCommit: (Context) -> Unit = {}
+    internal var connectionEventSink: (Context, SessionAction) -> Unit = { _, _ -> }
 
     /**
      * Reset bridge state and restore production seams for unit tests.
@@ -109,6 +110,8 @@ object WfdOwnerBridge {
         shizukuAdvertiser = ::advertiseViaShizuku
         shizukuProjectionLauncher = ::launchProjectionViaShizuku
         rootHelperActive = { RootHelper.availableCached() }
+        hostCommit = {}
+        connectionEventSink = { _, _ -> }
     }
 
     /**
@@ -150,7 +153,7 @@ object WfdOwnerBridge {
                 }
             }
             // Pending work such as the one-time wm size read can run now.
-            appContext?.let { ctx -> mainHandler.post { SessionHost.commit(ctx) } }
+            appContext?.let { ctx -> mainPoster(Runnable { hostCommit(ctx) }) }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -162,7 +165,7 @@ object WfdOwnerBridge {
             // The new service process has not advertised anything yet.
             lastCommand.set(null)
             cancelArmWatch()
-            appContext?.let { ctx -> mainHandler.post { SessionHost.commit(ctx) } }
+            appContext?.let { ctx -> mainPoster(Runnable { hostCommit(ctx) }) }
         }
     }.also { userServiceConnection = it }
 
@@ -624,7 +627,7 @@ object WfdOwnerBridge {
             } else {
                 SessionAction.BeaconFailed
             }
-        SessionHost.dispatchConnectionEvent(ctx, action)
+        connectionEventSink(ctx, action)
     }
 
     /**

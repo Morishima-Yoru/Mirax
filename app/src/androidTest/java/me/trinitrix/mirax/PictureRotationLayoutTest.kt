@@ -25,6 +25,7 @@ import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.min

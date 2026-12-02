@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import me.trinitrix.mirax.data.history.ConnectionHistory
+import me.trinitrix.mirax.data.history.ConnectionHistoryImpl
 import org.junit.Test
 
 /**

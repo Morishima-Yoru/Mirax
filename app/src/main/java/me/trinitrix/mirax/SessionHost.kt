@@ -34,8 +34,11 @@ import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.session.WfdAdvertiseCommand
 import me.trinitrix.mirax.session.WfdOwner
 import me.trinitrix.mirax.session.WmSizeReading
+import me.trinitrix.mirax.ui.home.MainActivity
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.wfd.SinkWmReadCoordinator
 import me.trinitrix.mirax.wfd.SinkWmReadScope
+import me.trinitrix.mirax.wfd.WfdOwnerBridge
 import me.trinitrix.mirax.wfd.isCurrentSinkWmReading
 
 /**
@@ -53,6 +56,14 @@ import me.trinitrix.mirax.wfd.isCurrentSinkWmReading
  * the session decides visible-picture axes.
  */
 object SessionHost {
+    /**
+     * Wire bridge callbacks so WfdOwnerBridge never imports SessionHost.
+     */
+    internal fun bindBridge() {
+        WfdOwnerBridge.hostCommit = { commit(it) }
+        WfdOwnerBridge.connectionEventSink = { ctx, action -> dispatchConnectionEvent(ctx, action) }
+    }
+
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val projectionLaunchGeneration = AtomicInteger(0)
     private val wmCalibration by lazy {

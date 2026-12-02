@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionSnapshot
+import me.trinitrix.mirax.ui.home.MainActivity
 
 /**
  * Foreground keep-alive while the shared broadcast switch is on.

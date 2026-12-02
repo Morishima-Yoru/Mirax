@@ -15,7 +15,7 @@ import android.view.ContextThemeWrapper
 import android.view.WindowManager
 import android.widget.Toast
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import me.trinitrix.mirax.MainActivity
+import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
