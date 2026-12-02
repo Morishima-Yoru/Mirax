@@ -162,7 +162,7 @@ class ProtectionActiveProductDeviceTest {
             scenario = owned
             lateinit var activity: PictureActivity
             owned.onActivity { activity = it }
-            val coordinator = coordinatorOf(activity)
+            val coordinator = activity.gestureProtection
             val controller = controllerOf(coordinator)
             val opened = Fixture(owned, activity, coordinator, controller)
             fixture = opened
@@ -172,7 +172,7 @@ class ProtectionActiveProductDeviceTest {
             awaitCollapsed(opened)
             opened.onMain { current ->
                 assertThat(current.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(current).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(current.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
                 assertThat(current.isConfirmDialogShowing()).isFalse()
                 assertThat(current.currentSnapshot().showPicture).isTrue()
             }
@@ -348,7 +348,7 @@ class ProtectionActiveProductDeviceTest {
             scenario = owned
             lateinit var activity: PictureActivity
             owned.onActivity { activity = it }
-            val coordinator = coordinatorOf(activity)
+            val coordinator = activity.gestureProtection
             val controller = controllerOf(coordinator)
             val opened = Fixture(owned, activity, coordinator, controller)
             fixture = opened
@@ -358,7 +358,7 @@ class ProtectionActiveProductDeviceTest {
             awaitCollapsed(opened)
             opened.onMain { current ->
                 assertThat(current.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(current).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(current.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
                 assertThat(current.isConfirmDialogShowing()).isFalse()
                 assertThat(current.currentSnapshot().showPicture).isTrue()
             }
@@ -694,7 +694,7 @@ class ProtectionActiveProductDeviceTest {
             scenario = owned
             lateinit var activity: PictureActivity
             owned.onActivity { activity = it }
-            val coordinator = coordinatorOf(activity)
+            val coordinator = activity.gestureProtection
             val controller = controllerOf(coordinator)
             val opened = Fixture(owned, activity, coordinator, controller)
             fixture = opened
@@ -704,7 +704,7 @@ class ProtectionActiveProductDeviceTest {
             awaitCollapsed(opened)
             opened.onMain { current ->
                 assertThat(current.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(current).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(current.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
                 assertThat(current.isConfirmDialogShowing()).isFalse()
                 assertThat(current.currentSnapshot().showPicture).isTrue()
             }
@@ -727,7 +727,7 @@ class ProtectionActiveProductDeviceTest {
             // Real floating-handle open: performClick runs the production openControlPanel
             // path, and the panel may render only after epoch1 root input retires.
             opened.onMain { current ->
-                val handle = controlButtonOf(current)
+                val handle = current.controlButton
                 check(handle.isShown && handle.isEnabled) {
                     "Floating handle must be shown and enabled, shown=${handle.isShown} enabled=${handle.isEnabled}"
                 }
@@ -758,7 +758,7 @@ class ProtectionActiveProductDeviceTest {
             }
             check(deadline2 > 0L) { "Re-admitted deadline must be a real lease, was $deadline2" }
             opened.onMain { current ->
-                check(!isProtectionWaitingOf(current)) { "Waiting cover must clear once Active" }
+                check(!current.isProtectionWaiting) { "Waiting cover must clear once Active" }
             }
             Log.i(TAG, "case=controls active2 epoch=$epoch2 effectiveDeadlineMs=$deadline2 " +
                 "elapsedMs=${active2.elapsedMs} samples=${readmitTrace.size}")
@@ -767,7 +767,7 @@ class ProtectionActiveProductDeviceTest {
             // the panel end button requests the real confirm dialog, and the positive
             // button confirms the real disconnect that exits the projection.
             opened.onMain { current ->
-                val handle = controlButtonOf(current)
+                val handle = current.controlButton
                 check(handle.isShown && handle.isEnabled) {
                     "Floating handle must be shown and enabled, shown=${handle.isShown} enabled=${handle.isEnabled}"
                 }
@@ -779,7 +779,7 @@ class ProtectionActiveProductDeviceTest {
             Log.i(TAG, "case=controls panel2 epoch=$epoch2 state=${panel2.controller} typed=${panel2.typed} " +
                 "elapsedMs=${panel2.elapsedMs} samples=${panelTrace2.size}")
             opened.onMain { current ->
-                val end = controlPanelEndButtonOf(current)
+                val end = current.controlPanelEndButton
                 check(end.isShown && end.isEnabled) {
                     "Panel end button must be shown and enabled, shown=${end.isShown} enabled=${end.isEnabled}"
                 }
@@ -791,7 +791,7 @@ class ProtectionActiveProductDeviceTest {
                     "ProductState must be Paused while the confirm dialog shows, typed=${current.gestureProtectionState()}"
                 }
                 check(coordinator.controlsReleased()) { "Controls must be released before confirm" }
-                val dialog = dialogOf(current)
+                val dialog = current.endConnectionDialog
                     ?: throw AssertionError("Confirm dialog missing after it showed")
                 val positive = checkNotNull(dialog.getButton(DialogInterface.BUTTON_POSITIVE)) {
                     "Confirm dialog has no positive button"
@@ -937,7 +937,7 @@ class ProtectionActiveProductDeviceTest {
             scenario = owned
             lateinit var activity: PictureActivity
             owned.onActivity { activity = it }
-            val coordinator = coordinatorOf(activity)
+            val coordinator = activity.gestureProtection
             val controller = controllerOf(coordinator)
             val opened = Fixture(owned, activity, coordinator, controller)
             fixture = opened
@@ -946,7 +946,7 @@ class ProtectionActiveProductDeviceTest {
             awaitCollapsed(opened)
             opened.onMain { current ->
                 assertThat(current.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(current).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(current.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
                 assertThat(current.isConfirmDialogShowing()).isFalse()
                 assertThat(current.currentSnapshot().showPicture).isTrue()
             }
@@ -967,7 +967,7 @@ class ProtectionActiveProductDeviceTest {
 
             // Stage B: dwell >= 3s then collapse recovers within 500ms.
             opened.onMain { current ->
-                val handle = controlButtonOf(current)
+                val handle = current.controlButton
                 check(handle.isShown && handle.isEnabled) {
                     "Floating handle must be shown and enabled, shown=${handle.isShown} enabled=${handle.isEnabled}"
                 }
@@ -992,7 +992,7 @@ class ProtectionActiveProductDeviceTest {
                 "Re-admit epoch $epoch2 must be newer than panel-released epoch $epoch1"
             }
             opened.onMain { current ->
-                check(!isProtectionWaitingOf(current)) { "Waiting cover must clear once Active" }
+                check(!current.isProtectionWaiting) { "Waiting cover must clear once Active" }
             }
             check(dwellRecoveryMs <= COLLAPSE_RECOVERY_TARGET_MS) {
                 "Dwell recovery ${dwellRecoveryMs}ms exceeded ${COLLAPSE_RECOVERY_TARGET_MS}ms"
@@ -1003,7 +1003,7 @@ class ProtectionActiveProductDeviceTest {
             val standby2Ms = awaitStandbyReady(controller, SystemClock.elapsedRealtime())
             Log.i(TAG, "case=standby ready2 epoch=$epoch2 standbyMs=$standby2Ms")
             opened.onMain { current ->
-                val handle = controlButtonOf(current)
+                val handle = current.controlButton
                 check(handle.isShown && handle.isEnabled) {
                     "Floating handle must be shown and enabled, shown=${handle.isShown} enabled=${handle.isEnabled}"
                 }
@@ -1035,7 +1035,7 @@ class ProtectionActiveProductDeviceTest {
             val standby3Ms = awaitStandbyReady(controller, SystemClock.elapsedRealtime())
             Log.i(TAG, "case=standby ready3 epoch=$epoch3 standbyMs=$standby3Ms")
             opened.onMain { current ->
-                val handle = controlButtonOf(current)
+                val handle = current.controlButton
                 check(handle.isShown && handle.isEnabled) {
                     "Floating handle must be shown and enabled, shown=${handle.isShown} enabled=${handle.isEnabled}"
                 }
@@ -1045,7 +1045,7 @@ class ProtectionActiveProductDeviceTest {
             val panel3 = panelTrace3.last()
             assertPanelRelease(panel3, epoch3, "standby cancel panel")
             opened.onMain { current ->
-                val end = controlPanelEndButtonOf(current)
+                val end = current.controlPanelEndButton
                 check(end.isShown && end.isEnabled) {
                     "Panel end button must be shown and enabled, shown=${end.isShown} enabled=${end.isEnabled}"
                 }
@@ -1053,7 +1053,7 @@ class ProtectionActiveProductDeviceTest {
             }
             awaitDialogShown(opened)
             opened.onMain { current ->
-                val dialog = dialogOf(current)
+                val dialog = current.endConnectionDialog
                     ?: throw AssertionError("Confirm dialog missing after it showed")
                 val negative = checkNotNull(dialog.getButton(DialogInterface.BUTTON_NEGATIVE)) {
                     "Confirm dialog has no negative button"
@@ -1064,7 +1064,7 @@ class ProtectionActiveProductDeviceTest {
             check(SystemClock.elapsedRealtime() < dismissDeadline) { "Dialog-dismiss deadline already elapsed" }
             while (true) {
                 val dismissed = opened.onMain { current ->
-                    dialogOf(current)?.isShowing != true && !current.isConfirmDialogShowing()
+                    current.endConnectionDialog?.isShowing != true && !current.isConfirmDialogShowing()
                 }
                 if (dismissed) break
                 check(SystemClock.elapsedRealtime() < dismissDeadline) {
@@ -1177,7 +1177,7 @@ class ProtectionActiveProductDeviceTest {
                     controller = fixture.controller.state.value,
                     typed = current.gestureProtectionState(),
                     panelExpanded = current.currentSnapshot().controlPanelExpanded,
-                    panelVisible = panelRootOf(current).visibility == View.VISIBLE,
+                    panelVisible = current.controlPanelRoot.visibility == View.VISIBLE,
                     coordinatorPending = pendingOf(fixture.coordinator).size,
                 )
             }
@@ -1492,9 +1492,6 @@ class ProtectionActiveProductDeviceTest {
         Log.i(TAG, "watchdog source shizukuLive=$shizukuLive helperUid=$helperUid")
     }
 
-    private fun coordinatorOf(activity: PictureActivity): PictureGestureProtection =
-        field(PictureActivity::class.java, "gestureProtection").get(activity) as PictureGestureProtection
-
     private fun controllerOf(coordinator: PictureGestureProtection): GestureProtectionController =
         field(PictureGestureProtection::class.java, "controller").get(coordinator) as GestureProtectionController
 
@@ -1502,22 +1499,6 @@ class ProtectionActiveProductDeviceTest {
     private fun pendingOf(coordinator: PictureGestureProtection): MutableSet<ProtectionCloseRequest> =
         field(PictureGestureProtection::class.java, "pendingCloseRequests").get(coordinator)
             as MutableSet<ProtectionCloseRequest>
-
-    private fun panelRootOf(activity: PictureActivity): View =
-        field(PictureActivity::class.java, "controlPanelRoot").get(activity) as View
-
-    private fun controlButtonOf(activity: PictureActivity): View =
-        field(PictureActivity::class.java, "controlButton").get(activity) as View
-
-    private fun controlPanelEndButtonOf(activity: PictureActivity): View =
-        field(PictureActivity::class.java, "controlPanelEndButton").get(activity) as View
-
-    private fun isProtectionWaitingOf(activity: PictureActivity): Boolean =
-        field(PictureActivity::class.java, "isProtectionWaiting").getBoolean(activity)
-
-    private fun dialogOf(activity: PictureActivity): androidx.appcompat.app.AlertDialog? =
-        field(PictureActivity::class.java, "endConnectionDialog").get(activity)
-            as? androidx.appcompat.app.AlertDialog
 
     private fun field(owner: Class<*>, name: String): Field =
         owner.getDeclaredField(name).apply { isAccessible = true }

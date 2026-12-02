@@ -10,7 +10,6 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.View
-import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -90,10 +89,10 @@ class ProtectionCloseActivityDeviceTest {
             fixture.onMain { activity ->
                 publish(fixture.controller, terminal(RootFact.OBSERVED, HostRootLifetime.State.CLEANUP_FAILED))
                 activity.openControlPanelFromProtection()
-                assertThat(panelPendingOf(activity)).isFalse()
+                assertThat(activity.isPanelOpenPending).isFalse()
                 assertThat(pendingOf(fixture.coordinator)).isEmpty()
                 assertThat(activity.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(activity).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(activity.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
             }
             assertPanelState(fixture, PENDING_SETTLE_MS, expanded = false)
 
@@ -101,8 +100,8 @@ class ProtectionCloseActivityDeviceTest {
                 publish(fixture.controller, terminal(RootFact.OBSERVED, HostRootLifetime.State.CLOSED))
                 activity.openControlPanelFromProtection()
                 assertThat(activity.currentSnapshot().controlPanelExpanded).isTrue()
-                assertThat(panelRootOf(activity).visibility).isEqualTo(View.VISIBLE)
-                assertThat(panelPendingOf(activity)).isFalse()
+                assertThat(activity.controlPanelRoot.visibility).isEqualTo(View.VISIBLE)
+                assertThat(activity.isPanelOpenPending).isFalse()
                 assertThat(pendingOf(fixture.coordinator)).isEmpty()
             }
             Log.i(TAG, "case=panel-cleanup-failed first=unproven second=released auto_reopen=false rootFact=injected_observation")
@@ -120,9 +119,9 @@ class ProtectionCloseActivityDeviceTest {
             fixture.onMain { activity ->
                 publish(fixture.controller, terminal(RootFact.UNPROVED, null))
                 activity.showEndConnectionConfirm { confirmed.set(true) }
-                assertThat(confirmPendingOf(activity)).isFalse()
+                assertThat(activity.isConfirmDialogPending).isFalse()
                 assertThat(activity.isConfirmDialogShowing()).isFalse()
-                assertThat(dialogOf(activity)).isNull()
+                assertThat(activity.endConnectionDialog).isNull()
                 assertThat(pendingOf(fixture.coordinator)).isEmpty()
                 assertThat(confirmed.get()).isFalse()
             }
@@ -131,9 +130,9 @@ class ProtectionCloseActivityDeviceTest {
             fixture.onMain { activity ->
                 publish(fixture.controller, terminal(RootFact.ABSENT, null))
                 activity.showEndConnectionConfirm { confirmed.set(true) }
-                assertThat(confirmPendingOf(activity)).isTrue()
+                assertThat(activity.isConfirmDialogPending).isTrue()
                 assertThat(activity.isConfirmDialogShowing()).isTrue()
-                val dialog = checkNotNull(dialogOf(activity)) { "Actual confirmation dialog missing" }
+                val dialog = checkNotNull(activity.endConnectionDialog) { "Actual confirmation dialog missing" }
                 assertThat(dialog.isShowing).isTrue()
                 assertThat(confirmed.get()).isFalse()
                 assertThat(pendingOf(fixture.coordinator)).isEmpty()
@@ -143,7 +142,7 @@ class ProtectionCloseActivityDeviceTest {
             mainBarrier()
             fixture.onMain { activity ->
                 assertThat(activity.isConfirmDialogShowing()).isFalse()
-                assertThat(dialogOf(activity)).isNull()
+                assertThat(activity.endConnectionDialog).isNull()
                 assertThat(confirmed.get()).isFalse()
             }
             Log.i(TAG, "case=dialog-unproved first=hidden second=shown confirm_callback=false rootFact=injected_observation")
@@ -161,7 +160,7 @@ class ProtectionCloseActivityDeviceTest {
             val queuedAt = fixture.onMain { activity ->
                 publish(fixture.controller, terminal(RootFact.OBSERVED, HostRootLifetime.State.ATTACHED))
                 activity.openControlPanelFromProtection()
-                assertThat(panelPendingOf(activity)).isTrue()
+                assertThat(activity.isPanelOpenPending).isTrue()
                 val request = checkNotNull(pendingOf(fixture.coordinator).singleOrNull()) {
                     "Panel close request was not queued"
                 }
@@ -169,7 +168,7 @@ class ProtectionCloseActivityDeviceTest {
                 assertThat(request.isComplete).isFalse()
                 assertThat(fixture.mainHandler.hasCallbacks(request)).isTrue()
                 assertThat(activity.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(activity).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(activity.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
                 captured.set(request)
                 SystemClock.elapsedRealtime()
             }
@@ -180,11 +179,11 @@ class ProtectionCloseActivityDeviceTest {
 
             fixture.onMain { activity ->
                 assertThat(request.isComplete).isTrue()
-                assertThat(panelPendingOf(activity)).isFalse()
+                assertThat(activity.isPanelOpenPending).isFalse()
                 assertThat(pendingOf(fixture.coordinator)).isEmpty()
                 assertThat(fixture.mainHandler.hasCallbacks(request)).isFalse()
                 assertThat(activity.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(activity).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(activity.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
 
                 val late = terminal(RootFact.ABSENT, null)
                 publish(fixture.controller, late)
@@ -192,7 +191,7 @@ class ProtectionCloseActivityDeviceTest {
                 request.run()
                 assertThat(request.isComplete).isTrue()
                 assertThat(activity.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(activity).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(activity.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
             }
             Log.i(TAG, "case=panel-timeout observedMs=$observedMs opened=false timer_removed=true late_proof_reopened=false")
         }
@@ -209,7 +208,7 @@ class ProtectionCloseActivityDeviceTest {
                 val request = checkNotNull(pendingOf(fixture.coordinator).singleOrNull()) {
                     "Panel close request was not queued"
                 }
-                assertThat(panelPendingOf(activity)).isTrue()
+                assertThat(activity.isPanelOpenPending).isTrue()
                 assertThat(fixture.mainHandler.hasCallbacks(request)).isTrue()
                 captured.set(request)
             }
@@ -223,15 +222,15 @@ class ProtectionCloseActivityDeviceTest {
 
             fixture.moveTo(Lifecycle.State.RESUMED)
             fixture.onMain { activity ->
-                assertThat(panelPendingOf(activity)).isFalse()
+                assertThat(activity.isPanelOpenPending).isFalse()
                 assertThat(activity.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(activity).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(activity.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
                 val late = terminal(RootFact.ABSENT, null)
                 publish(fixture.controller, late)
                 request.observe(late)
                 request.run()
                 assertThat(activity.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(activity).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(activity.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
             }
             Log.i(TAG, "case=panel-pause completed=cancelled opened=false timer_removed=true late_proof_reopened=false")
         }
@@ -249,8 +248,8 @@ class ProtectionCloseActivityDeviceTest {
                 val request = checkNotNull(pendingOf(fixture.coordinator).singleOrNull()) {
                     "Dialog close request was not queued"
                 }
-                assertThat(confirmPendingOf(activity)).isTrue()
-                assertThat(dialogOf(activity)).isNull()
+                assertThat(activity.isConfirmDialogPending).isTrue()
+                assertThat(activity.endConnectionDialog).isNull()
                 assertThat(fixture.mainHandler.hasCallbacks(request)).isTrue()
                 captured.set(request)
             }
@@ -262,8 +261,8 @@ class ProtectionCloseActivityDeviceTest {
             assertThat(request.isComplete).isTrue()
             assertThat(pendingOf(fixture.coordinator)).isEmpty()
             assertThat(fixture.mainHandler.hasCallbacks(request)).isFalse()
-            assertThat(confirmPendingOf(fixture.activity)).isFalse()
-            assertThat(dialogOf(fixture.activity)).isNull()
+            assertThat(fixture.activity.isConfirmDialogPending).isFalse()
+            assertThat(fixture.activity.endConnectionDialog).isNull()
             assertThat(confirmed.get()).isFalse()
             request.run()
             assertThat(fixture.activity.isConfirmDialogShowing()).isFalse()
@@ -283,7 +282,7 @@ class ProtectionCloseActivityDeviceTest {
                     "Panel close request was not queued"
                 }
                 assertThat(request.isComplete).isFalse()
-                assertThat(panelPendingOf(activity)).isTrue()
+                assertThat(activity.isPanelOpenPending).isTrue()
                 assertThat(fixture.mainHandler.hasCallbacks(request)).isTrue()
                 captured.set(request)
             }
@@ -326,8 +325,8 @@ class ProtectionCloseActivityDeviceTest {
 
                 fixture.onMain { activity ->
                     assertThat(activity.currentSnapshot().controlPanelExpanded).isTrue()
-                    assertThat(panelRootOf(activity).visibility).isEqualTo(View.VISIBLE)
-                    assertThat(panelPendingOf(activity)).isFalse()
+                    assertThat(activity.controlPanelRoot.visibility).isEqualTo(View.VISIBLE)
+                    assertThat(activity.isPanelOpenPending).isFalse()
                     assertThat(pendingOf(fixture.coordinator)).isEmpty()
                     assertThat(fixture.mainHandler.hasCallbacks(request)).isFalse()
                     request.run()
@@ -413,7 +412,7 @@ class ProtectionCloseActivityDeviceTest {
             scenario = owned
             lateinit var activity: PictureActivity
             owned.onActivity { activity = it }
-            val coordinator = coordinatorOf(activity)
+            val coordinator = activity.gestureProtection
             val dormant = controllerOf(coordinator)
             controller = dormant
             assertThat(hasActiveEpoch(dormant)).isFalse()
@@ -426,7 +425,7 @@ class ProtectionCloseActivityDeviceTest {
             owned.onActivity { it.onBackPressedDispatcher.onBackPressed() }
             owned.onActivity { current ->
                 assertThat(current.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(panelRootOf(current).visibility).isNotEqualTo(View.VISIBLE)
+                assertThat(current.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
             }
 
             val opened = Fixture(owned, activity, coordinator, dormant, mainHandlerOf(coordinator))
@@ -514,7 +513,7 @@ class ProtectionCloseActivityDeviceTest {
             Thread.sleep(POLL_MS)
         }
         assertThat(fixture.onMain { it.currentSnapshot().controlPanelExpanded }).isEqualTo(expanded)
-        assertThat(fixture.onMain { panelRootOf(it).visibility })
+        assertThat(fixture.onMain { it.controlPanelRoot.visibility })
             .isEqualTo(if (expanded) View.VISIBLE else View.GONE)
     }
 
@@ -523,7 +522,7 @@ class ProtectionCloseActivityDeviceTest {
         Thread.sleep(PENDING_SETTLE_MS)
         fixture.onMain { activity ->
             assertThat(activity.isConfirmDialogShowing()).isFalse()
-            assertThat(dialogOf(activity)).isNull()
+            assertThat(activity.endConnectionDialog).isNull()
             assertThat(pendingOf(fixture.coordinator)).isEmpty()
         }
     }
@@ -595,9 +594,6 @@ class ProtectionCloseActivityDeviceTest {
         field(GestureProtectionController::class.java, "mutableState").get(controller)
             as MutableStateFlow<State>
 
-    private fun coordinatorOf(activity: PictureActivity): PictureGestureProtection =
-        field(PictureActivity::class.java, "gestureProtection").get(activity) as PictureGestureProtection
-
     private fun controllerOf(coordinator: PictureGestureProtection): GestureProtectionController =
         field(PictureGestureProtection::class.java, "controller").get(coordinator) as GestureProtectionController
 
@@ -611,18 +607,6 @@ class ProtectionCloseActivityDeviceTest {
 
     private fun hasActiveEpoch(controller: GestureProtectionController): Boolean =
         (field(GestureProtectionController::class.java, "current").get(controller) as AtomicReference<*>).get() != null
-
-    private fun panelPendingOf(activity: PictureActivity): Boolean =
-        field(PictureActivity::class.java, "isPanelOpenPending").getBoolean(activity)
-
-    private fun confirmPendingOf(activity: PictureActivity): Boolean =
-        field(PictureActivity::class.java, "isConfirmDialogPending").getBoolean(activity)
-
-    private fun panelRootOf(activity: PictureActivity): View =
-        field(PictureActivity::class.java, "controlPanelRoot").get(activity) as View
-
-    private fun dialogOf(activity: PictureActivity): AlertDialog? =
-        field(PictureActivity::class.java, "endConnectionDialog").get(activity) as? AlertDialog
 
     private fun field(owner: Class<*>, name: String): Field =
         owner.getDeclaredField(name).apply { isAccessible = true }
