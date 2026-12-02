@@ -6,6 +6,8 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.view.Surface
 import com.google.common.truth.Truth.assertThat
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Test
 
 /**
@@ -21,6 +23,12 @@ class H264DecoderRemediationTest {
         var failQueueFrom: Int = Int.MAX_VALUE
         var reportedCapacity: Int = -1
         var oneOutputLeft = 0
+        /** Released by the first worker blocking no-output dequeue while installed. */
+        @Volatile
+        var firstNoOutputPass: CountDownLatch? = null
+        /** Released when the worker accepts the blocked CSD plus its dependent IDR. */
+        @Volatile
+        var retryAccepted: CountDownLatch? = null
 
         override fun configure(format: MediaFormat, surface: Surface) {}
         override fun start() {}
@@ -44,11 +52,24 @@ class H264DecoderRemediationTest {
             }
             lastInputCapacityBytes = -1
             queued.add(bytes.copyOf() to flags)
+            val done = retryAccepted
+            if (done != null && Thread.currentThread().name == "mirax-h264-out" &&
+                queued.size == 2
+            ) {
+                done.countDown()
+            }
             return true
         }
 
         override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
-            // Drain thread uses blocking timeout; script serves submit path only.
+            if (Thread.currentThread().name == "mirax-h264-out") {
+                val firstPass = firstNoOutputPass
+                if (firstPass != null || retryAccepted != null) {
+                    if (timeoutUs == 10_000L) firstPass?.countDown()
+                    // Synthetic outputs are forbidden here; observed worker reports no output.
+                    return -1
+                }
+            }
             if (timeoutUs != 0L) return -1
             if (oneOutputLeft <= 0) return -1
             oneOutputLeft--
@@ -190,21 +211,35 @@ class H264DecoderRemediationTest {
             decoder.setFormat(16, 16, 30)
             decoder.attachSurface(targetSurface)
             decoder.submitAccessUnit(AvcTestBytes.au(AvcTestBytes.sps(0), AvcTestBytes.pps(0, 0)))
+            // Install worker observation before the blocked IDR so no worker pass is missed.
+            val firstNoOutputPass = CountDownLatch(1)
+            val retryAccepted = CountDownLatch(1)
+            codec.firstNoOutputPass = firstNoOutputPass
+            codec.retryAccepted = retryAccepted
             decoder.submitAccessUnit(idr)
             assertThat(codec.lastInputCapacityBytes).isEqualTo(-1)
+            assertThat(firstNoOutputPass.await(5, TimeUnit.SECONDS)).isTrue()
             assertThat(codec.queued).isEmpty()
             assertThat(decoder.pendingFrames).isEqualTo(1)
 
-            codec.failQueueFrom = Int.MAX_VALUE
-            decoder.attachSurface(targetSurface)
+            // The worker reads capacity under the decoder monitor, so open it there too.
+            synchronized(decoder) { codec.failQueueFrom = Int.MAX_VALUE }
+            assertThat(retryAccepted.await(5, TimeUnit.SECONDS)).isTrue()
 
+            // The latch fires inside queueInput; re-enter the decoder monitor so the
+            // worker's locked pending removal happens before this final state read.
+            val finalStats = synchronized(decoder) { decoder.getDebugStats() }
             assertThat(codecCreations).isEqualTo(1)
             assertThat(codec.queued.map { it.second })
                 .containsExactly(MediaCodec.BUFFER_FLAG_CODEC_CONFIG, MediaCodec.BUFFER_FLAG_KEY_FRAME)
                 .inOrder()
             assertThat(codec.queued[1].first).isEqualTo(idr)
-            assertThat(decoder.pendingFrames).isEqualTo(0)
+            assertThat(finalStats.pendingFrames).isEqualTo(0)
+            assertThat(finalStats.framesDecoded).isEqualTo(0L)
+            assertThat(codec.lastInputCapacityBytes).isEqualTo(-1)
         } finally {
+            codec.firstNoOutputPass = null
+            codec.retryAccepted = null
             decoder.reset()
             targetSurface.release()
         }
