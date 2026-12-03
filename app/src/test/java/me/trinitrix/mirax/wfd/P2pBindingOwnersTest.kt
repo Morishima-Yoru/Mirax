@@ -124,7 +124,7 @@ class P2pBindingOwnersTest {
         sink.rtpReaderRunner = { native.events.add("reader"); readers.add(it) }
         assertThat(sink.startRtp(19000, MpegTsDepacketizer(), activeGeneration, 12L, -1L)).isTrue()
         assertThat(sink.rtpSocket).isSameInstanceAs(socket)
-        assertThat(native.events).containsExactly("reuse", "buffer:1048576", "port-bind", "address", "interface", "audio", "reader").inOrder()
+        assertThat(native.events).containsExactly("reuse", "buffer:4194304", "port-bind", "address", "interface", "audio", "reader").inOrder()
         assertThat(socket.closes).isEqualTo(0)
         assertThat(lines).hasSize(1)
         assertThat(lines.single()).contains("fallback-unknown")

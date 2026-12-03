@@ -2120,8 +2120,8 @@ class H264SurfaceDecoder internal constructor(
          * Must stay above typical sparse-desktop frame gaps (~250–500ms).
          */
         private const val OUTPUT_SOFT_STALL_MS = 1_500L
-        /** Drop wedged in-flight AUs and await IDR after this freeze. */
-        private const val OUTPUT_HARD_STALL_MS = 3_000L
+        // 1Hz source bursts idle ~1000ms; hard wedge gate only, never sparse park.
+        private const val OUTPUT_HARD_STALL_MS = 1_500L
         /** In-flight AUs that count as a codec wedge (not sparse-park). */
         private const val OUTPUT_WEDGE_IN_FLIGHT = 6
         private const val DRAIN_SLEEP_MS = 2L

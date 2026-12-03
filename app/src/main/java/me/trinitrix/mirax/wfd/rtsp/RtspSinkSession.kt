@@ -157,6 +157,22 @@ fun handle(message: String?): List<String> {
         }
     }
 
+    /**
+     * Build one local TEARDOWN request while PLAYING and the wire is free.
+     *
+     * Best-effort user disconnect; caller writes without waiting for a reply.
+     *
+     * @return TEARDOWN wire bytes, or empty when not PLAYING or wire busy.
+     */
+    fun requestLocalTeardown(): String {
+        synchronized(transactionLock) {
+        if (state != "PLAYING" || hasOutstandingTransaction()) {
+            return ""
+        }
+        return teardownRequest()
+        }
+    }
+
     /** WFD v2.1 section 6.5: exchange expiry terminates the session. */
     fun checkExchangeTimeout(): Boolean {
         synchronized(transactionLock) {

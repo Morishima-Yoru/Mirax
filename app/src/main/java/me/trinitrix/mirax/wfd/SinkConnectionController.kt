@@ -181,6 +181,10 @@ object SinkConnectionController {
     /** Idle-resume IDR rate limit. */
     private const val TOUCH_IDLE_IDR_MIN_INTERVAL_MS = 4_000
     private const val LOG_LIMIT = 700
+    /** Bounded local TEARDOWN budget; pump path only, no main-thread wait. */
+    internal const val LOCAL_TEARDOWN_TIMEOUT_MS = 400L
+    /** Minimum gap between IDR busy notes; latch retry keeps flag. */
+    private const val IDR_BUSY_NOTE_MIN_INTERVAL_MS = 1_000L
 
     val decoder: H264SurfaceDecoder = H264SurfaceDecoder()
 
@@ -202,6 +206,8 @@ object SinkConnectionController {
     private val lastTouchIdleIdrMs = AtomicInteger(0)
     private val lastUibcActivityMs = AtomicInteger(0)
     private val rtspIdrLock = Any()
+    @Volatile
+    private var lastIdrBusyNoteMs: Long = -1_000L
     private val playSession = AtomicReference<RtspSinkSession?>(null)
     private val playOutput = AtomicReference<OutputStream?>(null)
     /** Last microsoft latency mode reported by the source (log / diagnostics). */
@@ -349,9 +355,15 @@ object SinkConnectionController {
     /**
      * End this connection while broadcast stays on: close RTSP and drop the
      * P2P group. The sink does not redial until the owner reports a new group.
+     *
+     * No main-thread IO wait: when the pump owns the RTSP path it sends the
+     * best-effort TEARDOWN inside controlTick; here just flag and return.
      */
     fun dropActiveConnection() {
         endedByUser.set(true)
+        if (playSession.get() != null) {
+            return
+        }
         activeClient.get()?.let { retireRtsp(it) }
         WfdOwnerBridge.endSession()
     }
@@ -408,11 +420,12 @@ object SinkConnectionController {
                                 null
                             }
                             val outcome = serve(socket, command, gen, advertisementSnapshot, prewarm)
+                            if (outcome.reachedPlay) {
+                                note(if (endedByUser.get()) "connection ended by user" else "connection closed by source")
+                            }
                             finishConnectionRun(outcome.reachedPlay, outcome.selected)
                             if (alive(gen)) {
-                                if (!endedByUser.get()) {
-                                    WfdOwnerBridge.endSession()
-                                }
+                                WfdOwnerBridge.endSession()
                                 postAction(
                                     if (outcome.reachedPlay) SessionAction.ConnectionEnded
                                     else SessionAction.PrePlayGroupDropped,
@@ -673,6 +686,25 @@ object SinkConnectionController {
              *   the P2P group is gone for this attempt).
              */
             fun controlTick(): Boolean {
+                if (endedByUser.get()) {
+                    if (reachedPlay && session.state == "PLAYING") {
+                        val teardown = session.requestLocalTeardown()
+                        if (teardown.isNotEmpty()) {
+                            try {
+                                output.write(teardown.toByteArray(StandardCharsets.US_ASCII))
+                                output.flush()
+                                note("RTSP >> TEARDOWN local end")
+                            } catch (err: Exception) {
+                                noteWarn("local TEARDOWN send failed", err)
+                            }
+                        } else {
+                            note("local TEARDOWN skipped, wire busy")
+                        }
+                    } else {
+                        note("local TEARDOWN skipped, not playing")
+                    }
+                    return false
+                }
                 if (session.state == "ERROR" || session.checkExchangeTimeout()) {
                     note("RTSP session ERROR")
                     return false
@@ -868,6 +900,11 @@ object SinkConnectionController {
             }
             val request = session.requestIdr()
             if (request.isEmpty()) {
+                val now = pumpElapsedMs()
+                if (now - lastIdrBusyNoteMs >= IDR_BUSY_NOTE_MIN_INTERVAL_MS) {
+                    lastIdrBusyNoteMs = now
+                    note("IDR waiting, wire busy")
+                }
                 return
             }
             try {
@@ -932,7 +969,20 @@ object SinkConnectionController {
             socket.reuseAddress = true
             // Win11 bursts ~1s of AUs; undersized rcvbuf → drops → RTCP
             // loss → ABR stuck near 2–3 Mbps (Fold/Samsung does not show this).
-            socket.receiveBufferSize = 1024 * 1024
+            val requestedRcvbuf = 4 * 1024 * 1024
+            socket.receiveBufferSize = requestedRcvbuf
+            val actualRcvbuf = try {
+                socket.receiveBufferSize
+            } catch (_: Exception) {
+                -1
+            }
+            if (actualRcvbuf >= 0 && actualRcvbuf <= requestedRcvbuf) {
+                note("RTP rcvbuf requested=$requestedRcvbuf actual=$actualRcvbuf")
+            } else if (actualRcvbuf >= 0) {
+                noteWarn("RTP rcvbuf readback $actualRcvbuf exceeds requested $requestedRcvbuf")
+            } else {
+                noteWarn("RTP rcvbuf readback unavailable")
+            }
             socket.bind(InetSocketAddress(port))
             val binding = socket.bindNetwork(appContext)
             val stale = generation.get() != gen

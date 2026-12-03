@@ -167,7 +167,7 @@ class FloatingBallService : Service() {
                 if (!moved) {
                     SessionHost.floatingBallTapped(this)
                 } else if (isOverTrash(event.rawX, event.rawY)) {
-                    SessionHost.confirmEndConnection(this)
+                    SessionHost.requestEndConnection(this)
                 } else {
                     snapBallToEdge()
                 }

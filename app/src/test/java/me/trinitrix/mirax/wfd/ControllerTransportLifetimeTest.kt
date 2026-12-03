@@ -275,7 +275,7 @@ class ControllerTransportLifetimeTest {
         assertThat(sink.dialAttempt("192.0.2.1", gen, 1, tcp)).isSameInstanceAs(tcp)
         assertThat(sink.handoffRtsp(tcp, gen)).isTrue()
         assertThat(startRtp(gen)).isTrue()
-        assertThat(udp.platform.events).containsExactly("reuse", "buffer:1048576", "port-bind", "address", "interface").inOrder()
+        assertThat(udp.platform.events).containsExactly("reuse", "buffer:4194304", "port-bind", "address", "interface").inOrder()
         assertThat(submissions.takeLast(2)).containsExactly("audio", "reader").inOrder()
         val stopsBeforeCancel = audioStops
         sink.transportLifetime.cancel {}
