@@ -162,6 +162,50 @@ public final class MpegTsDepacketizer {
     private int audioContinuity = -1;
     private final ArrayDeque<AudioSample> audioUnits = new ArrayDeque<AudioSample>();
 
+    /** Why one audio PES was discarded; counters only, no format change. */
+    public enum AudioDropReason {
+        TEI_RESET, CC_RESET, BAD_STARTCODE, BAD_LENGTH, BAD_LPCM_HEADER, UNKNOWN_PID
+    }
+
+    /** Rate-limited drop observer; invoked at most once per reason per 10 seconds. */
+    public interface AudioDropListener {
+        void onAudioDrop(AudioDropReason reason, long total);
+    }
+
+    private final long[] audioDropCounts = new long[AudioDropReason.values().length];
+    private final long[] audioDropLastNoteMs = new long[AudioDropReason.values().length];
+    private AudioDropListener audioDropListener;
+    private long clockMs = -1L;
+
+    /** Sets the drop observer; null detaches. */
+    public void setAudioDropListener(AudioDropListener listener) {
+        this.audioDropListener = listener;
+    }
+
+    /** Overrides the rate-limit clock for tests; negative restores wall clock. */
+    public void setClockMsForTest(long value) {
+        this.clockMs = value;
+    }
+
+    /** @return total drops for one reason since construction. */
+    public long audioDropCount(AudioDropReason reason) {
+        return audioDropCounts[reason.ordinal()];
+    }
+
+    private void noteAudioDrop(AudioDropReason reason) {
+        long total = ++audioDropCounts[reason.ordinal()];
+        AudioDropListener listener = audioDropListener;
+        if (listener == null) {
+            return;
+        }
+        long now = clockMs >= 0 ? clockMs : System.currentTimeMillis();
+        long last = audioDropLastNoteMs[reason.ordinal()];
+        if (total == 1 || now - last >= 10_000L) {
+            audioDropLastNoteMs[reason.ordinal()] = now;
+            listener.onAudioDrop(reason, total);
+        }
+    }
+
     public void pushRtp(byte[] packet, int length) {
         pushRtp(packet, length, null);
     }
@@ -271,8 +315,12 @@ public final class MpegTsDepacketizer {
         if (pid == audioPid && audioPid >= 0) {
             int continuity = adaptationAndContinuity & 0x0F;
             boolean audioTei = (packet[offset + 1] & 0x80) != 0;
-            if (audioTei || (audioContinuity >= 0
-                    && continuity != ((audioContinuity + 1) & 0x0F))) {
+            boolean ccReset = audioContinuity >= 0
+                    && continuity != ((audioContinuity + 1) & 0x0F);
+            if (audioTei || ccReset) {
+                if (audioPesOpen || audioPes.size() > 0) {
+                    noteAudioDrop(audioTei ? AudioDropReason.TEI_RESET : AudioDropReason.CC_RESET);
+                }
                 audioPesOpen = false;
                 audioPes.reset();
             }
@@ -461,6 +509,7 @@ public final class MpegTsDepacketizer {
                     || (packet[payload + 1] & 0xFF) != 0
                     || (packet[payload + 2] & 0xFF) != 1
                     || (packet[payload + 3] & 0xFF) != 0xBD) {
+                noteAudioDrop(AudioDropReason.BAD_STARTCODE);
                 return;
             }
             int pesLen = ((packet[payload + 4] & 0xFF) << 8) | (packet[payload + 5] & 0xFF);
@@ -468,6 +517,7 @@ public final class MpegTsDepacketizer {
             int data = payload + 9 + headerLen;
             audioPesNeed = pesLen - 3 - headerLen;
             if (pesLen == 0 || audioPesNeed <= 0 || data > packetEnd) {
+                noteAudioDrop(AudioDropReason.BAD_LENGTH);
                 return;
             }
             int ptsDtsFlags = (packet[payload + 7] & 0xC0) >>> 6;
@@ -490,6 +540,7 @@ public final class MpegTsDepacketizer {
                 byte[] pcm = audioPes.copyPcm();
                 audioPes.reset();
                 if (pcm == null) {
+                    noteAudioDrop(AudioDropReason.BAD_LPCM_HEADER);
                     return;
                 }
                 audioUnits.add(new AudioSample(pcm, audioPesSourcePts));
@@ -536,6 +587,7 @@ public final class MpegTsDepacketizer {
         }
         int infoLen = ((packet[start + 10] & 0x0F) << 8) | (packet[start + 11] & 0xFF);
         int pos = start + 12 + infoLen;
+        boolean sawAudio = false;
         while (pos + 5 <= sectionEnd - 4 && pos + 5 <= packetEnd) {
             int streamType = packet[pos] & 0xFF;
             int pid = ((packet[pos + 1] & 0x1F) << 8) | (packet[pos + 2] & 0xFF);
@@ -544,8 +596,12 @@ public final class MpegTsDepacketizer {
                 videoPid = pid;
             } else if (streamType == 0x83) {
                 audioPid = pid;
+                sawAudio = true;
             }
             pos += 5 + esLen;
+        }
+        if (!sawAudio && audioPid < 0) {
+            noteAudioDrop(AudioDropReason.UNKNOWN_PID);
         }
     }
 

@@ -1,7 +1,9 @@
 package me.trinitrix.mirax.wfd
 
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.AudioTimestamp
 import java.util.ArrayDeque
@@ -76,6 +78,7 @@ internal class LpcmAudioPlayer(
         var closeObserved = false
         var closeFailed = false
         var quarantined = false
+        var muteApplied: Boolean? = null
     }
 
     /** Keeps a known output even when start fails, so it still has one cleanup owner. */
@@ -86,6 +89,8 @@ internal class LpcmAudioPlayer(
     @Volatile private var desired: Session? = null
     private var owner: Owner? = null
     private var nextSessionId = 0L
+    /** Latest requested mute; applied to the owned output on the lifecycle path only. */
+    @Volatile private var muted = false
 
     init {
         scope.launch {
@@ -161,6 +166,38 @@ internal class LpcmAudioPlayer(
         }
     }
 
+    /**
+     * Requests mute on the owned output; survives replacement since the value is kept.
+     *
+     * @param value true silences playback on the next owned write boundary.
+     */
+    fun setMuted(value: Boolean) {
+        muted = value
+        val session = desired ?: return
+        synchronized(session) {
+            if (desired === session) session.diagnostics.setMuted(value)
+        }
+        scope.launch { applyMuteToOwned(value) }
+    }
+
+    /** Applies one requested value on the single reconcile-adjacent path, coalescing stale values. */
+    private suspend fun applyMuteToOwned(value: Boolean) {
+        if (value != muted) return
+        val current = synchronized(this) { owner } ?: return
+        val output = current.initialized?.output ?: return
+        if (value != muted) return
+        if (current.quarantined || desired !== current.session) return
+        synchronized(this) {
+            if (current.muteApplied == value) return
+            current.muteApplied = value
+        }
+        try {
+            output.setMuted(value)
+        } catch (err: Exception) {
+            Log.w(TAG, "Audio setMuted failed", err)
+        }
+    }
+
     /** @return true when the serialized lifecycle can immediately advance again. */
     private suspend fun reconcile(): Boolean {
         val blocked = synchronized(this) {
@@ -194,7 +231,20 @@ internal class LpcmAudioPlayer(
         }
         val output = initialized.output ?: return false
         synchronized(current.session) {
-            if (desired === current.session) current.session.diagnostics.outputInitialized()
+            if (desired === current.session) {
+                current.session.diagnostics.outputInitialized()
+                current.session.diagnostics.setMuted(muted)
+            }
+        }
+        if (initialized.failure == null && !current.quarantined && desired === current.session) {
+            if (current.muteApplied != muted) {
+                current.muteApplied = muted
+                try {
+                    output.setMuted(muted)
+                } catch (err: Exception) {
+                    Log.w(TAG, "Audio setMuted failed", err)
+                }
+            }
         }
         if (initialized.failure == null && !current.quarantined && desired === current.session && current.writer == null) {
             val writer = scope.launch(start = CoroutineStart.LAZY) { play(output, current.session) }
@@ -328,7 +378,17 @@ internal class LpcmAudioPlayer(
                             zeros++
                             if (zeros >= MAX_ZERO_WRITES || now - since >= NO_PROGRESS_NANOS) {
                                 discard(session)
-                                report(Failure(session.id, FailureReason.NO_PROGRESS, "PCM output made no progress"))
+                                val underrun = try {
+                                    (output.observeClock() as? PcmClockObservation.Sample)?.underrunCount
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                val detail = if (underrun != null) {
+                                    "PCM output made no progress (underruns=$underrun)"
+                                } else {
+                                    "PCM output made no progress"
+                                }
+                                report(Failure(session.id, FailureReason.NO_PROGRESS, detail))
                                 return
                             }
                             waitForRetry()
@@ -409,14 +469,29 @@ internal interface PcmOutput {
     /** @return optional estimated presented/committed pair; legacy outputs remain unavailable. */
     fun observeClock(): PcmClockObservation = PcmClockObservation.Unavailable(AudioObservationReason.UNSUPPORTED)
 
+    /** Applies volume mute on the owned track; fakes may ignore. */
+    fun setMuted(muted: Boolean) {}
+
     /** Releases the output after playback or cancellation. */
     fun close()
 }
 
 /** Streams PCM to the device's media audio track. */
-private class AndroidPcmOutput : PcmOutput {
+internal class AndroidPcmOutput(
+    private val audioFocus: AudioFocusOwner = SystemAudioFocusOwner,
+) : PcmOutput {
     private var track: AudioTrack? = null
     private var localReleaseFailure: Exception? = null
+    private var muted = false
+
+    /**
+     * Computes a 2x playback buffer without overflowing Int.
+     *
+     * @param minBufferSize platform minimum in bytes, already validated positive.
+     * @return doubled size clamped to Int.MAX_VALUE.
+     */
+    internal fun doubledBufferSize(minBufferSize: Int): Int =
+        minOf(minBufferSize.toLong() * 2, Int.MAX_VALUE.toLong()).toInt()
 
     /** @return true if the device's audio track is playing. */
     override fun start(): Boolean {
@@ -433,12 +508,14 @@ private class AndroidPcmOutput : PcmOutput {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .build(),
             )
-            .setBufferSizeInBytes(minBufferSize)
+            .setBufferSizeInBytes(doubledBufferSize(minBufferSize))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         try {
             check(next.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack failed to initialize" }
+            applyMute(next, muted)
             next.play()
+            audioFocus.request()
         } catch (err: Exception) {
             try {
                 next.release()
@@ -468,6 +545,11 @@ private class AndroidPcmOutput : PcmOutput {
         val current = track ?: return PcmClockObservation.Unavailable(AudioObservationReason.TIMESTAMP_UNAVAILABLE)
         val beforeRoute = current.routedDevice?.id
         val timestamp = AudioTimestamp()
+        val underruns = try {
+            current.underrunCount
+        } catch (_: Exception) {
+            null
+        }
         if (!current.getTimestamp(timestamp)) {
             return PcmClockObservation.Unavailable(AudioObservationReason.TIMESTAMP_UNAVAILABLE)
         }
@@ -477,11 +559,28 @@ private class AndroidPcmOutput : PcmOutput {
             framePosition32 = timestamp.framePosition,
             nanoTime = timestamp.nanoTime,
             route = afterRoute?.let { "AudioDeviceInfo.id=$it" },
+            underrunCount = underruns,
         )
+    }
+
+    /** Silences or restores only the owned track volume. */
+    override fun setMuted(muted: Boolean) {
+        this.muted = muted
+        track?.let { applyMute(it, muted) }
+    }
+
+    private fun applyMute(track: AudioTrack, muted: Boolean) {
+        val volume = if (muted) 0f else 1f
+        track.setVolume(volume)
     }
 
     /** Pauses, discards buffered audio, and releases the track. */
     override fun close() {
+        try {
+            audioFocus.abandon()
+        } catch (err: Exception) {
+            Log.w(TAG, "Audio focus abandon failed", err)
+        }
         localReleaseFailure?.let { throw it }
         val current = track ?: return
         track = null
@@ -499,5 +598,40 @@ private class AndroidPcmOutput : PcmOutput {
             if (previous == null) failure = err else previous.addSuppressed(err)
         }
         failure?.let { throw it }
+    }
+
+    private companion object {
+        const val TAG = "MiraxAudio"
+    }
+}
+
+/** Minimal AudioFocus seam so unit tests inject a fake without a Context. */
+internal interface AudioFocusOwner {
+    fun request()
+    fun abandon()
+}
+
+/** No-op until a Context seam is provided; real request needs AudioManager. */
+internal object SystemAudioFocusOwner : AudioFocusOwner {
+    /** Held only to build one focus request when a manager becomes available. */
+    @Volatile var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+
+    override fun request() {
+        val manager = audioManager ?: return
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+            .build()
+        focusRequest = request
+        manager.requestAudioFocus(request)
+    }
+
+    override fun abandon() {
+        val manager = audioManager
+        val request = focusRequest
+        focusRequest = null
+        if (manager != null && request != null) {
+            manager.abandonAudioFocusRequest(request)
+        }
     }
 }

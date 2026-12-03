@@ -33,6 +33,7 @@ internal sealed interface PcmClockObservation {
         val reset: Boolean = false,
         val stable: Boolean = true,
         val acceptedFrameOrigin: Long = 0,
+        val underrunCount: Int? = null,
     ) : PcmClockObservation
 }
 
@@ -57,6 +58,8 @@ internal data class AudioClockDiagnostic(
     val acceptedNotYetTimestampedNanos: Long? = null,
     /** Unavailable cumulative position/backlog mapping, independent of local rate recovery. */
     val positionReason: AudioObservationReason? = reason,
+    /** Native AudioTrack underrun count at observation time, or null when unreported. */
+    val underrunCount: Int? = null,
 )
 
 /** Bounded current-session diagnostics, with queue, inflight and accepted PCM kept distinct. */
@@ -64,6 +67,7 @@ internal data class AudioDiagnosticSnapshot(
     val sessionId: Long,
     val outputEpoch: Long?,
     val source: String? = null,
+    val muted: Boolean = false,
     val queuedBlocks: Int? = null,
     val queuedContentNanos: Long? = null,
     val oldestQueuedAgeNanos: Long? = null,
@@ -109,10 +113,17 @@ internal class AudioDiagnosticState(private val sessionId: Long) {
     private var previousClock: ClockPoint? = null
     private var positionMappingReason: AudioObservationReason? = null
     private var lastObservationAt: Long? = null
+    private var muted = false
+    private var underrunCount: Int? = null
 
     /** Records the physical output only after initialization has returned to its owner. */
     fun outputInitialized() {
         outputEpoch = sessionId
+    }
+
+    /** Records the latest requested mute state; native volume application stays on the writer. */
+    fun setMuted(value: Boolean) {
+        muted = value
     }
 
     private data class Receipt(var endTicks: Double, var acceptedFrames: Long, var nanoTime: Long)
@@ -198,6 +209,7 @@ internal class AudioDiagnosticState(private val sessionId: Long) {
             return
         }
         val sample = observation as PcmClockObservation.Sample
+        sample.underrunCount?.let { underrunCount = it }
         val previous = previousClock
         val invalid = when {
             sample.timebase != PcmTimebase.MONOTONIC -> AudioObservationReason.TIMEBASE_UNSUPPORTED
@@ -250,6 +262,7 @@ internal class AudioDiagnosticState(private val sessionId: Long) {
             acceptedFramesAtObservation = acceptedFrames,
             acceptedNotYetTimestampedNanos = (acceptedFrames - localPosition).takeIf { positionKnown }?.let(::framesToNanos),
             positionReason = positionMappingReason ?: AudioObservationReason.WARMUP.takeIf { previous == null },
+            underrunCount = underrunCount,
         )
     }
 
@@ -260,6 +273,7 @@ internal class AudioDiagnosticState(private val sessionId: Long) {
             sessionId = sessionId,
             outputEpoch = outputEpoch,
             source = source,
+            muted = muted,
             queuedBlocks = queue.size,
             queuedContentNanos = framesToNanos(queue.sumOf { it.pcm.size.toLong() / 4 }),
             oldestQueuedAgeNanos = age,
@@ -292,7 +306,7 @@ internal class AudioDiagnosticState(private val sessionId: Long) {
         previousClock = null
         clock = AudioClockDiagnostic(reason = reason, route = sample?.route, observedAtNanos = now,
             timebase = sample?.timebase, timestampNanos = sample?.nanoTime, acceptedFramesAtObservation = acceptedFrames,
-            positionReason = positionMappingReason ?: reason)
+            positionReason = positionMappingReason ?: reason, underrunCount = underrunCount)
     }
 
     /** Avoids overflowing the intermediate multiplication for long-running sessions. */

@@ -2,6 +2,7 @@ package me.trinitrix.mirax.wfd
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -238,6 +239,14 @@ object SinkConnectionController {
     })
     internal val rtcpChannel = RtcpChannel()
     private var appContext: Context? = null
+    /** JVM seam: resolves AudioManager without touching platform services in unit tests. */
+    internal var resolveAudioManager: (Context?) -> AudioManager? = { context ->
+        try {
+            context?.getSystemService(AudioManager::class.java)
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     /** Actual start/stop transport prefix; callers supply only the existing input cleanup operations. */
     internal interface TransportLifetime {
@@ -333,6 +342,7 @@ object SinkConnectionController {
     fun sync(context: Context, command: WfdAdvertiseCommand?, preferredMode: VideoMode?) {
         appContext = context.applicationContext
         UibcTouchChannel.context = appContext
+        publishAudioManager(appContext)
         if (command == null) {
             if (lastCommand.getAndSet(null) != null || running.get()) {
                 stop("advertise off")
@@ -351,6 +361,19 @@ object SinkConnectionController {
     /** Owner changes alone keep the same worker advertisement. */
     private fun WfdAdvertiseCommand.hasSameAdvertisement(other: WfdAdvertiseCommand): Boolean =
         broadcastName == other.broadcastName && modes == other.modes
+
+    /** Publishes AudioManager for audio focus; null-safe, keeps unit tests hermetic. */
+    internal fun publishAudioManager(context: Context?) {
+        try {
+            resolveAudioManager(context)?.let { SystemAudioFocusOwner.audioManager = it }
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Test hook: clears the published manager without touching platform services. */
+    internal fun resetAudioManagerForTest() {
+        SystemAudioFocusOwner.audioManager = null
+    }
 
     /**
      * End this connection while broadcast stays on: close RTSP and drop the
@@ -611,6 +634,7 @@ object SinkConnectionController {
         var reachedPlay = false
         var lastSelected: VideoMode? = null
         var lastLatencyMode = ""
+        var lastAudioMuted = false
         val fallbackPreferred = advertisementSnapshot?.takeIf { it.first.hasSameAdvertisement(command) }?.second
         val offer = connectionOffer(command, fallbackPreferred)
         // Respect user-selected resolutions and refresh rates without injecting unrequested @30 modes.
@@ -793,6 +817,12 @@ object SinkConnectionController {
                         lastLatencyModeSeen = latencyMode
                         note("source latency mode $latencyMode")
                     }
+                    val audioMuted = session.audioMuted
+                    if (audioMuted != lastAudioMuted) {
+                        lastAudioMuted = audioMuted
+                        audioPlayer.setMuted(audioMuted)
+                        note("source audio muted=$audioMuted")
+                    }
                     if (uibcNoted) {
                         UibcTouchChannel.setEnabled(session.uibcEnabled)
                         if (session.uibcHidType != lastUibcHidType) {
@@ -960,6 +990,9 @@ object SinkConnectionController {
         traceGeneration: Long,
     ): Boolean {
         stopRtp(gen)
+        demux.setAudioDropListener { reason, total ->
+            noteWarn("Audio drop $reason total=$total session=$traceSessionId generation=$gen")
+        }
         var pending: P2pDatagrams? = null
         var owned: P2pDatagrams? = null
         try {
@@ -993,9 +1026,11 @@ object SinkConnectionController {
             }
             binding.requireUsable()
             val reader = Runnable {
-                val audioSessionId = if (ownsRtp(socket, gen)) {
+                var audioSessionId = if (ownsRtp(socket, gen)) {
                     audioPlayer.snapshot()?.sessionId?.takeIf { ownsRtp(socket, gen) }
                 } else null
+                var audioResyncNulls = 0L
+                var audioResyncMismatches = 0L
                 var lastAudioDiagnosticElapsed: Long? = null
                 var lastAudioSourceHost: String? = null
                 var lastAudioSourcePort = -1
@@ -1075,7 +1110,19 @@ object SinkConnectionController {
                         }
                         while (true) {
                             val sample = demux.pollAudioSample() ?: break
-                            if (audioSessionId != null && ownsRtp(socket, gen)) {
+                            var token = audioSessionId
+                            if (token == null || audioPlayer.snapshot()?.sessionId.let { it != null && it != token }) {
+                                val fresh = if (ownsRtp(socket, gen)) {
+                                    audioPlayer.snapshot()?.sessionId?.takeIf { ownsRtp(socket, gen) }
+                                } else null
+                                if (token == null) audioResyncNulls++ else audioResyncMismatches++
+                                if (fresh != null && fresh != token) {
+                                    noteWarn("Audio session resync $token->$fresh nulls=$audioResyncNulls mismatches=$audioResyncMismatches")
+                                }
+                                audioSessionId = fresh
+                                token = fresh
+                            }
+                            if (token != null && ownsRtp(socket, gen)) {
                                 val host = packet.address.hostAddress
                                 val port = packet.port
                                 val label = lastAudioSourceLabel
@@ -1088,7 +1135,7 @@ object SinkConnectionController {
                                         lastAudioSourceLabel = it
                                     }
                                 }
-                                submitAudioSample(audioPlayer, sample, audioSessionId, audioSource)
+                                submitAudioSample(audioPlayer, sample, token, audioSource)
                             }
                         }
                         val lastAudio = lastAudioDiagnosticElapsed

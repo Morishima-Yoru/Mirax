@@ -60,6 +60,13 @@ var uibcPort: Int = -1
         private set
 
     /**
+     * Latest microsoft_audio_mute state from the source, or false before first SET_PARAMETER.
+     * True means muted; capability advertisement alone ("supported"/"none") stays false.
+     */
+    var audioMuted: Boolean = false
+        private set
+
+    /**
      * Source RTCP UDP port from SETUP Transport `server_port=rtp-rtcp`, or -1
      * when RTCP was not negotiated.
      */
@@ -429,7 +436,11 @@ fun handle(message: String?): List<String> {
                 "microsoft_latency_management_capability" -> {
                     latencyMode = value.lowercase(Locale.US).ifEmpty { "supported" }
                 }
-                "microsoft_audio_mute",
+                "microsoft_audio_mute" -> {
+                    val normalized = value.lowercase(Locale.US)
+                    audioMuted = normalized == "mute" || normalized == "muted" ||
+                        normalized == "on" || normalized == "true" || normalized == "1"
+                }
                 "microsoft_format_change_capability",
                 -> {
                     // Accepted; does not change picture size.
