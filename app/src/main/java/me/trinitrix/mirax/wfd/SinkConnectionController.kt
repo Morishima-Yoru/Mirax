@@ -3,10 +3,15 @@ package me.trinitrix.mirax.wfd
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import me.trinitrix.mirax.MainActivity
 import me.trinitrix.mirax.PictureActivity
 import me.trinitrix.mirax.SessionHost
@@ -130,6 +135,36 @@ internal fun submitAudioSample(
     player.submit(sample.bytes, sample.sourcePts90k, sessionId, source)
 }
 
+/** Counts receiver events for one PLAY connection, independent of tracing. */
+internal class PlaybackCounters {
+    val rtpGaps = AtomicLong()
+    val burstSuppressed = AtomicLong()
+    val inputStarved = AtomicLong()
+    @Volatile var audioSessionId: Long? = null
+}
+
+/** One overlay sample; an unobserved native underrun count is null. */
+internal data class PlaybackDebugStats(
+    val rtpGaps: Long,
+    val burstSuppressed: Long,
+    val inputStarved: Long,
+    val underrunCount: Int?,
+)
+
+/** Thermal policy for PLAY; no action changes the negotiated mode. */
+internal enum class PlaybackThermalAction {
+    NONE, WARN, END;
+
+    companion object {
+        /** @return The action for the current Android thermal [status]. */
+        fun forStatus(status: Int): PlaybackThermalAction = when {
+            status >= PowerManager.THERMAL_STATUS_CRITICAL -> END
+            status >= PowerManager.THERMAL_STATUS_SEVERE -> WARN
+            else -> NONE
+        }
+    }
+}
+
 /**
  * App-process Miracast receive path.
  *
@@ -186,6 +221,7 @@ object SinkConnectionController {
     internal const val LOCAL_TEARDOWN_TIMEOUT_MS = 400L
     /** Minimum gap between IDR busy notes; latch retry keeps flag. */
     private const val IDR_BUSY_NOTE_MIN_INTERVAL_MS = 1_000L
+    private const val RTP_GAP_MS = 80L
 
     val decoder: H264SurfaceDecoder = H264SurfaceDecoder()
 
@@ -193,6 +229,9 @@ object SinkConnectionController {
     private val running = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
     private val transportGate = java.util.concurrent.locks.ReentrantLock()
+    private val powerCleanup = CoroutineScope(Dispatchers.IO)
+    private var activePlaybackPower: PlaybackPower? = null // Guarded by transportGate.
+    @Volatile private var activePlaybackCounters: PlaybackCounters? = null
     private var rtpOwnerGeneration: Int? = null
     private val rtpSubmissions = ArrayDeque<() -> Unit>()
     private var submittingRtp = false
@@ -267,14 +306,17 @@ object SinkConnectionController {
         }
 
         override fun cancel(retireInputChannels: () -> Unit) {
-            val retired = transportGate.withLock {
+            val (retired, power) = transportGate.withLock {
                 generation.incrementAndGet()
                 running.set(false)
                 val client = activeClient.getAndSet(null)
                 val rtp = detachRtpLocked()
                 val rtcp = rtcpChannel.detachForCancel()
-                Triple(client, rtp, rtcp)
+                val owner = activePlaybackPower
+                activePlaybackPower = null
+                Triple(client, rtp, rtcp) to owner
             }
+            power?.let { owner -> powerCleanup.launch { owner.close() } }
             try {
                 retirePicturePrewarm()
                 closeQuietly(retired.first)
@@ -402,6 +444,87 @@ object SinkConnectionController {
 
     private fun alive(gen: Int): Boolean = running.get() && transportLifetime.currentGeneration == gen
 
+    /** Owns both platform resources for one admitted PLAY socket. */
+    private class PlaybackPower(private val socket: Socket, private val generation: Int) : Closeable {
+        private var closed = false
+        private var wifiLock: WifiManager.WifiLock? = null
+        private var removeThermalListener: (() -> Unit)? = null
+        private var lastAction = PlaybackThermalAction.NONE
+        @Volatile var mustEnd = false
+            private set
+
+        /** @param context Application context; called off the main thread. */
+        @Synchronized fun start(context: Context) {
+            if (closed || !transportGate.withLock { isCurrentLocked() }) return
+            try {
+                val manager = context.getSystemService(PowerManager::class.java)
+                if (manager == null) {
+                    Log.w(TAG, "PLAY thermal service unavailable")
+                } else {
+                    val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                        onThermalStatus(context, status)
+                    }
+                    removeThermalListener = { manager.removeThermalStatusListener(listener) }
+                    manager.addThermalStatusListener(context.mainExecutor, listener)
+                }
+            } catch (err: RuntimeException) {
+                Log.w(TAG, "PLAY thermal listener registration failed", err)
+            }
+            try {
+                val manager = context.getSystemService(WifiManager::class.java)
+                if (manager == null) {
+                    Log.w(TAG, "PLAY Wi-Fi service unavailable")
+                } else {
+                    val lock = manager.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Mirax:PLAY")
+                    wifiLock = lock
+                    lock.setReferenceCounted(false)
+                    lock.acquire()
+                    Log.i(TAG, "PLAY Wi-Fi low-latency lock acquired; P2P effect unknown")
+                }
+            } catch (err: RuntimeException) {
+                Log.w(TAG, "PLAY Wi-Fi low-latency lock acquisition failed", err)
+            }
+        }
+
+        private fun isCurrentLocked(): Boolean = activePlaybackPower === this && ownsRtspLocked(socket, generation)
+
+        /** Checks ownership at delivery time, on the main executor. */
+        private fun onThermalStatus(context: Context, status: Int) {
+            val action = PlaybackThermalAction.forStatus(status)
+            val notify = transportGate.withLock {
+                if (!isCurrentLocked() || endedByUser.get() || mustEnd) return
+                val changed = lastAction != action
+                lastAction = action
+                if (action == PlaybackThermalAction.END) mustEnd = true
+                changed && action != PlaybackThermalAction.NONE
+            }
+            if (notify) {
+                Log.w(TAG, "PLAY thermal status=$status action=$action")
+                PictureActivity.notifyPlaybackThermal(context, critical = action == PlaybackThermalAction.END)
+            }
+        }
+
+        /** Both normal exit and cancel close only this owner, off the main thread. */
+        @Synchronized override fun close() {
+            if (closed) return
+            closed = true
+            try {
+                removeThermalListener?.invoke()
+            } catch (err: RuntimeException) {
+                Log.w(TAG, "PLAY thermal listener removal failed", err)
+            } finally {
+                removeThermalListener = null
+                try {
+                    wifiLock?.takeIf { it.isHeld }?.release()
+                } catch (err: RuntimeException) {
+                    Log.w(TAG, "PLAY Wi-Fi lock release failed", err)
+                } finally {
+                    wifiLock = null
+                }
+            }
+        }
+    }
+
     private fun watchGroup(command: WfdAdvertiseCommand, gen: Int) {
         postAction(SessionAction.BecameDiscoverable)
         var groupUp = false
@@ -444,7 +567,11 @@ object SinkConnectionController {
                             }
                             val outcome = serve(socket, command, gen, advertisementSnapshot, prewarm)
                             if (outcome.reachedPlay) {
-                                note(if (endedByUser.get()) "connection ended by user" else "connection closed by source")
+                                note(when {
+                                    outcome.endedForThermal -> "connection ended: critical thermal status"
+                                    endedByUser.get() -> "connection ended by user"
+                                    else -> "connection closed by source"
+                                })
                             }
                             finishConnectionRun(outcome.reachedPlay, outcome.selected)
                             if (alive(gen)) {
@@ -679,6 +806,7 @@ object SinkConnectionController {
         var pumpOutput: OutputStream? = null
         var uibcHandle: Closeable? = null
         var cursorHandle: Closeable? = null
+        var playbackPower: PlaybackPower? = null
         var rtcpEpoch: Long? = null
         try {
             socket.tcpNoDelay = true
@@ -710,7 +838,7 @@ object SinkConnectionController {
              *   the P2P group is gone for this attempt).
              */
             fun controlTick(): Boolean {
-                if (endedByUser.get()) {
+                if (endedByUser.get() || playbackPower?.mustEnd == true) {
                     if (reachedPlay && session.state == "PLAYING") {
                         val teardown = session.requestLocalTeardown()
                         if (teardown.isNotEmpty()) {
@@ -850,9 +978,23 @@ object SinkConnectionController {
                         if (session.selectedMode == null) {
                             note("source selected mode absent, using default 1920x1080@60 for decoder format")
                         }
-                        decoder.setFormat(mode.width, mode.height, mode.refreshHz)
+                        val counters = PlaybackCounters()
+                        val formatOwned = synchronized(decoder) {
+                            if (!handoffRtsp(socket, gen)) false else {
+                                decoder.setFormat(mode.width, mode.height, mode.refreshHz, counters)
+                                true
+                            }
+                        }
+                        if (!formatOwned) break@loop
                         rtcpEpoch = startRtcp(socket, gen, session, traceSessionId)
-                        if (startRtp(session.rtpPort(), demux, gen, traceSessionId, traceGeneration)) {
+                        if (startRtp(session.rtpPort(), demux, gen, traceSessionId, traceGeneration, counters)) {
+                            val power = transportGate.withLock {
+                                if (!ownsRtspLocked(socket, gen)) null else {
+                                    PlaybackPower(socket, gen).also { activePlaybackPower = it }
+                                }
+                            } ?: break@loop
+                            playbackPower = power
+                            appContext?.let(power::start)
                             reachedPlay = true
                             if (prewarm != null) markPicturePrewarmPlaying(prewarm.id)
                             note("playback started")
@@ -883,6 +1025,12 @@ object SinkConnectionController {
                 noteWarn("RTSP session ended", err)
             }
         } finally {
+            playbackPower?.let { power ->
+                transportGate.withLock {
+                    if (activePlaybackPower === power) activePlaybackPower = null
+                }
+                power.close()
+            }
             val currentOwner = transportGate.withLock {
                 val published = pumpOutput
                 if (published != null && playSession.get() === session && playOutput.get() === published) {
@@ -913,7 +1061,7 @@ object SinkConnectionController {
             TraceBridge.endSession(traceSessionId, traceGeneration)
             retireRtsp(socket)
         }
-        return ServeOutcome(reachedPlay, lastSelected)
+        return ServeOutcome(reachedPlay, lastSelected, endedForThermal = playbackPower?.mustEnd == true)
     }
 
     private fun flushIdrNow() {
@@ -988,6 +1136,7 @@ object SinkConnectionController {
         gen: Int,
         traceSessionId: Long,
         traceGeneration: Long,
+        counters: PlaybackCounters = PlaybackCounters(),
     ): Boolean {
         stopRtp(gen)
         demux.setAudioDropListener { reason, total ->
@@ -1029,6 +1178,7 @@ object SinkConnectionController {
                 var audioSessionId = if (ownsRtp(socket, gen)) {
                     audioPlayer.snapshot()?.sessionId?.takeIf { ownsRtp(socket, gen) }
                 } else null
+                counters.audioSessionId = audioSessionId
                 var audioResyncNulls = 0L
                 var audioResyncMismatches = 0L
                 var lastAudioDiagnosticElapsed: Long? = null
@@ -1064,12 +1214,13 @@ object SinkConnectionController {
                         } else {
                             null
                         }
-                        val now = SystemClock.elapsedRealtime()
+                        val now = pumpElapsedMs()
                         if (++packets == 1L) {
                             note("first RTP packet from ${packet.address}")
                         } else {
                             val gap = now - lastRtpElapsed
-                            if (gap >= 80L) {
+                            if (gap >= RTP_GAP_MS) {
+                                counters.rtpGaps.incrementAndGet()
                                 val up = SystemClock.uptimeMillis()
                                 if (up - lastRtpGapLogMs >= 200L) {
                                     lastRtpGapLogMs = up
@@ -1106,7 +1257,7 @@ object SinkConnectionController {
                                     ),
                                 )
                             }
-                            decoder.submitAccessUnit(sample.bytes, traceSessionId, traceGeneration, ordinal, sample.sourcePts90k)
+                            decoder.submitAccessUnit(sample.bytes, traceSessionId, traceGeneration, ordinal, sample.sourcePts90k, counters)
                         }
                         while (true) {
                             val sample = demux.pollAudioSample() ?: break
@@ -1120,6 +1271,7 @@ object SinkConnectionController {
                                     noteWarn("Audio session resync $token->$fresh nulls=$audioResyncNulls mismatches=$audioResyncMismatches")
                                 }
                                 audioSessionId = fresh
+                                counters.audioSessionId = fresh
                                 token = fresh
                             }
                             if (token != null && ownsRtp(socket, gen)) {
@@ -1158,6 +1310,7 @@ object SinkConnectionController {
                 if (!alive(gen)) false else {
                     rtpSocket = socket
                     rtpOwnerGeneration = gen
+                    activePlaybackCounters = counters
                     pending = null
                     enqueueRtpStartLocked(socket, gen, port, reader)
                     true
@@ -1193,8 +1346,19 @@ object SinkConnectionController {
         val retired = rtpSocket ?: return null
         rtpSocket = null
         rtpOwnerGeneration = null
+        activePlaybackCounters = null
         rtpSubmissions.addLast(rtpAudioStop)
         return retired
+    }
+
+    /** @return Current PLAY counters and the matching cached AudioTrack observation, without I/O. */
+    internal fun playbackDebugStats(): PlaybackDebugStats? {
+        val counters = activePlaybackCounters ?: return null
+        val audio = counters.audioSessionId?.let { id -> audioPlayer.snapshot()?.takeIf { it.sessionId == id } }
+        val snapshot = PlaybackDebugStats(
+            counters.rtpGaps.get(), counters.burstSuppressed.get(), counters.inputStarved.get(), audio?.clock?.underrunCount,
+        )
+        return snapshot.takeIf { activePlaybackCounters === counters }
     }
 
     /** @return Whether this endpoint still owns the actual generation and receiver slot. */
@@ -1417,7 +1581,11 @@ object SinkConnectionController {
     }
 
     /** Outcome of one admitted RTSP attempt; [selected] belongs this attempt only. */
-    internal data class ServeOutcome(val reachedPlay: Boolean, val selected: VideoMode?)
+    internal data class ServeOutcome(
+        val reachedPlay: Boolean,
+        val selected: VideoMode?,
+        val endedForThermal: Boolean = false,
+    )
 
 
     private data class ConnectionOffer(

@@ -94,7 +94,7 @@ enum class PictureScale {
     CENTER_CROP,
     /** All four edges meet the panel; aspect not kept (拉伸). */
     MATCH_EDGES,
-    /** One picture pixel per panel pixel, top-left aligned (原寸). */
+    /** One picture pixel per panel pixel, centered. */
     ACTUAL,
 }
 

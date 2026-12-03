@@ -73,12 +73,7 @@ object PicturePlacement {
                 width = panelWidth,
                 height = panelHeight,
             )
-            PictureScale.ACTUAL -> Rect(
-                left = 0,
-                top = 0,
-                width = pictureWidth,
-                height = pictureHeight,
-            )
+            PictureScale.ACTUAL -> centered(pictureWidth, pictureHeight, panelWidth, panelHeight)
         }
     }
 
@@ -91,11 +86,37 @@ object PicturePlacement {
     ): Rect {
         val width = max(1, (pictureWidth * factor).roundToInt())
         val height = max(1, (pictureHeight * factor).roundToInt())
-        return Rect(
-            left = (panelWidth - width) / 2,
-            top = (panelHeight - height) / 2,
-            width = width,
-            height = height,
-        )
+        return centered(width, height, panelWidth, panelHeight)
+    }
+
+    private fun centered(width: Int, height: Int, panelWidth: Int, panelHeight: Int): Rect = Rect(
+        left = (panelWidth - width) / 2,
+        top = (panelHeight - height) / 2,
+        width = width,
+        height = height,
+    )
+
+    /** Cursor-axis inputs in stage coordinates, valid for one layout and shape. */
+    internal data class CursorAxis(
+        val surfaceStart: Int,
+        val layerStart: Int,
+        val surfaceSpan: Int,
+        val pictureSpan: Int,
+        val bitmapSpan: Int,
+        val hotspot: Int,
+    ) {
+        /** Fixed geometry for this axis; motion changes only its translation. */
+        class Transform(val axis: CursorAxis) {
+            val origin = axis.surfaceStart - axis.layerStart
+            private val scale = axis.surfaceSpan.toFloat() / axis.pictureSpan
+            private val scaledHotspot = axis.hotspot * scale
+            val size = maxOf(1, (axis.bitmapSpan * scale).roundToInt())
+
+            /**
+             * @param position Signed coordinate on the visible picture axis.
+             * @return Translation relative to the cursor layer, not the padded stage.
+             */
+            fun translation(position: Int): Float = (origin + (position * scale - scaledHotspot).roundToInt()).toFloat()
+        }
     }
 }

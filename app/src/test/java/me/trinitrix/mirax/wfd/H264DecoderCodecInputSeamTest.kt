@@ -734,25 +734,28 @@ class H264DecoderCodecInputSeamTest {
         val spsPpsAu = fixture.copyOfRange(0, 35)
         val idrAu = fixture.copyOfRange(35, 224)
         val surface = createValidSurface()
+        val counters = PlaybackCounters()
         try {
-            decoder.setFormat(16, 16, 30)
+            decoder.setFormat(16, 16, 30, counters)
             decoder.attachSurface(surface)
-            decoder.submitAccessUnit(spsPpsAu, traceSessionId = 1L, traceGeneration = 1L, pesSequence = 1L)
-            decoder.submitAccessUnit(idrAu, traceSessionId = 1L, traceGeneration = 1L, pesSequence = 2L)
+            decoder.submitAccessUnit(spsPpsAu, 1L, 1L, 1L, null, counters)
+            decoder.submitAccessUnit(idrAu, 1L, 1L, 2L, null, counters)
             return synchronized(decoder) {
                 scripted.addAll(listOf(11 to 0, 12 to 0))
                 if (withTrailingCsd) scripted.addLast(13 to MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
                 scripted.addLast(-1 to 0)
-                decoder.submitAccessUnit(idrAu, traceSessionId = 1L, traceGeneration = 1L, pesSequence = 3L)
+                decoder.submitAccessUnit(idrAu, 1L, 1L, 3L, null, counters)
                 val expectedReleases = listOf("11:false", "12:true") + if (withTrailingCsd) listOf("13:false") else emptyList()
                 assertThat(releases).containsExactlyElementsIn(expectedReleases).inOrder()
                 assertThat(decoder.framesDecoded).isEqualTo(2L)
+                assertThat(counters.burstSuppressed.get()).isEqualTo(1L)
 
                 releases.clear()
                 scripted.addAll(listOf(21 to 0, -1 to 0))
-                decoder.submitAccessUnit(idrAu, traceSessionId = 1L, traceGeneration = 1L, pesSequence = 4L)
+                decoder.submitAccessUnit(idrAu, 1L, 1L, 4L, null, counters)
                 assertThat(releases).containsExactly("21:true")
                 assertThat(decoder.framesDecoded).isEqualTo(3L)
+                assertThat(counters.burstSuppressed.get()).isEqualTo(1L)
                 delegate.queued.single { it.pesSequence == 4L }.ptsUs
             }
         } finally {

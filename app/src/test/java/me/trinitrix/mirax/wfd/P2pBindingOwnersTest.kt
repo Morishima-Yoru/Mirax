@@ -518,7 +518,7 @@ class P2pBindingOwnersTest {
     private fun cursor(posts: LinkedBlockingQueue<Runnable>): CursorChannel<String> = CursorChannel(
         images = object : CursorImages<String> {
             override fun probe(bytes: ByteArray): CursorBounds? = null
-            override fun decode(bytes: ByteArray, length: Int): DecodedCursor<String>? = null
+            override fun decode(bytes: ByteArray, length: Int, imageType: Int): DecodedCursor<String>? = null
         },
         post = { task, _ -> posts.add(task) },
         nowMs = { 2000L },

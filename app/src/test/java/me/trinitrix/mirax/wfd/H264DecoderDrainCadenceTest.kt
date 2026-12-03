@@ -214,6 +214,46 @@ class H264DecoderDrainCadenceTest {
         }
     }
 
+    @Test
+    fun inputStarvationIsCountedAtTheCodecAndRejectedForAStaleOwner() {
+        val codec = object : BlockingTestCodec() {
+            override fun queueInput(
+                bytes: ByteArray,
+                ptsUs: Long,
+                flags: Int,
+                traceSessionId: Long,
+                traceGeneration: Long,
+                pesSequence: Long,
+                codecGeneration: Long,
+            ): Boolean = false
+        }
+        val decoder = H264SurfaceDecoder(requestUptimeMillis = { 10_000L }, createCodecInput = { codec })
+        val surface = validSurface()
+        val old = PlaybackCounters()
+        val current = PlaybackCounters()
+        try {
+            synchronized(decoder) {
+                decoder.setFormat(16, 16, 30, old)
+                decoder.attachSurface(surface)
+                decoder.submitAccessUnit(idrAu(), 1L, -1L, 1L, null, old)
+                assertThat(old.inputStarved.get()).isEqualTo(1L)
+
+                decoder.reset()
+                decoder.setFormat(16, 16, 30, current)
+                decoder.submitAccessUnit(idrAu(), 1L, -1L, 2L, null, old)
+                assertThat(old.inputStarved.get()).isEqualTo(1L)
+                assertThat(current.inputStarved.get()).isEqualTo(0L)
+                assertThat(decoder.pendingFrames).isEqualTo(0)
+                decoder.submitAccessUnit(idrAu(), 2L, -1L, 1L, null, current)
+                assertThat(current.inputStarved.get()).isEqualTo(1L)
+                decoder.reset()
+            }
+        } finally {
+            decoder.reset()
+            surface.release()
+        }
+    }
+
     private open class BlockingTestCodec : AvcCodecInput {
         override val name: String = "test.avc.decoder"
         val releases = mutableListOf<Pair<Int, Boolean>>()

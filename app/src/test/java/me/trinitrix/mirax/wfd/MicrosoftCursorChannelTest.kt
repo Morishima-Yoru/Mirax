@@ -19,7 +19,9 @@ import java.io.Closeable
 /** Baselines the production reader with typed images and no native socket or bitmap. */
 class MicrosoftCursorChannelTest {
     private data class ImageToken(val name: String)
-    private data class Delivery(val image: ImageToken?, val hotspotX: Int, val hotspotY: Int)
+    private data class Delivery(val image: ImageToken?, val hotspotX: Int, val hotspotY: Int) {
+        constructor(shape: CursorShape<ImageToken>?) : this(shape?.image, shape?.hotspotX ?: 0, shape?.hotspotY ?: 0)
+    }
     private data class Posted(val task: Runnable, val delayMs: Long)
 
     private val token = ImageToken("decoded-cursor")
@@ -32,7 +34,7 @@ class MicrosoftCursorChannelTest {
         images = object : CursorImages<ImageToken> {
             override fun probe(bytes: ByteArray): CursorBounds = CursorBounds(32, 32, true)
 
-            override fun decode(bytes: ByteArray, length: Int): DecodedCursor<ImageToken> {
+            override fun decode(bytes: ByteArray, length: Int, imageType: Int): DecodedCursor<ImageToken> {
                 decodedInputs.add(bytes.copyOf())
                 decodedLengths.add(length)
                 return DecodedCursor(token, 32, 32, 4_096)
@@ -58,8 +60,8 @@ class MicrosoftCursorChannelTest {
         val encoded = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
         val deliveries = mutableListOf<Delivery>()
         val positions = mutableListOf<Pair<Int, Int>>()
-        channel.onBitmap = { image, x, y -> deliveries.add(Delivery(image, x, y)) }
-        channel.onPosition = { x, y -> positions.add(x to y) }
+        channel.onBitmap = { shape -> deliveries.add(Delivery(shape)) }
+        channel.onPosition = { _, x, y -> positions.add(x to y) }
         endpoint.enqueue(shapeStart(encoded.size, encoded.copyOfRange(0, 4)))
         endpoint.enqueue(shapeContinue(encoded.size, 4, encoded.copyOfRange(4, encoded.size)))
 
@@ -85,7 +87,7 @@ class MicrosoftCursorChannelTest {
     fun readerPostsPositionWithoutDecodingImage() {
         val positions = mutableListOf<Pair<Int, Int>>()
         val statuses = LinkedBlockingQueue<String>()
-        channel.onPosition = { x, y -> positions.add(x to y) }
+        channel.onPosition = { _, x, y -> positions.add(x to y) }
         channel.onStatus = { statuses.add(it) }
         endpoint.enqueue(packet(MicrosoftCursorPackets.MSG_POSITION, 4).apply {
             putShort(13)
@@ -102,6 +104,39 @@ class MicrosoftCursorChannelTest {
         assertThat(positions).containsExactly(13 to 10)
         assertThat(decodedInputs).isEmpty()
         assertThat(decodedLengths).isEmpty()
+    }
+
+    @Test
+    fun firstBitmapSeedsLatestDetachedPosition_thenEveryMoveIsDeliveredInOrder(): Unit = Rig().use { r ->
+        r.channel.onPosition = null
+        r.channel.onBitmap = null
+        r.start()
+        r.send(start(9, image(1)), position(3, 4), position(-5, -7))
+        assertThat(r.decodes.get()).isEqualTo(0)
+
+        val events = mutableListOf<Triple<Long, Int, Int>>()
+        r.channel.onPosition = { epoch, x, y -> events.add(Triple(epoch, x, y)) }
+        r.channel.onBitmap = { shape ->
+            if (shape != null) events.add(Triple(shape.epoch, shape.position.x, shape.position.y))
+        }
+        r.tick()
+        r.send(position(11, 12), position(13, 14))
+        r.runReady()
+        val epoch = events.first().first
+        assertThat(events).containsExactly(
+            Triple(epoch, -5, -7), Triple(epoch, 11, 12), Triple(epoch, 13, 14),
+        ).inOrder()
+
+        r.channel.close()
+        r.awaitRetired()
+        r.endpoint = r.newEndpoint()
+        r.start()
+        events.clear()
+        r.send(start(9, image(2), x = 20))
+        r.runReady()
+        val newEpoch = events.first().first
+        assertThat(newEpoch).isNotEqualTo(epoch)
+        assertThat(events).containsExactly(Triple(newEpoch, 20, 10), Triple(newEpoch, 20, 10))
     }
 
     /** Records lazy factory use without constructing a socket or querying interfaces. */
@@ -129,6 +164,12 @@ class MicrosoftCursorChannelTest {
             put(type.toByte())
             putShort((3 + payloadSize).toShort())
         }
+
+    /** Builds a position packet with signed wire coordinates. */
+    private fun position(x: Int, y: Int): ByteArray = packet(MicrosoftCursorPackets.MSG_POSITION, 4).apply {
+        putShort(x.toShort())
+        putShort(y.toShort())
+    }.array()
 
     /** Builds a positive Start using the existing parser fixture's header values. */
     private fun shapeStart(total: Int, chunk: ByteArray): ByteArray =
@@ -213,8 +254,8 @@ class MicrosoftCursorChannelTest {
         val replacement = CopyOnWriteArrayList<Delivery>()
         val positions = CopyOnWriteArrayList<Pair<Int, Int>>()
         r.channel.close()
-        r.channel.onBitmap = { value, x, y -> replacement.add(Delivery(value, x, y)) }
-        r.channel.onPosition = { x, y -> positions.add(x to y) }
+        r.channel.onBitmap = { shape -> replacement.add(Delivery(shape)) }
+        r.channel.onPosition = { _, x, y -> positions.add(x to y) }
         r.runReady()
         assertThat(replacement).isEmpty()
         assertThat(positions).isEmpty()
@@ -423,11 +464,11 @@ class MicrosoftCursorChannelTest {
     fun inflightCallbackRemainsBusyAndCloseDoesNotHoldItsLock() = Rig().use { r ->
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
-        r.channel.onBitmap = { value, x, y ->
-            if (value != null) {
+        r.channel.onBitmap = { shape ->
+            if (shape != null) {
                 entered.countDown()
                 assertTrue("test callback cleanup", release.await(4, TimeUnit.SECONDS))
-                r.deliveries.add(Delivery(value, x, y))
+                r.deliveries.add(Delivery(shape))
             }
         }
         r.start()
@@ -454,10 +495,10 @@ class MicrosoftCursorChannelTest {
         r.start()
         r.send(start(9, image(1)))
         assertThat(r.decodes.get()).isEqualTo(0)
-        r.channel.onBitmap = { value, x, y -> r.deliveries.add(Delivery(value, x, y)) }
+        r.channel.onBitmap = { shape -> r.deliveries.add(Delivery(shape)) }
         r.tick()
         val replacement = CopyOnWriteArrayList<Delivery>()
-        r.channel.onBitmap = { value, x, y -> replacement.add(Delivery(value, x, y)) }
+        r.channel.onBitmap = { shape -> replacement.add(Delivery(shape)) }
         r.runReady()
         assertThat(replacement).isEmpty()
         r.send(start(9, image(2)))
@@ -587,8 +628,8 @@ class MicrosoftCursorChannelTest {
         val newer = CopyOnWriteArrayList<Delivery>()
         val positions = CopyOnWriteArrayList<Pair<Int, Int>>()
         val statuses = CopyOnWriteArrayList<String>()
-        r.channel.onBitmap = { value, x, y -> newer.add(Delivery(value, x, y)) }
-        r.channel.onPosition = { x, y -> positions.add(x to y) }
+        r.channel.onBitmap = { shape -> newer.add(Delivery(shape)) }
+        r.channel.onPosition = { _, x, y -> positions.add(x to y) }
         r.awaitRetired()
         r.channel.onStatus = { statuses.add(it); r.statuses.add(it) }
         assertThat(newer).isEmpty()
@@ -639,8 +680,8 @@ class MicrosoftCursorChannelTest {
     fun oldInflightFinallyCannotResetNewSessionOrInvokeNewListener() = Rig().use { r ->
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
-        r.channel.onBitmap = { value, _, _ ->
-            if (value != null) {
+        r.channel.onBitmap = { shape ->
+            if (shape != null) {
                 entered.countDown()
                 assertTrue("release old callback", release.await(5, TimeUnit.SECONDS))
             }
@@ -653,7 +694,7 @@ class MicrosoftCursorChannelTest {
             assertTrue("old callback entered", entered.await(2, TimeUnit.SECONDS))
             r.channel.close()
             r.awaitRetired()
-            r.channel.onBitmap = { value, x, y -> newer.add(Delivery(value, x, y)) }
+            r.channel.onBitmap = { shape -> newer.add(Delivery(shape)) }
             r.endpoint = r.newEndpoint()
             r.start()
             r.send(start(9, image(2)))
@@ -687,11 +728,16 @@ class MicrosoftCursorChannelTest {
             Rig().use { r ->
                 r.bounds = CursorBounds(edge.first, edge.second, true)
                 r.metadata = Triple(edge.first, edge.second, 32_768)
+                val shapes = mutableListOf<CursorShape<ImageToken>>()
+                r.channel.onBitmap = { shape -> if (shape != null) shapes.add(shape) }
                 r.start()
+                r.send(start(9, image(1), type = 3, hotspotX = edge.first - 1, hotspotY = edge.second - 1))
+                r.runReady()
                 r.send(start(9, image(1), type = 2, hotspotX = edge.first - 1, hotspotY = edge.second - 1))
                 r.runReady()
-                assertThat(r.deliveries.filter { it.image != null }).hasSize(1)
-                assertThat(r.deliveries.last().hotspotY).isEqualTo(edge.second - 1)
+                assertThat(shapes.map { it.imageType }).containsExactly(3, 2).inOrder()
+                assertThat(shapes.last().hotspotY).isEqualTo(edge.second - 1)
+                assertThat(r.decodes.get()).isEqualTo(2)
             }
         }
         Rig().use { r ->
@@ -731,7 +777,7 @@ class MicrosoftCursorChannelTest {
         r.send(start(9, image(1)))
         r.tick()
         assertThat(r.decodes.get()).isEqualTo(0)
-        r.channel.onBitmap = { value, x, y -> r.deliveries.add(Delivery(value, x, y)) }
+        r.channel.onBitmap = { shape -> r.deliveries.add(Delivery(shape)) }
         r.tick()
         r.runReady()
         repeat(3) { r.send(start(9, image(1))); r.tick(); r.runReady() }
@@ -768,7 +814,7 @@ class MicrosoftCursorChannelTest {
         r.start()
         r.send(packet(1, 4).apply { putShort(1); putShort(2) }.array())
         val newer = CopyOnWriteArrayList<Pair<Int, Int>>()
-        r.channel.onPosition = { x, y -> newer.add(x to y) }
+        r.channel.onPosition = { _, x, y -> newer.add(x to y) }
         r.runReady()
         assertThat(newer).isEmpty()
         r.send(packet(1, 4).apply { putShort(3); putShort(4) }.array())
@@ -808,7 +854,7 @@ class MicrosoftCursorChannelTest {
                 val replacement = CopyOnWriteArrayList<Delivery>()
                 r.failure = ""
                 r.acceptPost = true
-                r.channel.onBitmap = { value, x, y -> replacement.add(Delivery(value, x, y)) }
+                r.channel.onBitmap = { shape -> replacement.add(Delivery(shape)) }
                 assertFreshCurrentImage(r, replacement)
             }
         }
@@ -827,7 +873,7 @@ class MicrosoftCursorChannelTest {
             if (old == null) return
             val replacement = CopyOnWriteArrayList<Delivery>()
             if (detachFirst) r.channel.onBitmap = null
-            r.channel.onBitmap = { value, x, y -> replacement.add(Delivery(value, x, y)) }
+            r.channel.onBitmap = { shape -> replacement.add(Delivery(shape)) }
             old.task.run()
             assertThat(replacement).isEmpty()
             assertThat(r.deliveries).isEmpty()
@@ -850,7 +896,7 @@ class MicrosoftCursorChannelTest {
                 assertTrue("real image operation entered", entered.await(2, TimeUnit.SECONDS))
                 assertThat(r.posts).isEmpty()
                 r.channel.onBitmap = null
-                r.channel.onBitmap = { value, x, y -> replacement.add(Delivery(value, x, y)) }
+                r.channel.onBitmap = { shape -> replacement.add(Delivery(shape)) }
             } finally {
                 release.countDown()
             }
@@ -1041,7 +1087,7 @@ class MicrosoftCursorChannelTest {
                     if (failure == "probe-throw") throw IllegalArgumentException("controlled probe failure")
                     return if (failure == "probe-null") null else bounds
                 }
-                override fun decode(bytes: ByteArray, length: Int): DecodedCursor<ImageToken>? {
+                override fun decode(bytes: ByteArray, length: Int, imageType: Int): DecodedCursor<ImageToken>? {
                     val count = decodes.incrementAndGet(); lengths.add(length); trace.add("decode")
                     decodeEntered.countDown()
                     decodeGate?.let { assertTrue("release decode in finally", it.await(5, TimeUnit.SECONDS)) }
@@ -1057,8 +1103,8 @@ class MicrosoftCursorChannelTest {
             allocateBytes = { size -> allocations.add(size); require(size in 1..65_536); ByteArray(size) },
             allocateCoverage = { size -> coverageAllocations.add(size); require(size in 1..65_536); BooleanArray(size) },
         ).apply {
-            onBitmap = { value, x, y -> deliveries.add(Delivery(value, x, y)) }
-            onPosition = { x, y -> positions.add(x to y) }
+            onBitmap = { shape -> deliveries.add(Delivery(shape)) }
+            onPosition = { _, x, y -> positions.add(x to y) }
             onStatus = { statuses.add(it) }
         }
 

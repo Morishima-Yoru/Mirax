@@ -1,6 +1,7 @@
 package me.trinitrix.mirax
 
 import android.util.Log
+import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -22,6 +23,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -44,9 +46,10 @@ import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.CursorShape
 import me.trinitrix.mirax.wfd.DebugOverlayView
-import me.trinitrix.mirax.wfd.H264SurfaceDecoder
 import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
+import me.trinitrix.mirax.wfd.MicrosoftCursorPackets
 import me.trinitrix.mirax.wfd.SinkConnectionController
 import me.trinitrix.mirax.wfd.UibcContact
 import me.trinitrix.mirax.wfd.UibcPackets
@@ -54,7 +57,6 @@ import me.trinitrix.mirax.wfd.UibcPenContact
 import me.trinitrix.mirax.wfd.UibcTouchChannel
 import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
 import java.lang.ref.WeakReference
-import kotlin.math.roundToInt
 
 /**
  * Fullscreen Miracast picture. Placement follows the session [me.trinitrix.mirax.session.PictureScale]
@@ -70,10 +72,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var stage: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var cursorLayer: FrameLayout
     private lateinit var cursorView: ImageView
     private var endConnectionDialog: AlertDialog? = null
     private lateinit var controlPanelRoot: FrameLayout
-    private lateinit var controlPanelScrim: View
+    private lateinit var controlPanelCardFrame: View
+    private var controlPanelIsLandscape: Boolean? = null
     private lateinit var controlPanelCardScrollView: ScrollView
     private lateinit var controlPanelCard: LinearLayout
     private lateinit var controlPanelPrimaryPage: LinearLayout
@@ -105,12 +109,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var prewarmId: String? = null
     private var hasDecoderSurface = false
 
-    private var cursorPictureX: Int = 0
-    private var cursorPictureY: Int = 0
-    private var cursorHotspotX: Int = 0
-    private var cursorHotspotY: Int = 0
-    private var cursorBitmapW: Int = 0
-    private var cursorBitmapH: Int = 0
+    private var cursorPictureX = 0
+    private var cursorPictureY = 0
+    private var cursorShape: CursorShape<Bitmap>? = null
+    private var cursorX: PicturePlacement.CursorAxis.Transform? = null
+    private var cursorY: PicturePlacement.CursorAxis.Transform? = null
+    private var maskedFallbackEpoch = -1L
     private lateinit var debugOverlay: DebugOverlayView
     private val debugOverlayHandler = Handler(Looper.getMainLooper())
     private val debugOverlayRunnable = Runnable { updateDebugOverlayPeriodic() }
@@ -144,7 +148,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.TOP or Gravity.START,
+                Gravity.TOP or Gravity.LEFT,
             )
             isClickable = true
             setOnTouchListener { _, event ->
@@ -155,20 +159,32 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 forwardPictureHover(event)
                 true
             }
-            addOnLayoutChangeListener { _, left, _, right, bottom, _, _, _, _ ->
+            addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
                 pictureInputFrames.layoutApplied(width = right - left, height = bottom - top)
+                updateCursorGeometry()
             }
         }
         stage.addView(surfaceView)
         cursorView = ImageView(this).apply {
-            visibility = View.GONE
+            visibility = View.INVISIBLE
             isClickable = false
             isFocusable = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             scaleType = ImageView.ScaleType.FIT_XY
-            layoutParams = FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.START)
+            layoutParams = FrameLayout.LayoutParams(0, 0, Gravity.TOP or Gravity.LEFT)
         }
-        stage.addView(cursorView)
+        cursorLayer = FrameLayout(this).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            addView(cursorView)
+        }
+        stage.addView(
+            cursorLayer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.TOP or Gravity.LEFT,
+            ),
+        )
         stage.setOnClickListener {
             if (MiraxApp.instance.session.snapshot().showPicture) {
                 applySession(SessionHost.toggleControlPanel(this@PictureActivity))
@@ -241,14 +257,14 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
         if (WfdCapabilityTable.ADVERTISE_HARDWARE_CURSOR) {
-            MicrosoftCursorChannel.onPosition = { x, y ->
-                cursorPictureX = x
-                cursorPictureY = y
-                layoutCursor()
+            MicrosoftCursorChannel.onPosition = { epoch, x, y ->
+                if (cursorShape?.epoch == epoch) {
+                    cursorPictureX = x
+                    cursorPictureY = y
+                    translateCursor()
+                }
             }
-            MicrosoftCursorChannel.onBitmap = { bitmap, hotspotX, hotspotY ->
-                applyCursorBitmap(bitmap, hotspotX, hotspotY)
-            }
+            MicrosoftCursorChannel.onBitmap = ::applyCursorBitmap
         }
 
         installImmersiveBackBridge()
@@ -340,7 +356,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    /** Rebuild the projection layout and controls after device rotation. */
+    /** Apply the new projection constraints without replacing the control panel root. */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (!MiraxApp.instance.session.snapshot().orientationLockEnabled) {
@@ -350,23 +366,6 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         MiraxApp.instance.session.report(
             PictureRotationReport(SessionHost.pictureRotationDegrees(this, displayId = null)),
         )
-        layoutPicture()
-        val rebuildPanelContents = controlPanelRoot.childCount > 0
-        stage.removeView(controlPanelRoot)
-        controlPanelRoot = FrameLayout(this).apply {
-            visibility = View.GONE
-        }
-        if (rebuildPanelContents) {
-            buildControlPanel()
-        }
-        stage.addView(
-            controlPanelRoot,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
-        )
-        stage.bringChildToFront(controlPanelRoot)
         applySession(MiraxApp.instance.session.snapshot())
     }
 
@@ -521,11 +520,14 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         view.post { layoutPicture() }
     }
 
-    /** Build the projection controls for the current screen orientation. */
-    private fun buildControlPanel() {
+    /**
+     * Builds the appropriate contents inside the existing panel root.
+     * @param isLandscape Whether to use the two-column arrangement.
+     */
+    private fun buildControlPanel(isLandscape: Boolean) {
         fun dp(value: Int): Int = MiraxUi.dp(this, value)
 
-        controlPanelScrim = View(this).apply {
+        val scrim = View(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -537,18 +539,6 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
 
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val cardWidth = if (isLandscape) {
-            minOf(dp(640), resources.displayMetrics.widthPixels * 4 / 5)
-        } else {
-            minOf(dp(360), resources.displayMetrics.widthPixels - dp(32))
-        }
-        val cardHeight = if (isLandscape) {
-            minOf(dp(400), resources.displayMetrics.heightPixels * 3 / 4)
-        } else {
-            FrameLayout.LayoutParams.WRAP_CONTENT
-        }
-
         controlPanelCardScrollView = ScrollView(this).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -556,8 +546,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 background = MiraxUi.rounded(this@PictureActivity, R.color.mirax_surface, 16, R.color.mirax_stroke, 1)
             }
             layoutParams = FrameLayout.LayoutParams(
-                cardWidth,
-                cardHeight,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER,
             ).apply {
                 val margin = dp(16)
@@ -946,8 +936,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         controlPanelCardScrollView.addView(controlPanelCard)
-        controlPanelRoot.addView(controlPanelScrim)
-        if (isLandscape) {
+        controlPanelRoot.addView(scrim)
+        controlPanelCardFrame = if (isLandscape) {
             // Use the landscape width for actions; only the settings need to scroll.
             val cardContainer = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -965,9 +955,37 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
             )
             cardContainer.addView(controlPanelCardScrollView)
-            controlPanelRoot.addView(cardContainer)
+            cardContainer
         } else {
-            controlPanelRoot.addView(controlPanelCardScrollView)
+            controlPanelCardScrollView
+        }
+        controlPanelRoot.addView(controlPanelCardFrame)
+        controlPanelIsLandscape = isLandscape
+    }
+
+    /** Updates existing card constraints only when the padded viewport changes their effective size. */
+    private fun resizeControlPanel() {
+        val isLandscape = controlPanelIsLandscape ?: return
+        val metrics = resources.displayMetrics
+        val width = stage.width.takeIf { it > 0 } ?: metrics.widthPixels
+        val height = stage.height.takeIf { it > 0 } ?: metrics.heightPixels
+        val panelWidth = width - stage.paddingLeft - stage.paddingRight
+        val panelHeight = height - stage.paddingTop - stage.paddingBottom
+        val cardWidth = if (isLandscape) {
+            minOf(MiraxUi.dp(this, 640), panelWidth * 4 / 5)
+        } else {
+            minOf(MiraxUi.dp(this, 360), panelWidth - MiraxUi.dp(this, 32))
+        }.coerceAtLeast(1)
+        val cardHeight = if (isLandscape) {
+            minOf(MiraxUi.dp(this, 400), panelHeight * 3 / 4).coerceAtLeast(1)
+        } else {
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        }
+        val params = controlPanelCardFrame.layoutParams
+        if (params.width != cardWidth || params.height != cardHeight) {
+            params.width = cardWidth
+            params.height = cardHeight
+            controlPanelCardFrame.layoutParams = params
         }
     }
 
@@ -1062,8 +1080,11 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (controlPanelRoot.visibility != View.VISIBLE) {
             endPictureContacts()
         }
-        if (controlPanelRoot.childCount == 0) {
-            buildControlPanel()
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (controlPanelIsLandscape != isLandscape) {
+            controlPanelRoot.removeAllViews()
+            buildControlPanel(isLandscape)
+            resizeControlPanel()
         }
         val sourceName = snapshot.sourceDeviceName ?: getString(R.string.control_panel_unknown_source)
         controlPanelSourceName.text = sourceName
@@ -1126,29 +1147,20 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun layoutPicture() {
-        if (stage.width <= 0 || stage.height <= 0) {
-            endPictureContacts()
-            lastPictureFrame = null
-            pictureInputFrames.clear()
-            return
-        }
+        resizeControlPanel()
         val snapshot = MiraxApp.instance.session.snapshot()
-        val picture = snapshot.pictureGeometryMode ?: run {
+        val picture = snapshot.pictureGeometryMode
+        val panelWidth = stage.width - stage.paddingLeft - stage.paddingRight
+        val panelHeight = stage.height - stage.paddingTop - stage.paddingBottom
+        if (picture == null || picture.width <= 0 || picture.height <= 0 || panelWidth <= 0 || panelHeight <= 0) {
             endPictureContacts()
             lastPictureFrame = null
             pictureInputFrames.clear()
+            updateCursorGeometry()
             return
         }
         val pictureW = picture.width
         val pictureH = picture.height
-        if (pictureW <= 0 || pictureH <= 0) {
-            endPictureContacts()
-            lastPictureFrame = null
-            pictureInputFrames.clear()
-            return
-        }
-        val panelWidth = stage.width - stage.paddingLeft - stage.paddingRight
-        val panelHeight = stage.height - stage.paddingTop - stage.paddingBottom
         val viewport = visiblePictureBounds
         viewport.set(
             stage.paddingLeft,
@@ -1188,7 +1200,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val params = FrameLayout.LayoutParams(
                 targetW,
                 targetH,
-                Gravity.TOP or Gravity.START,
+                Gravity.TOP or Gravity.LEFT,
             )
             params.leftMargin = rect.left
             params.topMargin = rect.top
@@ -1206,7 +1218,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             currentFixedH = fixedH
             surfaceView.holder.setFixedSize(fixedW, fixedH)
         }
-        layoutCursor()
+        updateCursorGeometry()
     }
 
     /** Release locally owned pointers before the picture or its input state changes. */
@@ -1287,64 +1299,69 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         return debugControlBounds()?.contains(x, y) != true
     }
 
-    private fun applyCursorBitmap(bitmap: Bitmap?, hotspotX: Int, hotspotY: Int) {
-        if (bitmap == null) {
-            cursorBitmapW = 0
-            cursorBitmapH = 0
+    /**
+     * Composes a PNG or the copy-only masked fallback on the picture-clipped layer.
+     * @param shape Same-epoch image and position, or null to hide the cursor.
+     */
+    private fun applyCursorBitmap(shape: CursorShape<Bitmap>?) {
+        cursorShape = shape
+        if (shape == null) {
             cursorView.setImageDrawable(null)
-            cursorView.visibility = View.GONE
-            return
+            cursorView.translationX = 0f
+            cursorView.translationY = 0f
+        } else {
+            cursorPictureX = shape.position.x
+            cursorPictureY = shape.position.y
+            if (shape.imageType == MicrosoftCursorPackets.IMAGE_MASKED_COLOR_PNG && maskedFallbackEpoch != shape.epoch) {
+                maskedFallbackEpoch = shape.epoch
+                Log.w("PictureActivity", "Masked cursor: copy pixels only; SurfaceView XOR unavailable")
+            }
+            cursorView.setImageBitmap(shape.image)
         }
-        cursorHotspotX = hotspotX
-        cursorHotspotY = hotspotY
-        cursorBitmapW = bitmap.width
-        cursorBitmapH = bitmap.height
-        cursorView.setImageBitmap(bitmap)
-        cursorView.visibility = View.VISIBLE
-        layoutCursor()
+        updateCursorGeometry()
     }
 
-    /**
-     * Place the hardware-cursor overlay in panel space from picture-pixel coords.
-     * Pointer motion arrives on UDP and must not wait for the next H.264 frame.
-     */
-    private fun layoutCursor() {
-        if (!WfdCapabilityTable.ADVERTISE_HARDWARE_CURSOR) {
+    /** Rebuilds the transform and clip only when the applied geometry or shape changes. */
+    private fun updateCursorGeometry() {
+        val shape = cursorShape
+        val frame = pictureInputFrames.admit(lastPictureFrame?.mode)
+        if (shape == null || frame == null) {
+            cursorX = null
+            cursorY = null
+            cursorView.visibility = View.INVISIBLE
             return
         }
-        if (cursorView.visibility != View.VISIBLE || cursorBitmapW <= 0 || cursorBitmapH <= 0) {
-            return
+        val x = PicturePlacement.CursorAxis(
+            surfaceView.left, stage.paddingLeft, frame.width, frame.mode.width, shape.image.width, shape.hotspotX,
+        )
+        val y = PicturePlacement.CursorAxis(
+            surfaceView.top, stage.paddingTop, frame.height, frame.mode.height, shape.image.height, shape.hotspotY,
+        )
+        if (cursorX?.axis != x || cursorY?.axis != y) {
+            val horizontal = PicturePlacement.CursorAxis.Transform(x)
+            val vertical = PicturePlacement.CursorAxis.Transform(y)
+            cursorX = horizontal
+            cursorY = vertical
+            cursorLayer.clipBounds = Rect(
+                horizontal.origin, vertical.origin, horizontal.origin + frame.width, vertical.origin + frame.height,
+            )
+            val params = cursorView.layoutParams
+            if (params.width != horizontal.size || params.height != vertical.size) {
+                params.width = horizontal.size
+                params.height = vertical.size
+                cursorView.layoutParams = params
+            }
         }
-        val frame = pictureInputFrames.admit(MiraxApp.instance.session.snapshot().pictureGeometryMode) ?: return
-        val pictureW = frame.mode.width
-        val pictureH = frame.mode.height
-        val surfaceW = surfaceView.width
-        val surfaceH = surfaceView.height
-        if (pictureW <= 0 || pictureH <= 0 || surfaceW <= 0 || surfaceH <= 0) {
-            return
-        }
-        val scaleX = surfaceW.toFloat() / pictureW.toFloat()
-        val scaleY = surfaceH.toFloat() / pictureH.toFloat()
-        val width = maxOf(1, (cursorBitmapW * scaleX).roundToInt())
-        val height = maxOf(1, (cursorBitmapH * scaleY).roundToInt())
-        val left = surfaceView.left +
-            (cursorPictureX * scaleX - cursorHotspotX * scaleX).roundToInt()
-        val top = surfaceView.top +
-            (cursorPictureY * scaleY - cursorHotspotY * scaleY).roundToInt()
-        val params = cursorView.layoutParams as? FrameLayout.LayoutParams
-            ?: FrameLayout.LayoutParams(width, height, Gravity.TOP or Gravity.START)
-        if (params.width != width ||
-            params.height != height ||
-            params.leftMargin != left ||
-            params.topMargin != top
-        ) {
-            params.width = width
-            params.height = height
-            params.leftMargin = left
-            params.topMargin = top
-            params.gravity = Gravity.TOP or Gravity.START
-            cursorView.layoutParams = params
-        }
+        translateCursor()
+        cursorView.visibility = View.VISIBLE
+    }
+
+    /** Applies motion without touching layout, clipping, or the current image. */
+    private fun translateCursor() {
+        val x = cursorX ?: return
+        val y = cursorY ?: return
+        cursorView.translationX = x.translation(cursorPictureX)
+        cursorView.translationY = y.translation(cursorPictureY)
     }
 
     private fun forwardPictureHover(event: MotionEvent) {
@@ -1632,7 +1649,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val outW = if (bufferW > 0) bufferW else decoder.inputWidth
         val outH = if (bufferH > 0) bufferH else decoder.inputHeight
         val stats = decoder.getDebugStats(outputWidth = outW, outputHeight = outH)
-        debugOverlay.updateDecoderStats(stats)
+        debugOverlay.updateDecoderStats(stats, SinkConnectionController.playbackDebugStats())
 
         val frameTree = listOf(
             DebugOverlayView.FrameNode("Decoder", outW, outH, listOf(
@@ -1678,6 +1695,16 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private var showing: WeakReference<PictureActivity>? = null
 
         fun current(): PictureActivity? = showing?.get()
+
+        /**
+         * Shows an owner-admitted thermal warning on the main thread.
+         * @param context Application context so a minimized projection is also notified.
+         * @param critical Whether the PLAY owner will end the connection.
+         */
+        internal fun notifyPlaybackThermal(context: Context, critical: Boolean) {
+            val message = if (critical) R.string.picture_thermal_critical else R.string.picture_thermal_severe
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
 
         fun finishIfShowing() {
             current()?.finish()

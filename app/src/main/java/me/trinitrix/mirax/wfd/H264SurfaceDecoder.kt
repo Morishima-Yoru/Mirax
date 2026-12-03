@@ -115,6 +115,7 @@ class H264SurfaceDecoder internal constructor(
     private class CodecHandle(
         val codec: AvcCodecInput,
         val generation: Long,
+        val playbackCounters: PlaybackCounters?,
     ) {
         val outputLock = ReentrantLock()
         @Volatile
@@ -126,6 +127,7 @@ class H264SurfaceDecoder internal constructor(
     // The scan result is consumed before callbacks can reenter submitAccessUnit.
     private val nalBounds = IntArray(3)
     private val inFlightConfigs = ArrayDeque<AvcParameterStore.ActiveConfig>()
+    private var playbackCounters: PlaybackCounters? = null
     // Drain thread only, under outputLock. Submit path uses scratch info.
     private val outputBufferInfo = MediaCodec.BufferInfo()
     private var idleOutputBatch: ArrayList<DequeuedOutput>? = null
@@ -410,9 +412,21 @@ class H264SurfaceDecoder internal constructor(
 
 
 
-    fun setFormat(width: Int, height: Int, fps: Int) {
+    fun setFormat(width: Int, height: Int, fps: Int) = setFormat(width, height, fps, null)
+
+    /**
+     * Binds decoder events to the owner that submits this connection's AUs.
+     * @param width Negotiated visible width.
+     * @param height Negotiated visible height.
+     * @param fps Negotiated refresh rate.
+     * @param owner PLAY counters, or null for standalone decoding.
+     */
+    internal fun setFormat(width: Int, height: Int, fps: Int, owner: PlaybackCounters?) {
         synchronized(this) {
-            val changed = videoW != 0 && (width != videoW || height != videoH || (fps > 0 && fps != videoFps))
+            val ownerChanged = playbackCounters !== owner
+            val changed = videoW != 0 && (ownerChanged || width != videoW || height != videoH || (fps > 0 && fps != videoFps))
+            if (ownerChanged) clearPendingBacklogLocked()
+            playbackCounters = owner
             videoW = width
             videoH = height
             videoFps = if (fps > 0) fps else 60
@@ -446,8 +460,20 @@ class H264SurfaceDecoder internal constructor(
      * @param pesSequence PES assembly ordinal, or -1L.
      * @param sourcePts90k PES source PTS in 90 kHz ticks, null when unknown.
      */
-    fun submitAccessUnit(au: ByteArray, traceSessionId: Long, traceGeneration: Long, pesSequence: Long, sourcePts90k: Long? = null) {
+    fun submitAccessUnit(au: ByteArray, traceSessionId: Long, traceGeneration: Long, pesSequence: Long, sourcePts90k: Long? = null) =
+        submitAccessUnit(au, traceSessionId, traceGeneration, pesSequence, sourcePts90k, null)
+
+    /** Same AU path with an optional PLAY [owner] fence before touching decoder state. */
+    internal fun submitAccessUnit(
+        au: ByteArray,
+        traceSessionId: Long,
+        traceGeneration: Long,
+        pesSequence: Long,
+        sourcePts90k: Long?,
+        owner: PlaybackCounters?,
+    ) {
         synchronized(this) {
+            if (owner != null && owner !== playbackCounters) return
             val eventNanos = if (TraceBridge.isEnabled()) System.nanoTime() else 0L
             if (traceSessionId != TRACE_UNKNOWN && traceGeneration != TRACE_UNKNOWN) {
                 this.traceSessionId = traceSessionId
@@ -629,6 +655,7 @@ class H264SurfaceDecoder internal constructor(
             lastConfiguredSpsVersion = TRACE_UNKNOWN
             lastConfiguredPpsVersion = TRACE_UNKNOWN
             stopCodec()
+            playbackCounters = null
             traceSessionId = TRACE_UNKNOWN
             traceGeneration = TRACE_UNKNOWN
             lastSpsProfileIdc = -1
@@ -885,7 +912,7 @@ class H264SurfaceDecoder internal constructor(
                 active.start()
                 codec = active
                 codecGeneration++
-                val handle = CodecHandle(active, codecGeneration)
+                val handle = CodecHandle(active, codecGeneration, playbackCounters)
                 activeHandle = handle
                 traceMilestone(TraceStage.CODEC_STARTED)
                 frames = 0
@@ -979,6 +1006,7 @@ class H264SurfaceDecoder internal constructor(
                 codecGeneration = attemptCodecGeneration,
             )
             if (!ok) {
+                playbackCounters?.inputStarved?.incrementAndGet()
                 traceInput(unit, 0L, queueDepth, TraceReason.INPUT_STARVED, attemptCodecGeneration)
                 return false
             }
@@ -1219,6 +1247,7 @@ class H264SurfaceDecoder internal constructor(
                     !canShow -> TraceReason.SURFACE_INVALID
                     else -> TraceReason.BURST_SUPPRESSED
                 }
+                if (reason == TraceReason.BURST_SUPPRESSED) playbackCounters?.burstSuppressed?.incrementAndGet()
                 traceRelease(output, show, reason, generation)
             } catch (err: Exception) {
                 Log.e(TAG, "release output failed", err)
@@ -1562,6 +1591,7 @@ class H264SurfaceDecoder internal constructor(
                     !canShow -> TraceReason.SURFACE_INVALID
                     else -> TraceReason.BURST_SUPPRESSED
                 }
+                if (reason == TraceReason.BURST_SUPPRESSED) handle.playbackCounters?.burstSuppressed?.incrementAndGet()
                 traceRelease(output, show, reason, handle.generation)
             } catch (err: Exception) {
                 Log.e(TAG, "release output failed", err)

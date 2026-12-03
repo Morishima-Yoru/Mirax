@@ -1,5 +1,6 @@
 package me.trinitrix.mirax.wfd
 
+import android.os.PowerManager
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.wfd.rtsp.MpegTsDepacketizer
 import org.junit.After
@@ -578,14 +579,34 @@ class ControllerTransportLifetimeTest {
             override fun close() { closed = true }
         }
         sink.rtpSocketFactory = { fake }
+        sink.pumpElapsedMs = { fake.calls * 80L }
         assertThat(startRtp(gen)).isTrue()
         assertThat(readers).hasSize(1)
         readers.single().run()
+        assertThat(sink.playbackDebugStats()).isEqualTo(PlaybackDebugStats(1L, 0L, 0L, null))
         assertThat(receivedPackets).hasSize(2)
         assertThat(preLengths).containsExactly(64 * 1024, 64 * 1024)
         assertThat(postLengths).containsExactly(shortPayload.size, longPayload.size)
         assertThat(receivedPackets[0]).isSameInstanceAs(receivedPackets[1])
         assertThat(fake.calls).isEqualTo(2)
+
+        sink.stopRtp(gen)
+        assertThat(sink.playbackDebugStats()).isNull()
+        sink.rtpSocketFactory = { udp() }
+        assertThat(startRtp(gen)).isTrue()
+        assertThat(sink.playbackDebugStats()).isEqualTo(PlaybackDebugStats(0L, 0L, 0L, null))
+    }
+
+    @Test
+    fun thermalGuardWarnsAtSevereAndEndsAtCriticalOrHigher() {
+        assertThat(PlaybackThermalAction.forStatus(PowerManager.THERMAL_STATUS_MODERATE))
+            .isEqualTo(PlaybackThermalAction.NONE)
+        assertThat(PlaybackThermalAction.forStatus(PowerManager.THERMAL_STATUS_SEVERE))
+            .isEqualTo(PlaybackThermalAction.WARN)
+        assertThat(PlaybackThermalAction.forStatus(PowerManager.THERMAL_STATUS_CRITICAL))
+            .isEqualTo(PlaybackThermalAction.END)
+        assertThat(PlaybackThermalAction.forStatus(PowerManager.THERMAL_STATUS_EMERGENCY))
+            .isEqualTo(PlaybackThermalAction.END)
     }
 
     @Test

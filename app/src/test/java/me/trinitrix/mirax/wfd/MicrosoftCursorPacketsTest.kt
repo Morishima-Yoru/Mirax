@@ -56,9 +56,16 @@ class MicrosoftCursorPacketsTest {
     }
 
     @Test
-    fun capabilityValue_advertisesPortAndMaxEdge() {
+    fun capabilityValue_advertisesPortAndMaxEdgeWithoutXor() {
         assertThat(MicrosoftCursorChannel.capabilityValue())
-            .isEqualTo("full 0x0040 0x0040 4a3a")
+            .isEqualTo("none 0x0040 0x0040 4a3a")
+    }
+
+    @Test
+    fun maskedFallbackCopiesOnlyZeroMaskPixels() {
+        assertThat(MicrosoftCursorChannel.maskedCursorFallbackPixel(0x00123456)).isEqualTo(0xFF123456.toInt())
+        assertThat(MicrosoftCursorChannel.maskedCursorFallbackPixel(0xFF123456.toInt())).isEqualTo(0)
+        assertThat(MicrosoftCursorChannel.maskedCursorFallbackPixel(0x80123456.toInt())).isEqualTo(0)
     }
 
     @Test

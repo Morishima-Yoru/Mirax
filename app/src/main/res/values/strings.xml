@@ -80,6 +80,8 @@
 
     <string name="picture_title">Mirax display</string>
     <string name="picture_connected">Connected</string>
+    <string name="picture_thermal_severe">Device temperature is high. Projection is still active.</string>
+    <string name="picture_thermal_critical">Device temperature is critical. Ending projection.</string>
     <string name="picture_press_back_again">Press Back again to end this connection</string>
     <string name="end_connection_confirm_message">End this Miracast connection?</string>
     <string name="end_connection_confirm_action">End connection</string>

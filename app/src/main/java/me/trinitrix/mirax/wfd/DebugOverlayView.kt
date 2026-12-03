@@ -71,6 +71,7 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
     private val plotBgPaint = Paint().apply { color = Color.argb(180, 0, 0, 0) }
 
     private var decoderStats: H264SurfaceDecoder.DebugStats? = null
+    private var playbackStats: PlaybackDebugStats? = null
     private var frameTree: List<FrameNode>? = null
     private var cropRect: PicturePlacement.Rect? = null
     private var panelWidth = 0
@@ -171,8 +172,16 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
         return super.onTouchEvent(event)
     }
 
-    fun updateDecoderStats(stats: H264SurfaceDecoder.DebugStats) {
+    fun updateDecoderStats(stats: H264SurfaceDecoder.DebugStats) = updateDecoderStats(stats, null)
+
+    /**
+     * Updates stream and PLAY-event rows in one overlay sample.
+     * @param stats Decoder snapshot for this refresh.
+     * @param playback Current connection counters, or null when no owner is available.
+     */
+    internal fun updateDecoderStats(stats: H264SurfaceDecoder.DebugStats, playback: PlaybackDebugStats?) {
         decoderStats = stats
+        playbackStats = playback
         push(fpsHistory, stats.currentFps.toFloat())
         val sampleId = stats.submitToFrameSampleId
         if (sampleId <= 0L) {
@@ -258,6 +267,11 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
             drawKV(canvas, "Bitrate", formatBitrate(s.currentBitrateKbps), yArr)
             drawKV(canvas, "Frames", "${s.framesDecoded} dec, ${s.pendingFrames} q", yArr)
             drawKV(canvas, "Keyframe", if (s.awaitingKeyframe) "WAITING" else "OK", yArr)
+            val events = playbackStats
+            drawKV(canvas, "RTP gaps", events?.rtpGaps?.let { "$it (≥80 ms)" } ?: "unknown", yArr)
+            drawKV(canvas, "Burst drops", events?.burstSuppressed?.toString() ?: "unknown", yArr)
+            drawKV(canvas, "Input starved", events?.inputStarved?.toString() ?: "unknown", yArr)
+            drawKV(canvas, "Underruns", events?.underrunCount?.toString() ?: "unknown", yArr)
             y = yArr[0]
         }
         y += sectionGap
@@ -340,7 +354,7 @@ class DebugOverlayView(context: Context, attrs: AttributeSet?) : FrameLayout(con
     private fun estimateContentHeight(): Int {
         var h = 0
         h += lineHeight + sectionGap // title
-        h += lineHeight * 9 // stream info
+        h += lineHeight * 13 // stream info and PLAY counters
         h += sectionGap
         h += lineHeight // plots header
         h += (plotHeight + lineHeight + sectionGap / 2) * 3 // three plots + x labels

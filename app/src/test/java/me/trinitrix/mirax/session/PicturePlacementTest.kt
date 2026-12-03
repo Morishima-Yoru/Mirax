@@ -55,32 +55,44 @@ class PicturePlacementTest {
     }
 
     @Test
-    fun actual_isPictureSize_topLeftAligned() {
-        val rect = PicturePlacement.place(
-            pictureWidth = 1812,
-            pictureHeight = 2176,
-            panelWidth = 2176,
-            panelHeight = 1812,
-            scale = PictureScale.ACTUAL,
-        )
-        assertThat(rect).isEqualTo(PicturePlacement.Rect(left = 0, top = 0, width = 1812, height = 2176))
+    fun actual_centersSmallerPictureWithoutScaling() {
+        val rect = PicturePlacement.place(800, 600, 1000, 800, PictureScale.ACTUAL)
+        assertThat(rect).isEqualTo(PicturePlacement.Rect(left = 100, top = 100, width = 800, height = 600))
+    }
 
-        val fullRect = PicturePlacement.place(
-            pictureWidth = 1920,
-            pictureHeight = 1200,
-            panelWidth = 1920,
-            panelHeight = 1200,
-            scale = PictureScale.ACTUAL,
+    @Test
+    fun actual_centersLargerPictureWithNegativeOffsets() {
+        val rect = PicturePlacement.place(1920, 1200, 1000, 800, PictureScale.ACTUAL)
+        assertThat(rect).isEqualTo(PicturePlacement.Rect(left = -460, top = -200, width = 1920, height = 1200))
+    }
+
+    @Test
+    fun cursorCutoutPaddingIsCountedOnce_andCroppedNegativeCoordinatesAreKept() {
+        val horizontal = PicturePlacement.CursorAxis.Transform(
+            PicturePlacement.CursorAxis(120, 20, 800, 400, 16, 4),
         )
-        val clippedRect = PicturePlacement.place(
-            pictureWidth = 1920,
-            pictureHeight = 1200,
-            panelWidth = 1000,
-            panelHeight = 800,
-            scale = PictureScale.ACTUAL,
+        assertThat(horizontal.origin).isEqualTo(100)
+        assertThat(horizontal.translation(10) + 20).isEqualTo(132f)
+        assertThat(horizontal.translation(-10) + 20).isEqualTo(92f)
+        assertThat(horizontal.translation(10) + 20).isEqualTo(132f)
+        assertThat(horizontal.size).isEqualTo(32)
+
+        val vertical = PicturePlacement.CursorAxis.Transform(
+            PicturePlacement.CursorAxis(-150, 50, 1200, 1200, 16, 5),
         )
-        assertThat(clippedRect).isEqualTo(fullRect)
-        assertThat(clippedRect).isEqualTo(PicturePlacement.Rect(left = 0, top = 0, width = 1920, height = 1200))
+        assertThat(vertical.origin).isEqualTo(-200)
+        assertThat(vertical.translation(-7) + 50).isEqualTo(-162f)
+    }
+
+    @Test
+    fun cursorShapeSwapWithSameSize_updatesHotspotWithoutChangingSize() {
+        val axis = PicturePlacement.CursorAxis(18, 18, 750, 1000, 32, 2)
+        val first = PicturePlacement.CursorAxis.Transform(axis)
+        val replacement = PicturePlacement.CursorAxis.Transform(axis.copy(hotspot = 4))
+        assertThat(first.size).isEqualTo(24)
+        assertThat(replacement.size).isEqualTo(first.size)
+        assertThat(first.translation(0)).isEqualTo(-1f)
+        assertThat(replacement.translation(0)).isEqualTo(-3f)
     }
 
     @Test

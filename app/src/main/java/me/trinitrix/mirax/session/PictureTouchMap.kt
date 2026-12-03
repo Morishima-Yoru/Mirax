@@ -94,8 +94,7 @@ object PictureTouchMap {
         /**
          * Commit the pending frame after Android lays out the matching actual size.
          *
-         * Position is not compared because `Gravity.START` resolves physically under RTL.
-         * Clipping remains the live input hit test's responsibility.
+         * The caller supplies the laid-out view's dimensions. Clipping remains the live input hit test's responsibility.
          *
          * @param width actual View width
          * @param height actual View height

@@ -14,16 +14,29 @@ internal data class CursorBounds(val width: Int, val height: Int, val isPng: Boo
 /** Decoded image with platform-reported allocation metadata, not total native memory. */
 internal data class DecodedCursor<ImageT>(val image: ImageT, val width: Int, val height: Int, val allocationBytes: Int)
 
+/** One bounded image and the same-epoch point captured at its queue position. */
+internal data class CursorShape<ImageT>(
+    val image: ImageT,
+    val hotspotX: Int,
+    val hotspotY: Int,
+    val imageType: Int,
+    val epoch: Long,
+    val position: MicrosoftCursorPackets.Message.Position,
+)
+
 /** Direct platform image operations. */
 internal interface CursorImages<ImageT> {
     /** Probes encoded bytes without allocating decoded pixels. */
     fun probe(bytes: ByteArray): CursorBounds?
 
     /**
-     * Decodes the supplied encoded image, or returns null on rejection.
+     * Decodes the supplied PNG using the wire image type, or rejects it.
+     * @param bytes Encoded PNG bytes after bounds validation.
      * @param length Byte count forwarded to the native decoder.
+     * @param imageType Wire image type (color or masked color).
+     * @return Decoded image and allocation metadata, or null on rejection.
      */
-    fun decode(bytes: ByteArray, length: Int): DecodedCursor<ImageT>?
+    fun decode(bytes: ByteArray, length: Int, imageType: Int): DecodedCursor<ImageT>?
 }
 
 /** Datagram operations used by the real reader and typed, socket-free test endpoints. */
@@ -95,13 +108,14 @@ internal class CursorChannel<ImageT>(
     private val allocateBytes: (Int) -> ByteArray = { ByteArray(it) },
     private val allocateCoverage: (Int) -> BooleanArray = { BooleanArray(it) },
 ) {
-    private companion object {
-        const val TAG = "MiraxCursor"
-        const val ATTEMPT_LIMIT = 256
-        const val ASSEMBLY_MS = 1_000L
-        const val RETIRE_MS = 250L
+    companion object {
+        private const val TAG = "MiraxCursor"
+        private const val ATTEMPT_LIMIT = 256
+        private const val ASSEMBLY_MS = 1_000L
+        private const val RETIRE_MS = 250L
+        const val MAX_CURSOR_EDGE = 64
         const val MAX_ALLOCATION_BYTES = 32_768
-        val pngSignature = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        private val pngSignature = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
     }
 
     private enum class Rejection {
@@ -129,11 +143,11 @@ internal class CursorChannel<ImageT>(
         var closeFailed = false
         var assembly: Assembly? = null
         var completed: Completed? = null
+        var latestPosition: MicrosoftCursorPackets.Message.Position? = null
         var firstPacket = true
         val reported = mutableSetOf<Rejection>()
     }
     private data class ImageWork(val epoch: Long, val life: Long, val listener: Long, val imageRevision: Long, val hide: Boolean)
-    private data class PendingImage<T>(val image: T, val hx: Int, val hy: Int)
     private data class Outcome(val position: MicrosoftCursorPackets.Message.Position? = null, val hide: Boolean = false, val rejection: Rejection? = null)
     private data class StatusToken(val life: Long, val listener: Long)
     private data class DecodeAdmission(val completed: Completed, val token: ImageWork, val statusRevision: Long)
@@ -147,17 +161,17 @@ internal class CursorChannel<ImageT>(
     private var positionRevision = 0L
     private var statusRevision = 0L
     private var imageRevision = 0L
-    private var bitmapListener: ((ImageT?, Int, Int) -> Unit)? = null
-    private var positionListener: ((Int, Int) -> Unit)? = null
+    private var bitmapListener: ((CursorShape<ImageT>?) -> Unit)? = null
+    private var positionListener: ((Long, Int, Int) -> Unit)? = null
     private var statusListener: ((String) -> Unit)? = null
     private var work: ImageWork? = null
-    private var pendingImage: PendingImage<ImageT>? = null
+    private var pendingImage: CursorShape<ImageT>? = null
     private var inFlight = false
     private var desiredHide: ImageWork? = null
     private var needsClear = false
     private var postFailureLogged = false
 
-    var onBitmap: ((bitmap: ImageT?, hotspotX: Int, hotspotY: Int) -> Unit)?
+    var onBitmap: ((shape: CursorShape<ImageT>?) -> Unit)?
         get() = gate.withLock { bitmapListener }
         set(value) = gate.withLock {
             bitmapRevision++
@@ -168,7 +182,7 @@ internal class CursorChannel<ImageT>(
             current?.completed?.attempted = false
         }
 
-    var onPosition: ((x: Int, y: Int) -> Unit)?
+    var onPosition: ((epoch: Long, x: Int, y: Int) -> Unit)?
         get() = gate.withLock { positionListener }
         set(value) = gate.withLock { positionRevision++; positionListener = value }
 
@@ -287,6 +301,7 @@ internal class CursorChannel<ImageT>(
             if (physical !== session || session.retirementStarted) false else {
                 session.retirementStarted = true
                 session.cancelled = true
+                session.latestPosition = null
                 if (current === session) current = null
                 lifecycle++
                 session.retirementLife = lifecycle
@@ -349,7 +364,7 @@ internal class CursorChannel<ImageT>(
             if (expired && result.rejection == null) result.copy(rejection = Rejection.DEADLINE) else result
         }
         outcome.rejection?.let { report(session, it, "shape rejected: $it") }
-        outcome.position?.let { queuePosition(session, it.x, it.y) }
+        outcome.position?.let { queuePosition(session, it) }
         if (outcome.hide) requestHide(session)
         tick(session)
     }
@@ -461,7 +476,7 @@ internal class CursorChannel<ImageT>(
                 return
             }
             if (!gate.withLock { validWorkLocked(admission.token) && work == null }) return
-            val image = images.decode(completed.bytes, key.total)
+            val image = images.decode(completed.bytes, key.total, key.type)
             if (image == null) {
                 report(session, Rejection.DECODE, "PNG decode rejected", statusOverride = admission.statusRevision)
                 return
@@ -480,8 +495,9 @@ internal class CursorChannel<ImageT>(
             return
         }
         val admitted = gate.withLock {
-            if (!validWorkLocked(admission.token) || work != null) false else {
-                pendingImage = PendingImage(decoded.image, key.hx, key.hy)
+            val position = session.latestPosition
+            if (!validWorkLocked(admission.token) || work != null || position == null) false else {
+                pendingImage = CursorShape(decoded.image, key.hx, key.hy, key.type, session.epoch, position)
                 work = admission.token
                 true
             }
@@ -490,7 +506,8 @@ internal class CursorChannel<ImageT>(
     }
 
     private fun validBounds(width: Int, height: Int, key: ShapeKey): Boolean =
-        width in 1..64 && height in 1..64 && key.hx in 0 until width && key.hy in 0 until height
+        width in 1..MAX_CURSOR_EDGE && height in 1..MAX_CURSOR_EDGE &&
+            key.hx in 0 until width && key.hy in 0 until height
 
     private fun requestHide(session: Session) {
         val token = gate.withLock {
@@ -527,7 +544,7 @@ internal class CursorChannel<ImageT>(
     }
 
     private fun deliver(token: ImageWork) {
-        var payload: PendingImage<ImageT>? = null
+        var payload: CursorShape<ImageT>? = null
         val callback = gate.withLock {
             if (work !== token) return
             if (!validWorkLocked(token)) null else {
@@ -543,7 +560,7 @@ internal class CursorChannel<ImageT>(
         var delivered = false
         try {
             if (callback != null) {
-                callback.invoke(payload?.image, payload?.hx ?: 0, payload?.hy ?: 0)
+                callback.invoke(payload)
                 delivered = true
             }
         } catch (err: Exception) {
@@ -562,13 +579,18 @@ internal class CursorChannel<ImageT>(
         }
     }
 
-    private fun queuePosition(session: Session, x: Int, y: Int) {
-        val revision = gate.withLock { if (current !== session || session.cancelled || positionListener == null) return else positionRevision }
+    private fun queuePosition(session: Session, position: MicrosoftCursorPackets.Message.Position) {
+        val revision = gate.withLock {
+            if (current !== session || session.cancelled) return
+            session.latestPosition = position
+            if (positionListener == null) return
+            positionRevision
+        }
         val epoch = session.epoch
         val life = session.life
         if (!enqueue(Runnable {
             val listener = gate.withLock { if (lifecycle == life && current?.epoch == epoch && positionRevision == revision) positionListener else null }
-            try { listener?.invoke(x, y) } catch (err: Exception) {
+            try { listener?.invoke(epoch, position.x, position.y) } catch (err: Exception) {
                 gate.withLock { current?.takeIf { it.epoch == epoch } }?.let { report(it, Rejection.CALLBACK, "position callback failed", err) }
             }
         }, 0L)) report(session, Rejection.POST, "position post rejected")
