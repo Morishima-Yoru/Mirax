@@ -3,6 +3,7 @@ package me.trinitrix.mirax.wfd.rtsp
 import android.util.Log
 import me.trinitrix.mirax.session.H264Level51
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.UibcPackets
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 
@@ -40,16 +41,23 @@ class RtspSinkSession(
     var formatChosen: Boolean = false
         private set
     /** TCP port the source asked this sink to dial for UIBC, or -1. */
-var uibcPort: Int = -1
+    var uibcPort: Int = -1
         private set
-    var uibcEnabled: Boolean = false
+    private var uibcSettingEnabled = false
+    private var sourceUibcSettingReceived = false
+    private var uibcEndpointGeneration = 0L
+    private var requestedUibcEnableGeneration = -1L
+
+    /** Whether UIBC is enabled on a negotiated endpoint. */
+    val uibcEnabled: Boolean
+        get() = uibcPort > 0 && uibcSettingEnabled
+
+    /** One negotiated digitizer layout, or null for no digitizer. */
+    var uibcHidType: Int? = null
         private set
 
-    /**
-     * HIDC type the source selected: 2 single touch, 3 multi touch.
-     * Meaningful only when [uibcPort] is positive.
-     */
-    var uibcHidType: Int = 3
+    /** Keyboard and mouse types explicitly selected over USB by the source. */
+    var uibcDesktopHidTypes: Set<Int> = emptySet()
         private set
 
     /**
@@ -231,23 +239,24 @@ fun handle(message: String?): List<String> {
      * Windows only sends this itself when the user toggles the Win+K checkbox
      * mid-session; when it is already checked at cast time neither side sends
      * it, and the source never activates HIDC processing. The sink sends it
-     * once PLAY is active and the source has advertised its UIBC port. The
-     * channel dials asynchronously; a TCP connection is not an M15 precondition.
+     * once PLAY is active and the source has advertised its UIBC port but no
+     * explicit input setting. A TCP connection is not an M15 precondition.
      */
     fun requestUibcEnable(): String {
         synchronized(transactionLock) {
-        if (state != "PLAYING" || hasOutstandingTransaction() || uibcPort <= 0 || uibcEnabled) {
-            return ""
-        }
-        val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0" }
-        Log.i(TAG, "requesting sink M15 enable port=$uibcPort")
-        return request(
-            "SET_PARAMETER",
-            url,
-            "Content-Type: text/parameters\r\n",
-            "wfd_uibc_setting: enable\r\n",
-            kind = "uibc-enable",
-        )
+            if (state != "PLAYING" || hasOutstandingTransaction() || uibcPort <= 0 ||
+                sourceUibcSettingReceived || uibcEnabled
+            ) return ""
+            val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0" }
+            Log.i(TAG, "requesting sink M15 enable port=$uibcPort")
+            requestedUibcEnableGeneration = uibcEndpointGeneration
+            return request(
+                "SET_PARAMETER",
+                url,
+                "Content-Type: text/parameters\r\n",
+                "wfd_uibc_setting: enable\r\n",
+                kind = "uibc-enable",
+            )
         }
     }
 
@@ -286,8 +295,10 @@ fun handle(message: String?): List<String> {
             state = "ERROR"
             return
         }
-        if (kind == "uibc-enable") {
-            uibcEnabled = true
+        if (kind == "uibc-enable" && requestedUibcEnableGeneration == uibcEndpointGeneration &&
+            !sourceUibcSettingReceived && uibcPort > 0
+        ) {
+            uibcSettingEnabled = true
             Log.i(TAG, "sink M15 enable accepted port=$uibcPort")
         }
         when (method) {
@@ -419,9 +430,9 @@ fun handle(message: String?): List<String> {
                     }
                 }
                 "wfd_uibc_setting" -> {
-                    when (value) {
-                        "enable" -> uibcEnabled = true
-                        "disable" -> uibcEnabled = false
+                    if (value == "enable" || value == "disable") {
+                        sourceUibcSettingReceived = true
+                        uibcSettingEnabled = value == "enable" && capabilities.interactiveHints
                     }
                     Log.i(TAG, "uibc setting=$value enabled=$uibcEnabled port=$uibcPort")
                 }
@@ -471,19 +482,46 @@ fun handle(message: String?): List<String> {
         return true
     }
 
+    /** Select only the USB HIDC types that both ends offered. */
     private fun applyUibc(value: String) {
-        val port = portField(value)
-        if (port <= 0) {
+        if (!capabilities.interactiveHints) return
+        val normalized = value.lowercase(Locale.US)
+        val fields = normalized.split(';').mapNotNull { field ->
+            val (name, fieldValue) = field.split('=', limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null
+            name.trim() to fieldValue.trim()
+        }.toMap()
+        if (normalized == "none" || fields["port"] == "none" ||
+            fields["input_category_list"] == "none" || fields["hidc_cap_list"] == "none"
+        ) {
+            uibcPort = -1
+            uibcHidType = null
+            uibcDesktopHidTypes = emptySet()
+            uibcSettingEnabled = false
+            // Revoke M15 authorization without freeing the RTSP transaction slot.
+            uibcEndpointGeneration++
+            Log.i(TAG, "uibc capability withdrawn")
             return
         }
-        uibcPort = port
+        val port = fields["port"]?.toIntOrNull()?.takeIf { it in 1..65535 } ?: return
+        val hidc = fields["input_category_list"]?.split(',')?.any { it.trim() == "hidc" } != false
+        val list = fields["hidc_cap_list"]
+        val usbDevices = if (hidc) list.orEmpty().split(',').mapNotNull { device ->
+            val tokens = device.split('/', limit = 2)
+            tokens.first().trim().takeIf { tokens.getOrNull(1)?.trim() == "usb" }
+        } else emptyList()
+
         uibcHidType = when {
-            // shortcut: prefer single touch until simultaneous Windows pointers are verified; upgrade at the multi-touch checkpoint.
-            value.contains("SingleTouch", ignoreCase = true) -> 2
-            value.contains("MultiTouch", ignoreCase = true) -> 3
-            else -> 3
+            // Keep the verified type-2 layout when the source offers both touch types.
+            "singletouch" in usbDevices -> UibcPackets.HID_SINGLE_TOUCH
+            "multitouch" in usbDevices || (hidc && list == null) -> UibcPackets.HID_MULTI_TOUCH
+            else -> null
         }
-        Log.i(TAG, "uibc capability port=$uibcPort hidType=$uibcHidType enabled=$uibcEnabled")
+        uibcDesktopHidTypes = buildSet {
+            if ("keyboard" in usbDevices) add(UibcPackets.HID_KEYBOARD)
+            if ("mouse" in usbDevices) add(UibcPackets.HID_MOUSE)
+        }
+        uibcPort = if (uibcHidType != null || uibcDesktopHidTypes.isNotEmpty()) port else -1
+        Log.i(TAG, "uibc capability port=$uibcPort hidType=$uibcHidType desktop=$uibcDesktopHidTypes enabled=$uibcEnabled")
     }
 
     /**
@@ -560,12 +598,6 @@ fun handle(message: String?): List<String> {
         val deferred = deferredTrigger ?: return
         deferredTrigger = null
         dispatchTrigger(deferred, out)
-    }
-
-    private fun portField(value: String): Int {
-        val match = Regex("port=(\\d+)").find(value) ?: return -1
-        val port = match.groupValues[1].toIntOrNull() ?: return -1
-        return if (port in 1..65535) port else -1
     }
 
     private fun request(

@@ -225,6 +225,7 @@ object SinkConnectionController {
 
     val decoder: H264SurfaceDecoder = H264SurfaceDecoder()
 
+    private val defaultPlaybackMode = VideoMode(1920, 1080, 60)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
@@ -264,6 +265,16 @@ object SinkConnectionController {
     }
     internal var bindRtspSocket: (Socket) -> P2pBindingResult = { P2pNetworkBinder.bind(appContext, it) }
     internal var bindingReporter: (String) -> Unit = { note(it) }
+    /** JVM seams: replace the main-thread queue and its connection event consumer. */
+    internal var postConnectionEvent: (Runnable) -> Unit = { if (appContext != null) mainHandler.post(it) }
+    internal var deliverConnectionEvent: (SessionAction) -> Unit = { action ->
+        appContext?.let { ctx ->
+            val snapshot = SessionHost.dispatchConnectionEvent(ctx, action)
+            if (action == SessionAction.ConnectionEnded && !snapshot.showPicture) {
+                PictureActivity.current()?.finishPlayback()
+            }
+        }
+    }
     /** JVM seams: prewarm dispatch and window launch only; production posts on the main handler. */
     internal var postPicturePrewarm: (Runnable) -> Unit = { mainHandler.post(it) }
     internal var launchPicturePrewarm: (String, () -> Boolean) -> Unit = { id, claim ->
@@ -643,6 +654,14 @@ object SinkConnectionController {
     private fun ownsRtspLocked(socket: Socket, gen: Int): Boolean =
         alive(gen) && activeClient.get() === socket
 
+    /** Prevent retirement between checking RTSP ownership and updating the shared UIBC channel. */
+    private inline fun updateUibcIfOwned(socket: Socket, gen: Int, update: () -> Unit) {
+        transportGate.withLock {
+            if (!ownsRtspLocked(socket, gen)) return
+            update()
+        }
+    }
+
     internal fun retireRtsp(socket: Socket) {
         val retired = transportGate.withLock {
             if (activeClient.compareAndSet(socket, null)) {
@@ -780,31 +799,29 @@ object SinkConnectionController {
                     "preferred=${advertisePreferred?.format() ?: "none"} modes=${advertiseModes.size}",
             )
         }
-        val session = RtspSinkSession(
-            WfdCapabilityTable(
-                advertiseModes,
-                advertisePreferred,
-                offer.broadcastName,
-                offer.touchEnabled,
-                advertiseBitrate,
-            ),
-            clockMs = rtspSessionClockMs,
+        val capabilities = WfdCapabilityTable(
+            advertiseModes,
+            advertisePreferred,
+            offer.broadcastName,
+            offer.touchEnabled,
+            advertiseBitrate,
+            offer.displaySize,
         )
+        val session = RtspSinkSession(capabilities, clockMs = rtspSessionClockMs)
         val demux = MpegTsDepacketizer()
         val buffer = RtspMessageBuffer()
         val chunk = ByteArray(8192)
         val connectedAt = pumpElapsedMs()
         var sawData = false
         var poked = false
-        var uibcNoted = false
         var uibcEnableSent = false
-        var lastUibcHidType = 0
         // PLY-015: bounded tick state. Control work is serviced at most once per
         // message batch or read-timeout event, owner polling at most once per
         // OWNER_POLL_MIN_INTERVAL_MS.
         var lastOwnerPollMs = pumpElapsedMs()
         var pumpOutput: OutputStream? = null
         var uibcHandle: Closeable? = null
+        var openedUibcPort = -1
         var cursorHandle: Closeable? = null
         var playbackPower: PlaybackPower? = null
         var rtcpEpoch: Long? = null
@@ -828,6 +845,7 @@ object SinkConnectionController {
             if (!admitted) {
                 return ServeOutcome(false, null)
             }
+            val uibcHost = (socket.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress
             /**
              * PLY-015 common tick for every pump path (inbound data batch and
              * read timeout). Expired/matching exchange and payable control go
@@ -920,7 +938,21 @@ object SinkConnectionController {
                 while (true) {
                     val message = buffer.next() ?: break
                     noteExchange(incoming = true, message, offer.preferred)
-                    for (reply in session.handle(message)) {
+                    val replies = session.handle(message)
+                    val uibcPort = session.uibcPort
+                    if (uibcHandle != null && (openedUibcPort != uibcPort || !session.uibcEnabled)) {
+                        updateUibcIfOwned(socket, gen) {
+                            if (openedUibcPort != uibcPort) {
+                                // Retire the old endpoint before geometry or HID can enqueue writes.
+                                uibcHandle?.close()
+                                uibcHandle = null
+                                openedUibcPort = -1
+                            } else {
+                                UibcTouchChannel.setEnabled(false)
+                            }
+                        }
+                    }
+                    for (reply in replies) {
                         noteExchange(incoming = false, reply, offer.preferred)
                         output.write(reply.toByteArray(StandardCharsets.US_ASCII))
                     }
@@ -934,9 +966,9 @@ object SinkConnectionController {
                             ""
                         }
                         note("source selected ${selected.width}x${selected.height}@${selected.refreshHz}$mismatch")
-                        postAction(SessionAction.SourceSelectedMode(selected))
-                        if (offer.touchEnabled) {
-                            UibcTouchChannel.setPictureSize(selected.width, selected.height)
+                        postAction(SessionAction.SourceSelectedMode(selected)) { handoffRtsp(socket, gen) }
+                        if (uibcHandle != null && openedUibcPort == uibcPort) {
+                            updateUibcIfOwned(socket, gen) { UibcTouchChannel.setPictureSize(selected.width, selected.height) }
                         }
                     }
                     val latencyMode = session.latencyMode
@@ -951,32 +983,35 @@ object SinkConnectionController {
                         audioPlayer.setMuted(audioMuted)
                         note("source audio muted=$audioMuted")
                     }
-                    if (uibcNoted) {
-                        UibcTouchChannel.setEnabled(session.uibcEnabled)
-                        if (session.uibcHidType != lastUibcHidType) {
-                            lastUibcHidType = session.uibcHidType
-                            UibcTouchChannel.setHidType(lastUibcHidType)
-                        }
-                    }
-                    Log.d("MiraxUibc", "UIBC decision: uibcNoted=$uibcNoted uibcPort=${session.uibcPort} uibcEnabled=${session.uibcEnabled} touchEnabled=${offer.touchEnabled}")
-                    if (!uibcNoted && session.uibcPort > 0 && offer.touchEnabled) {
-                        uibcNoted = true
-                        val host = (socket.remoteSocketAddress as? java.net.InetSocketAddress)
-                            ?.address
-                            ?.hostAddress
-                        note("UIBC port ${session.uibcPort} type ${session.uibcHidType}")
-                        if (host != null) {
-                            UibcTouchChannel.onStatus = { line -> note(line) }
-                            uibcHandle = UibcTouchChannel.open(host, session.uibcPort, session.uibcHidType, enabled = session.uibcEnabled)
-                            session.selectedMode?.let {
-                                UibcTouchChannel.setPictureSize(it.width, it.height)
+                    Log.d("MiraxUibc", "UIBC decision: openedPort=$openedUibcPort uibcPort=$uibcPort uibcEnabled=${session.uibcEnabled} touchEnabled=${offer.touchEnabled}")
+                    if (uibcHost != null && uibcPort > 0 && offer.touchEnabled) {
+                        updateUibcIfOwned(socket, gen) {
+                            if (uibcHandle == null) {
+                                note("UIBC port $uibcPort type ${session.uibcHidType} desktop=${session.uibcDesktopHidTypes}")
+                                UibcTouchChannel.onStatus = { line -> note(line) }
+                                uibcHandle = UibcTouchChannel.open(
+                                    uibcHost, uibcPort, session.uibcHidType,
+                                    enabled = session.uibcEnabled,
+                                    desktopHidTypes = session.uibcDesktopHidTypes,
+                                    physicalSize = offer.displaySize,
+                                )
+                                openedUibcPort = uibcPort
+                                (selected ?: defaultPlaybackMode.takeIf { reachedPlay })?.let {
+                                    UibcTouchChannel.setPictureSize(it.width, it.height)
+                                }
+                            } else if (openedUibcPort == uibcPort) {
+                                UibcTouchChannel.setHidDevices(session.uibcHidType, session.uibcDesktopHidTypes)
+                                if (session.uibcEnabled) UibcTouchChannel.setEnabled(true)
                             }
                         }
                     }
                     if (session.state == "PLAYING" && !reachedPlay) {
-                        val mode = session.selectedMode ?: VideoMode(1920, 1080, 60)
+                        val mode = selected ?: defaultPlaybackMode
                         if (session.selectedMode == null) {
                             note("source selected mode absent, using default 1920x1080@60 for decoder format")
+                            if (uibcHandle != null) {
+                                updateUibcIfOwned(socket, gen) { UibcTouchChannel.setPictureSize(mode.width, mode.height) }
+                            }
                         }
                         val counters = PlaybackCounters()
                         val formatOwned = synchronized(decoder) {
@@ -1570,13 +1605,10 @@ object SinkConnectionController {
         transportGate.withLock { retirePicturePrewarmLocked(socket) }?.let(postPicturePrewarm)
     }
 
-    private fun postAction(action: SessionAction) {
-        val ctx = appContext ?: return
-        mainHandler.post {
-            val snapshot = SessionHost.dispatchConnectionEvent(ctx, action)
-            if (action == SessionAction.ConnectionEnded && !snapshot.showPicture) {
-                PictureActivity.current()?.finishPlayback()
-            }
+    /** @param canDeliver Rechecks ownership on the main thread immediately before dispatch. */
+    private fun postAction(action: SessionAction, canDeliver: () -> Boolean = { true }) {
+        postConnectionEvent {
+            if (canDeliver()) deliverConnectionEvent(action)
         }
     }
 
@@ -1594,6 +1626,7 @@ object SinkConnectionController {
         val broadcastName: String,
         val touchEnabled: Boolean,
         val maxVideoBitrateBps: Long,
+        val displaySize: WfdDisplaySize = WfdDisplaySize.UNKNOWN,
     )
 
     /**
@@ -1621,6 +1654,7 @@ object SinkConnectionController {
                             broadcastName = snap.effectiveBroadcastName.ifEmpty { fallback.broadcastName },
                             touchEnabled = snap.touchEnabled,
                             maxVideoBitrateBps = snap.maxVideoBitrateBps,
+                            displaySize = SessionHost.pictureDisplaySize(ctx, snap.miraxDisplayId),
                         ),
                     )
                 }
