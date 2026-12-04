@@ -18,18 +18,23 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
-import me.trinitrix.mirax.gesture.GestureProtectionController.Cancellation
-import me.trinitrix.mirax.gesture.GestureProtectionController.Events
-import me.trinitrix.mirax.gesture.GestureProtectionController.Failure
-import me.trinitrix.mirax.gesture.GestureProtectionController.MainToken
-import me.trinitrix.mirax.gesture.GestureProtectionController.RootToken
-import me.trinitrix.mirax.gesture.GestureProtectionController.Member
-import me.trinitrix.mirax.gesture.GestureProtectionController.Reason
-import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace
-import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace.Point
+import me.trinitrix.mirax.gesture.PictureGestureProtection.ControlReleaseOutcome
+import me.trinitrix.mirax.gesture.internal.GestureActivationState
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Cancellation
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Events
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Failure
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.MainToken
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RootToken
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Member
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Reason
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RetirementTrace
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RetirementTrace.Point
 import org.junit.Assert.assertThrows
-import me.trinitrix.mirax.gesture.GestureProtectionController.RootFact
-import me.trinitrix.mirax.gesture.GestureProtectionController.State
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RootFact
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.State
+import me.trinitrix.mirax.gesture.internal.PictureGestureProtectionGate
+import me.trinitrix.mirax.gesture.internal.ProtectionCloseRequest
 import org.junit.Test
 
 /** Actual controller/protocol/facade/root sequencing; no AMS, Shizuku, Binder or native timing proof. */
@@ -1240,18 +1245,18 @@ class GestureProtectionControllerTest {
     @Test
     fun rootGoneReleasesControlsButOnlyExactManagedDeathPermitsRebind() {
         val fixture = Fixture()
-        assertThat(GestureProtectionController.canRebind(fixture.controller.state.value)).isTrue()
+        assertThat(GestureActivationState.canRebind(fixture.controller.state.value)).isTrue()
         val connection = fixture.attached()
         val epoch = fixture.controller.state.value.epoch
-        var outcome: ProtectionCloseRequest.Outcome? = null
+        var outcome: ControlReleaseOutcome? = null
         val controls = ProtectionCloseRequest(epoch) { _, result -> outcome = result }
         fixture.controller.close()
         fixture.bindings.drainRoot()
         val rootGone = fixture.controller.state.value as State.Closed
         assertThat(rootGone.cleanup.pending).contains(GestureProtectionController.CleanupStep.G_CLOSE)
         controls.observe(rootGone)
-        assertThat(outcome).isEqualTo(ProtectionCloseRequest.Outcome.RELEASED)
-        assertThat(GestureProtectionController.canRebind(rootGone)).isFalse()
+        assertThat(outcome).isEqualTo(ControlReleaseOutcome.RELEASED)
+        assertThat(GestureActivationState.canRebind(rootGone)).isFalse()
 
         fixture.bindings.drainWorkers()
         assertThat(connection.closeCalls).isEqualTo(1)
@@ -1259,12 +1264,12 @@ class GestureProtectionControllerTest {
         assertThat((fixture.controller.state.value as State.Closed).cleanup.pending).isEmpty()
         connection.events.lost(Member.MANAGED, "binding lost is not endpoint death")
         connection.wEndpoint.die()
-        assertThat(GestureProtectionController.canRebind(fixture.controller.state.value)).isFalse()
+        assertThat(GestureActivationState.canRebind(fixture.controller.state.value)).isFalse()
 
         connection.gEndpoint.die()
         val proof = fixture.controller.state.value
         assertThat(proof.epoch).isEqualTo(epoch)
-        assertThat(GestureProtectionController.canRebind(proof)).isTrue()
+        assertThat(GestureActivationState.canRebind(proof)).isTrue()
         fixture.bindings.drainWorkers()
         assertThat(connection.gEndpoint.recipients).isEmpty()
         val fresh = fixture.attached()
@@ -1478,10 +1483,10 @@ class GestureProtectionControllerTest {
                     observed = true
                     fixture.controller.close()
                     val stopped = fixture.controller.state.value
-                    assertThat(GestureProtectionController.rootInputGone(stopped)).isTrue()
-                    assertThat(GestureProtectionController.canRebind(stopped)).isEqualTo(!claimed)
+                    assertThat(GestureActivationState.rootInputGone(stopped)).isTrue()
+                    assertThat(GestureActivationState.canRebind(stopped)).isEqualTo(!claimed)
                     fixture.bindings.drainWorkers()
-                    assertThat(GestureProtectionController.canRebind(fixture.controller.state.value)).isEqualTo(!claimed)
+                    assertThat(GestureActivationState.canRebind(fixture.controller.state.value)).isEqualTo(!claimed)
                 }
                 if (claimed) connection.lifetime.onLink = stop else connection.onOwnerProcessId = stop
             }
@@ -1498,7 +1503,7 @@ class GestureProtectionControllerTest {
             } else {
                 assertThat(old.gEndpoint.recipients).isEmpty()
             }
-            assertThat(GestureProtectionController.canRebind(fixture.controller.state.value)).isTrue()
+            assertThat(GestureActivationState.canRebind(fixture.controller.state.value)).isTrue()
             fixture.bindings.onConnection = { fresh ->
                 if (!claimed) {
                     fresh.pid = old.pid
@@ -1602,7 +1607,7 @@ class GestureProtectionControllerTest {
                 assertThat(connection.adds).isEqualTo(0)
                 assertThat(connection.nativeRoot.dieCalls).isEqualTo(1)
                 assertThat(connection.closeCalls).isEqualTo(1)
-                assertThat(GestureProtectionController.rootInputGone(terminal)).isEqualTo(!dieFails)
+                assertThat(GestureActivationState.rootInputGone(terminal)).isEqualTo(!dieFails)
                 assertThat(cleanup.issues.map { it.reason }).doesNotContain(Reason.ROOT_FAILED)
                 if (dieFails) {
                     assertThat(cleanup.rootState).isEqualTo(HostRootLifetime.State.CLEANUP_FAILED)
@@ -1728,7 +1733,7 @@ class GestureProtectionControllerTest {
             assertThat(connection.openCalls).isAtMost(1)
             if (stage == "open") {
                 assertThat(connection.gEndpoint.alive).isTrue()
-                assertThat(GestureProtectionController.canRebind(terminal)).isTrue()
+                assertThat(GestureActivationState.canRebind(terminal)).isTrue()
             }
         }
     }
@@ -1982,14 +1987,14 @@ class GestureProtectionControllerTest {
         assertThat(connection.releaseCalls).isEqualTo(0)
         assertThat(connection.closeCalls).isEqualTo(1)
         assertThat(connection.nativeRoot.dieCalls + connection.nativeRoot.releases).isEqualTo(0)
-        assertThat(GestureProtectionController.rootInputGone(terminal)).isFalse()
+        assertThat(GestureActivationState.rootInputGone(terminal)).isFalse()
 
         bindings.pauseRoot = false
         fixture.pump()
         assertThat(connection.renewCalls).isEqualTo(2)
         assertThat(connection.nativeRoot.dieCalls).isEqualTo(1)
         assertThat(connection.nativeRoot.releases).isEqualTo(1)
-        assertThat(GestureProtectionController.rootInputGone(fixture.controller.state.value)).isTrue()
+        assertThat(GestureActivationState.rootInputGone(fixture.controller.state.value)).isTrue()
     }
 
     @Test
@@ -2315,7 +2320,7 @@ class GestureProtectionControllerTest {
                 else -> error("Expected a terminal state, was $state")
             }
             val gClose = cleanup.issues.filter { it.detail == "G_CLOSE failed" }
-            assertThat(GestureProtectionController.canRebind(state)).isEqualTo(
+            assertThat(GestureActivationState.canRebind(state)).isEqualTo(
                 mode == "already-dead" || mode == "died-during-close" || mode == "live-die",
             )
             if (mode == "live-die") {
@@ -2658,7 +2663,7 @@ class GestureProtectionControllerTest {
         val intermediate = fixture.controller.state.value as State.Closed
         assertThat(intermediate.cleanup.rootFact).isEqualTo(RootFact.QUEUED)
         assertThat(intermediate.cleanup.rootState).isNull()
-        assertThat(GestureProtectionController.rootInputGone(intermediate)).isFalse()
+        assertThat(GestureActivationState.rootInputGone(intermediate)).isFalse()
         assertThat(fixture.bindings.rootCreations).isEqualTo(0)
         assertThat(intermediate.cleanup.issues.map { it.reason }).contains(Reason.CLEANUP_FAILED)
         assertThat(fixture.bindings.rootTasks).isNotEmpty()
@@ -2672,7 +2677,7 @@ class GestureProtectionControllerTest {
         assertThat(finalState.cleanup.rootState).isNull()
         assertThat(finalState.cleanup.pending).isEmpty()
         assertThat(fixture.bindings.rootCreations).isEqualTo(0)
-        assertThat(GestureProtectionController.rootInputGone(finalState)).isTrue()
+        assertThat(GestureActivationState.rootInputGone(finalState)).isTrue()
     }
 
     @Test
@@ -2695,7 +2700,7 @@ class GestureProtectionControllerTest {
         assertThat(terminal.cleanup.pending).isNotEmpty()
         assertThat(fixture.bindings.rootTasks).isEmpty()
         assertThat(fixture.bindings.rootCreations).isEqualTo(0)
-        assertThat(GestureProtectionController.rootInputGone(terminal)).isTrue()
+        assertThat(GestureActivationState.rootInputGone(terminal)).isTrue()
 
         fixture.bindings.pauseRoot = false
         fixture.bindings.drainRoot()
@@ -2719,13 +2724,13 @@ class GestureProtectionControllerTest {
         val inFlightCleanup = (inFlight as State.Closed).cleanup
         assertThat(inFlightCleanup.rootFact).isEqualTo(RootFact.QUEUED)
         assertThat(inFlightCleanup.rootState).isNull()
-        assertThat(GestureProtectionController.rootInputGone(inFlight)).isFalse()
+        assertThat(GestureActivationState.rootInputGone(inFlight)).isFalse()
 
         val postPumpState = fixture.controller.state.value as State.Closed
         assertThat(postPumpState.cleanup.rootFact).isEqualTo(RootFact.OBSERVED)
         assertThat(postPumpState.cleanup.rootState).isEqualTo(HostRootLifetime.State.CLOSED)
         assertThat(connection.root?.state).isEqualTo(HostRootLifetime.State.CLOSED)
-        assertThat(GestureProtectionController.rootInputGone(postPumpState)).isTrue()
+        assertThat(GestureActivationState.rootInputGone(postPumpState)).isTrue()
         assertThat(fixture.bindings.rootCreations).isEqualTo(1)
     }
 
@@ -2742,7 +2747,7 @@ class GestureProtectionControllerTest {
         val inPending = fixture.controller.state.value as State.Closed
         assertThat(inPending.cleanup.rootFact).isEqualTo(RootFact.OBSERVED)
         assertThat(inPending.cleanup.rootState).isEqualTo(HostRootLifetime.State.CLOSE_PENDING)
-        assertThat(GestureProtectionController.rootInputGone(inPending)).isFalse()
+        assertThat(GestureActivationState.rootInputGone(inPending)).isFalse()
 
         fixture.bindings.advance(GestureLeaseState.MAIN_HEARTBEAT_MS)
         fixture.pump()
@@ -2750,7 +2755,7 @@ class GestureProtectionControllerTest {
         val closed = fixture.controller.state.value as State.Closed
         assertThat(closed.cleanup.rootFact).isEqualTo(RootFact.OBSERVED)
         assertThat(closed.cleanup.rootState).isEqualTo(HostRootLifetime.State.CLOSED)
-        assertThat(GestureProtectionController.rootInputGone(closed)).isTrue()
+        assertThat(GestureActivationState.rootInputGone(closed)).isTrue()
     }
 
     @Test
@@ -2766,7 +2771,7 @@ class GestureProtectionControllerTest {
         assertThat(state.cleanup.rootState).isEqualTo(HostRootLifetime.State.CLEANUP_FAILED)
         assertThat(state.cleanup.pending).isEmpty()
         assertThat(state.cleanup.issues.map { it.reason }).contains(Reason.CLEANUP_FAILED)
-        assertThat(GestureProtectionController.rootInputGone(state)).isFalse()
+        assertThat(GestureActivationState.rootInputGone(state)).isFalse()
     }
 
     @Test
@@ -2781,7 +2786,7 @@ class GestureProtectionControllerTest {
         assertThat(postRejectState.cleanup.rootFact).isEqualTo(RootFact.ABSENT)
         assertThat(postRejectState.cleanup.rootState).isNull()
         assertThat(postRejectFixture.bindings.rootCreations).isEqualTo(0)
-        assertThat(GestureProtectionController.rootInputGone(postRejectState)).isTrue()
+        assertThat(GestureActivationState.rootInputGone(postRejectState)).isTrue()
 
         val preflightDenied = Fixture()
         preflightDenied.bindings.grant = Failure(Reason.PERMISSION_REQUIRED, "Shizuku permission not granted")
@@ -2793,7 +2798,7 @@ class GestureProtectionControllerTest {
         assertThat(deniedState.cleanup.rootFact).isEqualTo(RootFact.ABSENT)
         assertThat(deniedState.cleanup.rootState).isNull()
         assertThat(preflightDenied.bindings.rootCreations).isEqualTo(0)
-        assertThat(GestureProtectionController.rootInputGone(deniedState)).isTrue()
+        assertThat(GestureActivationState.rootInputGone(deniedState)).isTrue()
 
         val factoryFailFixture = Fixture()
         factoryFailFixture.bindings.rootFactoryFailure = true
@@ -2803,7 +2808,7 @@ class GestureProtectionControllerTest {
         val factoryFailState = factoryFailFixture.controller.state.value as State.Unavailable
         assertThat(factoryFailState.cleanup.rootFact).isEqualTo(RootFact.UNPROVED)
         assertThat(factoryFailState.cleanup.rootState).isNull()
-        assertThat(GestureProtectionController.rootInputGone(factoryFailState)).isFalse()
+        assertThat(GestureActivationState.rootInputGone(factoryFailState)).isFalse()
     }
 
     @Test
@@ -2820,7 +2825,7 @@ class GestureProtectionControllerTest {
         val state = fixture.controller.state.value as State.Closed
         assertThat(state.cleanup.rootFact).isEqualTo(RootFact.OBSERVED)
         assertThat(state.cleanup.rootState).isEqualTo(HostRootLifetime.State.CLOSED)
-        assertThat(GestureProtectionController.rootInputGone(state)).isTrue()
+        assertThat(GestureActivationState.rootInputGone(state)).isTrue()
     }
 
     @Test

@@ -17,7 +17,6 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.ProjectionControlButton
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureContactState
 import me.trinitrix.mirax.session.PictureTouchMap
@@ -31,6 +30,13 @@ import me.trinitrix.mirax.wfd.UibcPenContact
 import me.trinitrix.mirax.wfd.UibcTouchChannel
 import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
 import kotlin.math.roundToInt
+
+/** @return Whether cancellation applies to one lifted pointer rather than the whole stream. */
+internal fun isCanceledPointerUp(actionMasked: Int, flags: Int): Boolean =
+    actionMasked == MotionEvent.ACTION_POINTER_UP && (flags and MotionEvent.FLAG_CANCELED) != 0
+
+/** @return Whether an armed handle must cancel before splitting can hide the extra pointer. */
+internal fun cancelsArmedHandleBeforeSplit(actionMasked: Int): Boolean = actionMasked == MotionEvent.ACTION_POINTER_DOWN
 
 /** Routes Android contacts to local controls or UIBC, and renders the source cursor. */
 internal class ProjectionInputRouter(
@@ -247,10 +253,10 @@ internal class ProjectionInputRouter(
         }
 
         fun route(event: MotionEvent, generation: Long?) {
-            if (PictureGestureProtectionGate.cancelsArmedHandleBeforeSplit(event.actionMasked)) handle.reset()
+            if (cancelsArmedHandleBeforeSplit(event.actionMasked)) handle.reset()
             if (protectedTouchDispatcher !== this) return
             pictureGeneration = generation
-            canceledPointer = if (PictureGestureProtectionGate.isCanceledPointerUp(event.actionMasked, event.flags)) {
+            canceledPointer = if (isCanceledPointerUp(event.actionMasked, event.flags)) {
                 event.getPointerId(event.actionIndex)
             } else null
             val decor = activity.window.decorView

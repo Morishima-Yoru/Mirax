@@ -25,10 +25,13 @@ import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
-import me.trinitrix.mirax.gesture.GestureProtectionController.Cleanup
-import me.trinitrix.mirax.gesture.GestureProtectionController.Reason
-import me.trinitrix.mirax.gesture.GestureProtectionController.RootFact
-import me.trinitrix.mirax.gesture.GestureProtectionController.State
+import me.trinitrix.mirax.gesture.internal.GestureActivationState
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Cleanup
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Reason
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RootFact
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.State
+import me.trinitrix.mirax.gesture.internal.ProtectionCloseRequest
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.WfdOwner
@@ -376,7 +379,7 @@ class ProtectionCloseActivityDeviceTest {
         check((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             "Debug build required for the mock projection activity"
         }
-        // prepareForPanel/prepareForDialog return CANCELLED under keyguard, so unlock is a precondition.
+        // releaseForControls returns CANCELLED under keyguard, so unlock is a precondition.
         val keyguard = checkNotNull(context.getSystemService(KeyguardManager::class.java)) {
             "KeyguardManager unavailable"
         }
@@ -591,8 +594,11 @@ class ProtectionCloseActivityDeviceTest {
 
     @Suppress("UNCHECKED_CAST")
     private fun stateFlowOf(controller: GestureProtectionController): MutableStateFlow<State> =
-        field(GestureProtectionController::class.java, "mutableState").get(controller)
+        field(GestureActivationState::class.java, "mutableState").get(activationStateOf(controller))
             as MutableStateFlow<State>
+
+    private fun activationStateOf(controller: GestureProtectionController): GestureActivationState =
+        field(GestureProtectionController::class.java, "activationState").get(controller) as GestureActivationState
 
     private fun controllerOf(coordinator: PictureGestureProtection): GestureProtectionController =
         field(PictureGestureProtection::class.java, "controller").get(coordinator) as GestureProtectionController
@@ -606,7 +612,7 @@ class ProtectionCloseActivityDeviceTest {
             as MutableSet<ProtectionCloseRequest>
 
     private fun hasActiveEpoch(controller: GestureProtectionController): Boolean =
-        (field(GestureProtectionController::class.java, "current").get(controller) as AtomicReference<*>).get() != null
+        (field(GestureActivationState::class.java, "current").get(activationStateOf(controller)) as AtomicReference<*>).get() != null
 
     private fun field(owner: Class<*>, name: String): Field =
         owner.getDeclaredField(name).apply { isAccessible = true }

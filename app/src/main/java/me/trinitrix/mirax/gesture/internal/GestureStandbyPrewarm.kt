@@ -1,11 +1,14 @@
-package me.trinitrix.mirax.gesture
+package me.trinitrix.mirax.gesture.internal
 
 import android.os.IBinder
 import android.os.IInterface
 import android.util.Log
-import me.trinitrix.mirax.gesture.GestureProtectionController.Connection
-import me.trinitrix.mirax.gesture.GestureProtectionController.Events
-import me.trinitrix.mirax.gesture.GestureProtectionController.Member
+import me.trinitrix.mirax.gesture.BrokerSlot
+import me.trinitrix.mirax.gesture.IGestureLeaseService
+import me.trinitrix.mirax.gesture.IManagedSessionBroker
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Connection
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Events
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Member
 
 /**
  * One unarmed standby binding pair kept ready for collapse recovery.
@@ -36,8 +39,12 @@ internal class GestureStandbyPrewarm(
     /** One connected standby peer with the pre-adoption death link that discards it. */
     class StandbyPeer<T : IInterface>(val service: T, val binder: IBinder, val death: IBinder.DeathRecipient)
 
-    /** Adopted peers; null members are still binding and arrive later via forwarded callbacks. */
-    class AdoptedStandby(val watchdog: IGestureLeaseService?, val broker: IManagedSessionBroker?)
+    /** Exact adopted connection and peers; null members arrive later via forwarded callbacks. */
+    class AdoptedStandby(
+        val connection: Connection,
+        val watchdog: IGestureLeaseService?,
+        val broker: IManagedSessionBroker?,
+    )
 
     // All guarded by synchronized(this); Binder IPC never runs under the monitor except issueBinds.
     private var phase = Phase.CREATED
@@ -266,7 +273,7 @@ internal class GestureStandbyPrewarm(
         broker?.let {
             unlinkQuietly(it.binder, it.death, "standby G unlink before adoption")
         }
-        return AdoptedStandby(watchdog?.service, broker?.service)
+        return AdoptedStandby(connection, watchdog?.service, broker?.service)
     }
 
     /**

@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.os.Looper
 import android.util.Log
+import android.view.Display
 import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -18,10 +19,36 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import me.trinitrix.mirax.MiraxApp
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
 import me.trinitrix.mirax.session.PicturePlacement
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.wfd.SinkConnectionController
+
+/**
+ * Whether the measured host bounds and mode match the full default-display root.
+ *
+ * Public MAIN metadata is a gate, not proof of when the OS commits a windowing transition.
+ *
+ * @param displayId Display id of the attached host decor.
+ * @param currentWidth Bounded current window width, not a display-wide estimate.
+ * @param maximumWidth Maximum bounded window width available on that display.
+ */
+internal fun isFullscreenHost(
+    attached: Boolean,
+    displayId: Int,
+    inMultiWindowMode: Boolean,
+    inPictureInPictureMode: Boolean,
+    currentWidth: Int,
+    currentHeight: Int,
+    maximumWidth: Int,
+    maximumHeight: Int,
+): Boolean {
+    if (!attached) return false
+    if (displayId != Display.DEFAULT_DISPLAY) return false
+    if (inMultiWindowMode || inPictureInPictureMode) return false
+    if (currentWidth <= 0 || currentHeight <= 0) return false
+    if (maximumWidth <= 0 || maximumHeight <= 0) return false
+    return currentWidth == maximumWidth && currentHeight == maximumHeight
+}
 
 /** Owns the video surface, picture placement and fullscreen projection window. */
 internal class ProjectionViewportController(
@@ -301,7 +328,7 @@ internal class ProjectionViewportController(
             val maximum = activity.windowManager.maximumWindowMetrics.bounds
             val origin = IntArray(2)
             decor.getLocationOnScreen(origin)
-            PictureGestureProtectionGate.isFullscreenHost(
+            isFullscreenHost(
                 attached = decor.isAttachedToWindow,
                 displayId = display.displayId,
                 inMultiWindowMode = activity.isInMultiWindowMode,

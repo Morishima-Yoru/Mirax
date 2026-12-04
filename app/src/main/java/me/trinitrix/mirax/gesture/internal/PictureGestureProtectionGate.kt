@@ -1,10 +1,11 @@
-package me.trinitrix.mirax.gesture
+package me.trinitrix.mirax.gesture.internal
 
-import android.view.Display
 import android.view.MotionEvent
 import kotlinx.coroutines.flow.StateFlow
-import me.trinitrix.mirax.R
-import me.trinitrix.mirax.session.ControlPanelEntry
+import me.trinitrix.mirax.gesture.HostRootLifetime
+import me.trinitrix.mirax.gesture.PictureGestureProtection.PausedReason
+import me.trinitrix.mirax.gesture.PictureGestureProtection.ProductState
+import me.trinitrix.mirax.gesture.PictureGestureProtection.UnavailableReason
 import me.trinitrix.mirax.wfd.UibcTouchChannel.InputIdentity
 
 /**
@@ -13,45 +14,6 @@ import me.trinitrix.mirax.wfd.UibcTouchChannel.InputIdentity
  * exercised in JVM unit tests.
  */
 internal object PictureGestureProtectionGate {
-
-    /** Sealed product state reflecting user preference and runtime safety. */
-    sealed interface ProductState {
-        data object Off : ProductState
-        data class Paused(val reason: PausedReason) : ProductState
-        data object Starting : ProductState
-        data object Active : ProductState
-        data class Unavailable(val reason: UnavailableReason) : ProductState
-    }
-
-    enum class PausedReason {
-        NotProjecting,
-        NotResumed,
-        NotFocused,
-        ReleasePending,
-        Panel,
-        Confirm,
-        Keyguard,
-    }
-
-    enum class UnavailableReason {
-        HostUnsupported,
-        EntryUnreachable,
-        PermissionRequired,
-        UnsupportedSdk,
-        ContractUnsupported,
-        ManagerUnavailable,
-        WrongShizukuUid,
-        RootFailed,
-        BindingLost,
-        CleanupFailed,
-        Other,
-    }
-
-    /** @return Whether in-App picture may accept fresh input; Starting/Paused wait, Off/Unavailable keep ADR0006. */
-    fun admitsInteractivePicture(state: ProductState): Boolean = when (state) {
-        ProductState.Active, ProductState.Off, is ProductState.Unavailable -> true
-        ProductState.Starting, is ProductState.Paused -> false
-    }
 
     /**
      * Whether the unarmed standby pair may stay bound while the session is protectable.
@@ -70,62 +32,6 @@ internal object PictureGestureProtectionGate {
         isKeyguardLocked: Boolean,
         hasFullscreenHost: Boolean,
     ): Boolean = preferenceOn && hasPictureActivity && activityResumed && !isKeyguardLocked && hasFullscreenHost
-
-    /** In-App picture presentation while protection reacquires; panel/session ownership unchanged. */
-    enum class PicturePresentation { READY, WAITING }
-
-    /**
-     * Whether collapse must show a visibly distinct waiting surface instead of the usable picture.
-     * PGE On + projecting + release still pending must WAIT, even if the logical panel is
-     * already expanded but not yet shown; after controls own the surface, the expanded panel
-     * keeps its normal rendering. Off and known Unavailable keep the ADR0006 fallback and
-     * never trap. CleanupFailed is a distinct unsettled terminal, never forwarded as settled.
-     */
-    fun picturePresentation(
-        showPicture: Boolean,
-        panelExpanded: Boolean,
-        preventGestureExit: Boolean,
-        coordinatorInitialized: Boolean,
-        transitionPending: Boolean,
-        state: ProductState,
-    ): PicturePresentation {
-        if (!showPicture) return PicturePresentation.READY
-        if (!preventGestureExit) return PicturePresentation.READY
-        if (state is ProductState.Unavailable && state.reason == UnavailableReason.CleanupFailed) {
-            return PicturePresentation.WAITING
-        }
-        if (!coordinatorInitialized) return PicturePresentation.WAITING
-        if (transitionPending) return PicturePresentation.WAITING
-        if (panelExpanded) return PicturePresentation.READY
-        return if (admitsInteractivePicture(state)) PicturePresentation.READY else PicturePresentation.WAITING
-    }
-
-    /**
-     * Whether the measured host bounds and mode match the full default-display root.
-     *
-     * Public MAIN metadata is a gate, not proof of when the OS commits a windowing transition.
-     *
-     * @param displayId Display id of the attached host decor.
-     * @param currentWidth Bounded current window width, not a display-wide estimate.
-     * @param maximumWidth Maximum bounded window width available on that display.
-     */
-    fun isFullscreenHost(
-        attached: Boolean,
-        displayId: Int,
-        inMultiWindowMode: Boolean,
-        inPictureInPictureMode: Boolean,
-        currentWidth: Int,
-        currentHeight: Int,
-        maximumWidth: Int,
-        maximumHeight: Int,
-    ): Boolean {
-        if (!attached) return false
-        if (displayId != Display.DEFAULT_DISPLAY) return false
-        if (inMultiWindowMode || inPictureInPictureMode) return false
-        if (currentWidth <= 0 || currentHeight <= 0) return false
-        if (maximumWidth <= 0 || maximumHeight <= 0) return false
-        return currentWidth == maximumWidth && currentHeight == maximumHeight
-    }
 
     /** Shared disposition for a locally queued sample after its cached identity checks. */
     enum class QueuedSampleDisposition {
@@ -158,41 +64,6 @@ internal object PictureGestureProtectionGate {
         } else {
             QueuedSampleDisposition.DELIVER
         }
-    }
-
-    /** @return Whether the selected source and the shared confirmation route are wired. */
-    fun isSelectedEntryOperable(
-        entry: ControlPanelEntry,
-        volumeKeysSupported: Boolean,
-        handleUsable: Boolean,
-        confirmationBound: Boolean,
-    ): Boolean = confirmationBound && when (entry) {
-        ControlPanelEntry.VOLUME_KEYS -> volumeKeysSupported
-        ControlPanelEntry.FLOATING_BUTTON -> handleUsable
-    }
-
-    /** Owns only Enter presses accepted by the PGE shortcut, independently of further modifiers or settings. */
-    class CtrlEnterPress {
-        private val ownedDownTimes = mutableMapOf<Int, Long>()
-
-        /** @return Whether this down/repeat belongs to the shortcut rather than ordinary key dispatch. */
-        fun onDown(
-            deviceId: Int,
-            downTime: Long,
-            isRepeat: Boolean,
-            productState: () -> ProductState,
-            open: () -> Boolean,
-        ): Boolean {
-            if (ownedDownTimes[deviceId] == downTime) return true
-            if (isRepeat) return false
-            ownedDownTimes.remove(deviceId)
-            if (productState() != ProductState.Active || !open()) return false
-            ownedDownTimes[deviceId] = downTime
-            return true
-        }
-
-        /** @return Whether this release matches a down consumed by this Activity. */
-        fun onUp(deviceId: Int, downTime: Long): Boolean = ownedDownTimes.remove(deviceId, downTime)
     }
 
     /**
@@ -237,7 +108,7 @@ internal object PictureGestureProtectionGate {
         if (!isEntryReachable) return ProductState.Unavailable(UnavailableReason.EntryUnreachable)
 
         if (predecessorUnresolved || controllerState is GestureProtectionController.State.Closed &&
-            !GestureProtectionController.canRebind(controllerState)
+            !GestureActivationState.canRebind(controllerState)
         ) return ProductState.Paused(PausedReason.ReleasePending)
 
         return when (controllerState) {
@@ -281,7 +152,7 @@ internal object PictureGestureProtectionGate {
         if (isKeyguardLocked || isPanelExpanded || isConfirmShowing || !isEntryReachable) return false
         if (hasCleanupFailure(controllerState)) return false
         if (!retryAfterFailure && controllerState is GestureProtectionController.State.Unavailable) return false
-        return GestureProtectionController.canRebind(controllerState)
+        return GestureActivationState.canRebind(controllerState)
     }
 
     private fun hasCleanupFailure(state: GestureProtectionController.State): Boolean {
@@ -377,7 +248,7 @@ internal object PictureGestureProtectionGate {
                 cancel()
                 return false
             }
-            if (!permitsForeground || !foregroundEligible || !GestureProtectionController.canRebind(state)) return false
+            if (!permitsForeground || !foregroundEligible || !GestureActivationState.canRebind(state)) return false
             cancel()
             return true
         }
@@ -391,9 +262,9 @@ internal object PictureGestureProtectionGate {
 
     /** The exact controller observation source and epoch, without a controller or Activity reference. */
     class RootEpoch(val source: StateFlow<GestureProtectionController.State>, val epoch: Long) {
-        fun inputGone(): Boolean = matches { GestureProtectionController.rootInputGone(it) }
+        fun inputGone(): Boolean = matches { GestureActivationState.rootInputGone(it) }
 
-        fun canRebind(): Boolean = matches { GestureProtectionController.canRebind(it) }
+        fun canRebind(): Boolean = matches { GestureActivationState.canRebind(it) }
 
         fun cleanupFailed(): Boolean = matches { hasCleanupFailure(it) }
 
@@ -410,7 +281,7 @@ internal object PictureGestureProtectionGate {
         /** Reserves the controller's next monotonic epoch before it can publish or schedule a root. */
         fun reserve(source: StateFlow<GestureProtectionController.State>): RootEpoch? {
             val state = source.value
-            if (outstanding() != null || hasCleanupFailure(state) || !GestureProtectionController.canRebind(state)) return null
+            if (outstanding() != null || hasCleanupFailure(state) || !GestureActivationState.canRebind(state)) return null
             return RootEpoch(source, state.epoch + 1).also { held = it }
         }
 
@@ -430,7 +301,7 @@ internal object PictureGestureProtectionGate {
             outstanding() ?: RootEpoch(source, source.value.epoch)
 
         fun controlsReleased(source: StateFlow<GestureProtectionController.State>): Boolean =
-            controlProof(source).inputGone() && GestureProtectionController.rootInputGone(source.value)
+            controlProof(source).inputGone() && GestureActivationState.rootInputGone(source.value)
     }
 
     /**
@@ -438,18 +309,6 @@ internal object PictureGestureProtectionGate {
      * @return True only for whole-gesture cancellation, not a canceled pointer-up.
      */
     fun isStreamCancel(actionMasked: Int): Boolean = actionMasked == MotionEvent.ACTION_CANCEL
-
-    /** @return Whether cancellation applies to one lifted pointer rather than the whole stream. */
-    fun isCanceledPointerUp(actionMasked: Int, flags: Int): Boolean =
-        actionMasked == MotionEvent.ACTION_POINTER_UP && (flags and MotionEvent.FLAG_CANCELED) != 0
-
-    /** @return Whether an armed handle must cancel before splitting can hide the extra pointer. */
-    fun cancelsArmedHandleBeforeSplit(actionMasked: Int): Boolean = actionMasked == MotionEvent.ACTION_POINTER_DOWN
-
-    /** @return Whether a cancellation flag is for the handle's own pointer. */
-    fun cancelsHandleContact(actionMasked: Int, flags: Int, splitCanceledPointer: Int?, ownedPointer: Int): Boolean =
-        isStreamCancel(actionMasked) || if (splitCanceledPointer == null) (flags and MotionEvent.FLAG_CANCELED) != 0
-        else splitCanceledPointer == ownedPointer
 
     /** A transport cut blocks picture input without orphaning a phone control's real terminal. */
     enum class TouchFenceResult(val dispatchTouch: Boolean = false) {
@@ -585,45 +444,4 @@ internal object PictureGestureProtectionGate {
         }
     }
 
-    /** Returns localized string resource ID corresponding to current product state. */
-    fun statusStringRes(state: ProductState): Int =
-        when (state) {
-            ProductState.Off -> R.string.prevent_gesture_exit_hint
-            ProductState.Starting -> R.string.status_prevent_gesture_exit_starting
-            ProductState.Active -> R.string.status_prevent_gesture_exit_active
-            is ProductState.Paused ->
-                when (state.reason) {
-                    PausedReason.NotProjecting -> R.string.status_prevent_gesture_exit_not_projecting
-                    PausedReason.Panel -> R.string.status_prevent_gesture_exit_panel
-                    PausedReason.Confirm -> R.string.status_prevent_gesture_exit_confirm
-                    PausedReason.Keyguard -> R.string.status_prevent_gesture_exit_keyguard
-                    PausedReason.NotResumed -> R.string.status_prevent_gesture_exit_not_resumed
-                    PausedReason.NotFocused -> R.string.status_prevent_gesture_exit_not_focused
-                    PausedReason.ReleasePending -> R.string.status_prevent_gesture_exit_release_pending
-                }
-            is ProductState.Unavailable ->
-                when (state.reason) {
-                    UnavailableReason.PermissionRequired -> R.string.status_prevent_gesture_exit_permission_required
-                    UnavailableReason.UnsupportedSdk -> R.string.status_prevent_gesture_exit_unsupported_sdk
-                    UnavailableReason.ContractUnsupported -> R.string.status_prevent_gesture_exit_contract_unsupported
-                    UnavailableReason.ManagerUnavailable -> R.string.status_prevent_gesture_exit_manager_unavailable
-                    UnavailableReason.WrongShizukuUid -> R.string.status_prevent_gesture_exit_wrong_uid
-                    UnavailableReason.RootFailed -> R.string.status_prevent_gesture_exit_root_failed
-                    UnavailableReason.BindingLost -> R.string.status_prevent_gesture_exit_binding_lost
-                    UnavailableReason.CleanupFailed -> R.string.status_prevent_gesture_exit_cleanup_failed
-                    UnavailableReason.EntryUnreachable -> R.string.status_prevent_gesture_exit_entry_unreachable
-                    UnavailableReason.HostUnsupported,
-                    UnavailableReason.Other -> R.string.status_prevent_gesture_exit_unavailable
-                }
-        }
-
-    /** Returns short signature token for change detection in MainActivity. */
-    fun statusSignature(state: ProductState): String =
-        when (state) {
-            is ProductState.Off -> "off"
-            is ProductState.Starting -> "starting"
-            is ProductState.Active -> "active"
-            is ProductState.Paused -> "paused:${state.reason.name}"
-            is ProductState.Unavailable -> "unavailable:${state.reason.name}"
-        }
 }

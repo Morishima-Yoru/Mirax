@@ -3,19 +3,31 @@ package me.trinitrix.mirax.gesture
 import android.view.MotionEvent
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.flow.MutableStateFlow
-import me.trinitrix.mirax.gesture.GestureProtectionController.Cleanup
-import me.trinitrix.mirax.gesture.GestureProtectionController.Failure
-import me.trinitrix.mirax.gesture.GestureProtectionController.Reason
-import me.trinitrix.mirax.gesture.GestureProtectionController.RootFact
-import me.trinitrix.mirax.gesture.GestureProtectionController.State
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate.HoverFenceResult
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate.PausedReason
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate.ProductState
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate.QueuedSampleDisposition
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate.TouchFenceResult
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate.UnavailableReason
+import me.trinitrix.mirax.cancelsHandleContact
+import me.trinitrix.mirax.gesture.PictureGestureProtection.PausedReason
+import me.trinitrix.mirax.gesture.PictureGestureProtection.ProductState
+import me.trinitrix.mirax.gesture.PictureGestureProtection.UnavailableReason
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Cleanup
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Failure
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Reason
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RootFact
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.State
+import me.trinitrix.mirax.gesture.internal.PictureGestureProtectionGate
+import me.trinitrix.mirax.gesture.internal.PictureGestureProtectionGate.HoverFenceResult
+import me.trinitrix.mirax.gesture.internal.PictureGestureProtectionGate.QueuedSampleDisposition
+import me.trinitrix.mirax.gesture.internal.PictureGestureProtectionGate.TouchFenceResult
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureContactState
+import me.trinitrix.mirax.ui.home.protectionStatusStringRes
+import me.trinitrix.mirax.ui.projection.PictureActivity.CtrlEnterPress
+import me.trinitrix.mirax.ui.projection.PicturePresentation
+import me.trinitrix.mirax.ui.projection.admitsInteractivePicture
+import me.trinitrix.mirax.ui.projection.cancelsArmedHandleBeforeSplit
+import me.trinitrix.mirax.ui.projection.isCanceledPointerUp
+import me.trinitrix.mirax.ui.projection.isFullscreenHost
+import me.trinitrix.mirax.ui.projection.isSelectedEntryOperable
+import me.trinitrix.mirax.ui.projection.picturePresentation
 import me.trinitrix.mirax.wfd.UibcTouchChannel.InputIdentity
 import org.junit.Test
 
@@ -128,9 +140,9 @@ class PictureGestureProtectionTest {
     fun focus_unfocusedStatusIsTypedAndLocalized() {
         val state = deriveWithFocus(hasTrustedGroupFocus = false)
         assertThat(state).isEqualTo(ProductState.Paused(PausedReason.NotFocused))
-        assertThat(PictureGestureProtectionGate.statusStringRes(state))
+        assertThat(protectionStatusStringRes(state))
             .isEqualTo(me.trinitrix.mirax.R.string.status_prevent_gesture_exit_not_focused)
-        assertThat(PictureGestureProtectionGate.statusSignature(state)).isEqualTo("paused:NotFocused")
+        assertThat(state.statusSignature()).isEqualTo("paused:NotFocused")
     }
 
     @Test
@@ -519,26 +531,25 @@ class PictureGestureProtectionTest {
             )
             assertThat(state).isEqualTo(ProductState.Unavailable(expected))
         }
-        assertThat(PictureGestureProtectionGate.statusStringRes(
+        assertThat(protectionStatusStringRes(
             ProductState.Unavailable(UnavailableReason.ContractUnsupported),
         )).isEqualTo(me.trinitrix.mirax.R.string.status_prevent_gesture_exit_contract_unsupported)
-        assertThat(PictureGestureProtectionGate.statusStringRes(
+        assertThat(protectionStatusStringRes(
             ProductState.Unavailable(UnavailableReason.UnsupportedSdk),
         )).isEqualTo(me.trinitrix.mirax.R.string.status_prevent_gesture_exit_unsupported_sdk)
-        assertThat(PictureGestureProtectionGate.statusSignature(
-            ProductState.Unavailable(UnavailableReason.ContractUnsupported),
-        )).isEqualTo("unavailable:ContractUnsupported")
+        assertThat(ProductState.Unavailable(UnavailableReason.ContractUnsupported).statusSignature())
+            .isEqualTo("unavailable:ContractUnsupported")
         // Same-activation Starting still waits: only Active admits fresh interactive picture.
-        assertThat(PictureGestureProtectionGate.admitsInteractivePicture(ProductState.Starting)).isFalse()
-        assertThat(PictureGestureProtectionGate.admitsInteractivePicture(ProductState.Paused(PausedReason.Panel))).isFalse()
-        assertThat(PictureGestureProtectionGate.admitsInteractivePicture(ProductState.Paused(PausedReason.Confirm))).isFalse()
-        assertThat(PictureGestureProtectionGate.admitsInteractivePicture(ProductState.Active)).isTrue()
-        assertThat(PictureGestureProtectionGate.admitsInteractivePicture(ProductState.Off)).isTrue()
+        assertThat(admitsInteractivePicture(ProductState.Starting)).isFalse()
+        assertThat(admitsInteractivePicture(ProductState.Paused(PausedReason.Panel))).isFalse()
+        assertThat(admitsInteractivePicture(ProductState.Paused(PausedReason.Confirm))).isFalse()
+        assertThat(admitsInteractivePicture(ProductState.Active)).isTrue()
+        assertThat(admitsInteractivePicture(ProductState.Off)).isTrue()
         // Off/unsupported keep the ADR0006 fallback path instead of trapping input.
-        assertThat(PictureGestureProtectionGate.admitsInteractivePicture(
+        assertThat(admitsInteractivePicture(
             ProductState.Unavailable(UnavailableReason.ContractUnsupported),
         )).isTrue()
-        assertThat(PictureGestureProtectionGate.admitsInteractivePicture(
+        assertThat(admitsInteractivePicture(
             ProductState.Unavailable(UnavailableReason.UnsupportedSdk),
         )).isTrue()
     }
@@ -546,7 +557,7 @@ class PictureGestureProtectionTest {
     @Test
     fun collapseShowsWaitingUntilSameActivationReadiness_thenReadyPicture() {
         fun presentation(state: ProductState, coordinatorInitialized: Boolean = true) =
-            PictureGestureProtectionGate.picturePresentation(
+            picturePresentation(
                 showPicture = true,
                 panelExpanded = false,
                 preventGestureExit = true,
@@ -556,32 +567,32 @@ class PictureGestureProtectionTest {
             )
         // Collapsed panel while protection reacquires: Starting waits visibly, not as usable picture.
         assertThat(presentation(ProductState.Starting))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+            .isEqualTo(PicturePresentation.WAITING)
         // Same-activation readiness returns: Active renders the ready picture again.
         assertThat(presentation(ProductState.Active))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.READY)
+            .isEqualTo(PicturePresentation.READY)
         // Expanded panel with settled release uses normal rendering, never the waiting cover.
-        assertThat(PictureGestureProtectionGate.picturePresentation(
+        assertThat(picturePresentation(
             showPicture = true, panelExpanded = true, preventGestureExit = true,
             coordinatorInitialized = true, transitionPending = false, state = ProductState.Starting,
-        )).isEqualTo(PictureGestureProtectionGate.PicturePresentation.READY)
+        )).isEqualTo(PicturePresentation.READY)
         // Release still pending waits, whether or not the logical panel is already expanded.
         for (panelExpanded in listOf(false, true)) {
-            assertThat(PictureGestureProtectionGate.picturePresentation(
+            assertThat(picturePresentation(
                 showPicture = true, panelExpanded = panelExpanded, preventGestureExit = true,
                 coordinatorInitialized = true, transitionPending = true, state = ProductState.Active,
-            )).isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+            )).isEqualTo(PicturePresentation.WAITING)
         }
         // Off and known Unavailable never trap: usable fallback, no waiting cover.
-        assertThat(presentation(ProductState.Off)).isEqualTo(PictureGestureProtectionGate.PicturePresentation.READY)
+        assertThat(presentation(ProductState.Off)).isEqualTo(PicturePresentation.READY)
         assertThat(presentation(ProductState.Unavailable(UnavailableReason.ContractUnsupported)))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.READY)
+            .isEqualTo(PicturePresentation.READY)
         // Cleanup failure is distinct unsettled: never forwarded as settled picture.
         assertThat(presentation(ProductState.Unavailable(UnavailableReason.CleanupFailed)))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+            .isEqualTo(PicturePresentation.WAITING)
         // PGE requested but coordinator uninitialized is not a readiness proof: wait visibly.
         assertThat(presentation(ProductState.Active, coordinatorInitialized = false))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+            .isEqualTo(PicturePresentation.WAITING)
     }
 
     @Test
@@ -593,7 +604,7 @@ class PictureGestureProtectionTest {
             state: ProductState = ProductState.Active,
             showPicture: Boolean = true,
             preventGestureExit: Boolean = true,
-        ) = PictureGestureProtectionGate.picturePresentation(
+        ) = picturePresentation(
             showPicture = showPicture,
             panelExpanded = panelExpanded,
             preventGestureExit = preventGestureExit,
@@ -604,24 +615,24 @@ class PictureGestureProtectionTest {
         // PGE On + projecting + opening controls with release still pending must WAIT,
         // even if logical panel expanded but not yet shown.
         assertThat(presentation(panelExpanded = false, transitionPending = true))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+            .isEqualTo(PicturePresentation.WAITING)
         assertThat(presentation(panelExpanded = true, transitionPending = true))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+            .isEqualTo(PicturePresentation.WAITING)
         // PGE requested + coordinator not initialized must WAIT whenever displaying picture.
         assertThat(presentation(panelExpanded = true, transitionPending = false, coordinatorInitialized = false))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+            .isEqualTo(PicturePresentation.WAITING)
         assertThat(presentation(panelExpanded = false, transitionPending = true, coordinatorInitialized = false))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+            .isEqualTo(PicturePresentation.WAITING)
         assertThat(presentation(panelExpanded = true, transitionPending = true, coordinatorInitialized = false))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+            .isEqualTo(PicturePresentation.WAITING)
         // After controls own the surface, expanded panel uses normal rendering.
         assertThat(presentation(panelExpanded = true, transitionPending = false))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.READY)
+            .isEqualTo(PicturePresentation.READY)
         // Off/not projecting retain existing non-protection path.
         assertThat(presentation(panelExpanded = false, transitionPending = true, preventGestureExit = false))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.READY)
+            .isEqualTo(PicturePresentation.READY)
         assertThat(presentation(panelExpanded = false, transitionPending = true, showPicture = false))
-            .isEqualTo(PictureGestureProtectionGate.PicturePresentation.READY)
+            .isEqualTo(PicturePresentation.READY)
     }
 
     @Test
@@ -646,10 +657,10 @@ class PictureGestureProtectionTest {
             entryReady = false,
         )
         assertThat(pending).isEqualTo(ProductState.Paused(PausedReason.ReleasePending))
-        assertThat(PictureGestureProtectionGate.picturePresentation(
+        assertThat(picturePresentation(
             showPicture = true, panelExpanded = false, preventGestureExit = true,
             coordinatorInitialized = true, transitionPending = true, state = pending,
-        )).isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+        )).isEqualTo(PicturePresentation.WAITING)
         val failed = PictureGestureProtectionGate.derive(
             preferenceOn = true,
             hasPictureActivity = true,
@@ -672,10 +683,10 @@ class PictureGestureProtectionTest {
             entryReady = false,
         )
         assertThat(failed).isEqualTo(ProductState.Unavailable(UnavailableReason.CleanupFailed))
-        assertThat(PictureGestureProtectionGate.picturePresentation(
+        assertThat(picturePresentation(
             showPicture = true, panelExpanded = false, preventGestureExit = true,
             coordinatorInitialized = true, transitionPending = false, state = failed,
-        )).isEqualTo(PictureGestureProtectionGate.PicturePresentation.WAITING)
+        )).isEqualTo(PicturePresentation.WAITING)
     }
 
     @Test
@@ -1278,19 +1289,18 @@ class PictureGestureProtectionTest {
 
     @Test
     fun handleSplitPolicy_cancelsArmedHandleBeforeSplitAndKeepsSurvivorMove() {
-        val gate = PictureGestureProtectionGate
         val canceled = MotionEvent.FLAG_CANCELED
-        assertThat(gate.cancelsArmedHandleBeforeSplit(MotionEvent.ACTION_POINTER_DOWN)).isTrue()
-        assertThat(gate.cancelsArmedHandleBeforeSplit(MotionEvent.ACTION_DOWN)).isFalse()
-        assertThat(gate.cancelsArmedHandleBeforeSplit(MotionEvent.ACTION_MOVE)).isFalse()
-        assertThat(gate.isCanceledPointerUp(MotionEvent.ACTION_POINTER_UP, canceled)).isTrue()
-        assertThat(gate.isCanceledPointerUp(MotionEvent.ACTION_POINTER_UP, 0)).isFalse()
-        assertThat(gate.isCanceledPointerUp(MotionEvent.ACTION_CANCEL, canceled)).isFalse()
+        assertThat(cancelsArmedHandleBeforeSplit(MotionEvent.ACTION_POINTER_DOWN)).isTrue()
+        assertThat(cancelsArmedHandleBeforeSplit(MotionEvent.ACTION_DOWN)).isFalse()
+        assertThat(cancelsArmedHandleBeforeSplit(MotionEvent.ACTION_MOVE)).isFalse()
+        assertThat(isCanceledPointerUp(MotionEvent.ACTION_POINTER_UP, canceled)).isTrue()
+        assertThat(isCanceledPointerUp(MotionEvent.ACTION_POINTER_UP, 0)).isFalse()
+        assertThat(isCanceledPointerUp(MotionEvent.ACTION_CANCEL, canceled)).isFalse()
         for ((local, other) in listOf(0 to 1, 1 to 0)) {
-            assertThat(gate.cancelsHandleContact(MotionEvent.ACTION_MOVE, canceled, other, local)).isFalse()
-            assertThat(gate.cancelsHandleContact(MotionEvent.ACTION_UP, canceled, local, local)).isTrue()
-            assertThat(gate.cancelsHandleContact(MotionEvent.ACTION_CANCEL, 0, null, local)).isTrue()
-            assertThat(gate.cancelsHandleContact(MotionEvent.ACTION_UP, canceled, null, local)).isTrue()
+            assertThat(cancelsHandleContact(MotionEvent.ACTION_MOVE, canceled, other, local)).isFalse()
+            assertThat(cancelsHandleContact(MotionEvent.ACTION_UP, canceled, local, local)).isTrue()
+            assertThat(cancelsHandleContact(MotionEvent.ACTION_CANCEL, 0, null, local)).isTrue()
+            assertThat(cancelsHandleContact(MotionEvent.ACTION_UP, canceled, null, local)).isTrue()
         }
     }
 
@@ -1635,11 +1645,11 @@ class PictureGestureProtectionTest {
 
     @Test
     fun statusSignature_deterministic() {
-        assertThat(PictureGestureProtectionGate.statusSignature(ProductState.Off)).isEqualTo("off")
-        assertThat(PictureGestureProtectionGate.statusSignature(ProductState.Starting)).isEqualTo("starting")
-        assertThat(PictureGestureProtectionGate.statusSignature(ProductState.Active)).isEqualTo("active")
-        assertThat(PictureGestureProtectionGate.statusSignature(ProductState.Paused(PausedReason.Panel))).isEqualTo("paused:Panel")
-        assertThat(PictureGestureProtectionGate.statusSignature(ProductState.Unavailable(UnavailableReason.PermissionRequired)))
+        assertThat(ProductState.Off.statusSignature()).isEqualTo("off")
+        assertThat(ProductState.Starting.statusSignature()).isEqualTo("starting")
+        assertThat(ProductState.Active.statusSignature()).isEqualTo("active")
+        assertThat(ProductState.Paused(PausedReason.Panel).statusSignature()).isEqualTo("paused:Panel")
+        assertThat(ProductState.Unavailable(UnavailableReason.PermissionRequired).statusSignature())
             .isEqualTo("unavailable:PermissionRequired")
     }
 
@@ -1652,7 +1662,7 @@ class PictureGestureProtectionTest {
         inPictureInPictureMode: Boolean = false,
         width: Int = 1080,
         height: Int = 2400,
-    ): Boolean = PictureGestureProtectionGate.isFullscreenHost(
+    ): Boolean = isFullscreenHost(
         attached, displayId, inMultiWindowMode, inPictureInPictureMode, width, height, 1080, 2400,
     )
 
@@ -1676,7 +1686,7 @@ class PictureGestureProtectionTest {
         fun admit(entry: ControlPanelEntry, volume: Boolean, handle: Boolean, confirm: Boolean): Boolean =
             admitWithFocus(
                 hasTrustedGroupFocus = true,
-                isEntryReachable = PictureGestureProtectionGate.isSelectedEntryOperable(entry, volume, handle, confirm),
+                isEntryReachable = isSelectedEntryOperable(entry, volume, handle, confirm),
             )
         assertThat(admit(ControlPanelEntry.VOLUME_KEYS, volume = false, handle = true, confirm = true)).isFalse()
         assertThat(admit(ControlPanelEntry.FLOATING_BUTTON, volume = true, handle = false, confirm = true)).isFalse()
@@ -1760,7 +1770,7 @@ class PictureGestureProtectionTest {
 
     @Test
     fun ctrlEnter_pairsOnlyAnActiveDownEvenWhenTheKeyClosesProtection() {
-        val press = PictureGestureProtectionGate.CtrlEnterPress()
+        val press = CtrlEnterPress()
         for (idle in listOf(ProductState.Off, ProductState.Starting, ProductState.Unavailable(UnavailableReason.HostUnsupported))) {
             assertThat(press.onDown(1, 100L, isRepeat = false, productState = { idle }) {
                 error("Idle shortcut opened panel")

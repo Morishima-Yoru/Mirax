@@ -36,7 +36,9 @@
 - `app/src/main/java/me/trinitrix/mirax/ui/projection/`：`PictureActivity` + viewport/input/router/panel/debug 控制器。
 - `app/src/main/java/me/trinitrix/mirax/ui/standby/`：Big Standby host/主題/foreground/media/framing/runtime。
 - `app/src/main/java/me/trinitrix/mirax/data/history/`：連線歷史持久化；`data/standby/`：Standby 主題/媒體 store。
-- `app/src/main/java/me/trinitrix/mirax/session/`：`MiraxSession.handle/snapshot` 真相；`host/`：平台綁定；`wfd/`：接收路徑；`gesture/`：手勢保護（C2 擁有）。
+- `app/src/main/java/me/trinitrix/mirax/session/`：`MiraxSession.handle/snapshot` 真相；`host/`：平台綁定；`wfd/`：接收路徑。
+- [`gesture/`](../app/src/main/java/me/trinitrix/mirax/gesture/)：`PictureGestureProtection` 是 App 唯一的手勢保護入口，提供生命週期、產品狀態與控制項釋放結果。快捷鍵、入口量測、指標取消、等待遮罩與文案由 UI 持有。
+  - [`gesture/internal/`](../app/src/main/java/me/trinitrix/mirax/gesture/internal/)：`PictureGestureProtectionGate` 判定准入、輸入世代與退場證明；`ProtectionCloseRequest` 管理同世代的控制項釋放請求；`GestureProtectionController` 協調啟用，由 `GestureStandby` 持有雙槽待機預暖，`GestureActivationState` 持有世代與同一個觀測源，`GestureLeaseRecovery` 負責 H 端租約、建窗與獨立清理派發。Android／Helper 綁定和具名行程入口保持原位。
 - `wfd-helper/`：特權 WFD beacon / helper 入口（Shizuku user-service、root `app_process`、手動 ADB 三路共用）。
 - `scripts/`：現行 Win+K 輔助（E2E 兩層架構過渡中，`#95` owned-by-C4）。
 - `docs/spec/`：現行協定與行為規格；`docs/research/`：現行研究；`docs/archive/`：歷史紀錄。

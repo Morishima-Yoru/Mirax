@@ -2,18 +2,21 @@ package me.trinitrix.mirax.gesture
 
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.flow.MutableStateFlow
-import me.trinitrix.mirax.gesture.GestureProtectionController.Cleanup
-import me.trinitrix.mirax.gesture.GestureProtectionController.Failure
-import me.trinitrix.mirax.gesture.GestureProtectionController.Reason
-import me.trinitrix.mirax.gesture.GestureProtectionController.RootFact
-import me.trinitrix.mirax.gesture.GestureProtectionController.State
-import me.trinitrix.mirax.gesture.ProtectionCloseRequest.Outcome
+import me.trinitrix.mirax.gesture.PictureGestureProtection.ControlReleaseOutcome as Outcome
+import me.trinitrix.mirax.gesture.internal.GestureActivationState
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Cleanup
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Failure
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Reason
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RootFact
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.State
+import me.trinitrix.mirax.gesture.internal.PictureGestureProtectionGate
+import me.trinitrix.mirax.gesture.internal.ProtectionCloseRequest
 import org.junit.Test
 
 /**
  * Regression coverage for the actual request consumed by the product coordinator.
  *
- * Every verdict below comes from [GestureProtectionController.rootInputGone] on real controller
+ * Every verdict below comes from [GestureActivationState.rootInputGone] on real controller
  * states, never from a duplicated success model. Pending-flag and "controls opened" assertions use
  * callback-owned state only; they are not Activity instrumentation coverage.
  */
@@ -63,7 +66,7 @@ class ProtectionCloseRequestTest {
         assertThat(request.isComplete).isTrue()
         assertThat(controlsOpened).isFalse()
         assertThat(panelPending).isFalse()
-        assertThat(GestureProtectionController.rootInputGone(failed)).isFalse()
+        assertThat(GestureActivationState.rootInputGone(failed)).isFalse()
     }
 
     @Test
@@ -99,7 +102,7 @@ class ProtectionCloseRequestTest {
         request.observe(queued)
 
         assertThat(outcomes).isEmpty()
-        assertThat(GestureProtectionController.rootInputGone(queued)).isFalse()
+        assertThat(GestureActivationState.rootInputGone(queued)).isFalse()
 
         request.run() // bounded UI wait expires; still not native proof
 
@@ -182,7 +185,7 @@ class ProtectionCloseRequestTest {
 
         request.observe(absent)
 
-        assertThat(GestureProtectionController.rootInputGone(absent)).isTrue()
+        assertThat(GestureActivationState.rootInputGone(absent)).isTrue()
         assertThat(outcomes).containsExactly(Outcome.RELEASED)
         assertThat(controlsOpened).isTrue()
     }

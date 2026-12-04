@@ -13,7 +13,7 @@ import me.trinitrix.mirax.data.standby.StandbyMediaStore
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeMigration
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeSettings
 import me.trinitrix.mirax.host.HostEnvironment
-import me.trinitrix.mirax.gesture.GestureSessionProcess
+import me.trinitrix.mirax.gesture.PictureGestureProtection
 import me.trinitrix.mirax.host.SessionPlatformBinding
 import me.trinitrix.mirax.data.history.ConnectionHistory
 import me.trinitrix.mirax.data.history.ConnectionHistoryFactory
@@ -50,7 +50,7 @@ class MiraxApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        if (GestureSessionProcess.isBrokerProcess(Application.getProcessName())) return
+        if (PictureGestureProtection.isBrokerProcess(Application.getProcessName())) return
         instance = this
 
         // Deferred init: DataStore needs context from onCreate()

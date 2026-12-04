@@ -42,7 +42,7 @@ import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
 import me.trinitrix.mirax.data.standby.theme.StandbyLanguage
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
+import me.trinitrix.mirax.gesture.PictureGestureProtection
 import me.trinitrix.mirax.session.BroadcastNameRules
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.DisplayPreferences
@@ -2055,14 +2055,14 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     }
 
     /** Reads actual runtime protection state or falls back to preference state when not projecting. */
-    private fun currentGestureProtectionState(snapshot: SessionSnapshot): PictureGestureProtectionGate.ProductState {
+    private fun currentGestureProtectionState(snapshot: SessionSnapshot): PictureGestureProtection.ProductState {
         return PictureActivity.current()?.gestureProtectionState()
             ?: if (snapshot.preventGestureExit) {
-                PictureGestureProtectionGate.ProductState.Paused(
-                    PictureGestureProtectionGate.PausedReason.NotProjecting,
+                PictureGestureProtection.ProductState.Paused(
+                    PictureGestureProtection.PausedReason.NotProjecting,
                 )
             } else {
-                PictureGestureProtectionGate.ProductState.Off
+                PictureGestureProtection.ProductState.Off
             }
     }
 
@@ -2073,15 +2073,47 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     private fun preventGestureExitStatusText(snapshot: SessionSnapshot): String {
         val state = currentGestureProtectionState(snapshot)
         val explanation = activity.getString(R.string.prevent_gesture_exit_hint)
-        if (state is PictureGestureProtectionGate.ProductState.Off) {
+        if (state is PictureGestureProtection.ProductState.Off) {
             return explanation
         }
-        val status = activity.getString(PictureGestureProtectionGate.statusStringRes(state))
+        val status = activity.getString(protectionStatusStringRes(state))
         return "$status\n\n$explanation"
     }
 
     /** Computes compact signature for change detection on the Advanced page. */
     internal fun preventGestureExitStatusSignature(snapshot: SessionSnapshot): String {
-        return PictureGestureProtectionGate.statusSignature(currentGestureProtectionState(snapshot))
+        return currentGestureProtectionState(snapshot).statusSignature()
     }
 }
+
+/** @return Localized string resource for the current gesture protection status. */
+internal fun protectionStatusStringRes(state: PictureGestureProtection.ProductState): Int =
+    when (state) {
+        PictureGestureProtection.ProductState.Off -> R.string.prevent_gesture_exit_hint
+        PictureGestureProtection.ProductState.Starting -> R.string.status_prevent_gesture_exit_starting
+        PictureGestureProtection.ProductState.Active -> R.string.status_prevent_gesture_exit_active
+        is PictureGestureProtection.ProductState.Paused ->
+            when (state.reason) {
+                PictureGestureProtection.PausedReason.NotProjecting -> R.string.status_prevent_gesture_exit_not_projecting
+                PictureGestureProtection.PausedReason.Panel -> R.string.status_prevent_gesture_exit_panel
+                PictureGestureProtection.PausedReason.Confirm -> R.string.status_prevent_gesture_exit_confirm
+                PictureGestureProtection.PausedReason.Keyguard -> R.string.status_prevent_gesture_exit_keyguard
+                PictureGestureProtection.PausedReason.NotResumed -> R.string.status_prevent_gesture_exit_not_resumed
+                PictureGestureProtection.PausedReason.NotFocused -> R.string.status_prevent_gesture_exit_not_focused
+                PictureGestureProtection.PausedReason.ReleasePending -> R.string.status_prevent_gesture_exit_release_pending
+            }
+        is PictureGestureProtection.ProductState.Unavailable ->
+            when (state.reason) {
+                PictureGestureProtection.UnavailableReason.PermissionRequired -> R.string.status_prevent_gesture_exit_permission_required
+                PictureGestureProtection.UnavailableReason.UnsupportedSdk -> R.string.status_prevent_gesture_exit_unsupported_sdk
+                PictureGestureProtection.UnavailableReason.ContractUnsupported -> R.string.status_prevent_gesture_exit_contract_unsupported
+                PictureGestureProtection.UnavailableReason.ManagerUnavailable -> R.string.status_prevent_gesture_exit_manager_unavailable
+                PictureGestureProtection.UnavailableReason.WrongShizukuUid -> R.string.status_prevent_gesture_exit_wrong_uid
+                PictureGestureProtection.UnavailableReason.RootFailed -> R.string.status_prevent_gesture_exit_root_failed
+                PictureGestureProtection.UnavailableReason.BindingLost -> R.string.status_prevent_gesture_exit_binding_lost
+                PictureGestureProtection.UnavailableReason.CleanupFailed -> R.string.status_prevent_gesture_exit_cleanup_failed
+                PictureGestureProtection.UnavailableReason.EntryUnreachable -> R.string.status_prevent_gesture_exit_entry_unreachable
+                PictureGestureProtection.UnavailableReason.HostUnsupported,
+                PictureGestureProtection.UnavailableReason.Other -> R.string.status_prevent_gesture_exit_unavailable
+            }
+    }

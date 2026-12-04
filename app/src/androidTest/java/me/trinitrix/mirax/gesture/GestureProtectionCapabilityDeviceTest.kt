@@ -41,9 +41,10 @@ import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.gesture.GestureLeaseUserService
-import me.trinitrix.mirax.gesture.GestureProtectionController.State
-import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace
-import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace.Point
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RetirementTrace
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RetirementTrace.Point
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.State
 import me.trinitrix.mirax.host.PrivilegeProbe
 import org.junit.Test
 import org.junit.runner.RunWith

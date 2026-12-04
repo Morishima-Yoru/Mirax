@@ -14,7 +14,6 @@ import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.ProjectionControlButton
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.gesture.PictureGestureProtection
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
 import me.trinitrix.mirax.session.PictureRotationReport
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
@@ -30,7 +29,7 @@ class PictureActivity : AppCompatActivity() {
 
     internal lateinit var gestureProtection: PictureGestureProtection
         private set
-    private val ctrlEnterPress = PictureGestureProtectionGate.CtrlEnterPress()
+    private val ctrlEnterPress = CtrlEnterPress()
     private val viewport = ProjectionViewportController(
         activity = this,
         onGeometryChanged = ::onPictureGeometryChanged,
@@ -110,7 +109,7 @@ class PictureActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        protectionOrNull()?.onHostFocusChanged()
+        syncProtectionHost()
         if (hasFocus) {
             syncSystemBars()
         }
@@ -125,8 +124,8 @@ class PictureActivity : AppCompatActivity() {
                     event.deviceId, event.downTime, event.repeatCount != 0,
                     productState = {
                         if (event.isCtrlPressed) protectionOrNull()?.currentProductState()
-                            ?: PictureGestureProtectionGate.ProductState.Off
-                        else PictureGestureProtectionGate.ProductState.Off
+                            ?: PictureGestureProtection.ProductState.Off
+                        else PictureGestureProtection.ProductState.Off
                     },
                     open = controlPanel::openControlPanel,
                 )
@@ -277,16 +276,16 @@ class PictureActivity : AppCompatActivity() {
     }
 
     private fun syncSystemBars() {
-        viewport.syncSystemBars(protectionOrNull()?.currentProductState() == PictureGestureProtectionGate.ProductState.Active)
+        viewport.syncSystemBars(protectionOrNull()?.currentProductState() == PictureGestureProtection.ProductState.Active)
     }
 
     private fun updateGestureExclusion() {
         viewport.updateGestureExclusion(controlPanel.isPanelVisible, isProtectionWaiting)
     }
 
-    internal fun gestureProtectionState(): PictureGestureProtectionGate.ProductState =
-        protectionOrNull()?.currentProductState() ?: PictureGestureProtectionGate.ProductState.Paused(
-            PictureGestureProtectionGate.PausedReason.NotResumed,
+    internal fun gestureProtectionState(): PictureGestureProtection.ProductState =
+        protectionOrNull()?.currentProductState() ?: PictureGestureProtection.ProductState.Paused(
+            PictureGestureProtection.PausedReason.NotResumed,
         )
 
     internal fun releaseGestureProtectionForCover() {
@@ -329,6 +328,30 @@ class PictureActivity : AppCompatActivity() {
         inputRouter.dispatchProtectedHover(event, generation)
 
     fun showEndConnectionConfirm(onConfirmed: () -> Unit) = controlPanel.showEndConnectionConfirm(onConfirmed)
+
+    /** Owns only Enter presses accepted by the PGE shortcut, independently of further modifiers or settings. */
+    internal class CtrlEnterPress {
+        private val ownedDownTimes = mutableMapOf<Int, Long>()
+
+        /** @return Whether this down/repeat belongs to the shortcut rather than ordinary key dispatch. */
+        fun onDown(
+            deviceId: Int,
+            downTime: Long,
+            isRepeat: Boolean,
+            productState: () -> PictureGestureProtection.ProductState,
+            open: () -> Boolean,
+        ): Boolean {
+            if (ownedDownTimes[deviceId] == downTime) return true
+            if (isRepeat) return false
+            ownedDownTimes.remove(deviceId)
+            if (productState() != PictureGestureProtection.ProductState.Active || !open()) return false
+            ownedDownTimes[deviceId] = downTime
+            return true
+        }
+
+        /** @return Whether this release matches a down consumed by this Activity. */
+        fun onUp(deviceId: Int, downTime: Long): Boolean = ownedDownTimes.remove(deviceId, downTime)
+    }
 
     companion object {
         @Volatile

@@ -1,4 +1,7 @@
-package me.trinitrix.mirax.gesture
+package me.trinitrix.mirax.gesture.internal
+
+import me.trinitrix.mirax.gesture.HostRootLifetime
+import me.trinitrix.mirax.gesture.PictureGestureProtection.ControlReleaseOutcome
 
 /**
  * One MAIN-owned control preparation, completed at most once for its closing epoch.
@@ -8,11 +11,8 @@ package me.trinitrix.mirax.gesture
  */
 internal class ProtectionCloseRequest(
     val epoch: Long,
-    private val onComplete: (ProtectionCloseRequest, Outcome) -> Unit,
+    private val onComplete: (ProtectionCloseRequest, ControlReleaseOutcome) -> Unit,
 ) : Runnable {
-    /** UI completion only; no outcome certifies native FD or renderer reclamation. */
-    enum class Outcome { RELEASED, UNPROVEN, CANCELLED }
-
     /** Whether this operation already delivered its single completion. */
     var isComplete: Boolean = false
         private set
@@ -20,16 +20,16 @@ internal class ProtectionCloseRequest(
     /**
      * Consumes one observation from the controller that owns this request.
      *
-     * Only [Outcome.RELEASED] certifies that this epoch retired its own root input. A state from
+     * Only [ControlReleaseOutcome.RELEASED] certifies that this epoch retired its own root input. A state from
      * another epoch is ignored rather than accepted as proof, so the caller's bounded wait still
-     * ends with [Outcome.UNPROVEN] instead of opening controls on a stale or newer root.
+     * ends with [ControlReleaseOutcome.UNPROVEN] instead of opening controls on a stale or newer root.
      *
      * @param state Current observation from the controller that owns this request.
      */
     fun observe(state: GestureProtectionController.State) {
         if (isComplete || state.epoch != epoch) return
-        if (GestureProtectionController.rootInputGone(state)) {
-            complete(Outcome.RELEASED)
+        if (GestureActivationState.rootInputGone(state)) {
+            complete(ControlReleaseOutcome.RELEASED)
             return
         }
         val cleanup = when (state) {
@@ -40,18 +40,18 @@ internal class ProtectionCloseRequest(
         if (cleanup.rootFact == GestureProtectionController.RootFact.UNPROVED ||
             cleanup.rootState == HostRootLifetime.State.CLEANUP_FAILED || cleanup.rootFailure != null
         ) {
-            complete(Outcome.UNPROVEN)
+            complete(ControlReleaseOutcome.UNPROVEN)
         }
     }
 
     /** Ends the UI wait without claiming that a timed-out root was reclaimed. */
-    override fun run() = complete(Outcome.UNPROVEN)
+    override fun run() = complete(ControlReleaseOutcome.UNPROVEN)
 
     /** Cancels only this UI operation; a late root observation cannot reopen controls. */
-    fun cancel() = complete(Outcome.CANCELLED)
+    fun cancel() = complete(ControlReleaseOutcome.CANCELLED)
 
     /** @param outcome Final result; repeated or re-entrant completion has no effect. */
-    private fun complete(outcome: Outcome) {
+    private fun complete(outcome: ControlReleaseOutcome) {
         if (isComplete) return
         isComplete = true
         onComplete(this, outcome)

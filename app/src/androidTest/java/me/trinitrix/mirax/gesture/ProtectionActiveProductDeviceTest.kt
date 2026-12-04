@@ -24,9 +24,13 @@ import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
 import me.trinitrix.mirax.gesture.GestureLeaseUserService
-import me.trinitrix.mirax.gesture.GestureProtectionController.Cleanup
-import me.trinitrix.mirax.gesture.GestureProtectionController.Reason
-import me.trinitrix.mirax.gesture.GestureProtectionController.State
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Cleanup
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Reason
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.State
+import me.trinitrix.mirax.gesture.internal.GestureStandby
+import me.trinitrix.mirax.gesture.internal.GestureStandbyPrewarm
+import me.trinitrix.mirax.gesture.internal.ProtectionCloseRequest
 import me.trinitrix.mirax.host.PrivilegeProbe
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
@@ -37,7 +41,7 @@ import rikka.shizuku.Shizuku
 
 /**
  * Real product-path proof that the Activity -> [PictureGestureProtection] -> controller MAIN path
- * reaches [PictureGestureProtectionGate.ProductState.Active] with a real Shizuku protection window
+ * reaches [PictureGestureProtection.ProductState.Active] with a real Shizuku protection window
  * on device, then settles to a retired Closed on scenario close.
  *
  * The debug mock projection only supplies the panel/dialog UI; it is not input, Windows, edge, or
@@ -405,7 +409,7 @@ class ProtectionActiveProductDeviceTest {
             check(pendingOf(coordinator).isEmpty()) {
                 "Coordinator pending must drain, pending=${pendingOf(coordinator)}"
             }
-            check(released.typed !is PictureGestureProtectionGate.ProductState.Active) {
+            check(released.typed !is PictureGestureProtection.ProductState.Active) {
                 "ProductState must leave Active after foreground loss, typed=${released.typed}"
             }
             Log.i(TAG, "case=lifecycle released epoch=$epoch1 state=$terminal1 typed=${released.typed} " +
@@ -508,7 +512,7 @@ class ProtectionActiveProductDeviceTest {
             }
             val state = sample.controller
             if (state.epoch == epoch && (state is State.Closed || state is State.Unavailable) &&
-                sample.typed !is PictureGestureProtectionGate.ProductState.Active &&
+                sample.typed !is PictureGestureProtection.ProductState.Active &&
                 isCleanupSettled(state)
             ) {
                 return trace
@@ -542,7 +546,7 @@ class ProtectionActiveProductDeviceTest {
             val sample = fixture.onMain { current ->
                 GateSample(
                     elapsedMs = SystemClock.elapsedRealtime(),
-                    signature = fixture.coordinator.statusSignature(),
+                    signature = fixture.coordinator.currentProductState().statusSignature(),
                     controller = fixture.controller.state.value,
                     deliverEpoch = field(PictureGestureProtection::class.java, "deliverEpoch")
                         .get(fixture.coordinator) as? Long,
@@ -575,7 +579,7 @@ class ProtectionActiveProductDeviceTest {
                 attached.epoch == sample.deliverEpoch
             ) {
                 val typed = fixture.onMain { it.gestureProtectionState() }
-                check(typed is PictureGestureProtectionGate.ProductState.Active) {
+                check(typed is PictureGestureProtection.ProductState.Active) {
                     "Signature active but typed state diverged: $typed trace=${describeTrace(trace)}"
                 }
                 return trace
@@ -590,7 +594,7 @@ class ProtectionActiveProductDeviceTest {
     private data class ReleaseSample(
         val elapsedMs: Long,
         val controller: State,
-        val typed: PictureGestureProtectionGate.ProductState,
+        val typed: PictureGestureProtection.ProductState,
     )
 
     /** @param trace Observed release samples; renders the bounded evidence for logs and failures. */
@@ -787,7 +791,7 @@ class ProtectionActiveProductDeviceTest {
             }
             awaitDialogShown(opened)
             opened.onMain { current ->
-                check(current.gestureProtectionState() is PictureGestureProtectionGate.ProductState.Paused) {
+                check(current.gestureProtectionState() is PictureGestureProtection.ProductState.Paused) {
                     "ProductState must be Paused while the confirm dialog shows, typed=${current.gestureProtectionState()}"
                 }
                 check(coordinator.controlsReleased()) { "Controls must be released before confirm" }
@@ -1190,8 +1194,8 @@ class ProtectionActiveProductDeviceTest {
             }
             val state = sample.controller
             if (state.epoch == epoch && state is State.Closed && sample.panelExpanded &&
-                sample.panelVisible && sample.typed is PictureGestureProtectionGate.ProductState.Paused &&
-                sample.typed.reason == PictureGestureProtectionGate.PausedReason.Panel &&
+                sample.panelVisible && sample.typed is PictureGestureProtection.ProductState.Paused &&
+                sample.typed.reason == PictureGestureProtection.PausedReason.Panel &&
                 isCleanupSettled(state)
             ) {
                 return trace
@@ -1225,8 +1229,8 @@ class ProtectionActiveProductDeviceTest {
         }
         check(sample.panelExpanded) { "$label must expand the panel: $sample" }
         check(sample.panelVisible) { "$label must render the panel: $sample" }
-        check(sample.typed is PictureGestureProtectionGate.ProductState.Paused &&
-            sample.typed.reason == PictureGestureProtectionGate.PausedReason.Panel
+        check(sample.typed is PictureGestureProtection.ProductState.Paused &&
+            sample.typed.reason == PictureGestureProtection.PausedReason.Panel
         ) { "$label must derive Paused(Panel), typed=${sample.typed}" }
     }
 
@@ -1294,7 +1298,7 @@ class ProtectionActiveProductDeviceTest {
     private data class PanelSample(
         val elapsedMs: Long,
         val controller: State,
-        val typed: PictureGestureProtectionGate.ProductState,
+        val typed: PictureGestureProtection.ProductState,
         val panelExpanded: Boolean,
         val panelVisible: Boolean,
         val coordinatorPending: Int,
@@ -1338,7 +1342,7 @@ class ProtectionActiveProductDeviceTest {
             val sample = fixture.onMain { current ->
                 GateSample(
                     elapsedMs = SystemClock.elapsedRealtime(),
-                    signature = fixture.coordinator.statusSignature(),
+                    signature = fixture.coordinator.currentProductState().statusSignature(),
                     controller = fixture.controller.state.value,
                     deliverEpoch = field(PictureGestureProtection::class.java, "deliverEpoch")
                         .get(fixture.coordinator) as? Long,
@@ -1371,7 +1375,7 @@ class ProtectionActiveProductDeviceTest {
                 attached.epoch == sample.deliverEpoch
             ) {
                 val typed = fixture.onMain { it.gestureProtectionState() }
-                check(typed is PictureGestureProtectionGate.ProductState.Active) {
+                check(typed is PictureGestureProtection.ProductState.Active) {
                     "Signature active but typed state diverged: $typed trace=${describeTrace(trace)}"
                 }
                 return trace
@@ -1452,9 +1456,11 @@ class ProtectionActiveProductDeviceTest {
      * @return Current standby, or null when none is bound.
      */
     @Suppress("UNCHECKED_CAST")
-    private fun standbyOf(controller: GestureProtectionController): GestureStandbyPrewarm? =
-        (field(GestureProtectionController::class.java, "standby").get(controller)
+    private fun standbyOf(controller: GestureProtectionController): GestureStandbyPrewarm? {
+        val prewarm = field(GestureProtectionController::class.java, "prewarm").get(controller)
+        return (field(GestureStandby::class.java, "standby").get(prewarm)
             as AtomicReference<GestureStandbyPrewarm?>).get()
+    }
 
     /**
      * Polls until the standby pair reports ready.

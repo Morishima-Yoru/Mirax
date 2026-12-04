@@ -6,8 +6,8 @@ import android.view.IWindow
 import android.view.IWindowSession
 import android.view.InputChannel
 import android.view.ViewParent
-import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace
-import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace.Point
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RetirementTrace
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RetirementTrace.Point
 import com.google.common.truth.Truth.assertThat
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.InvocationTargetException

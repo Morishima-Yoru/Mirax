@@ -20,10 +20,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import me.trinitrix.mirax.R
+import me.trinitrix.mirax.gesture.internal.GestureActivationState
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController
+import me.trinitrix.mirax.gesture.internal.PictureGestureProtectionGate
+import me.trinitrix.mirax.gesture.internal.ProtectionCloseRequest
+import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.ui.projection.PictureActivity
-import me.trinitrix.mirax.R
-import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.wfd.UibcTouchChannel
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -38,10 +42,55 @@ internal class PictureGestureProtection(
     private val activity: PictureActivity,
 ) : AutoCloseable {
 
+    /** Sealed product state reflecting user preference and runtime safety. */
+    sealed interface ProductState {
+        data object Off : ProductState
+        data class Paused(val reason: PausedReason) : ProductState
+        data object Starting : ProductState
+        data object Active : ProductState
+        data class Unavailable(val reason: UnavailableReason) : ProductState
+
+        /** @return A short status signature for change detection. */
+        fun statusSignature(): String = when (this) {
+            Off -> "off"
+            Starting -> "starting"
+            Active -> "active"
+            is Paused -> "paused:${reason.name}"
+            is Unavailable -> "unavailable:${reason.name}"
+        }
+    }
+
+    enum class PausedReason {
+        NotProjecting,
+        NotResumed,
+        NotFocused,
+        ReleasePending,
+        Panel,
+        Confirm,
+        Keyguard,
+    }
+
+    enum class UnavailableReason {
+        HostUnsupported,
+        EntryUnreachable,
+        PermissionRequired,
+        UnsupportedSdk,
+        ContractUnsupported,
+        ManagerUnavailable,
+        WrongShizukuUid,
+        RootFailed,
+        BindingLost,
+        CleanupFailed,
+        Other,
+    }
+
+    /** UI completion only; no outcome certifies native FD or renderer reclamation. */
+    enum class ControlReleaseOutcome { RELEASED, UNPROVEN, CANCELLED }
+
     /**
      * Immutable admission handle stamped onto a root window instance at creation time.
      */
-    internal class Admission(
+    private class Admission(
         val token: Long,
         val geometryGeneration: AtomicLong,
         val epoch: Long,
@@ -67,7 +116,7 @@ internal class PictureGestureProtection(
     // Debug-only self-report gate; BuildConfig is unavailable.
     private val isDebuggable: Boolean =
         (applicationContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-    private var lastPublishedState: PictureGestureProtectionGate.ProductState? = null
+    private var lastPublishedState: ProductState? = null
 
     private val fence = PictureGestureProtectionGate.EventFence()
     private val focusReleaseRetry = PictureGestureProtectionGate.FocusReleaseRetry()
@@ -477,12 +526,6 @@ internal class PictureGestureProtection(
         }
     }
 
-    /** Reconciles current host-window focus synchronously on MAIN without latching the callback. */
-    fun onHostFocusChanged() {
-        if (focusReleaseRetry.isClosed) return
-        sync(activity.currentSnapshot())
-    }
-
     /** Detachment invalidates the host even before View clears its attachment metadata. */
     fun onHostDetached() {
         if (focusReleaseRetry.isClosed) return
@@ -525,7 +568,7 @@ internal class PictureGestureProtection(
                 val snapshot = activity.currentSnapshot()
                 val foreground = isProtectionForeground() && hasHostFocus() && !isKeyguardLocked() && snapshot.showPicture
                 renderPanel = foreground && snapshot.controlPanelExpanded && state.epoch == proof.epoch &&
-                    GestureProtectionController.rootInputGone(state)
+                    GestureActivationState.rootInputGone(state)
                 reconsider = retry.consume(
                     state,
                     foreground && snapshot.preventGestureExit && !snapshot.controlPanelExpanded &&
@@ -554,26 +597,21 @@ internal class PictureGestureProtection(
         fence.stampDownTimeFence(SystemClock.uptimeMillis())
     }
 
-    /** Notification when keyguard lock state may have changed. */
-    fun onKeyguardChanged(snapshot: SessionSnapshot) {
-        sync(snapshot)
-    }
-
     /**
      * Ends contacts before closing the root; only proven input retirement permits controls.
      *
      * @param onComplete One bounded UI result, never native cleanup certification.
      */
-    fun prepareForPanel(onComplete: (ProtectionCloseRequest.Outcome) -> Unit) {
+    fun releaseForControls(onComplete: (ControlReleaseOutcome) -> Unit) {
         focusReleaseRetry.cancel()
         cancelPredecessorRetry()
         if (!canUseControls()) {
-            onComplete(ProtectionCloseRequest.Outcome.CANCELLED)
+            onComplete(ControlReleaseOutcome.CANCELLED)
             return
         }
         val proof = rootHandoff.controlProof(controller.state)
         invalidateAdmission()
-        // The panel keeps the unarmed standby for a fast collapse re-admission; the epoch itself dies.
+        // Controls keep the standby unarmed for re-admission; the live epoch still dies.
         controller.close(preserveStandby = true)
 
         var observer: Job? = null
@@ -582,12 +620,12 @@ internal class PictureGestureProtection(
             mainHandler.removeCallbacks(completed)
             observer?.cancel()
             val outcome = when {
-                observed != ProtectionCloseRequest.Outcome.RELEASED -> observed
-                !canUseControls() -> ProtectionCloseRequest.Outcome.CANCELLED
-                !controlsReleased() -> ProtectionCloseRequest.Outcome.UNPROVEN
+                observed != ControlReleaseOutcome.RELEASED -> observed
+                !canUseControls() -> ControlReleaseOutcome.CANCELLED
+                !controlsReleased() -> ControlReleaseOutcome.UNPROVEN
                 else -> observed
             }
-            if (outcome == ProtectionCloseRequest.Outcome.UNPROVEN) {
+            if (outcome == ControlReleaseOutcome.UNPROVEN) {
                 Log.w("PictureGestureProtection", "Control preparation failed: root input retirement unproven for epoch ${completed.epoch}")
             }
             // Debug point-in-time self-report only; not Windows/finger/FD proof.
@@ -609,15 +647,6 @@ internal class PictureGestureProtection(
             }
         }
         checkAndPublishStatus()
-    }
-
-    /**
-     * Prepares for showing disconnect confirmation dialog.
-     *
-     * @param onComplete One bounded UI result; failure must not display a dialog.
-     */
-    fun prepareForDialog(onComplete: (ProtectionCloseRequest.Outcome) -> Unit) {
-        prepareForPanel(onComplete)
     }
 
     /** @return Whether controls can be exposed, including when the current preference is Off. */
@@ -677,9 +706,9 @@ internal class PictureGestureProtection(
     }
 
     /** Returns current product safety state. */
-    fun currentProductState(): PictureGestureProtectionGate.ProductState {
+    fun currentProductState(): ProductState {
         val snapshot = activity.currentSnapshot()
-        if (!snapshot.preventGestureExit) return PictureGestureProtectionGate.ProductState.Off
+        if (!snapshot.preventGestureExit) return ProductState.Off
         val predecessor = rootHandoff.predecessor(controller.state)
         return PictureGestureProtectionGate.derive(
             preferenceOn = true,
@@ -700,21 +729,13 @@ internal class PictureGestureProtection(
         )
     }
 
-    /** Returns localized string resource ID corresponding to current product state. */
-    fun statusStringRes(): Int =
-        PictureGestureProtectionGate.statusStringRes(currentProductState())
-
-    /** Returns short signature token for change detection in MainActivity. */
-    fun statusSignature(): String =
-        PictureGestureProtectionGate.statusSignature(currentProductState())
-
     private fun checkAndPublishStatus() {
         val current = currentProductState()
         if (current != lastPublishedState) {
             lastPublishedState = current
             // Debug point-in-time self-report only; not continued Active/Windows proof.
             if (isDebuggable) {
-                Log.d("PictureGestureProtection", "status signature=${PictureGestureProtectionGate.statusSignature(current)} elapsedMs=${SystemClock.elapsedRealtime()}")
+                Log.d("PictureGestureProtection", "status signature=${current.statusSignature()} elapsedMs=${SystemClock.elapsedRealtime()}")
             }
             MainActivity.refreshIfShowing()
             // Re-render the live PictureActivity so Starting→Active swaps the waiting surface.
@@ -735,11 +756,14 @@ internal class PictureGestureProtection(
         return km?.isKeyguardLocked ?: false
     }
 
-    private companion object {
+    companion object {
         /**
          * Process-wide: one product H root path, so a recreated coordinator must await the exact
          * predecessor controller's own proof instead of its fresh epoch-zero state.
          */
-        val rootHandoff = PictureGestureProtectionGate.RetirementHandoff()
+        private val rootHandoff = PictureGestureProtectionGate.RetirementHandoff()
+
+        /** @return Whether this exact broker process must skip normal application initialization. */
+        fun isBrokerProcess(processName: String?): Boolean = GestureSessionProcess.isBrokerProcess(processName)
     }
 }

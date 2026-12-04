@@ -25,8 +25,6 @@ import me.trinitrix.mirax.ProjectionControlsLayer
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.gesture.PictureGestureProtection
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
-import me.trinitrix.mirax.gesture.ProtectionCloseRequest
 import me.trinitrix.mirax.host.SessionPlatformBinding
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureScale
@@ -209,14 +207,14 @@ internal class ProjectionControlPanelHost(
         inputRouter.endProtectedContacts()
         isPanelOpenPending = true
         updateProtectionWaiting(currentSnapshot())
-        gestureProtection.prepareForPanel { outcome ->
+        gestureProtection.releaseForControls { outcome ->
             isPanelOpenPending = false
             updateProtectionWaiting(currentSnapshot())
-            if (outcome != ProtectionCloseRequest.Outcome.RELEASED) {
-                if (outcome == ProtectionCloseRequest.Outcome.UNPROVEN) showProtectionCloseFailure()
-                return@prepareForPanel
+            if (outcome != PictureGestureProtection.ControlReleaseOutcome.RELEASED) {
+                if (outcome == PictureGestureProtection.ControlReleaseOutcome.UNPROVEN) showProtectionCloseFailure()
+                return@releaseForControls
             }
-            if (activity.isFinishing || activity.isDestroyed) return@prepareForPanel
+            if (activity.isFinishing || activity.isDestroyed) return@releaseForControls
             val current = currentSnapshot()
             if (current.showPicture && !current.controlPanelExpanded) {
                 applySession(SessionHost.toggleControlPanel(activity))
@@ -300,7 +298,7 @@ internal class ProjectionControlPanelHost(
         val confirmationBound = ::controlPanelRoot.isInitialized && controlPanelRoot.parent === viewport.stage &&
             ::controlPanelEndButton.isInitialized && controlPanelEndButton.isAttachedToWindow &&
             controlPanelEndButton.visibility == View.VISIBLE && canActivate(controlPanelEndButton)
-        return PictureGestureProtectionGate.isSelectedEntryOperable(
+        return isSelectedEntryOperable(
             entry = entry,
             volumeKeysSupported = entry == ControlPanelEntry.VOLUME_KEYS && inputRouter.hasVolumeKeyEntry(),
             handleUsable = entry == ControlPanelEntry.FLOATING_BUTTON && ::controlButton.isInitialized &&
@@ -852,17 +850,17 @@ internal class ProjectionControlPanelHost(
         inputRouter.endProtectedContacts()
         isConfirmDialogPending = true
         updateProtectionWaiting(currentSnapshot())
-        gestureProtection.prepareForDialog { outcome ->
-            if (outcome != ProtectionCloseRequest.Outcome.RELEASED) {
+        gestureProtection.releaseForControls { outcome ->
+            if (outcome != PictureGestureProtection.ControlReleaseOutcome.RELEASED) {
                 isConfirmDialogPending = false
                 updateProtectionWaiting(currentSnapshot())
-                if (outcome == ProtectionCloseRequest.Outcome.UNPROVEN) showProtectionCloseFailure()
-                return@prepareForDialog
+                if (outcome == PictureGestureProtection.ControlReleaseOutcome.UNPROVEN) showProtectionCloseFailure()
+                return@releaseForControls
             }
             if (activity.isFinishing || activity.isDestroyed || !isConfirmDialogPending) {
                 isConfirmDialogPending = false
                 updateProtectionWaiting(currentSnapshot())
-                return@prepareForDialog
+                return@releaseForControls
             }
             showActualEndConnectionDialog(onConfirmed, gestureProtection)
         }
@@ -997,15 +995,15 @@ internal class ProjectionControlPanelHost(
      */
     fun updateProtectionWaiting(snapshot: SessionSnapshot) {
         val gestureProtection = protection()
-        val waiting = PictureGestureProtectionGate.picturePresentation(
+        val waiting = picturePresentation(
             showPicture = snapshot.showPicture,
             panelExpanded = snapshot.controlPanelExpanded,
             preventGestureExit = snapshot.preventGestureExit,
             coordinatorInitialized = gestureProtection != null,
             transitionPending = isPanelOpenPending || isConfirmDialogPending ||
                 (snapshot.controlPanelExpanded && gestureProtection != null && !gestureProtection.controlsReleased()),
-            state = gestureProtection?.currentProductState() ?: PictureGestureProtectionGate.ProductState.Starting,
-        ) == PictureGestureProtectionGate.PicturePresentation.WAITING
+            state = gestureProtection?.currentProductState() ?: PictureGestureProtection.ProductState.Starting,
+        ) == PicturePresentation.WAITING
         if (waiting != isProtectionWaiting) {
             // Drop contacts held across the transition; the next fresh DOWN is not replayed.
             inputRouter.endProtectedContacts()
@@ -1025,4 +1023,51 @@ internal class ProjectionControlPanelHost(
     }
 
     private fun currentSnapshot(): SessionSnapshot = MiraxApp.instance.session.snapshot()
+}
+
+/** @return Whether the selected source and the shared confirmation route are wired. */
+internal fun isSelectedEntryOperable(
+    entry: ControlPanelEntry,
+    volumeKeysSupported: Boolean,
+    handleUsable: Boolean,
+    confirmationBound: Boolean,
+): Boolean = confirmationBound && when (entry) {
+    ControlPanelEntry.VOLUME_KEYS -> volumeKeysSupported
+    ControlPanelEntry.FLOATING_BUTTON -> handleUsable
+}
+
+/** In-App picture presentation while protection reacquires; panel/session ownership unchanged. */
+internal enum class PicturePresentation { READY, WAITING }
+
+/**
+ * Whether collapse must show a visibly distinct waiting surface instead of the usable picture.
+ * PGE On + projecting + release still pending must WAIT, even if the logical panel is
+ * already expanded but not yet shown; after controls own the surface, the expanded panel
+ * keeps its normal rendering. Off and known Unavailable keep the ADR0006 fallback and
+ * never trap. CleanupFailed is a distinct unsettled terminal, never forwarded as settled.
+ */
+internal fun picturePresentation(
+    showPicture: Boolean,
+    panelExpanded: Boolean,
+    preventGestureExit: Boolean,
+    coordinatorInitialized: Boolean,
+    transitionPending: Boolean,
+    state: PictureGestureProtection.ProductState,
+): PicturePresentation {
+    if (!showPicture) return PicturePresentation.READY
+    if (!preventGestureExit) return PicturePresentation.READY
+    if (state is PictureGestureProtection.ProductState.Unavailable &&
+        state.reason == PictureGestureProtection.UnavailableReason.CleanupFailed
+    ) return PicturePresentation.WAITING
+    if (!coordinatorInitialized) return PicturePresentation.WAITING
+    if (transitionPending) return PicturePresentation.WAITING
+    if (panelExpanded) return PicturePresentation.READY
+    return if (admitsInteractivePicture(state)) PicturePresentation.READY else PicturePresentation.WAITING
+}
+
+/** @return Whether in-App picture may accept fresh input; Starting/Paused wait, Off/Unavailable keep ADR0006. */
+internal fun admitsInteractivePicture(state: PictureGestureProtection.ProductState): Boolean = when (state) {
+    PictureGestureProtection.ProductState.Active, PictureGestureProtection.ProductState.Off,
+    is PictureGestureProtection.ProductState.Unavailable -> true
+    PictureGestureProtection.ProductState.Starting, is PictureGestureProtection.ProductState.Paused -> false
 }
