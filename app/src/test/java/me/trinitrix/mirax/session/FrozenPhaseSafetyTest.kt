@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.session
 
 import com.google.common.truth.Truth.assertThat
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -11,6 +12,11 @@ import org.junit.Test
  * no device or WFD engine proof. UI dialog actions are not proven here.
  */
 class FrozenPhaseSafetyTest {
+    @Before
+    fun resetProcessShizukuFlag() {
+        MiraxSession.shizukuAskedThisProcess = false
+    }
+
     private fun freshSession(): MiraxSession =
         MiraxSession(SessionSettings(), TestConnectionHistory())
 

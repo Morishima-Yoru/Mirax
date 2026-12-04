@@ -32,9 +32,13 @@
 
 ## 模組架構地圖
 
-- `app/`：sink UI、接收路徑、`PictureActivity`、投放控制面板。
+- `app/src/main/java/me/trinitrix/mirax/ui/home/`：`MainActivity` 生命週期殼 + `MainNavigationController`（頁面棧/drawer/轉場/焦點/insets）+ `StandbyHomeHost`（Big Standby/主題/媒體/時鐘/dashboard/失敗橫幅/凍結對話框）+ `SettingsPagesHost`（設定頁/drawer 選單/共用 widget）+ `ConnectionHistoryPageHost`（連線歷史頁）。
+- `app/src/main/java/me/trinitrix/mirax/ui/projection/`：`PictureActivity` + viewport/input/router/panel/debug 控制器。
+- `app/src/main/java/me/trinitrix/mirax/ui/standby/`：Big Standby host/主題/foreground/media/framing/runtime。
+- `app/src/main/java/me/trinitrix/mirax/data/history/`：連線歷史持久化；`data/standby/`：Standby 主題/媒體 store。
+- `app/src/main/java/me/trinitrix/mirax/session/`：`MiraxSession.handle/snapshot` 真相；`host/`：平台綁定；`wfd/`：接收路徑；`gesture/`：手勢保護（C2 擁有）。
 - `wfd-helper/`：特權 WFD beacon / helper 入口（Shizuku user-service、root `app_process`、手動 ADB 三路共用）。
 - `scripts/`：現行 Win+K 輔助（E2E 兩層架構過渡中，`#95` owned-by-C4）。
 - `docs/spec/`：現行協定與行為規格；`docs/research/`：現行研究；`docs/archive/`：歷史紀錄。
 
-> 套件層級對照表的精確更新由 `#92`（C3）、`#93`（C2）在各步內同步擁有。
+> 套件層級對照表的精確更新由 `#93`（C2）在各步內同步擁有。

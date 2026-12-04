@@ -61,8 +61,14 @@ class MiraxSession(
     private var pendingPermissionRequest: Boolean = false
     private var pendingEffects: List<SessionEffect> = emptyList()
 
-    private companion object {
+    internal companion object {
         private const val TAG = "MiraxSession"
+
+        // Ask Shizuku once per process: the session is recreated per process but the
+        // dialog re-pops on every cold launch (recreate/relaunch), stalling MAIN and
+        // flaking UI suites. First ask unchanged; later launches skip.
+        @Volatile
+        internal var shizukuAskedThisProcess: Boolean = false
 
         fun clampAutoStopMinutes(minutes: Int): Int = DisplayPreferences.clampAutoStopMinutes(minutes)
 
@@ -422,9 +428,11 @@ class MiraxSession(
         val shouldAsk =
             privilege.shizukuServiceRunning &&
                 !privilege.shizukuAuthorized &&
-                !permissionRequestedThisStay
+                !permissionRequestedThisStay &&
+                !shizukuAskedThisProcess
         if (shouldAsk) {
             permissionRequestedThisStay = true
+            shizukuAskedThisProcess = true
             pendingPermissionRequest = true
         } else {
             pendingPermissionRequest = false

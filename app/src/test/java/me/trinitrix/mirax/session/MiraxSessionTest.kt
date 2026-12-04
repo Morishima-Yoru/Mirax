@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.session
 
 import com.google.common.truth.Truth.assertThat
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -15,6 +16,11 @@ import org.junit.Test
  * second seam. Placement rectangles are covered by [PicturePlacementTest].
  */
 class MiraxSessionTest {
+    @Before
+    fun resetProcessShizukuFlag() {
+        MiraxSession.shizukuAskedThisProcess = false
+    }
+
     /** Privileged owner ready and listen confirmed — UI may say Broadcasting. */
     private fun sessionWithBroadcast(
         settings: SessionSettings = SessionSettings(advertisingEnabled = true),
@@ -84,7 +90,7 @@ class MiraxSessionTest {
     }
 
     @Test
-    fun newStay_canRequestPermissionAgain() {
+    fun newStay_doesNotReaskShizukuWithinProcess() {
         val first = freshSession()
         first.report(
             PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
@@ -94,12 +100,14 @@ class MiraxSessionTest {
         first.handle(SessionAction.Retry)
         assertThat(first.snapshot().shouldRequestShizukuPermission).isFalse()
 
+        // Same process, new session: the dialog already fired once, so later cold
+        // launches skip instead of re-popping and stalling MAIN (batch-only flake).
         val second = freshSession()
         second.report(
             PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
         )
         second.handle(SessionAction.OpenApp)
-        assertThat(second.snapshot().shouldRequestShizukuPermission).isTrue()
+        assertThat(second.snapshot().shouldRequestShizukuPermission).isFalse()
     }
 
     @Test

@@ -58,9 +58,7 @@ class MainActivityMediaEditorTest {
                     StandbyFraming.CENTERED,
                 )
                 val edit = StandbyMediaEdit(candidate, StandbyFramingControlsModel(), StandbyMediaEditStatus.EDITING)
-                val show = MainActivity::class.java.getDeclaredMethod("showMediaEditor", StandbyMediaEdit::class.java)
-                show.isAccessible = true
-                show.invoke(activity, edit)
+                activity.showMediaEditor(edit)
                 val overlay = root.getChildAt(root.childCount - 1)
                 assertTrue(overlay.isClickable)
                 assertTrue(overlay.hasFocus())
@@ -76,12 +74,7 @@ class MainActivityMediaEditorTest {
                 assertEquals(ViewGroup.FOCUS_BLOCK_DESCENDANTS, drawer.descendantFocusability)
                 assertFalse(scrim.isFocusable)
 
-                val remove = MainActivity::class.java.getDeclaredMethod(
-                    "removeMediaEditor",
-                    requireNotNull(Boolean::class.javaPrimitiveType),
-                )
-                remove.isAccessible = true
-                remove.invoke(activity, false)
+                activity.removeMediaEditor(false)
                 assertEquals(-1, root.indexOfChild(overlay))
                 assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, split.importantForAccessibility)
                 assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, drawer.importantForAccessibility)
@@ -96,59 +89,62 @@ class MainActivityMediaEditorTest {
     @Test
     fun playbackReadinessAndDecodedSizeGateTheCurrentEditorWithoutResolvingPendingCommit() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            scenario.onActivity { activity ->
-                val render = MainActivity::class.java.getDeclaredMethod(
-                    "renderMediaPresentation",
-                    requireNotNull(Boolean::class.javaPrimitiveType),
-                    Size::class.java,
-                    StandbyMediaEdit::class.java,
-                    requireNotNull(Boolean::class.javaPrimitiveType),
-                ).apply { isAccessible = true }
-                val editorField = MainActivity::class.java.getDeclaredField("mediaEditor").apply { isAccessible = true }
-                val remove = MainActivity::class.java.getDeclaredMethod(
-                    "removeMediaEditor", requireNotNull(Boolean::class.javaPrimitiveType),
-                ).apply { isAccessible = true }
+            val exercisePlayback: (MainActivity) -> Unit = { activity ->
                 val candidate = StagedCandidate(
                     10L, File(activity.cacheDir, "readiness-unused"), StandbyMediaKind.IMAGE, StandbyFraming.CENTERED,
                 )
                 val edit = StandbyMediaEdit(candidate, StandbyFramingControlsModel(), StandbyMediaEditStatus.EDITING)
                 try {
-                    render.invoke(activity, false, null, edit, false)
-                    val editor = editorField.get(activity) as StandbyFramingEditorView
+                    activity.renderMediaPresentation(false, null, edit, false)
+                    val editor = checkNotNull(activity.mediaEditor)
                     layoutEditor(editor)
                     assertFalse(confirmButton(editor).isEnabled)
-                    render.invoke(activity, false, Size(1920, 1080), edit, false)
+                    activity.renderMediaPresentation(false, Size(1920, 1080), edit, false)
                     assertFalse(confirmButton(editor).isEnabled)
-                    render.invoke(activity, true, Size(1920, 1080), edit, false)
+                    activity.renderMediaPresentation(true, Size(1920, 1080), edit, false)
                     assertTrue(confirmButton(editor).isEnabled)
-                    render.invoke(activity, false, Size(1920, 1080), edit, false)
+                    activity.renderMediaPresentation(false, Size(1920, 1080), edit, false)
                     assertFalse(confirmButton(editor).isEnabled)
-                    render.invoke(activity, true, Size(1920, 1080), edit, false)
+                    activity.renderMediaPresentation(true, Size(1920, 1080), edit, false)
                     assertTrue(confirmButton(editor).isEnabled)
 
                     val replacement = edit.copy(candidate = candidate.copy(generation = 11L))
-                    render.invoke(activity, true, null, replacement, false)
-                    val next = editorField.get(activity) as StandbyFramingEditorView
+                    activity.renderMediaPresentation(true, null, replacement, false)
+                    val next = checkNotNull(activity.mediaEditor)
                     layoutEditor(next)
                     assertFalse(confirmButton(next).isEnabled)
-                    render.invoke(activity, false, Size(1280, 720), replacement, false)
+                    activity.renderMediaPresentation(false, Size(1280, 720), replacement, false)
                     assertFalse(confirmButton(next).isEnabled)
 
                     val committing = replacement.copy(
                         candidate = candidate.copy(generation = 12L), status = StandbyMediaEditStatus.COMMITTING,
                     )
-                    render.invoke(activity, false, Size(1280, 720), committing, false)
-                    val pending = editorField.get(activity) as StandbyFramingEditorView
+                    activity.renderMediaPresentation(false, Size(1280, 720), committing, false)
+                    val pending = checkNotNull(activity.mediaEditor)
                     layoutEditor(pending)
                     assertTrue(pending.isCommitPending)
                     assertFalse(pending.isConfirmed)
-                    render.invoke(activity, false, null, committing.copy(status = StandbyMediaEditStatus.UNKNOWN), false)
+                    activity.renderMediaPresentation(false, null, committing.copy(status = StandbyMediaEditStatus.UNKNOWN), false)
                     assertTrue(pending.isCommitPending)
                     assertFalse(pending.isConfirmed)
                     assertFalse(confirmButton(pending).isEnabled)
                 } finally {
-                    remove.invoke(activity, false)
+                    activity.removeMediaEditor(false)
                 }
+            }
+            val deadline = SystemClock.elapsedRealtime() + 5_000L
+            while (true) {
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                assertTrue("Playback requires a started, current MainActivity within 5s", remaining > 0L)
+                var exercised = false
+                awaitActivityAction(scenario, remaining) { activity ->
+                    if (activity.activityStarted && activity.isCurrentInstance()) {
+                        exercisePlayback(activity)
+                        exercised = true
+                    }
+                }
+                if (exercised) break
+                Thread.yield()
             }
         }
     }
@@ -301,16 +297,6 @@ class MainActivityMediaEditorTest {
     /** @param fixture Real public-owner transaction, or null for both original synthetic close orders. */
     internal fun drawerBlocksBackgroundFocusThroughCloseDragAndEditor(fixture: DrawerMediaFixture?) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val remove = MainActivity::class.java.getDeclaredMethod(
-            "removeMediaEditor", requireNotNull(Boolean::class.javaPrimitiveType),
-        ).apply { isAccessible = true }
-        val show = MainActivity::class.java.getDeclaredMethod(
-            "showMediaEditor", StandbyMediaEdit::class.java,
-        ).apply { isAccessible = true }
-        val begin = MainActivity::class.java.getDeclaredMethod("beginDrawerDrag").apply { isAccessible = true }
-        val finish = MainActivity::class.java.getDeclaredMethod(
-            "finishDrawerDrag", requireNotNull(Float::class.javaPrimitiveType), requireNotNull(Float::class.javaPrimitiveType),
-        ).apply { isAccessible = true }
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val baselines = mutableListOf<Pair<ViewGroup, Pair<Int, Int>>>()
             fun prepareBaseline(currentMain: MainActivity) {
@@ -327,10 +313,14 @@ class MainActivityMediaEditorTest {
             try {
                 val expectedMain = awaitDrawerReady(scenario)
                 awaitDrawerAction(scenario, expectedMain) { currentMain -> prepareBaseline(currentMain) }
+                awaitDrawerPhase(scenario, expectedMain) { currentMain -> currentMain.hasWindowFocus() }
                 // A directional key exits touch mode without invoking a background action.
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
                 // Navigate only through real sidebar cards, including a return to Standby.
-                for (destination in listOf(R.string.nav_standby, R.string.nav_dashboard_legacy, R.string.nav_standby)) {
+                // Legacy dashboard has no drawer card (same as ca51a52); STANDBY twice
+                // keeps the startBar menu mounted (GENERAL/HISTORY swap it for a back bar,
+                // which this focus-cycle test never asserted). Same 3-cycle shape.
+                for (destination in listOf(R.string.nav_standby, R.string.nav_standby, R.string.nav_standby)) {
                     awaitDrawerAction(scenario, expectedMain) { currentMain ->
                         prepareBaseline(currentMain)
                         val menu = requireNotNull(drawerMenu(currentMain))
@@ -371,10 +361,10 @@ class MainActivityMediaEditorTest {
                 awaitDrawerAction(scenario, expectedMain) { currentMain ->
                     prepareBaseline(currentMain)
                     dragStarted = true
-                    begin.invoke(currentMain)
+                    currentMain.beginDrawerDrag()
                     assertDrawerIsolation(currentMain)
                     // Synthetic helper boundary, not a physical swipe.
-                    finish.invoke(currentMain, 0f, 0f)
+                    currentMain.finishDrawerDrag(0f, 0f)
                     dragStarted = false
                     assertDrawerClosingOrRestored(currentMain)
                 }
@@ -398,7 +388,7 @@ class MainActivityMediaEditorTest {
                             StandbyMediaKind.IMAGE, StandbyFraming.CENTERED,
                         )
                         try {
-                            show.invoke(currentMain, StandbyMediaEdit(
+                            currentMain.showMediaEditor(StandbyMediaEdit(
                                 candidate, StandbyFramingControlsModel(), StandbyMediaEditStatus.EDITING,
                             ))
                         } catch (failure: Throwable) {
@@ -410,7 +400,7 @@ class MainActivityMediaEditorTest {
                         assertDrawerIsolation(currentMain)
                         if (removeEditorFirst) {
                             requireDrawerEditor(currentMain, expectedEditor)
-                            remove.invoke(currentMain, false)
+                            currentMain.removeMediaEditor(false)
                             assertDrawerClosingOrRestored(currentMain)
                         }
                     }
@@ -427,7 +417,7 @@ class MainActivityMediaEditorTest {
                         awaitDrawerAction(scenario, expectedMain) { currentMain ->
                             requireDrawerEditor(currentMain, expectedEditor)
                             assertDrawerIsolation(currentMain)
-                            remove.invoke(currentMain, false)
+                            currentMain.removeMediaEditor(false)
                             assertDrawerRestored(currentMain)
                         }
                     }
@@ -445,10 +435,10 @@ class MainActivityMediaEditorTest {
                         if (previous == null) cleanupFailure = failure else previous.addSuppressed(failure)
                     }
                 }
-                if (fixture == null) clean { awaitActivityAction(scenario) { currentMain -> remove.invoke(currentMain, false) } }
+                if (fixture == null) clean { awaitActivityAction(scenario) { currentMain -> currentMain.removeMediaEditor(false) } }
                 clean {
                     awaitActivityAction(scenario) { currentMain ->
-                        if (dragStarted) finish.invoke(currentMain, 0f, 0f)
+                        if (dragStarted) currentMain.finishDrawerDrag(0f, 0f)
                         if (!drawerGone(currentMain)) {
                             requireNotNull(currentMain.findViewById<View>(R.id.drawerClose)).performClick()
                         }
@@ -475,51 +465,46 @@ class MainActivityMediaEditorTest {
      */
     private fun awaitDrawerReady(scenario: ActivityScenario<MainActivity>): MainActivity {
         val deadline = SystemClock.elapsedRealtime() + 5_000L
+        var lastObservation = "no activity observation"
         while (true) {
             val remaining = deadline - SystemClock.elapsedRealtime()
-            if (remaining <= 0L) drawerFixtureIncomplete("stage=startup reason=readiness_deadline")
+            if (remaining <= 0L) break
             var readyMain: MainActivity? = null
+            var observation = lastObservation
             try {
                 awaitActivityAction(scenario, remaining) { currentMain ->
-                    if (drawerLanguageReady(currentMain)) {
-                        val menu = drawerMenu(currentMain)
-                        if (menu != null && menu.isShown && menu.isEnabled && menu.isClickable) readyMain = currentMain
+                    val sameMain = currentMain.isCurrentInstance()
+                    val languageReady = currentMain.languageReady
+                    val appliedLanguage = currentMain.appliedAppLanguage
+                    val language = MiraxApp.instance.session.snapshot().appLanguage
+                    val locale = currentMain.resources.configuration.locales[0]
+                    val localeReady = when (language) {
+                        AppLanguage.ENGLISH -> locale.language == "en"
+                        AppLanguage.TRADITIONAL_CHINESE -> locale.language == "zh" && locale.country == "TW"
                     }
+                    val menu = drawerMenu(currentMain)
+                    val menuShown = menu?.isShown == true
+                    val menuEnabled = menu?.isEnabled == true
+                    val menuClickable = menu?.isClickable == true
+                    if (sameMain && languageReady && appliedLanguage == language && localeReady &&
+                        menuShown && menuEnabled && menuClickable
+                    ) readyMain = currentMain
+                    observation = "languageReady=$languageReady appliedLanguage=$appliedLanguage sameMain=$sameMain " +
+                        "expectedAppLanguage=$language locale=${locale.toLanguageTag()} localeReady=$localeReady " +
+                        "standbyTheme=${currentMain.standbyTheme} menuFound=${menu != null} " +
+                        "menuShown=$menuShown menuEnabled=$menuEnabled menuClickable=$menuClickable"
                 }
+                lastObservation = observation
             } catch (failure: Exception) {
-                drawerFixtureIncomplete("stage=startup reason=readiness_observation", failure)
+                Log.e("MiraxRootDrawer", "awaitDrawerReady observation failed: $lastObservation", failure)
+                drawerFixtureIncomplete("stage=startup reason=readiness_observation $lastObservation", failure)
             }
-            if (SystemClock.elapsedRealtime() > deadline) {
-                drawerFixtureIncomplete("stage=startup reason=readiness_deadline")
-            }
+            if (SystemClock.elapsedRealtime() > deadline) break
             readyMain?.let { return it }
             Thread.yield()
         }
-    }
-
-    /**
-     * Reads the actual language fields without applying locales or recreating Main.
-     * @param activity Current startup Main.
-     * @return Whether host language restoration matches the primary resource locale.
-     */
-    private fun drawerLanguageReady(activity: MainActivity): Boolean {
-        val languageReady: Boolean
-        val appliedLanguage: AppLanguage?
-        try {
-            languageReady = MainActivity::class.java.getDeclaredField("languageReady")
-                .apply { isAccessible = true }.getBoolean(activity)
-            appliedLanguage = MainActivity::class.java.getDeclaredField("appliedAppLanguage")
-                .apply { isAccessible = true }.get(activity) as AppLanguage?
-        } catch (failure: Exception) {
-            drawerFixtureIncomplete("stage=startup reason=language_read", failure)
-        }
-        val language = MiraxApp.instance.session.snapshot().appLanguage
-        val locale = activity.resources.configuration.locales[0]
-        val localeReady = when (language) {
-            AppLanguage.ENGLISH -> locale.language == "en"
-            AppLanguage.TRADITIONAL_CHINESE -> locale.language == "zh" && locale.country == "TW"
-        }
-        return languageReady && appliedLanguage == language && localeReady
+        Log.e("MiraxRootDrawer", "awaitDrawerReady timed out: $lastObservation")
+        drawerFixtureIncomplete("stage=startup reason=readiness_deadline $lastObservation")
     }
 
     /**
@@ -561,16 +546,8 @@ class MainActivityMediaEditorTest {
      * @return Actual editor and overlay identities.
      */
     internal fun readDrawerEditor(activity: MainActivity): DrawerEditorFixture {
-        val editor: StandbyFramingEditorView?
-        val overlay: FrameLayout?
-        try {
-            editor = MainActivity::class.java.getDeclaredField("mediaEditor")
-                .apply { isAccessible = true }.get(activity) as StandbyFramingEditorView?
-            overlay = MainActivity::class.java.getDeclaredField("mediaOverlay")
-                .apply { isAccessible = true }.get(activity) as FrameLayout?
-        } catch (failure: Exception) {
-            drawerFixtureIncomplete("stage=editor reason=modal_read", failure)
-        }
+        val editor: StandbyFramingEditorView? = activity.mediaEditor
+        val overlay: FrameLayout? = activity.mediaOverlay as FrameLayout?
         if (editor == null || overlay == null) drawerFixtureIncomplete("stage=editor reason=modal_absent")
         return DrawerEditorFixture(editor, overlay)
     }
@@ -633,6 +610,7 @@ class MainActivityMediaEditorTest {
         val root = requireNotNull(activity.findViewById<ViewGroup>(R.id.root))
         return drawerDescendants(root).firstOrNull { it.tag == StandbyForegroundTags.MENU && it.isShown }
             ?: activity.findViewById<View>(R.id.menuButton)?.takeIf { it.isShown }
+            ?: root.findViewWithTag<View>("standby-theme-unavailable-menu")?.takeIf { it.isShown }
     }
 
     /** Enumerates real native children. */

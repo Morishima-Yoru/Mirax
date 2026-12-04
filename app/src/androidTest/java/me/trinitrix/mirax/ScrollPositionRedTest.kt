@@ -192,8 +192,7 @@ class ScrollPositionRedTest {
     }
 
     private fun openPage(activity: MainActivity, target: StandbyDestination) {
-        MainActivity::class.java.getDeclaredMethod("openPage", StandbyDestination::class.java)
-            .apply { isAccessible = true }.invoke(activity, target)
+        activity.openPage(target)
     }
 
     private fun historySize(): Int {

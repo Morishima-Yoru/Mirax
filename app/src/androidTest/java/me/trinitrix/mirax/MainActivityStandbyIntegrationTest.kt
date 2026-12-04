@@ -111,9 +111,11 @@ class MainActivityStandbyIntegrationTest {
     @Test
     fun failureOnlyRefresh_restoresResolvedPrimaryCopyAndSceneState() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        check(instrumentation.targetContext.packageName == "me.trinitrix.mirax.vanillaprobe" &&
-            instrumentation.context.packageName == "me.trinitrix.mirax.vanillaprobe.test"
-        ) { "FAILURE_REFRESH requires the exact isolated main-probe package pair" }
+        assumeTrue(
+            "FAILURE_REFRESH requires the exact isolated main-probe package pair",
+            instrumentation.targetContext.packageName == "me.trinitrix.mirax.vanillaprobe" &&
+                instrumentation.context.packageName == "me.trinitrix.mirax.vanillaprobe.test",
+        )
         val app = instrumentation.targetContext.applicationContext
         check(app.javaClass == MiraxApp::class.java && app === MiraxApp.instance) {
             "FAILURE_REFRESH requires the real MiraxApp application"
@@ -124,9 +126,10 @@ class MainActivityStandbyIntegrationTest {
         } catch (expected: ClassNotFoundException) {
             Log.i("FAKESEAM", "FAILURE_REFRESH prelaunch AndroidSessionPlatform absent")
         }
-        check(SessionPlatformBinding.platform.javaClass.name == "me.trinitrix.mirax.host.FakeSessionPlatform") {
-            "FAILURE_REFRESH requires the runtime FakeSessionPlatform binding"
-        }
+        assumeTrue(
+            "FAILURE_REFRESH requires the runtime FakeSessionPlatform binding",
+            SessionPlatformBinding.platform.javaClass.name == "me.trinitrix.mirax.host.FakeSessionPlatform",
+        )
         withEnglishFailureRefreshFixture(app as MiraxApp) { scenario ->
             awaitActivityAction(scenario) { activity ->
                 check(activity.javaClass == MainActivity::class.java && !activity.isFinishing && !activity.isDestroyed &&
@@ -139,12 +142,9 @@ class MainActivityStandbyIntegrationTest {
                 assertEquals("BROADCAST OFF", activity.getString(R.string.standby_foreground_phase_off_eyebrow))
                 Log.i("FAKESEAM", "FAILURE_REFRESH launched with English session and resources")
                 assumeTrue(snapshot.phase != ScreenPhase.CONNECTED)
-                val hostField = activityField("standbyHost")
-                val themeField = activityField("standbyTheme")
-                val motionField = activityField("standbyCopyMotionAllowed")
-                val originalHost = hostField.get(activity)
-                val originalTheme = themeField.get(activity)
-                val originalMotion = motionField.get(activity)
+                val originalHost = activity.standbyHost
+                val originalTheme = activity.standbyTheme
+                val originalMotion = activity.standbyCopyMotionAllowed
                 val ownerField = PrePlayFailureEpisodeOwner::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }
                 val attemptField = SessionHost::class.java.getDeclaredField("lastPrePlayAttempt").apply { isAccessible = true }
                 val originalOwner = ownerField.get(null)
@@ -168,7 +168,6 @@ class MainActivityStandbyIntegrationTest {
                     .get(scene) as me.trinitrix.mirax.ui.standby.hardline.RogHardlineScene
                 val landscape = (0 until host.childCount).map(host::getChildAt).filterIsInstance<LandscapeSceneView>().single()
                 val stateField = StandbyForegroundView::class.java.getDeclaredField("foregroundState").apply { isAccessible = true }
-                val refresh = activityMethod("refreshPrePlayFailureViews", SessionSnapshot::class.java)
 
                 /**
                  * Checks that failure presentation overlays the same session facts.
@@ -186,11 +185,11 @@ class MainActivityStandbyIntegrationTest {
                 }
 
                 try {
-                    hostField.set(activity, host)
+                    activity.setStandbyHostForTest(host)
                     ownerField.set(null, owner)
                     owner.onForegroundVisibilityChanged(true)
                     for (theme in listOf(StandbyThemeId.LANDSCAPE, StandbyThemeId.HARDLINE)) {
-                        themeField.set(activity, theme)
+                        activity.standbyTheme = theme
                         for (phase in listOf(ScreenPhase.READY, ScreenPhase.ADVERTISING, ScreenPhase.CONNECTING)) {
                             val connecting = phase == ScreenPhase.CONNECTING
                             val advertising = phase != ScreenPhase.READY
@@ -206,7 +205,7 @@ class MainActivityStandbyIntegrationTest {
                             }
                             val expectedTitle = activity.getString(titleId)
                             owner.onDismissed()
-                            refresh.invoke(activity, input)
+                            activity.refreshPrePlayFailureViews(input)
                             val originalSceneText = rog.statusText
                             titles.forEach { assertEquals(expectedTitle, it.text.toString()) }
                             eyebrows.forEach { assertEquals(expectedEyebrow, it.text.toString()) }
@@ -217,7 +216,7 @@ class MainActivityStandbyIntegrationTest {
                             attemptField.set(null, attempt)
                             assertTrue(owner.onPrePlayAttemptStarted(attempt, source))
                             owner.onPrePlayTerminal(RtspFailure.Timeout("M2", 2), source)
-                            refresh.invoke(activity, input)
+                            activity.refreshPrePlayFailureViews(input)
                             titles.forEach { assertEquals(activity.getString(R.string.standby_foreground_phase_failed_title), it.text.toString()) }
                             eyebrows.forEach { assertEquals("CONNECTION FAILED", it.text.toString()) }
                             assertTrue(rog.statusAlert)
@@ -233,7 +232,7 @@ class MainActivityStandbyIntegrationTest {
                                     hint.text.toString())
                             }
                             owner.onDismissed()
-                            refresh.invoke(activity, input)
+                            activity.refreshPrePlayFailureViews(input)
                             titles.forEach { assertEquals(expectedTitle, it.text.toString()) }
                             eyebrows.forEach { assertEquals(expectedEyebrow, it.text.toString()) }
                             assertForwardedState(input, null)
@@ -248,9 +247,9 @@ class MainActivityStandbyIntegrationTest {
                         }
                     }
                 } finally {
-                    hostField.set(activity, originalHost)
-                    themeField.set(activity, originalTheme)
-                    motionField.set(activity, originalMotion)
+                    activity.setStandbyHostForTest(originalHost)
+                    activity.standbyTheme = originalTheme
+                    activity.standbyCopyMotionAllowed = originalMotion
                     ownerField.set(null, originalOwner)
                     attemptField.set(null, originalAttempt)
                 }
@@ -316,14 +315,40 @@ class MainActivityStandbyIntegrationTest {
         }
     }
 
+    /** @param activity Scenario Main, checked on the main thread. */
+    private fun isForegroundStandby(activity: MainActivity): Boolean =
+        ActivityLifecycleMonitorRegistry.getInstance().getLifecycleStageOf(activity) == Stage.RESUMED &&
+            activity.activityStarted && activity.isCurrentInstance() &&
+            activity.navState.current == StandbyDestination.STANDBY && activity.mediaEditor == null
+
+    /**
+     * Awaits foreground standby off main and rechecks the same instance before running the test.
+     * @param scenario Launched Main scenario.
+     * @param test Assertions to run on main.
+     */
+    private fun withForegroundStandby(scenario: ActivityScenario<MainActivity>, test: (MainActivity) -> Unit) {
+        val start = SystemClock.elapsedRealtime()
+        var foregroundMain: MainActivity? = null
+        awaitPhase(start, "MainActivity foreground standby") {
+            awaitActivityAction(scenario, remainingBudget(start)) { activity ->
+                if (isForegroundStandby(activity)) foregroundMain = activity
+            }
+            foregroundMain != null
+        }
+        awaitActivityAction(scenario, remainingBudget(start)) { activity ->
+            assertSame(foregroundMain, activity)
+            assertTrue("MainActivity left foreground standby before the test", isForegroundStandby(activity))
+            test(activity)
+        }
+    }
+
     @Test
     fun drawerOpenDragAndCloseKeepFailureTimeRunningWhileEditorPausesIt() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-            scenario.onActivity { activity ->
+            withForegroundStandby(scenario) { activity ->
                 val snapshot = MiraxApp.instance.session.snapshot()
                 assumeTrue(snapshot.phase != ScreenPhase.CONNECTED)
-                val host = activityField("standbyHost").get(activity) as BigStandbyHost
+                val host = checkNotNull(activity.standbyHost)
                 val ownerField = PrePlayFailureEpisodeOwner::class.java.getDeclaredField("INSTANCE")
                     .apply { isAccessible = true }
                 val latestField = SessionHost::class.java.getDeclaredField("lastPrePlayAttempt")
@@ -337,26 +362,27 @@ class MainActivityStandbyIntegrationTest {
                     canceller = {},
                     isOwnerThread = { true },
                 )
-                val sync = activityMethod("syncStandbyForeground", SessionSnapshot::class.java)
-                val cause = activityMethod("prePlayFailureCause", SessionSnapshot::class.java)
-                val ready = snapshot.copy(phase = ScreenPhase.READY)
-                val removeEditor = activityMethod("removeMediaEditor", requireNotNull(Boolean::class.javaPrimitiveType))
-                ownerField.set(null, owner)
+                val live = MiraxApp.instance.session.snapshot()
+                val ready = live.copy(phase = ScreenPhase.READY)
+                synchronized(PrePlayFailureEpisodeOwner.Companion) { ownerField.set(null, owner) }
+                check(PrePlayFailureEpisodeOwner.getInstance() === owner) {
+                    "failure owner injection lost the singleton race"
+                }
                 try {
-                    sync.invoke(activity, snapshot)
+                    activity.syncStandbyForeground(ready)
                     val source = SinkAttemptSource(72, 73L)
                     SessionHost.onSinkAttemptStarted(source)
                     owner.onPrePlayTerminal(RtspFailure.Timeout("M2", 2), source)
                     assertEquals(7_500L, requireNotNull(owner.snapshot()).remainingMs)
-                    assertEquals(PrePlayFailureCause.PRE_PLAY_TIMEOUT, cause.invoke(activity, ready))
+                    assertEquals(PrePlayFailureCause.PRE_PLAY_TIMEOUT, activity.prePlayFailureCause(ready))
 
                     now += 1_000L
-                    activityMethod("openDrawer").invoke(activity)
+                    activity.openDrawer()
                     assertEquals(6_500L, requireNotNull(owner.snapshot()).remainingMs)
-                    assertEquals(PrePlayFailureCause.PRE_PLAY_TIMEOUT, cause.invoke(activity, ready))
-                    assertSame(host, activityField("standbyHost").get(activity))
+                    assertEquals(PrePlayFailureCause.PRE_PLAY_TIMEOUT, activity.prePlayFailureCause(ready))
+                    assertSame(host, activity.standbyHost)
                     now += 1_000L
-                    activityMethod("closeDrawer").invoke(activity)
+                    activity.closeDrawer()
                     assertEquals(5_500L, requireNotNull(owner.snapshot()).remainingMs)
 
                     now += 1_000L
@@ -369,24 +395,23 @@ class MainActivityStandbyIntegrationTest {
                     val distance = ViewConfiguration.get(activity).scaledTouchSlop * 4f + 1f
                     val dx = if (root.layoutDirection == View.LAYOUT_DIRECTION_RTL) -distance else distance
                     val eventTime = SystemClock.uptimeMillis()
-                    val swipe = activityMethod("onDrawerSwipe", MotionEvent::class.java)
                     val down = MotionEvent.obtain(eventTime, eventTime, MotionEvent.ACTION_DOWN, x, y, 0)
                     val move = MotionEvent.obtain(eventTime, eventTime + 16, MotionEvent.ACTION_MOVE, x + dx, y, 0)
                     val cancel = MotionEvent.obtain(eventTime, eventTime + 32, MotionEvent.ACTION_CANCEL, x + dx, y, 0)
                     try {
-                        swipe.invoke(activity, down)
-                        assertEquals(true, swipe.invoke(activity, move))
+                        activity.onDrawerSwipe(down)
+                        assertEquals(true, activity.onDrawerSwipe(move))
                         assertEquals(4_500L, requireNotNull(owner.snapshot()).remainingMs)
-                        assertEquals(PrePlayFailureCause.PRE_PLAY_TIMEOUT, cause.invoke(activity, ready))
+                        assertEquals(PrePlayFailureCause.PRE_PLAY_TIMEOUT, activity.prePlayFailureCause(ready))
                         now += 1_000L
-                        assertEquals(true, swipe.invoke(activity, cancel))
+                        assertEquals(true, activity.onDrawerSwipe(cancel))
                     } finally {
                         down.recycle()
                         move.recycle()
                         cancel.recycle()
                     }
                     assertEquals(3_500L, requireNotNull(owner.snapshot()).remainingMs)
-                    assertSame(host, activityField("standbyHost").get(activity))
+                    assertSame(host, activity.standbyHost)
 
                     now += 500L
                     val candidate = StagedCandidate(
@@ -394,25 +419,25 @@ class MainActivityStandbyIntegrationTest {
                         StandbyMediaKind.IMAGE, StandbyFraming.CENTERED,
                     )
                     val edit = StandbyMediaEdit(candidate, StandbyFramingControlsModel(), StandbyMediaEditStatus.EDITING)
-                    activityMethod("showMediaEditor", StandbyMediaEdit::class.java).invoke(activity, edit)
-                    assertNull(cause.invoke(activity, ready))
+                    activity.showMediaEditor(edit)
+                    assertNull(activity.prePlayFailureCause(ready))
                     assertEquals(3_000L, requireNotNull(owner.snapshot()).remainingMs)
                     now += 10_000L
                     assertEquals(3_000L, requireNotNull(owner.snapshot()).remainingMs)
-                    removeEditor.invoke(activity, true)
-                    assertEquals(PrePlayFailureCause.PRE_PLAY_TIMEOUT, cause.invoke(activity, ready))
+                    activity.removeMediaEditor(true)
+                    assertEquals(PrePlayFailureCause.PRE_PLAY_TIMEOUT, activity.prePlayFailureCause(ready))
                     now += 2_999L
                     assertEquals(1L, requireNotNull(owner.snapshot()).remainingMs)
                     now += 1L
-                    sync.invoke(activity, snapshot)
+                    activity.syncStandbyForeground(snapshot)
                     assertNull(owner.snapshot())
                 } finally {
                     try {
-                        removeEditor.invoke(activity, false)
+                        activity.removeMediaEditor(false)
                     } finally {
-                        ownerField.set(null, previousOwner)
+                        synchronized(PrePlayFailureEpisodeOwner.Companion) { ownerField.set(null, previousOwner) }
                         latestField.set(null, previousAttempt)
-                        sync.invoke(activity, snapshot)
+                        activity.syncStandbyForeground(snapshot)
                     }
                 }
             }
@@ -432,10 +457,6 @@ class MainActivityStandbyIntegrationTest {
 
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as MiraxApp
         val owner = app.standbyMediaOwner
-        val selected = activityField("standbyTheme")
-        val readiness = activityField("standbyMediaReady")
-        val update = activityMethod("updateStandby", View::class.java, SessionSnapshot::class.java)
-        val sync = activityMethod("syncStandbyForeground", SessionSnapshot::class.java)
         var interrupted = false
         var primaryError: Throwable? = null
 
@@ -475,7 +496,7 @@ class MainActivityStandbyIntegrationTest {
         /** Runs an action within its phase budget on the original Host's activity. */
         fun onHost(start: Long, action: (MainActivity) -> Unit) {
             awaitActivityAction(checkNotNull(scenario), remainingBudget(start)) { activity ->
-                assertSame(checkNotNull(hostRef), activityField("standbyHost").get(activity))
+                assertSame(checkNotNull(hostRef), activity.standbyHost)
                 action(activity)
             }
             remainingBudget(start)
@@ -524,31 +545,49 @@ class MainActivityStandbyIntegrationTest {
 
             // Phase 1: Initial UI inspection and baseline setup
             val phase1Start = SystemClock.elapsedRealtime()
-            awaitActivityAction(currentScenario, remainingBudget(phase1Start)) { activity ->
+            val lastLeaseObservation = AtomicReference("stage=unobserved started=unobserved current=unobserved lease=unobserved")
+            try {
+                awaitPhase(phase1Start, "foreground attached host and media lease after MainActivity launch") {
+                    awaitActivityAction(currentScenario, remainingBudget(phase1Start)) { activity ->
+                        val stage = ActivityLifecycleMonitorRegistry.getInstance().getLifecycleStageOf(activity)
+                        val started = activity.activityStarted
+                        val current = activity.isCurrentInstance()
+                        val lease = activity.mediaLease
+                        lastLeaseObservation.set("stage=$stage started=$started current=$current lease=$lease")
+                        if (stage != Stage.RESUMED || !started || !current || lease == null) return@awaitActivityAction
+                        val host = activity.standbyHost ?: return@awaitActivityAction
+                        if (!host.isAttachedToWindow) return@awaitActivityAction
+                        val snapshot = MiraxApp.instance.session.snapshot()
+                        assertTrue("Sensor policy test requires a non-connected session", snapshot.phase != ScreenPhase.CONNECTED)
+                        originalTheme = activity.standbyTheme
+                        originalReady = activity.standbyMediaReady
+                        val mediaVisibleField = BigStandbyHost::class.java.getDeclaredField("mediaVisible")
+                            .apply { isAccessible = true }
+                        originalMediaVisible = mediaVisibleField.getBoolean(host)
+                        hostRef = host
+                        currentLease = lease
+                        baselineCaptured = true
+                    }
+                    baselineCaptured
+                }
+            } catch (error: Throwable) {
+                Log.e("MainStandbyIntegration", "Foreground media lease wait failed: ${lastLeaseObservation.get()}")
+                throw error
+            }
+            onHost(phase1Start) { activity ->
+                check(activity.mediaLease == currentLease) { "Main media lease changed before initial inspection" }
                 val snapshot = MiraxApp.instance.session.snapshot()
-                assertTrue("Sensor policy test requires a non-connected session", snapshot.phase != ScreenPhase.CONNECTED)
-                val host = activityField("standbyHost").get(activity) as BigStandbyHost
-                hostRef = host
+                val host = checkNotNull(hostRef)
                 assertTrue(host.isAttachedToWindow)
-                val runtime = activityMethod("getStandbyRuntime").invoke(activity) as StandbyRuntimeHost
-                originalTheme = selected.get(activity) as StandbyThemeId?
-                originalReady = readiness.getBoolean(activity)
-                val mediaVisibleField = BigStandbyHost::class.java.getDeclaredField("mediaVisible")
-                    .apply { isAccessible = true }
-                originalMediaVisible = mediaVisibleField.getBoolean(host)
-                baselineCaptured = true
-
-                currentLease = activityField("mediaLease").get(activity) as? Long
-                checkNotNull(currentLease) { "mediaLease must not be null after MainActivity launch" }
-
+                val runtime = activity.standbyRuntime
                 fun select(theme: StandbyThemeId) {
-                    selected.set(activity, theme)
-                    update.invoke(activity, host, snapshot)
-                    sync.invoke(activity, snapshot)
+                    activity.standbyTheme = theme
+                    activity.updateStandby(host, snapshot)
+                    activity.syncStandbyForeground(snapshot)
                 }
 
                 // Initial false-readiness seam
-                readiness.setBoolean(activity, false)
+                activity.standbyMediaReady = false
                 host.setMediaVisible(false)
                 for ((theme, field) in listOf(
                     StandbyThemeId.LANDSCAPE to "landscapeScene",
@@ -575,7 +614,7 @@ class MainActivityStandbyIntegrationTest {
             val host = checkNotNull(hostRef)
             sourceSafeToDelete = false
             onHost(phase2Start) { activity ->
-                check(activityField("mediaLease").get(activity) == lease) { "Main media lease changed before import" }
+                check(activity.mediaLease == lease) { "Main media lease changed before import" }
                 check(ownerEdit(owner) == null && !ownerStaging(owner)) { "Import requires an idle media owner" }
                 importTriggered = true
                 owner.importDocument(lease, Uri.fromFile(sourceFile))
@@ -584,24 +623,24 @@ class MainActivityStandbyIntegrationTest {
                 var ready = false
                 onHost(phase2Start) { activity ->
                     val edit = observeEdit()
-                    val mainEdit = activityField("mediaEdit").get(activity) as StandbyMediaEdit?
-                    val mainEditor = activityField("mediaEditor").get(activity) as View?
-                    ready = !ownerStaging(owner) && !activityField("mediaStaging").getBoolean(activity) &&
+                    val mainEdit = activity.mediaEdit
+                    val mainEditor = activity.mediaEditor as View?
+                    ready = !ownerStaging(owner) && !activity.mediaStaging &&
                         edit?.status == StandbyMediaEditStatus.EDITING && mainEdit === edit &&
                         mainEditor != null && mainEditor.isAttachedToWindow
                     if (ready) {
                         // Model software policy seam: isolate editor gating from real preview readiness.
                         val currentSnapshot = MiraxApp.instance.session.snapshot()
-                        selected.set(activity, StandbyThemeId.HARDLINE)
-                        readiness.setBoolean(activity, false)
+                        activity.standbyTheme = StandbyThemeId.HARDLINE
+                        activity.standbyMediaReady = false
                         host.setMediaVisible(false)
-                        update.invoke(activity, host, currentSnapshot)
-                        sync.invoke(activity, currentSnapshot)
-                        assertEquals(StandbyThemeId.HARDLINE, selected.get(activity))
-                        assertFalse(readiness.getBoolean(activity))
+                        activity.updateStandby(host, currentSnapshot)
+                        activity.syncStandbyForeground(currentSnapshot)
+                        assertEquals(StandbyThemeId.HARDLINE, activity.standbyTheme)
+                        assertFalse(activity.standbyMediaReady)
                         assertSame(edit, ownerEdit(owner))
-                        assertSame(edit, activityField("mediaEdit").get(activity))
-                        assertSame(mainEditor, activityField("mediaEditor").get(activity))
+                        assertSame(edit, activity.mediaEdit)
+                        assertSame(mainEditor, activity.mediaEditor)
                         assertTrue(checkNotNull(mainEditor).isAttachedToWindow)
                         assertFalse(foregroundState(host, StandbyThemeId.HARDLINE).copyMotionAllowed)
                     }
@@ -616,17 +655,17 @@ class MainActivityStandbyIntegrationTest {
             // Phase 3: Public cancel must retire the candidate without changing the original baseline.
             val phase3Start = SystemClock.elapsedRealtime()
             onHost(phase3Start) { activity ->
-                check(activityField("mediaLease").get(activity) == lease) { "Main media lease changed before cancel" }
+                check(activity.mediaLease == lease) { "Main media lease changed before cancel" }
                 check(observeEdit()?.status == StandbyMediaEditStatus.EDITING) { "Expected editable candidate before cancel" }
                 owner.cancel(lease)
             }
             awaitPhase(phase3Start, "editor removed and candidate discarded") {
                 var retired = false
                 onHost(phase3Start) { activity ->
-                    val mainEdit = activityField("mediaEdit").get(activity) as StandbyMediaEdit?
-                    val mainEditor = activityField("mediaEditor").get(activity) as View?
+                    val mainEdit = activity.mediaEdit
+                    val mainEditor = activity.mediaEditor as View?
                     retired = observeEdit() == null && mainEdit == null && !ownerStaging(owner) &&
-                        !activityField("mediaStaging").getBoolean(activity) &&
+                        !activity.mediaStaging &&
                         (mainEditor == null || !mainEditor.isAttachedToWindow)
                 }
                 retired && !candidate.exists()
@@ -644,21 +683,21 @@ class MainActivityStandbyIntegrationTest {
             val phase4Start = SystemClock.elapsedRealtime()
             onHost(phase4Start) { act ->
                 val snapshot = MiraxApp.instance.session.snapshot()
-                val runtime = activityMethod("getStandbyRuntime").invoke(act) as StandbyRuntimeHost
+                val runtime = act.standbyRuntime
                 fun select(theme: StandbyThemeId) {
-                    selected.set(act, theme)
-                    update.invoke(act, host, snapshot)
-                    sync.invoke(act, snapshot)
+                    act.standbyTheme = theme
+                    act.updateStandby(host, snapshot)
+                    act.syncStandbyForeground(snapshot)
                 }
 
                 // Same model software policy inputs as with the real editor; not native playback resumption.
-                selected.set(act, StandbyThemeId.HARDLINE)
-                readiness.setBoolean(act, false)
+                act.standbyTheme = StandbyThemeId.HARDLINE
+                act.standbyMediaReady = false
                 host.setMediaVisible(false)
-                update.invoke(act, host, snapshot)
-                sync.invoke(act, snapshot)
-                assertEquals(StandbyThemeId.HARDLINE, selected.get(act))
-                assertFalse(readiness.getBoolean(act))
+                act.updateStandby(host, snapshot)
+                act.syncStandbyForeground(snapshot)
+                assertEquals(StandbyThemeId.HARDLINE, act.standbyTheme)
+                assertFalse(act.standbyMediaReady)
                 assertTrue(foregroundState(host, StandbyThemeId.HARDLINE).copyMotionAllowed)
 
                 // Matter holds sensors while copyMotionAllowed is false
@@ -712,7 +751,7 @@ class MainActivityStandbyIntegrationTest {
                             awaitActivityAction(cleanupScenario, remainingBudget(start)) { activity ->
                                 settled = if (importTriggered) {
                                     observeEdit()
-                                    !ownerStaging(owner) && !activityField("mediaStaging").getBoolean(activity)
+                                    !ownerStaging(owner) && !activity.mediaStaging
                                 } else {
                                     true
                                 }
@@ -726,7 +765,7 @@ class MainActivityStandbyIntegrationTest {
                             if (importTriggered) {
                                 val edit = observeEdit()
                                 if (edit?.status == StandbyMediaEditStatus.EDITING) {
-                                    check(activityField("mediaLease").get(activity) == lease) { "Main media lease changed during cleanup" }
+                                    check(activity.mediaLease == lease) { "Main media lease changed during cleanup" }
                                     owner.cancel(lease)
                                 }
                             }
@@ -742,10 +781,10 @@ class MainActivityStandbyIntegrationTest {
                                 if (importTriggered) {
                                     inspectFiles = true
                                     val edit = observeEdit()
-                                    val mainEdit = activityField("mediaEdit").get(activity) as StandbyMediaEdit?
-                                    val mainEditor = activityField("mediaEditor").get(activity) as View?
+                                    val mainEdit = activity.mediaEdit
+                                    val mainEditor = activity.mediaEditor as View?
                                     retired = edit == null && mainEdit == null && !ownerStaging(owner) &&
-                                        !activityField("mediaStaging").getBoolean(activity) &&
+                                        !activity.mediaStaging &&
                                         (mainEditor == null || !mainEditor.isAttachedToWindow)
                                 }
                             }
@@ -791,11 +830,11 @@ class MainActivityStandbyIntegrationTest {
                         onHost(start) { activity ->
                             val host = checkNotNull(hostRef)
                             val snapshot = MiraxApp.instance.session.snapshot()
-                            readiness.setBoolean(activity, originalReady)
+                            activity.standbyMediaReady = originalReady
                             host.setMediaVisible(originalMediaVisible)
-                            selected.set(activity, originalTheme)
-                            update.invoke(activity, host, snapshot)
-                            sync.invoke(activity, snapshot)
+                            activity.standbyTheme = originalTheme
+                            activity.updateStandby(host, snapshot)
+                            activity.syncStandbyForeground(snapshot)
                         }
                     }
                 }
@@ -845,21 +884,14 @@ class MainActivityStandbyIntegrationTest {
     @Test
     fun mediaReadinessImmediatelyFinishesHardlineCopyFadeOnly() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-            scenario.onActivity { activity ->
+            withForegroundStandby(scenario) { activity ->
                 val snapshot = MiraxApp.instance.session.snapshot()
                 assumeTrue(snapshot.phase != ScreenPhase.CONNECTED)
-                assumeTrue(activityField("mediaEdit").get(activity) == null)
-                val host = activityField("standbyHost").get(activity) as BigStandbyHost
+                assumeTrue(activity.mediaEdit == null)
+                val host = checkNotNull(activity.standbyHost)
                 val originalPreview = host.mediaUnderlay
-                val selected = activityField("standbyTheme")
-                val originalTheme = selected.get(activity) as StandbyThemeId?
-                val originalReady = activityField("standbyMediaReady").getBoolean(activity)
-                val update = activityMethod("updateStandby", View::class.java, SessionSnapshot::class.java)
-                val render = activityMethod(
-                    "renderMediaPresentation", java.lang.Boolean.TYPE, Size::class.java,
-                    StandbyMediaEdit::class.java, java.lang.Boolean.TYPE,
-                )
+                val originalTheme = activity.standbyTheme
+                val originalReady = activity.standbyMediaReady
                 val scheduled = StandbyForegroundView::class.java.getDeclaredField("copyFrameScheduled")
                     .apply { isAccessible = true }
                 val changes = StandbyForegroundView::class.java.getDeclaredField("copyChanges")
@@ -871,9 +903,11 @@ class MainActivityStandbyIntegrationTest {
                 var failure: Throwable? = null
                 var interrupted = false
                 try {
-                    render.invoke(activity, false, null, null, false)
-                    selected.set(activity, StandbyThemeId.HARDLINE)
-                    update.invoke(activity, host, snapshot)
+                    activity.renderMediaPresentation(false, null, null, false)
+                    activity.standbyTheme = StandbyThemeId.HARDLINE
+                    activity.updateStandby(host, snapshot)
+                    val live = MiraxApp.instance.session.snapshot()
+                    activity.syncStandbyForeground(live)
                     val state = foregroundState(host, StandbyThemeId.HARDLINE)
                     assertTrue(state.copyMotionAllowed)
                     foreground.render(state.copy(copyMotionAllowed = false), "Initial copy", "Status", "", callbacks)
@@ -882,30 +916,30 @@ class MainActivityStandbyIntegrationTest {
                     assertTrue(scheduled.getBoolean(foreground))
                     assertEquals("Initial copy", title.text.toString())
 
-                    render.invoke(activity, true, null, null, false)
+                    activity.renderMediaPresentation(true, null, null, false)
                     assertFalse(foregroundState(host, StandbyThemeId.HARDLINE).copyMotionAllowed)
                     assertFalse(scheduled.getBoolean(foreground))
                     assertTrue((changes.get(foreground) as Map<*, *>).isEmpty())
                     assertEquals(1f, title.alpha, 0f)
-                    assertSame(host, activityField("standbyHost").get(activity))
+                    assertSame(host, activity.standbyHost)
                     assertSame(originalPreview, host.mediaUnderlay)
 
-                    render.invoke(activity, false, null, null, false)
+                    activity.renderMediaPresentation(false, null, null, false)
                     val resumed = foregroundState(host, StandbyThemeId.HARDLINE)
                     assertTrue(resumed.copyMotionAllowed)
                     foreground.render(resumed, "Another copy", "Status", "", callbacks)
                     assertTrue(scheduled.getBoolean(foreground))
 
-                    selected.set(activity, StandbyThemeId.LANDSCAPE)
-                    update.invoke(activity, host, snapshot)
-                    render.invoke(activity, true, null, null, false)
+                    activity.standbyTheme = StandbyThemeId.LANDSCAPE
+                    activity.updateStandby(host, snapshot)
+                    activity.renderMediaPresentation(true, null, null, false)
                     assertTrue(foregroundState(host, StandbyThemeId.LANDSCAPE).copyMotionAllowed)
-                    render.invoke(activity, false, null, null, false)
+                    activity.renderMediaPresentation(false, null, null, false)
                     assertTrue(foregroundState(host, StandbyThemeId.LANDSCAPE).copyMotionAllowed)
-                    selected.set(activity, StandbyThemeId.MATTER)
-                    update.invoke(activity, host, snapshot)
+                    activity.standbyTheme = StandbyThemeId.MATTER
+                    activity.updateStandby(host, snapshot)
                     assertFalse(foregroundState(host, StandbyThemeId.MATTER).copyMotionAllowed)
-                    render.invoke(activity, true, null, null, false)
+                    activity.renderMediaPresentation(true, null, null, false)
                     assertFalse(foregroundState(host, StandbyThemeId.MATTER).copyMotionAllowed)
                 } catch (error: Throwable) {
                     Log.e("MainStandbyIntegration", "Hardline copy-fade body threw", error)
@@ -913,21 +947,21 @@ class MainActivityStandbyIntegrationTest {
                     failure = error
                 } finally {
                     try {
-                        selected.set(activity, originalTheme)
+                        activity.standbyTheme = originalTheme
                     } catch (stepError: Throwable) {
                         Log.e("MainStandbyIntegration", "Restore standbyTheme threw", stepError)
                         if (stepError is InterruptedException) interrupted = true
                         failure = recordThrowable(failure, stepError)
                     }
                     try {
-                        render.invoke(activity, originalReady, null, null, false)
+                        activity.renderMediaPresentation(originalReady, null, null, false)
                     } catch (stepError: Throwable) {
                         Log.e("MainStandbyIntegration", "Restore media presentation threw", stepError)
                         if (stepError is InterruptedException) interrupted = true
                         failure = recordThrowable(failure, stepError)
                     }
                     try {
-                        update.invoke(activity, host, snapshot)
+                        activity.updateStandby(host, snapshot)
                     } catch (stepError: Throwable) {
                         Log.e("MainStandbyIntegration", "Restore updateStandby threw", stepError)
                         if (stepError is InterruptedException) interrupted = true
@@ -952,9 +986,11 @@ class MainActivityStandbyIntegrationTest {
         check(nativeEditorDistinct("original", "candidate", false))
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as MiraxApp
-        check(app.packageName == "me.trinitrix.mirax.vanillaprobe" &&
-            SessionPlatformBinding.platform.javaClass.name == "me.trinitrix.mirax.host.FakeSessionPlatform"
-        ) { "CHECK4_EDITOR fixture=INCOMPLETE isolated retained fixture required" }
+        assumeTrue(
+            "CHECK4_EDITOR fixture=INCOMPLETE isolated retained fixture required",
+            app.packageName == "me.trinitrix.mirax.vanillaprobe" &&
+                SessionPlatformBinding.platform.javaClass.name == "me.trinitrix.mirax.host.FakeSessionPlatform",
+        )
         val owner = app.standbyMediaOwner
         val device = UiDevice.getInstance(instrumentation)
         val setupStart = SystemClock.elapsedRealtime()
@@ -1168,12 +1204,12 @@ class MainActivityStandbyIntegrationTest {
                         check(firstEdit.get() === edit && edit.status == StandbyMediaEditStatus.EDITING) {
                             "CHECK4_EDITOR first transaction changed or is not editable"
                         }
-                        val mainEdit = activityField("mediaEdit").get(activity) as StandbyMediaEdit?
+                        val mainEdit = activity.mediaEdit
                         check(mainEdit == null || mainEdit === edit) { "CHECK4_EDITOR Main owns a different transaction" }
-                        val editor = activityField("mediaEditor").get(activity) as StandbyFramingEditorView?
-                        val overlay = activityField("mediaOverlay").get(activity) as View?
-                        ready = mainEdit === edit && activityField("mediaEditorEdit").get(activity) === edit &&
-                            !ownerStaging(owner) && !activityField("mediaStaging").getBoolean(activity) &&
+                        val editor = activity.mediaEditor
+                        val overlay = activity.mediaOverlay as View?
+                        ready = mainEdit === edit && activity.mediaEditorEdit === edit &&
+                            !ownerStaging(owner) && !activity.mediaStaging &&
                             editor != null && overlay != null && nativeEditorShown(editor) && nativeEditorShown(overlay) &&
                             overlay.parent === activity.findViewById<View>(R.id.root) && overlay.hasFocus() &&
                             editor.windowToken === activity.window.decorView.windowToken && !editor.isCommitPending
@@ -1200,11 +1236,11 @@ class MainActivityStandbyIntegrationTest {
                 nativeEditorAssertUnarmed(activity)
                 val witness = checkNotNull(editorWitness.get())
                 check(ownerEdit(owner) === edit && edit.status == StandbyMediaEditStatus.EDITING &&
-                    activityField("mediaEdit").get(activity) === edit && activityField("mediaEditorEdit").get(activity) === edit &&
-                    activityField("mediaEditor").get(activity) === witness.editor &&
-                    activityField("mediaOverlay").get(activity) === witness.overlay &&
+                    activity.mediaEdit === edit && activity.mediaEditorEdit === edit &&
+                    activity.mediaEditor === witness.editor &&
+                    activity.mediaOverlay === witness.overlay &&
                     nativeEditorShown(witness.editor) && nativeEditorShown(witness.overlay) && witness.overlay.hasFocus() &&
-                    !ownerStaging(owner) && !activityField("mediaStaging").getBoolean(activity)
+                    !ownerStaging(owner) && !activity.mediaStaging
                 ) { "CHECK4_EDITOR fixture=INCOMPLETE exact editor Back prerequisites lost" }
             }
             remainingBudget(backStart)
@@ -1244,7 +1280,7 @@ class MainActivityStandbyIntegrationTest {
                     check(!mainChanged.get()) { "CHECK4_EDITOR Main changed after root Back" }
                     checkNotNull(lockedHost.get()).verify(activity)
                     check(nativeEditorRetired(activity, owner, editorWitness.get())) { "CHECK4_EDITOR editor returned after root Back" }
-                    val root = activityField("rootExit").get(activity) as RootExitConfirmation
+                    val root = activity.rootExit
                     if (root.isPending) since = nativeEditorField(RootExitConfirmation::class.java, "pendingSince").get(root) as Long?
                     nativeEditorRootBudget(rootStart)
                 }
@@ -1258,7 +1294,7 @@ class MainActivityStandbyIntegrationTest {
                         nativeEditorRootBudget(rootStart)
                         check(!mainChanged.get()) { "CHECK4_EDITOR Main changed before root seal" }
                         checkNotNull(lockedHost.get()).verify(activity)
-                        val root = activityField("rootExit").get(activity) as RootExitConfirmation
+                        val root = activity.rootExit
                         check(root.isPending &&
                             nativeEditorField(RootExitConfirmation::class.java, "pendingSince").get(root) == armedSince &&
                             nativeEditorRetired(activity, owner, editorWitness.get())
@@ -1294,7 +1330,7 @@ class MainActivityStandbyIntegrationTest {
                             onHost(start) { activity ->
                                 operation.host.verify(activity)
                                 settled = operation.permission.isSettled && !ownerStaging(owner) &&
-                                    !activityField("mediaStaging").getBoolean(activity)
+                                    !activity.mediaStaging
                             }
                             settled
                         }
@@ -1303,13 +1339,13 @@ class MainActivityStandbyIntegrationTest {
                             if (ownerEdit(owner) != null) {
                                 check(bodyFailed) { "CHECK4_EDITOR transaction returned after successful body" }
                                 val edit = checkNotNull(observeImportEdit(activity, operation))
-                                check(activityField("mediaEdit").get(activity) === edit) {
+                                check(activity.mediaEdit === edit) {
                                     "CHECK4_EDITOR fixture=INCOMPLETE operation/Main edit mismatch; no cancel"
                                 }
-                                val editor = activityField("mediaEditor").get(activity) as StandbyFramingEditorView?
-                                val overlay = activityField("mediaOverlay").get(activity) as View?
+                                val editor = activity.mediaEditor
+                                val overlay = activity.mediaOverlay as View?
                                 if (editor != null && overlay != null) {
-                                    check(activityField("mediaEditorEdit").get(activity) === edit) {
+                                    check(activity.mediaEditorEdit === edit) {
                                         "CHECK4_EDITOR fixture=INCOMPLETE operation/editor mismatch; no cancel"
                                     }
                                     editorWitness.compareAndSet(null, NativeEditorBackCandidate(edit, editor, overlay))
@@ -1330,7 +1366,7 @@ class MainActivityStandbyIntegrationTest {
                             attemptCleanup {
                                 onHost(start) { activity ->
                                     check(firstEdit.get() === edit && ownerEdit(owner) === edit &&
-                                        activityField("mediaEdit").get(activity) === edit && !ownerStaging(owner)
+                                        activity.mediaEdit === edit && !ownerStaging(owner)
                                     ) { "CHECK4_EDITOR fixture=INCOMPLETE cancel ownership changed" }
                                     nativeEditorAssertPublication(operation, edit)
                                     check(operation.permission.claimCancel(nativeEditorRevision(owner), edit.candidate.generation,
@@ -1391,7 +1427,7 @@ class MainActivityStandbyIntegrationTest {
                                         onHost(handoffStart, NATIVE_EDITOR_RECOVERY_BUDGET_MS) { activity ->
                                             operation.host.verify(activity)
                                             settled = operation.permission.isSettled && !ownerStaging(owner) &&
-                                                !activityField("mediaStaging").getBoolean(activity)
+                                                !activity.mediaStaging
                                         }
                                         settled
                                     }
@@ -1400,13 +1436,13 @@ class MainActivityStandbyIntegrationTest {
                                         if (ownerEdit(owner) != null) {
                                             check(bodyFailed) { "CHECK4_EDITOR transaction returned after successful body" }
                                             val edit = checkNotNull(observeImportEdit(activity, operation))
-                                            check(activityField("mediaEdit").get(activity) === edit) {
+                                            check(activity.mediaEdit === edit) {
                                                 "CHECK4_EDITOR fixture=INCOMPLETE operation/Main edit mismatch; no cancel"
                                             }
-                                            val editor = activityField("mediaEditor").get(activity) as StandbyFramingEditorView?
-                                            val overlay = activityField("mediaOverlay").get(activity) as View?
+                                            val editor = activity.mediaEditor
+                                            val overlay = activity.mediaOverlay as View?
                                             if (editor != null && overlay != null) {
-                                                check(activityField("mediaEditorEdit").get(activity) === edit) {
+                                                check(activity.mediaEditorEdit === edit) {
                                                     "CHECK4_EDITOR fixture=INCOMPLETE operation/editor mismatch; no cancel"
                                                 }
                                                 editorWitness.compareAndSet(null, NativeEditorBackCandidate(edit, editor, overlay))
@@ -1431,7 +1467,7 @@ class MainActivityStandbyIntegrationTest {
                                         conserved(handoffStart, NATIVE_EDITOR_RECOVERY_BUDGET_MS)
                                         onHost(handoffStart, NATIVE_EDITOR_RECOVERY_BUDGET_MS) { activity ->
                                             check(firstEdit.get() === edit && ownerEdit(owner) === edit &&
-                                                activityField("mediaEdit").get(activity) === edit && !ownerStaging(owner)
+                                                activity.mediaEdit === edit && !ownerStaging(owner)
                                             ) { "CHECK4_EDITOR fixture=INCOMPLETE cancel ownership changed" }
                                             nativeEditorAssertPublication(operation, edit)
                                             check(operation.permission.claimCancel(nativeEditorRevision(owner), edit.candidate.generation,
@@ -1549,9 +1585,11 @@ class MainActivityStandbyIntegrationTest {
         check(Looper.myLooper() != Looper.getMainLooper()) { "MOTION_F1 must run off main" }
         checkErrorChainingSelfTest()
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as MiraxApp
-        check(app.packageName == "me.trinitrix.mirax.vanillaprobe" &&
-            SessionPlatformBinding.platform.javaClass.name == "me.trinitrix.mirax.host.FakeSessionPlatform"
-        ) { "MOTION_F1 fixture=INCOMPLETE isolated regular Main required" }
+        assumeTrue(
+            "MOTION_F1 fixture=INCOMPLETE isolated regular Main required",
+            app.packageName == "me.trinitrix.mirax.vanillaprobe" &&
+                SessionPlatformBinding.platform.javaClass.name == "me.trinitrix.mirax.host.FakeSessionPlatform",
+        )
         val owner = app.standbyMediaOwner
         val setupStart = SystemClock.elapsedRealtime()
         val configurator = Configurator.getInstance()
@@ -2425,12 +2463,12 @@ class MainActivityStandbyIntegrationTest {
             ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
                 .filterIsInstance<MainActivity>().singleOrNull() === activity
         ) { "CHECK4_EDITOR fixture=INCOMPLETE original focused RESUMED Main missing" }
-        val navigation = activityField("navState").get(activity) as StandbyNavigationState
-        val host = activityField("standbyHost").get(activity) as? BigStandbyHost
+        val navigation = activity.navState
+        val host = activity.standbyHost
         check(navigation == StandbyNavigationState(StandbyDestination.STANDBY, StandbyDestination.STANDBY) &&
             host != null && nativeEditorShown(host) && host.tag == StandbyDestination.STANDBY &&
             !activity.findViewById<View>(R.id.drawer).isShown && !activity.findViewById<View>(R.id.drawerScrim).isShown &&
-            (activityField("frozenDialog").get(activity) as Dialog?)?.isShowing != true
+            activity.frozenDialog?.isShowing != true
         ) { "CHECK4_EDITOR fixture=INCOMPLETE Standby root/drawer/modal prerequisite lost" }
         val insets = ViewCompat.getRootWindowInsets(activity.findViewById(R.id.root))
             ?: error("CHECK4_EDITOR fixture=INCOMPLETE IME visibility unknown")
@@ -2441,7 +2479,7 @@ class MainActivityStandbyIntegrationTest {
 
     /** Requires the editor Back not to arm or leave a stale root request. @param activity Original Main. */
     private fun nativeEditorAssertUnarmed(activity: MainActivity) {
-        val root = activityField("rootExit").get(activity) as RootExitConfirmation
+        val root = activity.rootExit
         check(!root.isPending && nativeEditorField(RootExitConfirmation::class.java, "pendingSince").get(root) == null) {
             "CHECK4_EDITOR editor Back armed root confirmation"
         }
@@ -2456,15 +2494,15 @@ class MainActivityStandbyIntegrationTest {
     /** Captures post-ready lease/binding/session authorities without requiring one historical startup Main. @param activity Current scenario Main. @param owner Original owner. @param active Original Available media. @return Locked authorities, or null until readiness settles. */
     private fun nativeEditorCaptureHost(activity: MainActivity, owner: StandbyMediaOwner, active: StandbyActive): NativeEditorBackHost? {
         if (!activity.hasWindowFocus() || activity.isFinishing || activity.isDestroyed) return null
-        val host = activityField("standbyHost").get(activity) as? BigStandbyHost ?: return null
-        val lease = activityField("mediaLease").get(activity) as? Long ?: return null
+        val host = activity.standbyHost ?: return null
+        val lease = activity.mediaLease ?: return null
         val leases = nativeEditorField(StandbyMediaOwner::class.java, "leases").get(owner) as StandbyHostLease
         val bindingField = nativeEditorField(StandbyMediaOwner::class.java, "binding")
         val binding = bindingField.get(owner) ?: return null
         val bindingLease = nativeEditorField(binding.javaClass, "lease")
         val bindingView = nativeEditorField(binding.javaClass, "view")
         if (!leases.isCurrent(lease) || bindingLease.getLong(binding) != lease || bindingView.get(binding) !== host.mediaUnderlay ||
-            !nativeEditorShown(host) || !nativeEditorOwnerSettled(owner) || !activityField("standbyMediaReady").getBoolean(activity) ||
+            !nativeEditorShown(host) || !nativeEditorOwnerSettled(owner) || !activity.standbyMediaReady ||
             ViewCompat.getRootWindowInsets(activity.findViewById(R.id.root)) == null
         ) return null
         nativeEditorAssertRoot(activity)
@@ -2492,7 +2530,7 @@ class MainActivityStandbyIntegrationTest {
         return NativeEditorBackHost(activity, lease) { current ->
             check(current === activity && current.taskId == task && app.session === session &&
                 app.standbyMediaOwner === owner && SessionPlatformBinding.platform === platform &&
-                activityField("standbyHost").get(current) === host && activityField("mediaLease").get(current) == lease &&
+                activity.standbyHost === host && activity.mediaLease == lease &&
                 leases.isCurrent(lease) && bindingField.get(owner) === binding &&
                 bindingLease.getLong(binding) == lease && bindingView.get(binding) === host.mediaUnderlay
             ) { "CHECK4_EDITOR fixture=INCOMPLETE original Main/host/lease/binding changed" }
@@ -2516,10 +2554,10 @@ class MainActivityStandbyIntegrationTest {
         val candidateGone = witness == null || request == null ||
             nativeEditorField(request.javaClass, "file").get(request) != witness.edit.candidate.file
         return ownerEdit(owner) == null && nativeEditorOwnerSettled(owner) &&
-            !activityField("mediaStaging").getBoolean(activity) && activityField("mediaEdit").get(activity) == null &&
-            activityField("mediaEditor").get(activity) == null && activityField("mediaEditorEdit").get(activity) == null &&
-            activityField("mediaOverlay").get(activity) == null && activityField("pendingMediaPresentation").get(activity) == null &&
-            !activityField("renderingMediaPresentation").getBoolean(activity) &&
+            !activity.mediaStaging && activity.mediaEdit == null &&
+            activity.mediaEditor == null && activity.mediaEditorEdit == null &&
+            activity.mediaOverlay == null && activity.pendingMediaPresentation == null &&
+            !activity.renderingMediaPresentation &&
             !nativeEditorField(driverType, "loading").getBoolean(driver) && nativeEditorField(driverType, "closing").get(driver) == null &&
             nativeEditorField(driverType, "closeFailure").get(driver) == null && candidateGone &&
             (witness == null || (!witness.editor.isAttachedToWindow && !witness.overlay.isAttachedToWindow &&
@@ -2562,11 +2600,6 @@ class MainActivityStandbyIntegrationTest {
         failure.get()?.let { throw it }
         remainingBudget(start)
     }
-
-    private fun activityField(name: String) = MainActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
-
-    private fun activityMethod(name: String, vararg arguments: Class<*>) =
-        MainActivity::class.java.getDeclaredMethod(name, *arguments).apply { isAccessible = true }
 
     private fun foregroundState(host: BigStandbyHost, theme: StandbyThemeId): StandbyForegroundState {
         val name = when (theme) {

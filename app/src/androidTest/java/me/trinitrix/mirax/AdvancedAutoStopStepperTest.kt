@@ -12,10 +12,13 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import kotlin.math.abs
 import me.trinitrix.mirax.session.SessionAction
+import me.trinitrix.mirax.session.StandbyDestination
 import me.trinitrix.mirax.ui.home.MainActivity
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,12 +31,13 @@ class AdvancedAutoStopStepperTest {
         val original = app.session.snapshot().broadcastAutoStopMinutes
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
-            scenario.onActivity { activity -> openAdvanced(activity) }
+            openAdvanced(scenario)
             idle()
             scenario.onActivity { activity -> setMinutes(activity, 5) }
             idle()
             val start = app.session.snapshot().broadcastAutoStopMinutes
             assertThat(start).isEqualTo(5)
+            awaitStepperLaidOut(scenario, 1)
 
             scenario.onActivity { activity ->
                 val plus = stepper(activity, 1)
@@ -43,6 +47,7 @@ class AdvancedAutoStopStepperTest {
             }
             idle()
             assertThat(app.session.snapshot().broadcastAutoStopMinutes).isEqualTo(start + 1)
+            awaitStepperLaidOut(scenario, 1)
 
             scenario.onActivity { activity ->
                 val plus = stepper(activity, 1)
@@ -63,6 +68,7 @@ class AdvancedAutoStopStepperTest {
 
             scenario.onActivity { activity -> setMinutes(activity, 1) }
             idle()
+            awaitStepperLaidOut(scenario, -1)
             scenario.onActivity { activity ->
                 val minus = stepper(activity, -1)
                 verifyLaidOut(minus)
@@ -73,6 +79,7 @@ class AdvancedAutoStopStepperTest {
             val off = arrayOf("")
             scenario.onActivity { activity -> off[0] = autoStopText(activity) }
             assertThat(off[0]).isEqualTo(activityOffText(scenario))
+            awaitStepperLaidOut(scenario, -1)
             scenario.onActivity { activity ->
                 val minus = stepper(activity, -1)
                 minus.performClick()
@@ -102,11 +109,12 @@ class AdvancedAutoStopStepperTest {
         val original = app.session.snapshot().broadcastAutoStopMinutes
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
-            scenario.onActivity { activity -> openAdvanced(activity) }
+            openAdvanced(scenario)
             idle()
             scenario.onActivity { activity -> setMinutes(activity, 5) }
             idle()
             val start = app.session.snapshot().broadcastAutoStopMinutes
+            awaitStepperLaidOut(scenario, 1)
 
             scenario.onActivity { activity ->
                 val plus = stepper(activity, 1)
@@ -120,6 +128,7 @@ class AdvancedAutoStopStepperTest {
             }
             idle()
             assertThat(app.session.snapshot().broadcastAutoStopMinutes).isEqualTo(start)
+            awaitStepperLaidOut(scenario, 1)
 
             scenario.onActivity { activity ->
                 val plus = stepper(activity, 1)
@@ -141,6 +150,7 @@ class AdvancedAutoStopStepperTest {
 
             scenario.onActivity { activity -> setMinutes(activity, 5) }
             idle()
+            awaitStepperLaidOut(scenario, 1)
             scenario.onActivity { activity ->
                 val plus = stepper(activity, 1)
                 verifyLaidOut(plus)
@@ -167,8 +177,10 @@ class AdvancedAutoStopStepperTest {
     fun infoToggles_expandCollapse_onlyOwnHint() {
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
-            scenario.onActivity { activity -> openAdvanced(activity) }
+            openAdvanced(scenario)
             idle()
+            awaitLaidOut(scenario, "cutout") { it.window.decorView.findViewWithTag<View>("cutout") }
+            awaitLaidOut(scenario, "cutout-info") { it.window.decorView.findViewWithTag<View>("cutout-info") }
             scenario.onActivity { activity ->
                 val cutout = checkNotNull(activity.window.decorView.findViewWithTag<View>("cutout"))
                 val cutoutInfo = infoView(activity, "cutout-info")
@@ -221,13 +233,12 @@ class AdvancedAutoStopStepperTest {
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
     }
 
-    private fun openAdvanced(activity: MainActivity) {
-        activity.findViewById<View>(R.id.menuButton).performClick()
-        val matches = ArrayList<View>()
-        val label = activity.getString(R.string.nav_advanced)
-        activity.window.decorView.findViewsWithText(matches, label, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
-        matches.single { it.contentDescription.toString() == label && it.isClickable }.performClick()
-    }
+    private fun openAdvanced(scenario: ActivityScenario<MainActivity>) =
+        awaitReady(scenario, "Foreground Main before Advanced") { activity, foreground ->
+            if (!foreground) return@awaitReady "not foreground"
+            activity.openPage(StandbyDestination.ADVANCED)
+            null
+        }
 
     private fun setMinutes(activity: MainActivity, minutes: Int) {
         val app = ApplicationProvider.getApplicationContext<MiraxApp>()
@@ -235,10 +246,12 @@ class AdvancedAutoStopStepperTest {
         SessionHost.commit(activity)
     }
 
-    private fun stepper(activity: MainActivity, delta: Int): TextView {
-        val row = checkNotNull(activity.window.decorView.findViewWithTag<LinearLayout>("auto-stop-row"))
-        return if (delta < 0) row.getChildAt(0) as TextView else row.getChildAt(2) as TextView
-    }
+    private fun stepper(activity: MainActivity, delta: Int): TextView =
+        checkNotNull(findStepper(activity, delta)) { "Auto-stop stepper missing: delta=$delta" }
+
+    private fun findStepper(activity: MainActivity, delta: Int): TextView? =
+        activity.window.decorView.findViewWithTag<LinearLayout>("auto-stop-row")
+            ?.getChildAt(if (delta < 0) 0 else 2) as? TextView
 
     private fun hintView(activity: MainActivity, tag: String): TextView =
         checkNotNull(activity.window.decorView.findViewWithTag(tag))
@@ -251,8 +264,55 @@ class AdvancedAutoStopStepperTest {
 
     private fun verifyLaidOut(view: View) {
         assertThat(view.isAttachedToWindow).isTrue()
+        assertThat(view.isLaidOut).isTrue()
         assertThat(view.width).isGreaterThan(0)
         assertThat(view.height).isGreaterThan(0)
+    }
+
+    private fun awaitStepperLaidOut(scenario: ActivityScenario<MainActivity>, delta: Int) =
+        awaitLaidOut(scenario, "auto-stop stepper delta=$delta") { findStepper(it, delta) }
+
+    private fun awaitLaidOut(
+        scenario: ActivityScenario<MainActivity>,
+        target: String,
+        find: (MainActivity) -> View?,
+    ) = awaitReady(scenario, "Advanced layout target=$target") { activity, foreground ->
+        val view = find(activity) ?: return@awaitReady "target missing"
+        if (foreground && activity.page == StandbyDestination.ADVANCED && view.isAttachedToWindow &&
+            view.isLaidOut && !view.isLayoutRequested && view.width > 0 && view.height > 0
+        ) {
+            null
+        } else {
+            "attached=${view.isAttachedToWindow} laidOut=${view.isLaidOut} " +
+                "layoutRequested=${view.isLayoutRequested} size=${view.width}x${view.height}px"
+        }
+    }
+
+    // Poll off MAIN so the framework can complete pending layout.
+    private fun awaitReady(
+        scenario: ActivityScenario<MainActivity>,
+        label: String,
+        blocker: (MainActivity, Boolean) -> String?,
+    ) {
+        val deadline = SystemClock.elapsedRealtime() + 5_000L
+        var last = "no Main callback"
+        while (true) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            check(remaining > 0L) { "$label timed out: $last" }
+            var blocked: String? = null
+            awaitActivityAction(scenario, remaining) { activity ->
+                val stage = ActivityLifecycleMonitorRegistry.getInstance().getLifecycleStageOf(activity)
+                val current = activity.isCurrentInstance()
+                val focused = activity.hasWindowFocus()
+                val finishing = activity.isFinishing
+                val foreground = stage == Stage.RESUMED && current && focused && !finishing
+                blocked = blocker(activity, foreground)?.let {
+                    "stage=$stage current=$current focus=$focused finishing=$finishing page=${activity.page} $it"
+                }
+            }
+            last = blocked ?: return
+            SystemClock.sleep(50L)
+        }
     }
 
     private fun dpPx(activity: MainActivity, value: Int): Int =

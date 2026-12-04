@@ -69,7 +69,9 @@ class AdvancedEntrySelectionTest {
             }
         } finally {
             scenario.close()
-            SessionHost.setControlPanelEntry(app, original)
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                SessionHost.setControlPanelEntry(app, original)
+            }
         }
     }
 }

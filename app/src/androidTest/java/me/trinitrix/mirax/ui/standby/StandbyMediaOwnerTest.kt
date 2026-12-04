@@ -424,20 +424,20 @@ class StandbyMediaOwnerTest {
         val oldLease = fixture.recorder.lease
         withAsyncCleanupActivity(fixture) { scenario ->
             scenario.onActivity { activity ->
-                assertThat(activityField("mediaLease").get(activity)).isNull()
-                assertThat(activityField("mediaCleanupCancel").get(activity)).isNotNull()
+                assertThat(activity.mediaLease).isNull()
+                assertThat(activity.mediaCleanupCancel).isNotNull()
                 fixture.driver.pendingRelease = false
                 fixture.first.listener.onReleased(fixture.first.file, fixture.first.token)
-                assertThat(activityField("mediaLease").get(activity)).isNull()
+                assertThat(activity.mediaLease).isNull()
             }
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             scenario.onActivity { activity ->
-                val lease = activityField("mediaLease").get(activity) as Long?
+                val lease = activity.mediaLease
                 assertThat(lease).isNotNull()
-                assertThat(activityField("mediaCleanupCancel").get(activity)).isNull()
+                assertThat(activity.mediaCleanupCancel).isNull()
                 fixture.first.listener.onReleased(fixture.first.file, fixture.first.token)
                 fixture.owner.release(oldLease)
-                assertThat(activityField("mediaLease").get(activity)).isEqualTo(lease)
+                assertThat(activity.mediaLease).isEqualTo(lease)
                 assertThat(fixture.driver.releaseCalls).isEqualTo(2)
             }
         }
@@ -450,7 +450,7 @@ class StandbyMediaOwnerTest {
             lateinit var stopped: MainActivity
             scenario.onActivity { activity ->
                 stopped = activity
-                assertThat(activityField("mediaCleanupCancel").get(activity)).isNotNull()
+                assertThat(activity.mediaCleanupCancel).isNotNull()
             }
             scenario.moveToState(Lifecycle.State.CREATED)
             onMain {
@@ -461,7 +461,7 @@ class StandbyMediaOwnerTest {
             }
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             onMain {
-                assertThat(activityField("mediaLease").get(stopped)).isNull()
+                assertThat(stopped.mediaLease).isNull()
                 assertThat(fixture.driver.releaseCalls).isEqualTo(2)
                 assertThat(fixture.driver.opens).isEmpty()
             }
@@ -472,24 +472,23 @@ class StandbyMediaOwnerTest {
     fun staleActivityInstanceCannotConsumeCleanupNotification() {
         val fixture = createFixture()
         withAsyncCleanupActivity(fixture) { scenario ->
-            val instanceField = MainActivity::class.java.getDeclaredField("instance").apply { isAccessible = true }
-            val original = instanceField.get(null)
+            val original = MainActivity.currentInstanceForTest()
             var activity: MainActivity? = null
             try {
                 scenario.onActivity {
                     activity = it
-                    instanceField.set(null, null)
+                    MainActivity.clearInstanceForTest()
                     fixture.driver.pendingRelease = false
                     fixture.first.listener.onReleased(fixture.first.file, fixture.first.token)
                 }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 onMain {
-                    assertThat(activityField("mediaLease").get(checkNotNull(activity))).isNull()
+                    assertThat(checkNotNull(activity).mediaLease).isNull()
                     assertThat(fixture.driver.releaseCalls).isEqualTo(2)
                     assertThat(fixture.driver.opens).isEmpty()
                 }
             } finally {
-                onMain { instanceField.set(null, original) }
+                onMain { MainActivity.restoreInstanceForTest(original) }
             }
         }
     }
@@ -499,14 +498,13 @@ class StandbyMediaOwnerTest {
         val fixture = createFixture()
         withAsyncCleanupActivity(fixture) { scenario ->
             scenario.onActivity { activity ->
-                val generation = activityField("mediaAcquireGeneration")
-                generation.setLong(activity, generation.getLong(activity) + 1)
+                activity.bumpMediaAcquireGenerationForTest()
                 fixture.driver.pendingRelease = false
                 fixture.first.listener.onReleased(fixture.first.file, fixture.first.token)
             }
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             scenario.onActivity { activity ->
-                assertThat(activityField("mediaLease").get(activity)).isNull()
+                assertThat(activity.mediaLease).isNull()
                 assertThat(fixture.driver.releaseCalls).isEqualTo(2)
                 assertThat(fixture.driver.opens).isEmpty()
             }
@@ -522,8 +520,8 @@ class StandbyMediaOwnerTest {
             }
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             scenario.onActivity { activity ->
-                assertThat(activityField("mediaLease").get(activity)).isNull()
-                assertThat(activityField("mediaCleanupCancel").get(activity)).isNull()
+                assertThat(activity.mediaLease).isNull()
+                assertThat(activity.mediaCleanupCancel).isNull()
                 assertThat(fixture.driver.releaseCalls).isEqualTo(2)
                 assertThat(fixture.driver.opens).isEmpty()
             }
@@ -548,8 +546,6 @@ class StandbyMediaOwnerTest {
             closeFixture(fixture)
         }
     }
-
-    private fun activityField(name: String) = MainActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
 
     private fun beginAsyncCleanup(fixture: Fixture): Pair<StandbyMediaCleanupPendingException, StandbyMediaUnderlayView> {
         prepareFailedRelease(fixture)

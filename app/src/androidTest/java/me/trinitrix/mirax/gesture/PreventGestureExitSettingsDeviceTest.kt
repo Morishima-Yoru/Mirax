@@ -11,6 +11,8 @@ import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.common.truth.Truth.assertThat
 import java.util.concurrent.atomic.AtomicReference
@@ -30,8 +32,10 @@ import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.awaitActivityAction
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.session.ScreenPhase
+import me.trinitrix.mirax.session.StandbyDestination
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -181,7 +185,7 @@ class PreventGestureExitSettingsDeviceTest {
             assertThat(offSnapshot.preventGestureExit).isFalse()
             assertThat(offSnapshot.touchEnabled).isEqualTo(originalTouch)
 
-            // Pin LEGACY standby so MainActivity renders non-animated chrome with menuButton.
+            // Pin LEGACY before launch; entry still waits for its visible menuButton.
             val app = context.applicationContext as MiraxApp
             val capturedTheme = runBlocking { app.standbyThemeSettings.current() }
             originalStandbyTheme = capturedTheme
@@ -215,8 +219,7 @@ class PreventGestureExitSettingsDeviceTest {
             val exitHelp = context.getString(R.string.prevent_gesture_exit_hint)
 
             bounded(scope, workDeadline, "navigate to Advanced and verify initial off state") {
-                onWorkingActivity(scenario) { activity ->
-                    navigateToAdvanced(activity, ::checkWorkAdmission)
+                withAdvanced(scenario, workDeadline, ::checkWorkAdmission) { activity ->
                     val switch = checkNotNull(activity.window.decorView.findViewWithTag<MaterialSwitch>(TAG_PREVENT_GESTURE_EXIT)) {
                         "prevent-gesture-exit switch view missing"
                     }
@@ -280,8 +283,7 @@ class PreventGestureExitSettingsDeviceTest {
             }
 
             bounded(scope, workDeadline, "navigate to Advanced and verify persisted on then toggle off") {
-                onWorkingActivity(scenario) { activity ->
-                    navigateToAdvanced(activity, ::checkWorkAdmission)
+                withAdvanced(scenario, workDeadline, ::checkWorkAdmission) { activity ->
                     val currentSwitch = checkNotNull(activity.window.decorView.findViewWithTag<MaterialSwitch>(TAG_PREVENT_GESTURE_EXIT)) {
                         "prevent-gesture-exit switch view missing after recreate"
                     }
@@ -432,17 +434,61 @@ class PreventGestureExitSettingsDeviceTest {
         }
     }
 
-    private fun navigateToAdvanced(activity: MainActivity, checkWorkAdmission: (String) -> Unit) {
-        val currentSwitch = activity.window.decorView.findViewWithTag<MaterialSwitch>(TAG_PREVENT_GESTURE_EXIT)
-        if (currentSwitch != null && currentSwitch.isShown) {
-            return
+    /** Poll off MAIN while keeping foreground readiness, entry, and assertions in the same callback. */
+    private fun withAdvanced(
+        scenario: ActivityScenario<MainActivity>,
+        workDeadline: Long,
+        checkWorkAdmission: (String) -> Unit,
+        action: (MainActivity) -> Unit,
+    ) {
+        val pollEnd = minOf(workDeadline, SystemClock.elapsedRealtime() + 5_000L)
+        var last = "no Main callback"
+        while (true) {
+            val remaining = pollEnd - SystemClock.elapsedRealtime()
+            check(remaining > 0L) { "Advanced entry timed out: $last" }
+            checkWorkAdmission("Poll Advanced entry")
+            var ready = false
+            awaitActivityAction(scenario, remaining) { activity ->
+                checkWorkAdmission("Settings activity callback")
+                val stage = ActivityLifecycleMonitorRegistry.getInstance().getLifecycleStageOf(activity)
+                val current = activity.isCurrentInstance()
+                val focused = activity.hasWindowFocus()
+                val finishing = activity.isFinishing
+                val theme = activity.standbyTheme
+                val page = activity.page
+                val menuButton = activity.findViewById<View>(R.id.menuButton)
+                val menu = when {
+                    menuButton == null -> "missing"
+                    menuButton.isShown -> "shown"
+                    else -> "not-shown"
+                }
+                val switchShown = activity.window.decorView
+                    .findViewWithTag<MaterialSwitch>(TAG_PREVENT_GESTURE_EXIT)?.isShown == true
+                last = "stage=$stage current=$current focus=$focused finishing=$finishing " +
+                    "theme=$theme page=$page menu=$menu switchShown=$switchShown"
+                if (stage != Stage.RESUMED || !current || !focused || finishing) return@awaitActivityAction
+                if (page == StandbyDestination.ADVANCED) {
+                    if (!switchShown) return@awaitActivityAction
+                } else {
+                    if (theme != StandbyThemeId.LEGACY || menuButton == null || !menuButton.isShown) {
+                        return@awaitActivityAction
+                    }
+                    navigateFromLegacyMenu(activity, menuButton, checkWorkAdmission)
+                }
+                action(activity)
+                ready = true
+            }
+            if (ready) return
+            SystemClock.sleep(50L)
         }
-        check(PictureActivity.current() == null) { "PictureActivity must not be present during navigation" }
+    }
 
-        val menuButton = checkNotNull(activity.findViewById<View>(R.id.menuButton)) {
-            "menuButton not found in MainActivity layout"
-        }
-        check(menuButton.isShown) { "menuButton is not shown" }
+    private fun navigateFromLegacyMenu(
+        activity: MainActivity,
+        menuButton: View,
+        checkWorkAdmission: (String) -> Unit,
+    ) {
+        check(PictureActivity.current() == null) { "PictureActivity must not be present during navigation" }
         checkWorkAdmission("Open settings drawer")
         check(menuButton.performClick()) { "menuButton click refused" }
 
