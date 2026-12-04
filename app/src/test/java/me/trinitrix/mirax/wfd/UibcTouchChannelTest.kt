@@ -2,6 +2,10 @@ package me.trinitrix.mirax.wfd
 
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.session.PictureContactState
+import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.rtsp.RtspSinkSession
+import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
+import me.trinitrix.mirax.wfd.rtsp.WfdVideoFormatCodec
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -141,9 +145,9 @@ class UibcTouchChannelTest {
         }
     }
 
-    /** Old queued groups cannot reach a new socket after a rapid close and reopen. */
+    /** Neither queued writes nor delayed submissions may cross a socket replacement. */
     @Test
-    fun rapidCloseReopenDiscardsOldQueuedContactGroups() {
+    fun rapidCloseReopenRejectsStaleDigitizerWork() {
         val writes = LinkedBlockingQueue<Runnable>()
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { writes.add(it) }
@@ -175,9 +179,16 @@ class UibcTouchChannelTest {
                     assertThat(UibcTouchChannel.canForwardInput()).isTrue()
                     staleWrites.forEach { it.run() }
                     newDescriptorWrite.run()
-                    assertThat(UibcTouchChannel.inputGeneration()).isGreaterThan(generation)
+                    val replacementGeneration = UibcTouchChannel.inputGeneration()
+                    assertThat(replacementGeneration).isGreaterThan(generation)
                     val fresh = listOf(UibcContact(1, 30, 40, true))
-                    UibcTouchChannel.submit(fresh)
+                    val pen = UibcPenContact(30, 40, tip = false, inRange = true)
+                    assertThat(UibcTouchChannel.submit(fresh, generation)).isFalse()
+                    assertThat(UibcTouchChannel.submitPen(pen, generation)).isFalse()
+                    assertThat(UibcTouchChannel.submit(fresh, replacementGeneration)).isTrue()
+                    assertThat(UibcTouchChannel.submitPen(pen, replacementGeneration)).isTrue()
+                    UibcTouchChannel.releaseCovered(setOf(1), releasePen = true, generation = generation)
+                    UibcTouchChannel.liftAll(generation)
                     while (writes.isNotEmpty()) { writes.remove().run() }
                     val input = DataInputStream(newSocket.getInputStream())
                     assertThat(readPacket(input)).isEqualTo(
@@ -189,6 +200,8 @@ class UibcTouchChannelTest {
                     assertTypeTwoContactGroup(input, emptyList())
                     assertTypeTwoPenReport(input, UibcPenContact(0, 0, false, false))
                     assertTypeTwoContactGroup(input, fresh)
+                    assertTypeTwoPenReport(input, pen)
+                    newSocket.soTimeout = 200
                     assertNoDataWithinTimeout(newSocket)
                     assertThat(oldInput.read()).isEqualTo(-1)
                 }
@@ -466,21 +479,22 @@ class UibcTouchChannelTest {
                 readPacket(input)
                 repeat(UibcPackets.MAX_CONTACTS + 1) { readPacket(input) }
                 val contacts = listOf(UibcContact(0, 100, 200, true), UibcContact(1, 300, 400, true))
-                val pictureContacts = PictureContactState(UibcPackets.MAX_CONTACTS)
+                val generation = UibcTouchChannel.inputGeneration()
+                val pictureContacts = PictureContactState(UibcPackets.MAX_CONTACTS, generation)
                 pictureContacts.touchDown(1, insidePicture = true)
                 pictureContacts.touchDown(2, insidePicture = true)
                 pictureContacts.touchMove(1, true, 100f, 200f)
                 pictureContacts.touchMove(2, true, 300f, 400f)
                 pictureContacts.penDown(3, insidePicture = true)
                 pictureContacts.penMove(3, true, 110f, 220f)
-                UibcTouchChannel.submit(contacts)
+                UibcTouchChannel.submit(contacts, generation)
                 repeat(UibcPackets.MAX_CONTACTS) { readPacket(input) }
-                UibcTouchChannel.submitPen(UibcPenContact(110, 220, true, true, pressure = 800))
+                UibcTouchChannel.submitPen(UibcPenContact(110, 220, true, true, pressure = 800), generation)
                 readPacket(input)
 
                 val covered = pictureContacts.endCovered { x, y -> x < 150f && y < 250f }
                 assertThat(pictureContacts.touchSlot(2)).isEqualTo(1)
-                UibcTouchChannel.releaseCovered(covered.touchSlots, covered.pen)
+                UibcTouchChannel.releaseCovered(covered.touchSlots, covered.pen, generation)
 
                 val ended = readPacket(input)
                 assertThat(ended[9].toInt() and 0xFF).isEqualTo(1)
@@ -600,7 +614,7 @@ class UibcTouchChannelTest {
                 UibcTouchChannel.setPictureSize(1920, 1080)
                 val resized = UibcTouchChannel.inputGeneration()
                 assertThat(resized).isGreaterThan(reenabled)
-                UibcTouchChannel.setHidType(UibcPackets.HID_MULTI_TOUCH)
+                UibcTouchChannel.setHidDevices(UibcPackets.HID_MULTI_TOUCH)
                 assertThat(UibcTouchChannel.inputGeneration()).isGreaterThan(resized)
             }
         }
@@ -651,7 +665,7 @@ class UibcTouchChannelTest {
         loopbackServer().use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_MULTI_TOUCH)
-            assertThat(UibcTouchChannel.touchSlotLimit()).isEqualTo(2)
+            assertThat(UibcTouchChannel.touchSlotLimit()).isEqualTo(10)
             listening.accept().use { socket ->
                 socket.soTimeout = 2_000
                 UibcTouchChannel.setPictureSize(1920, 1080)
@@ -826,7 +840,7 @@ class UibcTouchChannelTest {
                     UibcPackets.hidcPacket(
                         UibcPackets.HID_MULTI_TOUCH,
                         UibcPackets.USAGE_REPORT_DESCRIPTOR,
-                        UibcPackets.touchDescriptor(1920, 1080, 2),
+                        UibcPackets.touchDescriptor(1920, 1080, 10),
                     ),
                 )
                 assertTouchReport(input, emptyList())
@@ -873,7 +887,7 @@ class UibcTouchChannelTest {
                     UibcPackets.hidcPacket(
                         UibcPackets.HID_MULTI_TOUCH,
                         UibcPackets.USAGE_REPORT_DESCRIPTOR,
-                        UibcPackets.touchDescriptor(1920, 1080, 2),
+                        UibcPackets.touchDescriptor(1920, 1080, 10),
                     ),
                 )
                 assertTouchReport(input, emptyList())
@@ -923,6 +937,217 @@ class UibcTouchChannelTest {
                 )
                 UibcTouchChannel.liftAll()
                 assertNoDataWithinTimeout(socket)
+            }
+        }
+    }
+
+    @Test
+    fun sameSocketQueuesDescriptorsBeforeMixedInputAndKeepsReleasesAcrossDisable() {
+        val writes = LinkedBlockingQueue<Runnable>()
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { writes.add(it) }
+        val touch = UibcPackets.HID_MULTI_TOUCH
+        val keyboard = UibcPackets.HID_KEYBOARD
+        val mouse = UibcPackets.HID_MOUSE
+        val physical = WfdDisplaySize.fromPixels(2400, 1600, 254f, 254f)
+        val mode = UibcPackets.ContactMaximumMode.INPUT_REPORT
+        loopbackServer().use { listening ->
+            listening.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listening.localPort, touch,
+                desktopHidTypes = setOf(keyboard, mouse), physicalSize = physical)
+            listening.accept().use { socket ->
+                socket.soTimeout = 2_000
+                UibcTouchChannel.setContactMaximumMode(mode)
+                UibcTouchChannel.setPictureSize(1920, 1200)
+                val firstWrite = writes.poll(2, TimeUnit.SECONDS) ?: error("descriptor not queued")
+                val generation = UibcTouchChannel.inputGeneration()
+                assertThat(UibcTouchChannel.canForwardInput(keyboard)).isTrue()
+                assertThat(UibcTouchChannel.canForwardInput(mouse)).isTrue()
+                assertThat(UibcTouchChannel.submitKey(0xE1, true, generation)).isTrue()
+                assertThat(UibcTouchChannel.submitKey(0x04, true, generation)).isTrue()
+                val pressed = UibcMouseInput(7, -300, 640, -2, 3)
+                assertThat(UibcTouchChannel.submitMouse(pressed, generation)).isTrue()
+                val contacts = List(10) { UibcContact(it, 100 + it, 200, tip = true) }
+                UibcTouchChannel.submit(contacts)
+
+                firstWrite.run()
+                while (writes.isNotEmpty()) writes.remove().run()
+                val input = DataInputStream(socket.getInputStream())
+                fun expect(type: Int, usage: Int, payload: ByteArray) {
+                    assertThat(readPacket(input)).isEqualTo(UibcPackets.hidcPacket(type, usage, payload))
+                }
+                fun initialReports() {
+                    expect(touch, 1, UibcPackets.digitizerDescriptor(1920, 1200, touch, mode, physical))
+                    expect(keyboard, 1, UibcPackets.keyboardDescriptor())
+                    expect(mouse, 1, UibcPackets.mouseDescriptor())
+                    expect(keyboard, 0, ByteArray(8))
+                    expect(mouse, 0, ByteArray(7))
+                    expect(touch, 0, byteArrayOf(3, 10))
+                    assertTouchReport(input, emptyList())
+                }
+                initialReports()
+                expect(keyboard, 0, byteArrayOf(2, 0, 0, 0, 0, 0, 0, 0))
+                expect(keyboard, 0, byteArrayOf(2, 0, 4, 0, 0, 0, 0, 0))
+                expect(mouse, 0, UibcPackets.mouseReport(7, -300, 640, -2, 3))
+                assertTouchReport(input, contacts)
+
+                // Focus loss queues clear reports. A source disable before they run must not lose them.
+                UibcTouchChannel.releaseDesktopInput(generation)
+                assertThat(writes.size).isEqualTo(2)
+                UibcTouchChannel.setEnabled(false)
+                val queuedAfterDisable = writes.size
+                UibcTouchChannel.setPictureSize(1200, 1920)
+                UibcTouchChannel.setPictureSize(1920, 1200)
+                assertThat(writes).hasSize(queuedAfterDisable)
+                assertThat(UibcTouchChannel.submitKey(4, true, generation)).isFalse()
+                assertThat(UibcTouchChannel.submitMouse(pressed, generation)).isFalse()
+                UibcTouchChannel.setEnabled(true)
+                assertThat(UibcTouchChannel.submitKey(4, true, generation)).isFalse()
+                assertThat(UibcTouchChannel.submitMouse(pressed, generation)).isFalse()
+                while (writes.isNotEmpty()) writes.remove().run()
+                assertTouchReport(input, contacts.map { it.copy(tip = false) })
+                expect(keyboard, 0, ByteArray(8))
+                expect(mouse, 0, ByteArray(7))
+                initialReports()
+            }
+        }
+    }
+
+    @Test
+    fun focusLossDropsQueuedDesktopInputButKeepsNeutralReportsAndTouch() {
+        val writes = LinkedBlockingQueue<Runnable>()
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { writes.add(it) }
+        val touch = UibcPackets.HID_MULTI_TOUCH
+        val keyboard = UibcPackets.HID_KEYBOARD
+        val mouse = UibcPackets.HID_MOUSE
+        loopbackServer().use { listening ->
+            listening.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listening.localPort, touch, desktopHidTypes = setOf(keyboard, mouse))
+            listening.accept().use { socket ->
+                socket.soTimeout = 2_000
+                UibcTouchChannel.setPictureSize(1920, 1200)
+                val first = writes.poll(2, TimeUnit.SECONDS) ?: error("descriptor not queued")
+                val generation = UibcTouchChannel.inputGeneration()
+                val input = DataInputStream(socket.getInputStream())
+                fun drain() {
+                    while (writes.isNotEmpty()) writes.remove().run()
+                }
+                fun expect(type: Int, payload: ByteArray, usage: Int = UibcPackets.USAGE_INPUT_REPORT) {
+                    assertThat(readPacket(input)).isEqualTo(UibcPackets.hidcPacket(type, usage, payload))
+                }
+
+                assertThat(UibcTouchChannel.submitKey(4, true, generation)).isTrue()
+                assertThat(UibcTouchChannel.submitMouse(UibcMouseInput(1), generation)).isTrue()
+                first.run()
+                drain()
+                val descriptor = UibcPackets.USAGE_REPORT_DESCRIPTOR
+                expect(touch, UibcPackets.digitizerDescriptor(1920, 1200, touch), descriptor)
+                expect(keyboard, UibcPackets.keyboardDescriptor(), descriptor)
+                expect(mouse, UibcPackets.mouseDescriptor(), descriptor)
+                expect(keyboard, ByteArray(8))
+                expect(mouse, ByteArray(7))
+                assertTouchReport(input, emptyList())
+                expect(keyboard, UibcPackets.keyboardReport(setOf(4)))
+                expect(mouse, UibcPackets.mouseReport(buttons = 1))
+
+                assertThat(UibcTouchChannel.submitKey(4, false, generation)).isTrue()
+                assertThat(UibcTouchChannel.submitKey(5, true, generation)).isTrue()
+                assertThat(UibcTouchChannel.submitMouse(UibcMouseInput(2), generation)).isTrue()
+                assertThat(UibcTouchChannel.submitMouse(UibcMouseInput(0, dx = 12, wheel = 1), generation)).isTrue()
+                val finger = listOf(UibcContact(0, 10, 20, tip = true))
+                UibcTouchChannel.submit(finger)
+                UibcTouchChannel.releaseDesktopInput(generation)
+                drain()
+
+                expect(keyboard, ByteArray(8))
+                assertTouchReport(input, finger)
+                expect(keyboard, ByteArray(8))
+                expect(mouse, ByteArray(7))
+                assertThat(UibcTouchChannel.submitMouse(UibcMouseInput(0, dx = 24), generation)).isTrue()
+                drain()
+                expect(mouse, UibcPackets.mouseReport(dx = 24))
+            }
+        }
+    }
+
+    @Test
+    fun hidUsesSelectedAxesSeparatelyFromEdidInBothOrientations() {
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { it.run() }
+        val portrait = VideoMode(1280, 1920, 60)
+        val landscape = VideoMode(1920, 1280, 60)
+        val portraitSize = WfdDisplaySize.fromPixels(2000, 2800, 254f, 254f)
+        val landscapeSize = WfdDisplaySize.fromPixels(2800, 2000, 254f, 254f)
+        for (selectLandscape in listOf(true, false)) {
+            val preferred = if (selectLandscape) portrait else landscape
+            val selected = if (selectLandscape) landscape else portrait
+            val panel = if (selectLandscape) portraitSize else landscapeSize
+            val selectedSize = if (selectLandscape) landscapeSize else portraitSize
+            val caps = WfdCapabilityTable(setOf(portrait, landscape), preferred, "Mirax", touchEnabled = true, displaySize = panel)
+            val edid = caps.valueFor("wfd_display_edid").substringAfter(' ').chunked(2).map { it.toInt(16) }
+            assertThat(edid.subList(21, 23)).containsExactly(panel.widthMm / 10, panel.heightMm / 10).inOrder()
+            val session = RtspSinkSession(caps)
+            val choice = WfdVideoFormatCodec.encodeCustomFormats(setOf(selected))
+            loopbackServer().use { listening ->
+                listening.soTimeout = 3_000
+                session.handle(
+                    "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
+                        "microsoft_custom_video_formats: $choice\r\n" +
+                        "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=MultiTouch/USB; port=${listening.localPort}\r\n" +
+                        "wfd_uibc_setting: enable\r\n",
+                )
+                val mode = requireNotNull(session.selectedMode)
+                assertThat(mode).isEqualTo(selected)
+                UibcTouchChannel.open(
+                    "127.0.0.1", session.uibcPort, session.uibcHidType, enabled = session.uibcEnabled, physicalSize = panel,
+                )
+                listening.accept().use { socket ->
+                    socket.soTimeout = 2_000
+                    UibcTouchChannel.setPictureSize(mode.width, mode.height)
+                    val input = DataInputStream(socket.getInputStream())
+                    val type = UibcPackets.HID_MULTI_TOUCH
+                    val expected = UibcPackets.digitizerDescriptor(selected.width, selected.height, type, physicalSize = selectedSize)
+                    assertThat(readPacket(input)).isEqualTo(UibcPackets.hidcPacket(type, UibcPackets.USAGE_REPORT_DESCRIPTOR, expected))
+                    assertTouchReport(input, emptyList())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun disableBeforeFirstDescriptorDoesNotWriteReportsToAnUninitializedSocket() {
+        val writes = LinkedBlockingQueue<Runnable>()
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { writes.add(it) }
+        val touch = UibcPackets.HID_MULTI_TOUCH
+        val keyboard = UibcPackets.HID_KEYBOARD
+        loopbackServer().use { listening ->
+            listening.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listening.localPort, touch, desktopHidTypes = setOf(keyboard))
+            listening.accept().use { socket ->
+                socket.soTimeout = 200
+                UibcTouchChannel.setPictureSize(1920, 1200)
+                val first = writes.poll(2, TimeUnit.SECONDS) ?: error("descriptor not queued")
+                val generation = UibcTouchChannel.inputGeneration()
+                assertThat(UibcTouchChannel.submit(listOf(UibcContact(0, 10, 20, tip = true)), generation)).isTrue()
+                UibcTouchChannel.releaseCovered(setOf(0), releasePen = false, generation = generation)
+                assertThat(UibcTouchChannel.submitKey(4, true, generation)).isTrue()
+                assertThat(UibcTouchChannel.submitMouse(UibcMouseInput(1), generation)).isFalse()
+                UibcTouchChannel.setEnabled(false)
+                first.run()
+                while (writes.isNotEmpty()) writes.remove().run()
+                assertNoDataWithinTimeout(socket)
+
+                UibcTouchChannel.setEnabled(true)
+                while (writes.isNotEmpty()) writes.remove().run()
+                val input = DataInputStream(socket.getInputStream())
+                assertThat(readPacket(input)).isEqualTo(
+                    UibcPackets.hidcPacket(touch, 1, UibcPackets.digitizerDescriptor(1920, 1200, touch)),
+                )
+                assertThat(readPacket(input)).isEqualTo(UibcPackets.hidcPacket(keyboard, 1, UibcPackets.keyboardDescriptor()))
+                assertThat(readPacket(input)).isEqualTo(UibcPackets.hidcPacket(keyboard, 0, ByteArray(8)))
+                assertTouchReport(input, emptyList())
             }
         }
     }
@@ -1140,7 +1365,7 @@ class UibcTouchChannelTest {
                 )
                 assertTouchReport(input, emptyList())
                 // Mid-session type change to independent type-2 collections.
-                UibcTouchChannel.setHidType(UibcPackets.HID_SINGLE_TOUCH)
+                UibcTouchChannel.setHidDevices(UibcPackets.HID_SINGLE_TOUCH)
                 // Descriptor re-sent with every type-2 collection initialized.
                 assertThat(readPacket(input)).isEqualTo(
                     UibcPackets.hidcPacket(
@@ -1152,7 +1377,73 @@ class UibcTouchChannelTest {
                 assertTypeTwoTouchReports(input, emptyList())
                 assertTypeTwoPenReport(input, UibcPenContact(0, 0, tip = false, inRange = false))
                 // Redundant setHidType is a no-op.
-                UibcTouchChannel.setHidType(UibcPackets.HID_SINGLE_TOUCH)
+                UibcTouchChannel.setHidDevices(UibcPackets.HID_SINGLE_TOUCH)
+                assertNoDataWithinTimeout(socket)
+            }
+        }
+    }
+
+    @Test
+    fun samePortHidChangeDropsQueuedActiveDigitizerInputButKeepsLifts() =
+        assertSamePortHidChangeKeepsLifts(disable = false)
+
+    @Test
+    fun samePortHidChangeAndDisableDropsQueuedActiveDigitizerInputButKeepsLifts() =
+        assertSamePortHidChangeKeepsLifts(disable = true)
+
+    private fun assertSamePortHidChangeKeepsLifts(disable: Boolean) {
+        val writes = LinkedBlockingQueue<Runnable>()
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { writes.add(it) }
+        val touch = UibcPackets.HID_MULTI_TOUCH
+        val keyboard = UibcPackets.HID_KEYBOARD
+        loopbackServer().use { listening ->
+            listening.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listening.localPort, touch)
+            listening.accept().use { socket ->
+                socket.soTimeout = 2_000
+                UibcTouchChannel.setPictureSize(1920, 1080)
+                val descriptor = writes.poll(2, TimeUnit.SECONDS) ?: error("descriptor not queued")
+                assertThat(UibcTouchChannel.canForwardInput()).isTrue()
+                descriptor.run()
+                while (writes.isNotEmpty()) writes.remove().run()
+                val input = DataInputStream(socket.getInputStream())
+                readPacket(input)
+                assertTouchReport(input, emptyList())
+
+                val generation = UibcTouchChannel.inputGeneration()
+                val first = UibcContact(0, 10, 20, tip = true)
+                val second = UibcContact(1, 30, 40, tip = true)
+                val pen = UibcPenContact(50, 60, tip = true, inRange = true, pressure = 800)
+                assertThat(UibcTouchChannel.submit(listOf(first, second), generation)).isTrue()
+                assertThat(UibcTouchChannel.submitPen(pen, generation)).isTrue()
+                while (writes.isNotEmpty()) writes.remove().run()
+                assertTouchReport(input, listOf(first, second))
+                assertThat(readPacket(input)).isEqualTo(UibcPackets.hidcPacket(touch, 0, UibcPackets.penReport(pen)))
+
+                assertThat(UibcTouchChannel.submit(listOf(first.copy(x = 11), second), generation)).isTrue()
+                assertThat(UibcTouchChannel.submitPen(pen.copy(x = 51), generation)).isTrue()
+                val hover = pen.copy(x = 52, tip = false, pressure = 0)
+                assertThat(UibcTouchChannel.submitPen(hover, generation)).isTrue()
+                UibcTouchChannel.releaseCovered(setOf(first.id), releasePen = false, generation = generation)
+                assertThat(UibcTouchChannel.submit(listOf(second), generation)).isTrue()
+                if (disable) UibcTouchChannel.setEnabled(false)
+                UibcTouchChannel.setHidDevices(null, setOf(keyboard))
+                assertThat(UibcTouchChannel.inputGeneration()).isGreaterThan(generation)
+                while (writes.isNotEmpty()) writes.remove().run()
+
+                assertTouchReport(input, listOf(first.copy(x = 11, tip = false)))
+                assertTouchReport(input, listOf(second.copy(tip = false)))
+                assertThat(readPacket(input)).isEqualTo(
+                    UibcPackets.hidcPacket(touch, 0, UibcPackets.penReport(hover.copy(inRange = false))),
+                )
+                if (disable) {
+                    assertThat(UibcTouchChannel.canForwardInput(keyboard)).isFalse()
+                } else {
+                    assertThat(readPacket(input)).isEqualTo(UibcPackets.hidcPacket(keyboard, 1, UibcPackets.keyboardDescriptor()))
+                    assertThat(readPacket(input)).isEqualTo(UibcPackets.hidcPacket(keyboard, 0, UibcPackets.keyboardReport(emptySet())))
+                }
+                socket.soTimeout = 200
                 assertNoDataWithinTimeout(socket)
             }
         }

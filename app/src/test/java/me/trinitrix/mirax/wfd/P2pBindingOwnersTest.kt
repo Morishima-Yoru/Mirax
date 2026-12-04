@@ -1,16 +1,26 @@
 package me.trinitrix.mirax.wfd
 
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
+import me.trinitrix.mirax.session.SessionAction
+import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.session.WfdAdvertiseCommand
+import me.trinitrix.mirax.session.WfdOwner
 import me.trinitrix.mirax.wfd.rtsp.MpegTsDepacketizer
 import me.trinitrix.mirax.wfd.rtsp.RtcpChannel
+import me.trinitrix.mirax.wfd.rtsp.WfdVideoFormatCodec
 import org.junit.After
 import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.net.SocketException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Real owner attempts/initialization, with only their native operations replaced. */
 class P2pBindingOwnersTest {
@@ -22,6 +32,8 @@ class P2pBindingOwnersTest {
     private val oldRtpRunner = sink.rtpReaderRunner
     private val oldRtspBinder = sink.bindRtspSocket
     private val oldReporter = sink.bindingReporter
+    private val oldConnectionPost = sink.postConnectionEvent
+    private val oldConnectionDelivery = sink.deliverConnectionEvent
     private val oldUibcFactory = UibcTouchChannel.socketFactory
     private val oldUibcRunner = UibcTouchChannel.openRunner
     private val oldUibcBinder = UibcTouchChannel.bindSocket
@@ -54,6 +66,8 @@ class P2pBindingOwnersTest {
         sink.rtpReaderRunner = oldRtpRunner
         sink.bindRtspSocket = oldRtspBinder
         sink.bindingReporter = oldReporter
+        sink.postConnectionEvent = oldConnectionPost
+        sink.deliverConnectionEvent = oldConnectionDelivery
         UibcTouchChannel.socketFactory = oldUibcFactory
         UibcTouchChannel.openRunner = oldUibcRunner
         UibcTouchChannel.bindSocket = oldUibcBinder
@@ -203,8 +217,13 @@ class P2pBindingOwnersTest {
         val socket = BindingTcpFixture(native)
         UibcTouchChannel.socketFactory = { socket }
         UibcTouchChannel.bindSocket = { native.bind() }
-        UibcTouchChannel.open("192.0.2.1", 50000, UibcPackets.HID_SINGLE_TOUCH)
+        UibcTouchChannel.open(
+            "192.0.2.1", 50000, UibcPackets.HID_SINGLE_TOUCH,
+            desktopHidTypes = setOf(UibcPackets.HID_KEYBOARD, UibcPackets.HID_MOUSE),
+        )
         UibcTouchChannel.setPictureSize(1920, 1200)
+        assertThat(UibcTouchChannel.canForwardInput(UibcPackets.HID_KEYBOARD)).isFalse()
+        assertThat(UibcTouchChannel.canForwardInput(UibcPackets.HID_MOUSE)).isFalse()
         assertThat(socket.closes).isEqualTo(1)
         assertThat(native.events).doesNotContain("connect:3000")
         assertThat(socket.output.size()).isEqualTo(0)
@@ -219,9 +238,14 @@ class P2pBindingOwnersTest {
         val socket = BindingTcpFixture(native)
         UibcTouchChannel.socketFactory = { socket }
         UibcTouchChannel.bindSocket = { native.bind() }
-        UibcTouchChannel.open("192.0.2.1", 50000, UibcPackets.HID_SINGLE_TOUCH)
+        UibcTouchChannel.open(
+            "192.0.2.1", 50000, UibcPackets.HID_SINGLE_TOUCH,
+            desktopHidTypes = setOf(UibcPackets.HID_KEYBOARD, UibcPackets.HID_MOUSE),
+        )
         UibcTouchChannel.setPictureSize(1920, 1200)
         assertThat(native.events).containsAtLeast("port-bind", "address", "interface", "tcp-no-delay", "connect:3000", "output").inOrder()
+        assertThat(UibcTouchChannel.canForwardInput(UibcPackets.HID_KEYBOARD)).isTrue()
+        assertThat(UibcTouchChannel.canForwardInput(UibcPackets.HID_MOUSE)).isTrue()
         assertThat(socket.output.size()).isGreaterThan(0)
         assertThat(UibcTouchChannel.canForwardInput()).isTrue()
         assertThat(socket.closes).isEqualTo(0)
@@ -251,6 +275,195 @@ class P2pBindingOwnersTest {
         assertThat(UibcTouchChannel.canForwardInput()).isTrue()
         assertThat(lines.filter { it.contains("binding UIBC") }.all { it.contains("epoch=") }).isTrue()
     }
+
+    @Test
+    fun retiredRtspEnable_doesNotReconfigureOrEnableReplacementUibc() {
+        val a = BindingTcpFixture(BindingPlatformFixture.unknown())
+        val b = BindingTcpFixture(BindingPlatformFixture.unknown())
+        val aInput = BindingTcpFixture(BindingPlatformFixture.unknown())
+        val bInput = BindingTcpFixture(BindingPlatformFixture.unknown())
+        val inputSockets = listOf(aInput, bInput).iterator()
+        sink.bindRtspSocket = { (it as BindingTcpFixture).platform.bind() }
+        UibcTouchChannel.socketFactory = { inputSockets.next() }
+        UibcTouchChannel.bindSocket = sink.bindRtspSocket
+
+        val pendingActions = LinkedBlockingQueue<Runnable>()
+        val deliveredModes = mutableListOf<VideoMode>()
+        sink.postConnectionEvent = { pendingActions.add(it) }
+        sink.deliverConnectionEvent = { action ->
+            if (action is SessionAction.SourceSelectedMode) deliveredModes.add(action.mode)
+        }
+        val initialMode = VideoMode(1680, 1000, 60)
+        val aMode = VideoMode(1600, 1000, 60)
+        val bMode = VideoMode(1920, 1088, 60)
+        val command = WfdAdvertiseCommand(WfdOwner.HELPER, "Mirax UIBC owner", setOf(initialMode, aMode, bMode))
+
+        val oldRead = CountDownLatch(1)
+        val resumeOld = CountDownLatch(1)
+        val configureA = setParameters(
+            3, selectMode(initialMode) + "wfd_uibc_capability: hidc_cap_list=MultiTouch/USB, Mouse/USB; port=50000\r\n",
+        )
+        val lateEnable = setParameters(4, selectMode(aMode) + "wfd_uibc_setting: enable\r\n").inputStream()
+        a.input = object : ByteArrayInputStream(configureA) {
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                val bytes = super.read(buffer, offset, length)
+                if (bytes >= 0) return bytes
+                oldRead.countDown()
+                assertThat(resumeOld.await(10, TimeUnit.SECONDS)).isTrue()
+                return lateEnable.read(buffer, offset, length)
+            }
+        }
+        assertThat(sink.dialAttempt("192.0.2.1", activeGeneration, 1, a)).isSameInstanceAs(a)
+        val oldRun = FutureTask { sink.serve(a, command, activeGeneration, null) }
+        val worker = Thread(oldRun, "mirax-retired-uibc-test").apply { isDaemon = true; start() }
+        try {
+            assertThat(oldRead.await(5, TimeUnit.SECONDS)).isTrue()
+            assertThat(aInput.isConnected).isTrue()
+            sink.transportLifetime.cancel(UibcTouchChannel::close)
+            val replacementGen = sink.transportLifetime.beginGeneration()
+            val configureB = setParameters(
+                3, selectMode(bMode) + "wfd_uibc_capability: hidc_cap_list=Keyboard/USB; port=50000\r\n" +
+                    "wfd_uibc_setting: disable\r\n",
+            )
+            b.input = object : ByteArrayInputStream(configureB) {
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    val bytes = super.read(buffer, offset, length)
+                    if (bytes >= 0) return bytes
+                    assertThat(bInput.isConnected).isTrue()
+                    val generation = UibcTouchChannel.inputGeneration()
+                    // Finish the retired pump while the replacement still owns its disabled channel.
+                    resumeOld.countDown()
+                    assertThat(oldRun.get(5, TimeUnit.SECONDS).selected).isEqualTo(aMode)
+                    // Deliver selections queued both before and after the old pump retired.
+                    while (true) { (pendingActions.poll() ?: break).run() }
+                    assertThat(deliveredModes).containsExactly(bMode)
+                    assertThat(bInput.closes).isEqualTo(0)
+                    assertThat(UibcTouchChannel.canForwardInput(UibcPackets.HID_KEYBOARD)).isFalse()
+                    assertThat(UibcTouchChannel.canForwardInput()).isFalse()
+                    assertThat(UibcTouchChannel.touchSlotLimit()).isEqualTo(0)
+                    assertThat(UibcTouchChannel.inputGeneration()).isEqualTo(generation)
+                    assertThat(bInput.output.size()).isEqualTo(0)
+                    return -1
+                }
+            }
+            assertThat(sink.dialAttempt("192.0.2.2", replacementGen, 1, b)).isSameInstanceAs(b)
+            assertThat(sink.serve(b, command, replacementGen, null).selected).isEqualTo(bMode)
+            assertThat(bInput.closes).isEqualTo(1)
+        } finally {
+            resumeOld.countDown()
+            worker.join(5_000)
+            assertThat(worker.isAlive).isFalse()
+        }
+    }
+
+    @Test
+    fun uibcPortChange_retiresOldEndpointBeforeApplyingNewHidSelection() {
+        val rtsp = BindingTcpFixture(BindingPlatformFixture.unknown())
+        val a = BindingTcpFixture(BindingPlatformFixture.unknown())
+        val b = BindingTcpFixture(BindingPlatformFixture.unknown())
+        val inputSockets = listOf(a, b).iterator()
+        sink.bindRtspSocket = { (it as BindingTcpFixture).platform.bind() }
+        UibcTouchChannel.socketFactory = { inputSockets.next() }
+        UibcTouchChannel.bindSocket = sink.bindRtspSocket
+        b.onConnect = { assertThat(a.closes).isEqualTo(1) }
+        val connectedPorts = mutableListOf<String>()
+        sink.postConnectionEvent = Runnable::run
+        sink.deliverConnectionEvent = { action ->
+            if (action is SessionAction.AppendConnectionLog && action.line.startsWith("I/MiraxSink: UIBC connected to ")) {
+                connectedPorts.add(action.line.substringAfterLast(':'))
+            }
+        }
+
+        val aMode = VideoMode(1600, 1000, 60)
+        val bMode = VideoMode(1920, 1088, 60)
+        val command = WfdAdvertiseCommand(WfdOwner.HELPER, "Mirax UIBC ports", setOf(aMode, bMode))
+        val configureA = setParameters(
+            3, selectMode(aMode) + "wfd_uibc_capability: hidc_cap_list=Mouse/USB; port=50000\r\n" +
+                "wfd_uibc_setting: enable\r\n",
+        )
+        val configureB = setParameters(
+            4, selectMode(bMode) + "wfd_uibc_capability: hidc_cap_list=Keyboard/USB; port=50001\r\n",
+        ).inputStream()
+        var aBytes = 0
+        rtsp.input = object : ByteArrayInputStream(configureA) {
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                val initial = super.read(buffer, offset, length)
+                if (initial >= 0) return initial
+                val next = configureB.read(buffer, offset, length)
+                if (next >= 0) {
+                    assertThat(a.isConnected).isTrue()
+                    assertThat(a.closes).isEqualTo(0)
+                    assertThat(UibcTouchChannel.canForwardInput(UibcPackets.HID_MOUSE)).isTrue()
+                    aBytes = a.output.size()
+                    assertThat(aBytes).isGreaterThan(0)
+                } else {
+                    assertThat(b.isConnected).isTrue()
+                    assertThat(b.closes).isEqualTo(0)
+                    assertThat(UibcTouchChannel.canForwardInput(UibcPackets.HID_MOUSE)).isFalse()
+                    assertThat(UibcTouchChannel.canForwardInput(UibcPackets.HID_KEYBOARD)).isTrue()
+                    val bBytes = b.output.size()
+                    assertThat(UibcTouchChannel.submitKey(4, true, UibcTouchChannel.inputGeneration())).isTrue()
+                    assertThat(b.output.size()).isGreaterThan(bBytes)
+                }
+                return next
+            }
+        }
+        assertThat(sink.dialAttempt("192.0.2.1", activeGeneration, 1, rtsp)).isSameInstanceAs(rtsp)
+        assertThat(sink.serve(rtsp, command, activeGeneration, null).selected).isEqualTo(bMode)
+        assertThat(connectedPorts).containsExactly("50000", "50001").inOrder()
+        assertThat(a.output.size()).isEqualTo(aBytes)
+        assertThat(a.closes).isEqualTo(1)
+        assertThat(b.closes).isEqualTo(1)
+    }
+
+    @Test
+    fun uibcCapabilityWithdrawalClosesEndpointBeforeRtspEnds() {
+        val rtsp = BindingTcpFixture(BindingPlatformFixture.unknown())
+        val uibc = BindingTcpFixture(BindingPlatformFixture.unknown())
+        sink.bindRtspSocket = { (it as BindingTcpFixture).platform.bind() }
+        UibcTouchChannel.bindSocket = sink.bindRtspSocket
+        var inputDials = 0
+        UibcTouchChannel.socketFactory = {
+            inputDials++
+            uibc
+        }
+        sink.postConnectionEvent = Runnable::run
+        sink.deliverConnectionEvent = { action ->
+            if (action is SessionAction.AppendConnectionLog) lines.add(action.line)
+        }
+
+        val mode = VideoMode(1600, 1000, 60)
+        val command = WfdAdvertiseCommand(WfdOwner.HELPER, "Mirax UIBC withdrawal", setOf(mode))
+        val configure = setParameters(
+            3, selectMode(mode) + "wfd_uibc_capability: hidc_cap_list=MultiTouch/USB, Keyboard/USB; port=50000\r\n" +
+                "wfd_uibc_setting: enable\r\n",
+        )
+        rtsp.input = (configure + setParameters(4, "wfd_uibc_capability: none\r\n")).inputStream()
+        var repliesAtClose = ""
+        uibc.onClose = {
+            assertThat(rtsp.isClosed).isFalse()
+            assertThat(uibc.output.size()).isGreaterThan(0)
+            assertThat(UibcTouchChannel.canForwardInput()).isFalse()
+            assertThat(UibcTouchChannel.canForwardInput(UibcPackets.HID_KEYBOARD)).isFalse()
+            repliesAtClose = rtsp.output.toString(Charsets.US_ASCII)
+        }
+        assertThat(sink.dialAttempt("192.0.2.1", activeGeneration, 1, rtsp)).isSameInstanceAs(rtsp)
+        assertThat(sink.serve(rtsp, command, activeGeneration, null).selected).isEqualTo(mode)
+        val withdrawalReply = "RTSP/1.0 200 OK\r\nCSeq: 4\r\n"
+        assertWithMessage(lines.joinToString("\n")).that(rtsp.output.toString(Charsets.US_ASCII)).contains(withdrawalReply)
+        assertThat(repliesAtClose).contains("RTSP/1.0 200 OK\r\nCSeq: 3\r\n")
+        assertThat(repliesAtClose).doesNotContain(withdrawalReply)
+        assertThat(inputDials).isEqualTo(1)
+        assertThat(uibc.closes).isEqualTo(1)
+    }
+
+    private fun setParameters(cseq: Int, body: String): ByteArray = (
+        "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\n" +
+            "CSeq: $cseq\r\nContent-Length: ${body.length}\r\n\r\n" + body
+        ).toByteArray(Charsets.US_ASCII)
+
+    private fun selectMode(mode: VideoMode): String =
+        "microsoft_custom_video_formats: ${WfdVideoFormatCodec.encodeCustomFormats(setOf(mode))}\r\n"
 
     @Test
     fun uibcOldCloseHandle_preservesReplacementAndAllowsCurrentClose() {
@@ -440,6 +653,9 @@ class P2pBindingOwnersTest {
         sink.bindRtspSocket = { native.bind() }
         assertThat(sink.dialAttempt("192.0.2.1", activeGeneration, 1, rtsp)).isSameInstanceAs(rtsp)
         assertThat(sink.handoffRtsp(rtsp, activeGeneration)).isTrue()
+        val endedByUser = SinkConnectionController::class.java.getDeclaredField("endedByUser")
+            .apply { isAccessible = true }.get(sink) as AtomicBoolean
+        val previousEndedByUser = endedByUser.get()
 
         val candidate = BindingUdpFixture(BindingPlatformFixture.unknown().apply { isTcp = false })
         val oldFactory = sink.rtcpChannel.socketFactory
@@ -464,6 +680,8 @@ class P2pBindingOwnersTest {
             assertThat(candidate.closes).isEqualTo(1)
             assertThat(readers).hasSize(readersBefore)
         } finally {
+            // The real group watcher clears this flag after observing the drop.
+            endedByUser.set(previousEndedByUser)
             sink.rtcpChannel.socketFactory = oldFactory
             sink.rtcpChannel.readerRunner = oldReaderRunner
             sink.rtcpChannel.stop()

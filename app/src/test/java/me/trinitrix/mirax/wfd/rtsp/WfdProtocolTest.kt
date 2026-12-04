@@ -2,6 +2,8 @@ package me.trinitrix.mirax.wfd.rtsp
 
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.UibcPackets
+import me.trinitrix.mirax.wfd.WfdDisplaySize
 import org.junit.Test
 import java.nio.charset.StandardCharsets
 import java.util.Arrays
@@ -164,6 +166,15 @@ class WfdProtocolTest {
     fun uibcCapabilityIsNone() {
         val caps = WfdCapabilityTable(defaults, foldPreferred, "Mirax")
         assertThat(caps.valueFor("wfd_uibc_capability")).isEqualTo("none")
+        val session = RtspSinkSession(caps)
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n\r\n" +
+                "wfd_uibc_capability: hidc_cap_list=Keyboard/USB, Mouse/USB; port=50010\r\n" +
+                "wfd_uibc_setting: enable\r\n",
+        )
+        assertThat(session.uibcPort).isEqualTo(-1)
+        assertThat(session.uibcDesktopHidTypes).isEmpty()
+        assertThat(session.uibcEnabled).isFalse()
     }
 
     @Test
@@ -262,18 +273,72 @@ class WfdProtocolTest {
     @Test
     fun touchEnabled_advertisesHidcAndReadsSourcePort() {
         val caps = WfdCapabilityTable(defaults, foldPreferred, "Mirax", touchEnabled = true)
-        assertThat(caps.valueFor("wfd_uibc_capability")).isEqualTo(
-            "input_category_list=HIDC; generic_cap_list=none; " +
-                "hidc_cap_list=SingleTouch/USB, MultiTouch/USB; port=none",
-        )
         val session = RtspSinkSession(caps)
+        val answer = session.handle(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\nwfd_uibc_capability\r\n",
+        ).single()
+        assertThat(answer).contains(
+            "wfd_uibc_capability: input_category_list=HIDC; generic_cap_list=none; " +
+                "hidc_cap_list=Keyboard/USB, Mouse/USB, SingleTouch/USB, MultiTouch/USB; port=none\r\n",
+        )
         session.handle(
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n" +
                 "Content-Type: text/parameters\r\nContent-Length: 80\r\n\r\n" +
                 "wfd_uibc_capability: input_category_list=HIDC; port=50123\r\n",
         )
         assertThat(session.uibcPort).isEqualTo(50123)
-        assertThat(session.uibcHidType).isEqualTo(3)
+        assertThat(session.uibcHidType).isEqualTo(UibcPackets.HID_MULTI_TOUCH)
+        assertThat(session.uibcDesktopHidTypes).isEmpty()
+    }
+
+    @Test
+    fun uibcSelectsOnlyExplicitUsbTypesAndAllowsDesktopOnly() {
+        val session = RtspSinkSession(WfdCapabilityTable(defaults, foldPreferred, "Mirax", touchEnabled = true))
+        fun select(list: String, category: String = "HIDC") = session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n\r\n" +
+                "wfd_uibc_capability: input_category_list=$category; hidc_cap_list=$list; port = 50010\r\n",
+        )
+        select(" keyboard / usb, Mouse/USB, SingleTouch/BT, MultiTouch/USB, Other/USB ")
+        assertThat(session.uibcPort).isEqualTo(50010)
+        assertThat(session.uibcHidType).isEqualTo(UibcPackets.HID_MULTI_TOUCH)
+        assertThat(session.uibcDesktopHidTypes).containsExactly(UibcPackets.HID_KEYBOARD, UibcPackets.HID_MOUSE)
+
+        select("Keyboard/USB, Mouse/BT")
+        assertThat(session.uibcPort).isEqualTo(50010)
+        assertThat(session.uibcHidType).isNull()
+        assertThat(session.uibcDesktopHidTypes).containsExactly(UibcPackets.HID_KEYBOARD)
+
+        select("OtherKeyboard/USB, Mouse/USB2, MultiTouch/BT")
+        assertThat(session.uibcPort).isEqualTo(-1)
+        assertThat(session.uibcDesktopHidTypes).isEmpty()
+        select("Keyboard/USB", category = "GENERIC")
+        assertThat(session.uibcPort).isEqualTo(-1)
+        assertThat(session.uibcDesktopHidTypes).isEmpty()
+    }
+
+    @Test
+    fun explicitUibcCapabilityWithdrawalClearsPortAndDevices() {
+        val session = RtspSinkSession(WfdCapabilityTable(defaults, foldPreferred, "Mirax", touchEnabled = true))
+        val set = "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n\r\n"
+        for (withdrawal in listOf("NoNe", "input_category_list=none", "hidc_cap_list=none", "port=none")) {
+            session.handle(
+                set + "wfd_uibc_capability: hidc_cap_list=MultiTouch/USB, Keyboard/USB; port=50010\r\n" +
+                    "wfd_uibc_setting: enable\r\n",
+            )
+            assertThat(session.uibcPort).isEqualTo(50010)
+            assertThat(session.uibcHidType).isEqualTo(UibcPackets.HID_MULTI_TOUCH)
+            assertThat(session.uibcDesktopHidTypes).containsExactly(UibcPackets.HID_KEYBOARD)
+            assertThat(session.uibcEnabled).isTrue()
+
+            assertThat(session.handle(set + "wfd_uibc_capability: $withdrawal\r\n").single())
+                .startsWith("RTSP/1.0 200 OK")
+            assertThat(session.uibcPort).isEqualTo(-1)
+            assertThat(session.uibcHidType).isNull()
+            assertThat(session.uibcDesktopHidTypes).isEmpty()
+            assertThat(session.uibcEnabled).isFalse()
+            session.handle(set + "wfd_uibc_setting: enable\r\n")
+            assertThat(session.uibcEnabled).isFalse()
+        }
     }
 
     @Test
@@ -346,24 +411,7 @@ class WfdProtocolTest {
 
     @Test
     fun sinkM15AfterPlayAndSourcePortDoesNotRequireUibcSocketToBeConnected() {
-        val session = RtspSinkSession(WfdCapabilityTable(defaults, foldPreferred, "Mirax", touchEnabled = true))
-        session.handle("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
-        session.handle("RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: org.wfa.wfd1.0\r\n\r\n")
-        val setupOut = session.handle(
-            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\n\r\n" +
-                "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=MultiTouch/USB; port=50123\r\n" +
-                "wfd_trigger_method: SETUP\r\n",
-        )
-        val setupCseq = extractCSeq(setupOut.last())
-        val playOut = session.handle(
-            "RTSP/1.0 200 OK\r\nCSeq: $setupCseq\r\nSession: 1;timeout=30\r\n" +
-                "Transport: RTP/AVP/UDP;unicast;client_port=19000-19001;server_port=5000-5001\r\n\r\n",
-        )
-        val playCseq = extractCSeq(playOut.last())
-        val idrOut = session.handle("RTSP/1.0 200 OK\r\nCSeq: $playCseq\r\nSession: 1\r\n\r\n")
-        val idrCseq = extractCSeq(idrOut.last())
-        session.handle("RTSP/1.0 200 OK\r\nCSeq: $idrCseq\r\n\r\n")
-        assertThat(session.state).isEqualTo("PLAYING")
+        val session = playingUibcSession()
         val enable = session.requestUibcEnable()
         assertThat(enable).contains("wfd_uibc_setting: enable")
         val enableCseq = extractCSeq(enable)
@@ -372,6 +420,51 @@ class WfdProtocolTest {
         assertThat(session.uibcEnabled).isTrue()
         assertThat(session.state).isEqualTo("PLAYING")
         assertThat(session.requestUibcEnable()).isEmpty()
+    }
+
+    @Test
+    fun withdrawnM15CannotEnableReselectedEndpointOnTheSamePort() {
+        val session = playingUibcSession()
+        val port = session.uibcPort
+        val enableCseq = extractCSeq(session.requestUibcEnable())
+        val set = "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: "
+        session.handle(set + "5\r\n\r\nwfd_uibc_capability: none\r\n")
+        assertThat(session.uibcPort).isEqualTo(-1)
+        session.handle(set + "6\r\n\r\nwfd_uibc_capability: hidc_cap_list=SingleTouch/USB; port=$port\r\n")
+        assertThat(session.uibcPort).isEqualTo(port)
+        assertThat(session.uibcHidType).isEqualTo(UibcPackets.HID_SINGLE_TOUCH)
+        assertThat(session.uibcEnabled).isFalse()
+        assertThat(session.requestUibcEnable()).isEmpty()
+
+        session.handle("RTSP/1.0 200 OK\r\nCSeq: $enableCseq\r\n\r\n")
+        assertThat(session.uibcEnabled).isFalse()
+        assertThat(session.state).isEqualTo("PLAYING")
+
+        val currentCseq = extractCSeq(session.requestUibcEnable())
+        assertThat(currentCseq).isNotEqualTo(enableCseq)
+        session.handle("RTSP/1.0 200 OK\r\nCSeq: $currentCseq\r\n\r\n")
+        assertThat(session.uibcEnabled).isTrue()
+    }
+
+    @Test
+    fun sourceDisableWinsOverPendingM15AndPreventsAnUnusedBootstrap() {
+        for (bootstrapSent in listOf(false, true)) {
+            val session = playingUibcSession()
+            val pendingCseq = if (bootstrapSent) extractCSeq(session.requestUibcEnable()) else null
+            val disabled = session.handle(
+                "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 5\r\n\r\nwfd_uibc_setting: disable\r\n",
+            ).single()
+            assertThat(disabled).startsWith("RTSP/1.0 200 OK\r\nCSeq: 5\r\n")
+            assertThat(session.uibcEnabled).isFalse()
+            if (pendingCseq != null) session.handle("RTSP/1.0 200 OK\r\nCSeq: $pendingCseq\r\n\r\n")
+            assertThat(session.uibcEnabled).isFalse()
+            assertThat(session.requestUibcEnable()).isEmpty()
+
+            session.handle("SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 6\r\n\r\nwfd_uibc_setting: enable\r\n")
+            assertThat(session.uibcEnabled).isTrue()
+            assertThat(session.uibcPort).isEqualTo(50123)
+            assertThat(session.requestIdr()).contains("wfd_idr_request")
+        }
     }
 
     @Test
@@ -487,6 +580,24 @@ class WfdProtocolTest {
         val vActive = (edid[59].toInt() and 0xFF) or (((edid[61].toInt() shr 4) and 0x0F) shl 8)
         assertThat(hActive).isEqualTo(2176)
         assertThat(vActive).isEqualTo(1812)
+    }
+
+    @Test
+    fun physicalSize_usesPairedAxesAndRejectsInvalidMetrics() {
+        val landscape = WfdDisplaySize.fromPixels(2400, 1600, 254f, 203.2f)
+        val portrait = WfdDisplaySize.fromPixels(1600, 2400, 203.2f, 254f)
+        assertThat(landscape.widthMm).isEqualTo(240)
+        assertThat(landscape.heightMm).isEqualTo(200)
+        assertThat(portrait.forPicture(1920, 1200)).isEqualTo(landscape)
+        assertThat(landscape.forPicture(1200, 1920)).isEqualTo(portrait)
+        for (dpi in listOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY, Float.MIN_VALUE, Float.MAX_VALUE)) {
+            assertThat(WfdDisplaySize.fromPixels(2400, 1600, dpi, 254f)).isEqualTo(WfdDisplaySize.UNKNOWN)
+            assertThat(WfdDisplaySize.fromPixels(2400, 1600, 254f, dpi)).isEqualTo(WfdDisplaySize.UNKNOWN)
+        }
+        assertThat(WfdDisplaySize.fromPixels(0, 1600, 254f, 254f)).isEqualTo(WfdDisplaySize.UNKNOWN)
+        val unknownEdid = WfdEdid.block(foldPreferred)
+        assertThat(unknownEdid.copyOfRange(21, 23)).isEqualTo(ByteArray(2))
+        assertThat(unknownEdid.copyOfRange(66, 69)).isEqualTo(ByteArray(3))
     }
 
     @Test
@@ -648,6 +759,27 @@ class WfdProtocolTest {
         )
         assertThat(session.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
         assertThat(session.formatChosen).isTrue()
+    }
+
+    /** @return a playing UIBC session with its startup IDR already acknowledged. */
+    private fun playingUibcSession(): RtspSinkSession {
+        val session = RtspSinkSession(WfdCapabilityTable(defaults, foldPreferred, "Mirax", touchEnabled = true))
+        session.handle("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
+        session.handle("RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: org.wfa.wfd1.0\r\n\r\n")
+        val setup = session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\n\r\n" +
+                "wfd_uibc_capability: input_category_list=HIDC; " +
+                "hidc_cap_list=MultiTouch/USB, Keyboard/USB, Mouse/USB; port=50123\r\n" +
+                "wfd_trigger_method: SETUP\r\n",
+        ).last()
+        val play = session.handle(
+            "RTSP/1.0 200 OK\r\nCSeq: ${extractCSeq(setup)}\r\nSession: 1;timeout=30\r\n" +
+                "Transport: RTP/AVP/UDP;unicast;client_port=19000-19001;server_port=5000-5001\r\n\r\n",
+        ).last()
+        val idr = session.handle("RTSP/1.0 200 OK\r\nCSeq: ${extractCSeq(play)}\r\nSession: 1\r\n\r\n").last()
+        session.handle("RTSP/1.0 200 OK\r\nCSeq: ${extractCSeq(idr)}\r\n\r\n")
+        assertThat(session.state).isEqualTo("PLAYING")
+        return session
     }
 
     /**

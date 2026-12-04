@@ -1,10 +1,44 @@
 package me.trinitrix.mirax.session
 
+import android.view.KeyEvent
 import com.google.common.truth.Truth.assertThat
+import me.trinitrix.mirax.wfd.UibcMouseInput
 import me.trinitrix.mirax.wfd.UibcPackets
 import org.junit.Test
 
 class PictureContactStateTest {
+    @Test
+    fun physicalKeyboardMapsPrintableNavigationEditingAndModifierKeys() {
+        val usages = mapOf(
+            KeyEvent.KEYCODE_A to 0x04, KeyEvent.KEYCODE_Z to 0x1D,
+            KeyEvent.KEYCODE_1 to 0x1E, KeyEvent.KEYCODE_9 to 0x26, KeyEvent.KEYCODE_0 to 0x27,
+            KeyEvent.KEYCODE_ENTER to 0x28, KeyEvent.KEYCODE_ESCAPE to 0x29, KeyEvent.KEYCODE_DEL to 0x2A,
+            KeyEvent.KEYCODE_TAB to 0x2B, KeyEvent.KEYCODE_SPACE to 0x2C, KeyEvent.KEYCODE_SLASH to 0x38,
+            KeyEvent.KEYCODE_DPAD_RIGHT to 0x4F, KeyEvent.KEYCODE_DPAD_LEFT to 0x50,
+            KeyEvent.KEYCODE_DPAD_DOWN to 0x51, KeyEvent.KEYCODE_DPAD_UP to 0x52,
+            KeyEvent.KEYCODE_CTRL_LEFT to 0xE0, KeyEvent.KEYCODE_SHIFT_LEFT to 0xE1,
+            KeyEvent.KEYCODE_ALT_LEFT to 0xE2, KeyEvent.KEYCODE_META_LEFT to 0xE3,
+            KeyEvent.KEYCODE_CTRL_RIGHT to 0xE4, KeyEvent.KEYCODE_SHIFT_RIGHT to 0xE5,
+            KeyEvent.KEYCODE_ALT_RIGHT to 0xE6, KeyEvent.KEYCODE_META_RIGHT to 0xE7,
+        )
+        usages.forEach { (key, usage) -> assertThat(pictureKeyboardUsage(key)).isEqualTo(usage) }
+        assertThat(pictureKeyboardUsage(KeyEvent.KEYCODE_BACK)).isNull()
+        assertThat(pictureKeyboardUsage(KeyEvent.KEYCODE_HOME)).isNull()
+    }
+
+    @Test
+    fun mouseUsesRelativeMotionAndDoesNotReplayAnOldPressAfterReset() {
+        val mouse = PictureMouseState()
+        assertThat(mouse.sample(10f, 20f, 0, 0, 0.5f, -0.5f)).isEqualTo(UibcMouseInput(0))
+        assertThat(mouse.sample(12f, 17f, 3, 2, 0.5f, -0.5f)).isEqualTo(UibcMouseInput(2, 2, -3, 1, -1))
+        assertThat(mouse.sample(12f, 17f, 7, 4, 0f, 0f)).isEqualTo(UibcMouseInput(6))
+        assertThat(mouse.isCovered { x, y -> x == 12f && y == 17f }).isTrue()
+        mouse.reset()
+        assertThat(mouse.sample(100f, 200f, 7, 0, 0f, 0f)).isEqualTo(UibcMouseInput(0))
+        assertThat(mouse.sample(100f, 200f, 1, 1, 0f, 0f)).isEqualTo(UibcMouseInput(1))
+        assertThat(mouse.sample(100f, 200f, 0, 0, 0f, 0f)).isEqualTo(UibcMouseInput(0))
+    }
+
     @Test
     fun touchOutsidePictureReleasesSlotUntilPointerIsLifted() {
         val contacts = PictureContactState(2)
@@ -212,26 +246,27 @@ class PictureContactStateTest {
     @Test
     fun elevenFingersRequireLiftBeforeAnOverflowPointerCanUseAFreedSlot() {
         val contacts = PictureContactState(UibcPackets.MAX_CONTACTS)
+        val slotLimit = UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH)
         repeat(UibcPackets.MAX_CONTACTS) { pointerId ->
-            contacts.touchDown(pointerId, insidePicture = true)
+            contacts.touchDown(pointerId, insidePicture = true, slotLimit = slotLimit)
             assertThat(contacts.touchSlot(pointerId)).isEqualTo(pointerId)
         }
         val overflowPointerId = UibcPackets.MAX_CONTACTS
-        contacts.touchDown(overflowPointerId, insidePicture = true)
+        contacts.touchDown(overflowPointerId, insidePicture = true, slotLimit = slotLimit)
         assertThat(contacts.touchSlot(overflowPointerId)).isNull()
 
         contacts.touchUp(0)
         assertThat(contacts.touchMove(overflowPointerId, true, 10f, 10f)).isNull()
-        contacts.touchDown(overflowPointerId, insidePicture = true)
+        contacts.touchDown(overflowPointerId, insidePicture = true, slotLimit = slotLimit)
         assertThat(contacts.touchSlot(overflowPointerId)).isNull()
 
         contacts.touchUp(overflowPointerId)
-        contacts.touchDown(overflowPointerId, insidePicture = true)
+        contacts.touchDown(overflowPointerId, insidePicture = true, slotLimit = slotLimit)
         assertThat(contacts.touchSlot(overflowPointerId)).isEqualTo(0)
     }
 
     @Test
-    fun diagnosticTwoContactDescriptorNeverAllocatesAnUnreportedThirdSlot() {
+    fun explicitSlotLimitNeverAllocatesAnUnreportedThirdSlot() {
         val contacts = PictureContactState(UibcPackets.MAX_CONTACTS)
         repeat(3) { pointerId ->
             contacts.touchDown(pointerId, insidePicture = true, slotLimit = 2)

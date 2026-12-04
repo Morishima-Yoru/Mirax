@@ -2,16 +2,18 @@ package me.trinitrix.mirax.wfd
 
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.session.PictureTouchMap
+import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
 import org.junit.Test
 
 class UibcPacketsTest {
     @Test
     fun touchDescriptor_inputMaximum_declaresCountMaximumAsInputWithoutFeature() {
-        val contacts = 2
-        val descriptor = UibcPackets.touchDescriptor(
+        val contacts = 10
+        val descriptor = UibcPackets.digitizerDescriptor(
             1920,
             1080,
-            contacts,
+            UibcPackets.HID_MULTI_TOUCH,
             maximumMode = UibcPackets.ContactMaximumMode.INPUT_REPORT,
         )
         assertThat(indexOf(
@@ -27,13 +29,15 @@ class UibcPacketsTest {
 
     @Test
     fun contactMaximumReport_carriesTheMaximumContactCount() {
-        assertThat(UibcPackets.contactMaximumReport(2)).isEqualTo(byteArrayOf(0x03, 0x02))
+        assertThat(UibcPackets.contactMaximumReport(UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH)))
+            .isEqualTo(byteArrayOf(0x03, 0x0A))
     }
 
     @Test
-    fun hidTypeContactLimit_coversAllCallerSlotsOnTypeTwo() {
-        assertThat(UibcPackets.maxContacts(UibcPackets.HID_SINGLE_TOUCH)).isEqualTo(UibcPackets.MAX_CONTACTS)
-        assertThat(UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH)).isEqualTo(2)
+    fun hidTypeContactLimit_coversAllCallerSlotsOnEitherDigitizer() {
+        assertThat(UibcPackets.maxContacts(UibcPackets.HID_SINGLE_TOUCH)).isEqualTo(10)
+        assertThat(UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH)).isEqualTo(10)
+        assertThat(UibcPackets.maxContacts(null)).isEqualTo(0)
     }
 
     @Test
@@ -87,13 +91,15 @@ class UibcPacketsTest {
     }
 
     @Test
-    fun typeThreeDiagnostic_keepsItsPackedDescriptorAndReports() {
-        assertThat(UibcPackets.digitizerDescriptor(1920, 1080, UibcPackets.HID_MULTI_TOUCH))
-            .isEqualTo(UibcPackets.touchDescriptor(1920, 1080, 2))
-        val contacts = listOf(UibcContact(1, 100, 200, true))
-        val reports = UibcPackets.touchReports(contacts, UibcPackets.HID_MULTI_TOUCH, scanTimeUs100 = 5)
-        assertThat(reports).hasSize(1)
-        assertThat(reports.single()).isEqualTo(UibcPackets.touchReport(contacts, 2, scanTimeUs100 = 5))
+    fun typeThreeDescriptorAndPackedReportCoverTenContacts() {
+        val type = UibcPackets.HID_MULTI_TOUCH
+        val descriptor = UibcPackets.digitizerDescriptor(1920, 1080, type)
+        assertThat(descriptor).isEqualTo(UibcPackets.touchDescriptor(1920, 1080, 10))
+        assertThat(reportBits(descriptor, reportId = 1, feature = false)).isEqualTo(63 * 8)
+        val contacts = List(10) { UibcContact(it, 100 + it, 200, it != 9) }.reversed()
+        val report = UibcPackets.touchReports(contacts, type, scanTimeUs100 = 0x1234).single()
+        assertThat(report).hasLength(64)
+        assertThat(report.copyOfRange(55, 64)).isEqualTo(byteArrayOf(6, 9, 109, 0, 200.toByte(), 0, 0x34, 0x12, 10))
     }
 
     @Test
@@ -105,12 +111,36 @@ class UibcPacketsTest {
             ),
             maxContacts = UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH),
         )
-        assertThat(report.size).isEqualTo(1 + 2 * 6 + 3)
+        assertThat(report.size).isEqualTo(64)
         assertThat(report[1].toInt()).isEqualTo(0x07)
         assertThat(report[2].toInt()).isEqualTo(0)
         assertThat(report[7].toInt()).isEqualTo(0x07)
         assertThat(report[8].toInt()).isEqualTo(1)
         assertThat(report.last().toInt()).isEqualTo(2)
+    }
+
+    @Test
+    fun keyboardDescriptorAndReportsAgreeOnModifiersKeySlotsAndRollover() {
+        val descriptor = UibcPackets.keyboardDescriptor()
+        assertThat(reportBits(descriptor, reportId = 0, feature = false)).isEqualTo(64)
+        assertThat(indexOf(descriptor, byteArrayOf(0x05, 7, 0x19, 0xE0.toByte(), 0x29, 0xE7.toByte())))
+            .isGreaterThan(0)
+        val pressed = linkedSetOf(0xE0, 0xE1, 0xE6, 0xE7, 4, 0x52)
+        assertThat(UibcPackets.keyboardReport(pressed)).isEqualTo(byteArrayOf(0xC3.toByte(), 0, 4, 0x52, 0, 0, 0, 0))
+        assertThat(UibcPackets.keyboardReport((4..10).toSet() + 0xE2)).isEqualTo(byteArrayOf(4, 0, 1, 1, 1, 1, 1, 1))
+        assertThat(UibcPackets.keyboardReport(emptySet())).isEqualTo(ByteArray(8))
+    }
+
+    @Test
+    fun mouseDescriptorAndReportAgreeOnButtonsSignedMotionAndBothScrollAxes() {
+        val descriptor = UibcPackets.mouseDescriptor()
+        assertThat(reportBits(descriptor, reportId = 0, feature = false)).isEqualTo(56)
+        assertThat(indexOf(descriptor, byteArrayOf(0x05, 0x0C, 0x0A, 0x38, 0x02, 0x81.toByte(), 0x06)))
+            .isGreaterThan(0)
+        assertThat(UibcPackets.mouseReport(0x0F, -300, 640, -2, 3))
+            .isEqualTo(byteArrayOf(0x07, 0xD4.toByte(), 0xFE.toByte(), 0x80.toByte(), 0x02, -2, 3))
+        assertThat(UibcPackets.mouseReport(0, -40000, 40000, -200, 200))
+            .isEqualTo(byteArrayOf(0, 1, 0x80.toByte(), 0xFF.toByte(), 0x7F, -127, 127))
     }
 
     @Test
@@ -148,7 +178,8 @@ class UibcPacketsTest {
 
     @Test
     fun touchDescriptor_for1080pOneContact_matchesTheDigitizerCollection() {
-        val descriptor = UibcPackets.touchDescriptor(1920, 1080, maxContacts = 1)
+        val size = WfdDisplaySize.fromPixels(1460, 1220, 254f, 254f)
+        val descriptor = UibcPackets.touchDescriptor(1920, 1080, maxContacts = 1, physicalSize = size)
         assertThat(descriptor).isEqualTo(
             byteArrayOf(
                 // Touch Screen (Report ID 1)
@@ -282,7 +313,16 @@ class UibcPacketsTest {
 
     @Test
     fun touchDescriptor_allTouchAndPenCoordinatesHaveEdidPhysicalDimensionsInMillimeters() {
-        val descriptor = UibcPackets.touchDescriptor(1812, 2176, maxContacts = 10)
+        val mode = VideoMode(1920, 1200, 60)
+        val portrait = WfdDisplaySize.fromPixels(2000, 2800, 254f, 254f)
+        val caps = WfdCapabilityTable(setOf(mode), mode, "Mirax", displaySize = portrait)
+        val edid = caps.valueFor("wfd_display_edid").substringAfter(' ').chunked(2).map { it.toInt(16) }
+        assertThat(edid.subList(21, 23)).containsExactly(28, 20).inOrder()
+        assertThat(edid.subList(66, 69)).containsExactly(24, 200, 0x10).inOrder()
+        val descriptor = UibcPackets.digitizerDescriptor(
+            mode.width, mode.height, UibcPackets.HID_MULTI_TOUCH,
+            physicalSize = portrait.forPicture(mode.width, mode.height),
+        )
         var index = 0
         var page = 0
         var usage = 0
@@ -307,7 +347,7 @@ class UibcPacketsTest {
                 0x64 -> unit = value
                 0x80 -> if (page == 1 && (usage == 0x30 || usage == 0x31)) {
                     assertThat(physicalMinimum).isEqualTo(0)
-                    assertThat(physicalMaximum).isEqualTo(if (usage == 0x30) 146 else 122)
+                    assertThat(physicalMaximum).isEqualTo(if (usage == 0x30) 280 else 200)
                     assertThat(unitExponent).isEqualTo(-1)
                     assertThat(unit).isEqualTo(0x11)
                     coordinates++

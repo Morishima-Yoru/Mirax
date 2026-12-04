@@ -4,6 +4,8 @@ import android.graphics.Rect
 import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.MotionEvent.ACTION_CANCEL
 import android.view.MotionEvent.ACTION_DOWN
@@ -93,6 +95,30 @@ class MiraxMultiTouchInjectionTest {
                 }
             }
         }
+    }
+
+    /** Dispatches only to the captured projection; host delivery is a separate assertion. */
+    @Test
+    fun injectKeyboardAndMouse_throughPictureActivitySurface() {
+        val activity = awaitConnectedActivity()
+        SystemClock.sleep(injectionDelayMs())
+        val stream = onMain { captureSurfaceStream(activity) }
+        val pointer = Pointer(0, stream.visibleBounds.exactCenterX(), stream.visibleBounds.exactCenterY(), MotionEvent.TOOL_TYPE_MOUSE)
+        val time = SystemClock.uptimeMillis()
+        val mouse = listOf(pointer)
+        inject(stream, time, MotionEvent.ACTION_HOVER_ENTER, pointer.id, mouse)
+        pointer.x += stream.visibleBounds.width() / 20f
+        inject(stream, time, MotionEvent.ACTION_HOVER_MOVE, pointer.id, mouse)
+        for (button in listOf(MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_TERTIARY)) {
+            inject(stream, time, ACTION_DOWN, pointer.id, mouse, buttons = button)
+            inject(stream, time, ACTION_UP, pointer.id, mouse)
+        }
+        inject(stream, time, MotionEvent.ACTION_SCROLL, pointer.id, mouse, wheel = 1f, pan = 1f)
+        injectKey(stream, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT)
+        injectKey(stream, time, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A)
+        injectKey(stream, time, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A)
+        injectKey(stream, time, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT)
+        Log.i(TAG, "UI_HIDC_INPUT_DISPATCHED")
     }
 
     @Test
@@ -588,38 +614,75 @@ class MiraxMultiTouchInjectionTest {
      * @param changedId pointer whose contact state changes
      * @param pointers screen-space contacts restricted to the captured viewport
      */
-    private fun inject(stream: SurfaceStream, downTime: Long, action: Int, changedId: Int, pointers: List<Pointer>) {
+    private fun inject(
+        stream: SurfaceStream,
+        downTime: Long,
+        action: Int,
+        changedId: Int,
+        pointers: List<Pointer>,
+        buttons: Int = 0,
+        wheel: Float = 0f,
+        pan: Float = 0f,
+    ) = dispatchToCapturedSurface(stream) {
+        val mouse = pointers.singleOrNull()?.toolType == MotionEvent.TOOL_TYPE_MOUSE
+        if (mouse) requireDesktopInput(UibcPackets.HID_MOUSE)
+        val properties = pointers.map { pointer ->
+            PointerProperties().apply { id = pointer.id; toolType = pointer.toolType }
+        }.toTypedArray()
+        val coords = pointers.map { pointer ->
+            localPointerCoords(stream.screenBounds, stream.visibleBounds, pointer).apply {
+                if (mouse) {
+                    setAxisValue(MotionEvent.AXIS_VSCROLL, wheel)
+                    setAxisValue(MotionEvent.AXIS_HSCROLL, pan)
+                }
+            }
+        }.toTypedArray()
+        val actionIndex = if (action == ACTION_POINTER_DOWN || action == ACTION_POINTER_UP) {
+            pointers.indexOfFirst { it.id == changedId }.also { require(it >= 0) }
+        } else {
+            0
+        }
+        val event = MotionEvent.obtain(
+            downTime, SystemClock.uptimeMillis(),
+            action or (actionIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+            pointers.size, properties, coords, 0, buttons, 1f, 1f, 0, 0,
+            if (mouse) InputDevice.SOURCE_MOUSE else InputDevice.SOURCE_TOUCHSCREEN, 0,
+        )
+        try {
+            val generic = mouse && (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE ||
+                action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_SCROLL)
+            val consumed = if (generic) stream.surface.dispatchGenericMotionEvent(event)
+                else stream.surface.dispatchTouchEvent(event)
+            assertTrue("Surface rejected action=${event.actionMasked} pointers=${event.pointerCount}", consumed)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    private fun injectKey(stream: SurfaceStream, downTime: Long, action: Int, keyCode: Int) =
+        dispatchToCapturedSurface(stream) {
+            requireDesktopInput(UibcPackets.HID_KEYBOARD)
+            val event = KeyEvent(
+                downTime, SystemClock.uptimeMillis(), action, keyCode, 0, 0,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD,
+            )
+            assertTrue("Projection rejected keyCode=$keyCode action=$action", stream.activity.dispatchKeyEvent(event))
+        }
+
+    private fun requireDesktopInput(hidType: Int) {
+        assertTrue("Projection blocks desktop HID type $hidType",
+            !MiraxApp.instance.session.snapshot().controlPanelExpanded && UibcTouchChannel.canForwardInput(hidType))
+    }
+
+    /** Apply the same focus, geometry and generation checks before every input, including cleanup. */
+    private fun dispatchToCapturedSurface(stream: SurfaceStream, dispatch: () -> Unit) {
         onMain {
             try {
                 validateSurfaceStream(stream, captureSurfaceStream(stream.activity))
-                val properties = pointers.map { pointer ->
-                    PointerProperties().apply { id = pointer.id; toolType = pointer.toolType }
-                }.toTypedArray()
-                val coords = pointers.map { pointer ->
-                    localPointerCoords(stream.screenBounds, stream.visibleBounds, pointer)
-                }.toTypedArray()
-                val actionIndex = if (action == ACTION_POINTER_DOWN || action == ACTION_POINTER_UP) {
-                    pointers.indexOfFirst { it.id == changedId }.also { require(it >= 0) }
-                } else {
-                    0
-                }
-                val event = MotionEvent.obtain(
-                    downTime, SystemClock.uptimeMillis(),
-                    action or (actionIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-                    pointers.size, properties, coords, 0, 0, 1f, 1f, 0, 0,
-                    InputDevice.SOURCE_TOUCHSCREEN, 0,
-                )
-                try {
-                    assertTrue(
-                        "dispatchTouchEvent rejected action=${event.actionMasked} pointers=${event.pointerCount}",
-                        stream.surface.dispatchTouchEvent(event),
-                    )
-                } finally {
-                    event.recycle()
-                }
+                dispatch()
             } catch (error: Throwable) {
                 stream.refused = true
-                Log.e(TAG, "Surface input refused or failed action=$action generation=${stream.generation}", error)
+                Log.e(TAG, "Surface input refused or failed generation=${stream.generation}", error)
                 throw error
             }
         }
