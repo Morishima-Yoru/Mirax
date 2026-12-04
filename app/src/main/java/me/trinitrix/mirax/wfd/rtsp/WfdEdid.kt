@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.wfd.rtsp
 
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.WfdDisplaySize
 import java.nio.charset.StandardCharsets
 
 /**
@@ -14,8 +15,6 @@ object WfdEdid {
     const val H_SYNC_WIDTH: Int = 32
     const val V_SYNC_OFFSET: Int = 3
     const val V_SYNC_WIDTH: Int = 6
-    const val H_IMAGE_MM: Int = 146
-    const val V_IMAGE_MM: Int = 122
 
     fun pixelClock10kHz(mode: VideoMode): Int {
         val hTotal = mode.width + H_BLANK
@@ -24,7 +23,11 @@ object WfdEdid {
         return ((hz + 5000L) / 10000L).toInt()
     }
 
-    fun block(mode: VideoMode, monitorName: String = "Mirax"): ByteArray {
+    fun block(
+        mode: VideoMode,
+        monitorName: String = "Mirax",
+        physicalSize: WfdDisplaySize = WfdDisplaySize.UNKNOWN,
+    ): ByteArray {
         val e = ByteArray(128)
         e[0] = 0x00
         e[1] = 0xFF.toByte()
@@ -43,8 +46,8 @@ object WfdEdid {
         e[18] = 1
         e[19] = 3
         e[20] = 0x80.toByte()
-        e[21] = 15
-        e[22] = 12
+        e[21] = ((physicalSize.widthMm + 5) / 10).toByte()
+        e[22] = ((physicalSize.heightMm + 5) / 10).toByte()
         e[23] = 120
         e[24] = 0x0A
         e[25] = 0xEE.toByte()
@@ -63,7 +66,7 @@ object WfdEdid {
             e[i + 1] = 0x01
             i += 2
         }
-        putTiming(e, 54, mode)
+        putTiming(e, 54, mode, physicalSize)
         putDescriptor(e, 72, 0xFC.toByte(), monitorName.take(13))
         putRange(e, 90)
         putDescriptorHeader(e, 108, 0x10.toByte())
@@ -75,8 +78,12 @@ object WfdEdid {
         return e
     }
 
-    fun parameterValue(mode: VideoMode, monitorName: String = "Mirax"): String {
-        val block = block(mode, monitorName)
+    fun parameterValue(
+        mode: VideoMode,
+        monitorName: String = "Mirax",
+        physicalSize: WfdDisplaySize = WfdDisplaySize.UNKNOWN,
+    ): String {
+        val block = block(mode, monitorName, physicalSize)
         val hex = StringBuilder(5 + block.size * 2)
         hex.append("0001 ")
         for (b in block) {
@@ -85,7 +92,7 @@ object WfdEdid {
         return hex.toString()
     }
 
-    private fun putTiming(e: ByteArray, o: Int, mode: VideoMode) {
+    private fun putTiming(e: ByteArray, o: Int, mode: VideoMode, size: WfdDisplaySize) {
         val clock = pixelClock10kHz(mode)
         val ha = mode.width
         val hb = H_BLANK
@@ -110,9 +117,9 @@ object WfdEdid {
             or (((hsw shr 8) and 0x03) shl 4)
             or (((vso shr 4) and 0x03) shl 2)
             or ((vsw shr 4) and 0x03)).toByte()
-        e[o + 12] = (H_IMAGE_MM and 0xFF).toByte()
-        e[o + 13] = (V_IMAGE_MM and 0xFF).toByte()
-        e[o + 14] = ((((H_IMAGE_MM shr 8) and 0x0F) shl 4) or ((V_IMAGE_MM shr 8) and 0x0F)).toByte()
+        e[o + 12] = size.widthMm.toByte()
+        e[o + 13] = size.heightMm.toByte()
+        e[o + 14] = (((size.widthMm shr 8) shl 4) or (size.heightMm shr 8)).toByte()
         e[o + 17] = 0x1E
     }
 

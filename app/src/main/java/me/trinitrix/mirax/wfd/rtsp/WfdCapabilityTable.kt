@@ -2,6 +2,7 @@ package me.trinitrix.mirax.wfd.rtsp
 
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
+import me.trinitrix.mirax.wfd.WfdDisplaySize
 
 /**
  * Capability answers for one RTSP connection. Built from the advertisement set
@@ -15,7 +16,15 @@ class WfdCapabilityTable(
     private val friendlyName: String,
     private val touchEnabled: Boolean = false,
     private val maxBitrateBps: Long = 40_000_000L,
+    displaySize: WfdDisplaySize = WfdDisplaySize.UNKNOWN,
 ) {
+    private val edidMode = preferred?.takeIf { it in modes }
+        ?: modes.firstOrNull { !WfdVideoFormatCodec.isStandardMode(it) }
+        ?: modes.maxByOrNull { it.width.toLong() * it.height }
+        ?: VideoMode(1920, 1080, 60)
+
+    private val edidSize = displaySize.forPicture(edidMode.width, edidMode.height)
+
     /**
      * Interactive (UIBC) sessions: M3 should prefer low-latency encode and always
      * surface [microsoft_max_bitrate], even when Windows omitted those names.
@@ -32,13 +41,7 @@ class WfdCapabilityTable(
             "microsoft_video_formats" -> WfdVideoFormatCodec.encodeMicrosoftHex(modes)
             "wfd_audio_codecs", "wfd2_audio_codecs" -> WfdVideoFormatCodec.audioCodecs()
             "wfd_client_rtp_ports" -> WfdVideoFormatCodec.clientRtpPorts()
-            "wfd_display_edid" -> {
-                val edidMode = preferred?.takeIf { it in modes }
-                    ?: modes.firstOrNull { !WfdVideoFormatCodec.isStandardMode(it) }
-                    ?: modes.maxByOrNull { it.width.toLong() * it.height }
-                    ?: VideoMode(1920, 1080, 60)
-                WfdEdid.parameterValue(edidMode, friendlyName.take(13).ifEmpty { "Mirax" })
-            }
+            "wfd_display_edid" -> WfdEdid.parameterValue(edidMode, friendlyName.ifEmpty { "Mirax" }, edidSize)
             "wfd_connector_type" -> "07"
             "wfd_uibc_capability" -> if (touchEnabled) UIBC_HIDC else "none"
             "wfd_idr_request_capability" -> "1"
@@ -84,6 +87,6 @@ class WfdCapabilityTable(
 
         private const val UIBC_HIDC: String =
             "input_category_list=HIDC; generic_cap_list=none; " +
-                "hidc_cap_list=SingleTouch/USB, MultiTouch/USB; port=none"
+                "hidc_cap_list=Keyboard/USB, Mouse/USB, SingleTouch/USB, MultiTouch/USB; port=none"
     }
 }
