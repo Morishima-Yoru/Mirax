@@ -21,12 +21,15 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter, deque
+from collections.abc import Callable
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 from typing import Final
 
-from trace_collector import PORT, TEMP_ROOT, collect
+from trace_collector import PORT, TEMP_ROOT, IncompleteTrace, collect
 import trace_summary
 
 
@@ -57,10 +60,46 @@ PANEL_STATUS: Final[str] = "N/A (software timestamps only; no camera)"
 LOGCAT_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*(\d+)\.(\d{3})\s+\d+\s+\d+\s+[VDIWEFA]\s+"
     r"([^:\s]+)\s*:\s*(.*)$")
-UIBC_RE: Final[re.Pattern[str]] = re.compile(r"wrote (\d+) bytes")
+UIBC_RE: Final[re.Pattern[str]] = re.compile(
+    r"wrote (\d+) bytes \(usage=(\d+)\)")
+CONTACTS_RE: Final[re.Pattern[str]] = re.compile(
+    r"writeContacts: (\d+) contacts")
+# Ten type-2 TLCs, or a packed type-3 report (2 through 10 contacts).
+TOUCH_WRITE_LENGTHS: Final[frozenset[int]] = frozenset({
+    200, *range(26, 75, 6)})
+UIBC_CLASSES: Final[tuple[str, ...]] = ("touch", "right", "wheel", "key")
+GUARD_VERSION: Final[int] = 6
+TAP_COUNT: Final[int] = 14
+TAP_DISPATCH_TIMEOUT_SECONDS: Final[int] = 6
+TAP_PACE_SECONDS: Final[float] = 1.5
+# Leave time for the ready handoff, log markers, and dispatch receipt.
+TAP_WINDOW_SECONDS: Final[int] = math.ceil(
+    TAP_COUNT * (TAP_DISPATCH_TIMEOUT_SECONDS + TAP_PACE_SECONDS)) + 60
+SURFACE_CENTER_MAX_DRIFT_PX: Final[int] = 2
+# One guarded HID report plus the trailing Android key receipt, each bounded.
+MIXED_DISPATCH_STEPS: Final[int] = 4
+MIXED_TAIL_SECONDS: Final[int] = math.ceil(
+    MIXED_DISPATCH_STEPS * (TAP_DISPATCH_TIMEOUT_SECONDS + 1)) + 20
+# Maximum Euclidean distance from the target center in physical screen pixels.
+TAP_COORD_MAX_ERROR_PX: Final[int] = 100
 SYNC_RE: Final[re.Pattern[str]] = re.compile(r"\b([BA]_\d{2})\b")
 HAND_NAME: Final[str] = "logcat_handshake.txt"
 MONO_NAME: Final[str] = "logcat_monotonic.txt"
+TAP_LOG_NAME: Final[str] = "logcat_tap.txt"
+# Phase A (~165 s) plus the Mixed tail (~48 s) must fit in the ring buffer.
+LOGCAT_BUFFER_MIB: Final[int] = 16
+
+
+def _merged_logcat(run_dir: Path) -> str:
+    """Merge logcat dumps, skipping only overlapping occurrences."""
+    lines = _read_text(run_dir / TAP_LOG_NAME).splitlines()
+    overlap = Counter(lines)
+    for line in _read_text(run_dir / MONO_NAME).splitlines():
+        if overlap[line]:
+            overlap[line] -= 1
+        else:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def _read_text(path: Path) -> str:
@@ -76,6 +115,7 @@ class UibcWriteEvent:
 
     mono_ns: int
     num_bytes: int
+    active_touch: bool
 
 
 @dataclass(frozen=True)
@@ -85,6 +125,7 @@ class LogcatEvents:
     first_rtp_mono_ns: int | None
     uibc_writes: list[UibcWriteEvent]
     sync_marks: dict[str, int]
+    tap_window_ns: tuple[int, int] | None
 
 
 @dataclass(frozen=True)
@@ -136,30 +177,45 @@ def parse_monotonic_logcat(text: str) -> LogcatEvents:
         text: Full logcat output.
 
     Returns:
-        First RTP anchor, UIBC writes, and sync marks.
+        First RTP anchor, UIBC writes, sync marks, and the tap-only window.
     """
     first_rtp: int | None = None
     writes: list[UibcWriteEvent] = []
+    contacts: deque[int] = deque()
     marks: dict[str, int] = {}
+    tap_marks: dict[str, int] = {}
     for line in text.splitlines():
         match = LOGCAT_RE.match(line)
         if match is None:
             continue
         mono = int(match.group(1)) * 1_000_000_000
         mono += int(match.group(2)) * 1_000_000
-        tag, msg = match.group(3), match.group(4)
+        tag, msg = match.group(3), match.group(4).strip()
         if tag == "MiraxSink" and "first RTP packet" in msg:
             if first_rtp is None:
                 first_rtp = mono
         elif tag == "MiraxUibc":
-            found = UIBC_RE.search(msg)
+            queued = CONTACTS_RE.fullmatch(msg)
+            found = UIBC_RE.fullmatch(msg)
+            if queued is not None:
+                contacts.append(int(queued.group(1)))
             if found is not None:
-                writes.append(UibcWriteEvent(mono, int(found.group(1))))
+                size, usage = map(int, found.groups())
+                active_touch = (usage == 0 and size in TOUCH_WRITE_LENGTHS
+                                and bool(contacts) and contacts.popleft() > 0)
+                writes.append(UibcWriteEvent(mono, size, active_touch))
+        elif tag == "MIRAX_STIM" and msg in ("TAP_START", "TAP_END"):
+            tap_marks.setdefault(msg, mono)
+            if msg == "TAP_START":
+                contacts.clear()
         elif tag == "MIRAX_SYNC":
             sync = SYNC_RE.search(msg)
             if sync is not None and sync.group(1) not in marks:
                 marks[sync.group(1)] = mono
-    return LogcatEvents(first_rtp, writes, marks)
+    start, end = tap_marks.get("TAP_START"), tap_marks.get("TAP_END")
+    tap_window = ((start, end) if start is not None and end is not None
+                  and start < end else None)
+    return LogcatEvents(first_rtp, writes, marks, tap_window)
 
 
 def _read_rows(trace_csv: Path) -> list[list[int]]:
@@ -396,7 +452,7 @@ def _report_base() -> dict[str, object]:
 def match_uibc_rtt(
     uibc_writes: list[UibcWriteEvent], spikes: list[PesFrame],
     anchor_offset_ns: int | None, *, group_gap_ms: float = 400.0,
-    max_rtt_ms: float = 1000.0,
+    max_rtt_ms: float = 1000.0, tap_window_ns: tuple[int, int] | None = None,
 ) -> dict[str, object]:
     """Match UIBC gestures to visual spikes on one Android clock.
 
@@ -406,6 +462,7 @@ def match_uibc_rtt(
         anchor_offset_ns: Logcat-to-trace offset.
         group_gap_ms: Gap splitting tap gestures.
         max_rtt_ms: Maximum round-trip window.
+        tap_window_ns: Android logcat time range reserved for taps.
 
     Returns:
         RTT report with per-stage summaries.
@@ -414,17 +471,18 @@ def match_uibc_rtt(
     if anchor_offset_ns is None:
         report.update({"status": "unanchored", "samples": 0})
         return report
-    ordered = sorted(uibc_writes, key=lambda w: w.mono_ns)
-    # Group chained writes (down+move+up) by gap; first write is gesture t0.
-    grouped: list[int] = []
-    prev: int | None = None
-    for write in ordered:
-        if prev is None or write.mono_ns - prev > group_gap_ms * 1e6:
-            grouped.append(write.mono_ns)
-        prev = write.mono_ns
+    ordered = sorted(w.mono_ns for w in uibc_writes if w.active_touch
+                     and (tap_window_ns is None
+                          or tap_window_ns[0] <= w.mono_ns < tap_window_ns[1]))
+    # Group down+move+up writes, not unrelated reports that can bridge taps.
+    grouped = [mono + anchor_offset_ns for idx, mono in enumerate(ordered)
+               if idx == 0 or mono - ordered[idx - 1] > group_gap_ms * 1e6]
+    tap_end = (tap_window_ns[1] + anchor_offset_ns
+               if tap_window_ns is not None else None)
     ranked = sorted(
         (s for s in spikes if s.first_rtp_ns is not None
-         and s.surface_rendered_ns is not None),
+         and s.surface_rendered_ns is not None
+         and (tap_end is None or s.first_rtp_ns < tap_end)),
         key=lambda s: int(s.first_rtp_ns or 0))
     to_rtp: list[float] = []
     to_pes: list[float] = []
@@ -434,11 +492,13 @@ def match_uibc_rtt(
     dwell: list[float] = []
     matched = 0
     window_ns = int(max_rtt_ms * 1e6)
-    for mono in grouped:
-        base = mono + anchor_offset_ns
+    for idx, base in enumerate(grouped):
+        next_tap = (grouped[idx + 1] if idx + 1 < len(grouped) else None)
         hit: PesFrame | None = None
         for spike in ranked:
             first = int(spike.first_rtp_ns or 0)
+            if next_tap is not None and first >= next_tap:
+                break
             gap = first - base
             if 0 < gap <= window_ns:
                 hit = spike
@@ -460,7 +520,7 @@ def match_uibc_rtt(
             if gap2 >= 0:
                 dwell.append(gap2 / 1e6)
     report.update({
-        "status": "ok", "samples": matched,
+        "status": "ok" if matched else "no_samples", "samples": matched,
         "gestures": len(grouped), "spikes": len(spikes),
         "anchor_offset_ns": anchor_offset_ns,
         "input_to_first_rtp_ms": _summarize_ms(to_rtp),
@@ -594,26 +654,130 @@ def _calib_json(calib: ClockCalibration | None) -> dict[str, object] | None:
             "tag": calib.tag, "qpc_mid_ns": calib.qpc_mid_ns}
 
 
+def _is_win_touch(event: dict[str, object]) -> bool:
+    """Identify the typed Phase A receipt emitted by the guarded stimulus."""
+    return (event.get("phase") == "A" and event.get("msg") == 0x0246
+            and event.get("pointer_type") == 2)
+
+
+def _win_uibc_counts(events: list[dict[str, object]], *,
+                     legacy: bool) -> dict[str, int]:
+    """Count Win32 receipts with the recorded stimulus contract."""
+    counts = dict.fromkeys(UIBC_CLASSES, 0)
+    for event in events:
+        msg = event.get("msg")
+        if legacy:
+            # #107 flashed on pointer down or a promoted left click.
+            if msg in (0x0246, 0x0201):
+                counts["touch"] += 1
+        elif _is_win_touch(event):
+            counts["touch"] += 1
+        elif event.get("phase") == "Mixed":
+            if msg == 0x0204:
+                counts["right"] += 1
+            elif msg == 0x020A:
+                delta = event.get("wheel_delta")
+                if type(delta) is int and delta > 0:
+                    counts["wheel"] += 1
+            elif msg == 0x0100 and event.get("virtual_key") == 0x4A:
+                counts["key"] += 1
+    return counts
+
+
+def _recorded_run_mode(run_dir: Path, stimulus: dict[str, object],
+                       ) -> dict[str, object] | None:
+    """Read explicit run metadata or recognize a pre-metadata receipt."""
+    try:
+        mode = json.loads((run_dir / "run_mode.json").read_text(
+            encoding="utf-8"))
+    except FileNotFoundError:
+        events = stimulus.get("uibc_events")
+        if ("mixed_input_required" not in stimulus
+                and "target_window_verified" not in stimulus
+                and type(stimulus.get("qpc_frequency")) is int
+                and isinstance(events, list)
+                and not any(isinstance(event, dict) and (
+                    "phase" in event or "pointer_type" in event)
+                    for event in events)):
+            return {"mixed": False, "guard_version": None}
+        return None
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(mode, dict) or type(mode.get("mixed")) is not bool
+            or type(mode.get("guard_version")) is not int
+            or mode["guard_version"] != GUARD_VERSION):
+        return None
+    return mode
+
+
+def _check_tap_coordinates(run_dir: Path, bounds: object,
+                           events: list[dict[str, object]],
+                           ) -> dict[str, object]:
+    """Check physical Win32 pointer coordinates, separate from Android RTT."""
+    taps: list[dict[str, object]] = []
+    result: dict[str, object] = {
+        "status": "failed", "taps": taps,
+        "max_error_px": TAP_COORD_MAX_ERROR_PX,
+    }
+    dispatch = json.loads(_read_text(run_dir / "tap_dispatch.json") or "null")
+    if not isinstance(dispatch, list) or len(dispatch) != TAP_COUNT:
+        return result
+    times: list[int] = []
+    for index, tap in enumerate(dispatch):
+        if (not isinstance(tap, dict) or tap.get("index") != index
+                or type(tap.get("qpc_ns")) is not int
+                or (times and times[-1] >= tap["qpc_ns"])):
+            return result
+        times.append(tap["qpc_ns"])
+    if (not isinstance(bounds, dict)
+            or any(type(bounds.get(key)) is not int
+                   for key in ("x", "y", "width", "height"))
+            or bounds["width"] <= 0 or bounds["height"] <= 0):
+        return result
+    cx = bounds["x"] + bounds["width"] // 2
+    cy = bounds["y"] + bounds["height"] // 2
+    touch = [event for event in events if _is_win_touch(event)]
+    valid = len(touch) == TAP_COUNT
+    for index, (start, stop) in enumerate(zip(times, [*times[1:], None])):
+        # Join on Windows QPC only; require exactly one receipt per tap window.
+        matches = [event for event in touch
+                   if type(event.get("rx_qpc_ns")) is int
+                   and start <= event["rx_qpc_ns"]
+                   and (stop is None or event["rx_qpc_ns"] < stop)]
+        point = matches[0].get("pointer_screen") if len(matches) == 1 else None
+        error_px = None
+        if (isinstance(point, dict) and type(point.get("x")) is int
+                and type(point.get("y")) is int):
+            error_px = math.hypot(point["x"] - cx, point["y"] - cy)
+        else:
+            point = None
+        taps.append({"index": index, "expected_center": {"x": cx, "y": cy},
+                     "reported_position": point, "error_px": error_px})
+        valid = valid and error_px is not None and (
+            error_px <= TAP_COORD_MAX_ERROR_PX)
+    if valid:
+        result["status"] = "ok"
+    return result
+
+
 def analyze_run_dir(run_dir: Path) -> dict[str, object]:
-    """Analyze an existing run directory offline.
+    """Derive a latency report from recorded artifacts without writing files.
 
     Args:
-        run_dir: Directory with trace.csv and logcat files.
+        run_dir: Directory with trace.csv, logcat, and stimulus artifacts.
 
     Returns:
-        Latency report dict; also writes latency_report.json.
+        Latency report dict.
     """
     trace_csv = run_dir / "trace.csv"
-    events = parse_monotonic_logcat(_read_text(run_dir / MONO_NAME))
-    if events.first_rtp_mono_ns is None:
-        early = parse_monotonic_logcat(_read_text(run_dir / HAND_NAME))
-        if early.first_rtp_mono_ns is not None:
-            events = LogcatEvents(early.first_rtp_mono_ns,
-                                  events.uibc_writes, events.sync_marks)
+    events = parse_monotonic_logcat(_merged_logcat(run_dir))
+    first_rtp = events.first_rtp_mono_ns
+    if first_rtp is None:
+        first_rtp = parse_monotonic_logcat(
+            _read_text(run_dir / HAND_NAME)).first_rtp_mono_ns
     frames = extract_pes_frames(trace_csv)
     spikes = detect_visual_spikes(frames)
-    anchor = compute_clock_anchor(first_rtp_trace_ns(trace_csv),
-                                  events.first_rtp_mono_ns)
+    anchor = compute_clock_anchor(first_rtp_trace_ns(trace_csv), first_rtp)
 
     def load_pings(name: str) -> list[QpcPing]:
         """Load QPC pings from a JSON file."""
@@ -633,21 +797,61 @@ def analyze_run_dir(run_dir: Path) -> dict[str, object]:
     after = calibrate_qpc_to_trace_clock(
         load_pings("qpc_after.json"), events.sync_marks, anchor)
     presents: list[WinPresentEvent] = []
-    win_uibc_count: int | None = None
     stim_path = run_dir / "stimulus.json"
-    if stim_path.is_file():
-        stim = json.loads(stim_path.read_text(encoding="utf-8-sig"))
-        win_uibc_count = len(stim.get("uibc_events", []))
-        for item in stim.get("self_events", []):
-            presents.append(WinPresentEvent(int(item["index"]),
-                                            int(item["present_qpc_ns"])))
-    if win_uibc_count == 0:
+    has_stimulus = stim_path.is_file()
+    stim = (json.loads(stim_path.read_text(encoding="utf-8-sig"))
+            if has_stimulus else {})
+    if not isinstance(stim, dict):
+        raise ValueError("invalid stimulus.json")
+    for item in stim.get("self_events", []):
+        presents.append(WinPresentEvent(int(item["index"]),
+                                        int(item["present_qpc_ns"])))
+    mode = _recorded_run_mode(run_dir, stim)
+    mixed = mode["mixed"] if mode is not None else None
+    guarded = mode is not None and mode["guard_version"] == GUARD_VERSION
+    legacy = mode is not None and not guarded
+    raw_events = stim.get("uibc_events")
+    win_events = ([event for event in raw_events if isinstance(event, dict)]
+                  if isinstance(raw_events, list) else [])
+    counts = _win_uibc_counts(win_events, legacy=legacy)
+    coordinates = (_check_tap_coordinates(run_dir, stim.get("target_bounds"),
+                                          win_events) if guarded else
+                   {"status": "not_recorded"})
+    error_path = run_dir / "stimulus_error.json"
+    stimulus_error = (json.loads(error_path.read_text(encoding="utf-8"))
+                      if error_path.is_file() else None)
+    required = UIBC_CLASSES if mixed else ("touch",) if mixed is False else ()
+    missing = [kind for kind in required if counts[kind] == 0]
+    failure = None
+    if mode is None:
+        failure = "run_mode_not_recorded"
+    elif error_path.is_file():
+        failure = "stimulus_dispatch_failed"
+    elif not has_stimulus:
+        failure = "win_stimulus_missing"
+    elif guarded and stim.get("mixed_input_required") is not mixed:
+        failure = "stimulus_mode_mismatch"
+    elif ((mixed or guarded) and stim.get("target_window_verified") is not True
+          or mixed and stim.get("target_is_primary") is not False):
+        failure = "win_target_not_verified"
+    elif missing:
+        failure = "win_uibc_input_not_received"
+    elif (mixed or guarded) and events.tap_window_ns is None:
+        failure = "tap_window_not_observed"
+    elif guarded and coordinates["status"] != "ok":
+        failure = "win_tap_coordinates_not_verified"
+    if failure is not None:
         uibc = _report_base()
-        uibc.update({"status": "win_uibc_input_not_received", "samples": 0,
-                     "uibc_writes_observed": len(events.uibc_writes),
-                     "win_uibc_events": 0, "anchor_offset_ns": anchor})
+        uibc.update({"status": failure, "samples": 0,
+                     "anchor_offset_ns": anchor})
     else:
-        uibc = match_uibc_rtt(events.uibc_writes, spikes, anchor)
+        uibc = match_uibc_rtt(events.uibc_writes, spikes, anchor,
+                              tap_window_ns=events.tap_window_ns)
+    uibc.update({"win_uibc_events": sum(counts.values()),
+                 "win_uibc_event_counts": counts,
+                 "missing_input_classes": missing,
+                 "uibc_writes_observed": len(events.uibc_writes),
+                 "tap_coordinates": coordinates})
     oneway = match_win_calibrated_oneway(presents, spikes, before, after)
     try:
         traced = trace_summary.summarize(run_dir)
@@ -659,10 +863,25 @@ def analyze_run_dir(run_dir: Path) -> dict[str, object]:
                    "uibc_rtt": uibc, "win_oneway": oneway,
                    "calibration_before": _calib_json(before),
                    "calibration_after": _calib_json(after),
+                   "run_mode": mode, "stimulus_error": stimulus_error,
                    "trace_summary": traced})
-    (run_dir / "latency_report.json").write_text(
-        json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+    if mixed:
+        # Relative HID reports and host receipts do not locate the cursor
+        # on Android.
+        report["android_mouse_hit_target"] = "unverified"
     return report
+
+
+def _completion_error(run_dir: Path, report: dict[str, object]) -> str | None:
+    """Refuse acceptance without canonical trace and clean run evidence."""
+    if (run_dir / "run_failure.json").exists():
+        return "run_failure.json is present"
+    traced = report.get("trace_summary")
+    if not isinstance(traced, dict):
+        return "trace_summary missing"
+    if "error" in traced:
+        return f"trace_summary failed: {traced['error']}"
+    return None
 
 
 class LiveError(Exception):
@@ -670,14 +889,12 @@ class LiveError(Exception):
 
 
 def adb_base() -> list[str]:
-    """Return the ADB selector honoring MIRAX_TRANSPORT override."""
-    override = os.environ.get("MIRAX_TRANSPORT", "").strip()
-    if override:
-        if FORBIDDEN in override:
-            raise LiveError("forbidden device override")
-        if re.fullmatch(r"\d+", override) is not None:
-            return ["adb", "-t", override]
-        return ["adb", "-s", override]
+    """Return the only approved ADB serial selector."""
+    override = os.environ.get("MIRAX_TRANSPORT", SERIAL)
+    if FORBIDDEN in override:
+        raise LiveError("forbidden device override")
+    if override != SERIAL:
+        raise LiveError("MIRAX_TRANSPORT must match the approved serial")
     return ["adb", "-s", SERIAL]
 
 
@@ -712,39 +929,101 @@ def adb_quiet(*args: str, timeout: float = 15) -> str:
     return adb(*args, timeout=timeout, check=False)
 
 
-def dump_ui() -> ET.Element | None:
-    """Dump the device UI hierarchy via UIAutomator."""
-    adb_quiet("shell", f"uiautomator dump {UI_DUMP}", timeout=15)
-    xml_text = adb_quiet("shell", f"cat {UI_DUMP}", timeout=10)
-    idx = xml_text.find("<?xml")
-    if idx < 0:
-        idx = xml_text.find("<hierarchy")
-    if idx < 0:
-        return None
+def _logcat_buffer_sizes() -> dict[str, int]:
+    """Read the default logcat buffer sizes in bytes."""
+    sizes: dict[str, int] = {}
+    units = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
+    for line in adb("logcat", "-g").splitlines():
+        if not line.strip():
+            continue
+        match = re.match(r"\s*([a-z][a-z0-9_]*): ring buffer is "
+                         r"([0-9]+)\s+(B|KiB|MiB|GiB)\b", line)
+        if match is None or match[1] in sizes or int(match[2]) == 0:
+            raise LiveError("invalid or ambiguous logcat buffer sizes")
+        sizes[match[1]] = int(match[2]) * units[match[3]]
+    if not sizes:
+        raise LiveError("logcat buffer sizes missing")
+    return sizes
+
+
+def _restore_logcat_buffers(sizes: dict[str, int], errors: list[str]) -> None:
+    """Restore every captured buffer and confirm the sizes by readback."""
+    for name, size in sizes.items():
+        try:
+            adb("logcat", "-b", name, "-G", str(size))
+        except LiveError as error:
+            errors.append(f"logcat buffer restore ({name}): {error}")
     try:
-        return ET.fromstring(xml_text[idx:])
-    except ET.ParseError:
+        restored = _logcat_buffer_sizes()
+        if restored != sizes:
+            raise LiveError(f"expected {sizes}, found {restored}")
+    except LiveError as error:
+        errors.append(f"logcat buffer restore verification: {error}")
+
+
+def _tap_timeout(timeout: float, deadline: float | None) -> float:
+    """Clamp a command timeout to the remaining tap dispatch budget."""
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise LiveError("tap dispatch deadline expired")
+    return min(timeout, remaining)
+
+
+def dump_ui(
+    *, deadline: float | None = None,
+) -> tuple[ET.Element | None, bytes]:
+    """Return a fresh parsed hierarchy and its unmodified bytes."""
+    adb("shell", f"rm -f {UI_DUMP} && uiautomator dump {UI_DUMP}",
+        timeout=_tap_timeout(15, deadline))
+    try:
+        result = subprocess.run(
+            [*adb_base(), "exec-out", "cat", UI_DUMP], capture_output=True,
+            timeout=_tap_timeout(10, deadline), check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise LiveError("command unavailable: adb") from error
+    xml = result.stdout
+    if result.returncode != 0:
+        return None, xml
+    try:
+        return ET.fromstring(xml), xml
+    except (ET.ParseError, LookupError, ValueError):
+        return None, xml
+
+
+def _parse_bounds(bounds: str) -> tuple[int, int, int, int] | None:
+    """Read a non-empty [l,t][r,b] bounds rectangle."""
+    match = BOUNDS_RE.fullmatch(bounds)
+    if match is None:
         return None
+    left, top, right, bottom = (int(group) for group in match.groups())
+    if left >= right or top >= bottom:
+        return None
+    return left, top, right, bottom
 
 
 def _bounds_center(bounds: str) -> tuple[int, int] | None:
     """Return the midpoint of a [l,t][r,b] bounds string."""
-    match = BOUNDS_RE.match(bounds)
-    if match is None:
+    rect = _parse_bounds(bounds)
+    if rect is None:
         return None
-    left, top, right, bottom = (int(group) for group in match.groups())
+    left, top, right, bottom = rect
     return ((left + right) // 2, (top + bottom) // 2)
 
 
-def find_and_tap(text: str) -> tuple[int, int] | None:
-    """Tap the UI node whose text exactly matches."""
-    root = dump_ui()
+def find_and_tap(text: str, activity: str) -> tuple[int, int] | None:
+    """Tap an exact Mirax UI node only while its window stays focused."""
+    window = _require_activity_focus(activity)
+    root, _ = dump_ui()
     if root is None:
         return None
     for node in root.iter("node"):
-        if node.attrib.get("text", "") == text:
+        if (node.attrib.get("package") == PACKAGE
+                and node.attrib.get("text") == text):
             center = _bounds_center(node.attrib.get("bounds", ""))
             if center is not None:
+                _require_activity_focus(activity, window)
                 adb("shell", "input", "tap",
                     str(center[0]), str(center[1]))
                 return center
@@ -753,7 +1032,7 @@ def find_and_tap(text: str) -> tuple[int, int] | None:
 
 def ui_contains_text(text: str) -> bool:
     """Check whether any UI node contains the text."""
-    root = dump_ui()
+    root, _ = dump_ui()
     if root is None:
         return False
     for node in root.iter("node"):
@@ -762,22 +1041,86 @@ def ui_contains_text(text: str) -> bool:
     return False
 
 
-def surface_center() -> tuple[int, int] | None:
-    """Return the SurfaceView (or root) center from UI dump."""
-    root = dump_ui()
-    if root is None:
-        return None
-    fallback: tuple[int, int] | None = None
-    for node in root.iter("node"):
-        cls = node.attrib.get("class", "")
-        center = _bounds_center(node.attrib.get("bounds", ""))
-        if center is None:
-            continue
-        if fallback is None:
-            fallback = center
-        if "SurfaceView" in cls:
+def surface_center(run_dir: Path, picture_window: str, *,
+                   expected_center: tuple[int, int] | None = None,
+                   deadline: float | None = None) -> tuple[int, int]:
+    """Verify the tagged surface, with no late retry once input is pinned."""
+    focus_log: list[str] = []
+    dumps: list[bytes] = []
+    try:
+        for attempt in (1, 2) if expected_center is None else (1,):
+            if attempt == 2:
+                time.sleep(1.0)
+            focus_log.append(f"[before dump {attempt}]")
+            if attempt == 1 and expected_center is None:
+                focus_log.append(f"mCurrentFocus={picture_window}")
+            else:
+                _require_activity_focus("PictureActivity", picture_window,
+                                        focus_log=focus_log, deadline=deadline)
+            try:
+                root, xml = dump_ui(deadline=deadline)
+            except LiveError as error:
+                focus_log.append(f"[dump {attempt} no XML] {error}")
+                raise
+            dumps.append(xml)
+            focus_log.append(f"[after dump {attempt}]")
+            _require_activity_focus("PictureActivity", picture_window,
+                                    focus_log=focus_log, deadline=deadline)
+            if root is None or root.tag != "hierarchy":
+                break
+            nodes = list(root.iter("node"))
+            surfaces: list[ET.Element] = []
+            for node in nodes:
+                cls = node.get("class", "")
+                resource_id = node.get("resource-id", "")
+                if ("dialog" in cls.lower() or resource_id in (
+                        "android:id/parentPanel", "android:id/alertTitle")):
+                    raise LiveError("dialog present in Mirax input hierarchy")
+                if resource_id.startswith(f"{PACKAGE}:id/"):
+                    name = resource_id.split("/", 1)[1].lower()
+                    name = name.replace("_", "")
+                    if "controlpanel" in name or "overlay" in name:
+                        raise LiveError("Mirax control panel/overlay present")
+                if (node.get("package") == PACKAGE
+                        and resource_id == f"{PACKAGE}:id/picture_surface"):
+                    surfaces.append(node)
+            if not surfaces:
+                continue
+            if len(surfaces) != 1:
+                break
+            surface = surfaces[0]
+            bounds = _parse_bounds(surface.get("bounds", ""))
+            if (surface.get("class") not in (
+                    "android.view.View", "android.view.SurfaceView")
+                    or surface.get("enabled") != "true"
+                    or surface.get("clickable") != "true" or bounds is None):
+                break
+            left, top, right, bottom = bounds
+            center = ((left + right) // 2, (top + bottom) // 2)
+            x, y = expected_center or center
+            if (math.dist(center, (x, y)) > SURFACE_CENTER_MAX_DRIFT_PX
+                    or not (left <= x < right and top <= y < bottom)):
+                raise LiveError("Mirax surface bounds changed during dispatch")
+            # The panel has an untagged clickable scrim above the surface.
+            for node in nodes:
+                if (node.get("package") == PACKAGE
+                        and node.get("clickable") == "true"
+                        and surface not in node.iter("node")):
+                    cover = _parse_bounds(node.get("bounds", ""))
+                    if (cover is None
+                            or (cover[0] <= x < cover[2]
+                                and cover[1] <= y < cover[3])):
+                        raise LiveError("Mirax control covers surface input")
             return center
-    return fallback
+        raise LiveError("Mirax SurfaceView not verified for input")
+    except LiveError as error:
+        for index, xml in enumerate(dumps, 1):
+            suffix = f".{index}" if len(dumps) == 2 else ""
+            (run_dir / f"surface_lookup_fail{suffix}.xml").write_bytes(xml)
+        focus_log.append(f"[refused] {error}")
+        (run_dir / "surface_lookup_focus.txt").write_text(
+            "\n".join(focus_log) + "\n", encoding="utf-8")
+        raise
 
 
 def get_p2p_state() -> dict[str, bool]:
@@ -787,15 +1130,17 @@ def get_p2p_state() -> dict[str, bool]:
     return {"group_formed": formed, "mgroup_null": "mGroup null" in out}
 
 
+def _session_prefs() -> tuple[str, str]:
+    """Return the session prefs text and its SHA-256 from one read."""
+    prefs = adb("shell",
+                f"run-as {PACKAGE} cat shared_prefs/mirax_session.xml")
+    return prefs, hashlib.sha256(prefs.encode("utf-8")).hexdigest()
+
+
 def device_identity(expected_sha: str) -> dict[str, str]:
-    """Verify device and return identity with prefs hash."""
-    serial = adb("get-serialno").strip()
-    if serial == FORBIDDEN or FORBIDDEN in serial:
-        raise LiveError("forbidden device attached")
-    model = adb("shell", "getprop", "ro.product.model").strip()
+    """Verify device and return observed identity with prefs hash."""
+    serial, model = check_device_identity()
     sdk = adb("shell", "getprop", "ro.build.version.sdk").strip()
-    if model != MODEL:
-        raise LiveError(f"unexpected model: {model}")
     out = adb("shell", "pm", "path", "--user", "0", PACKAGE).strip()
     match = re.fullmatch(r"package:(/data/app/.*base\.apk)", out)
     if match is None:
@@ -808,23 +1153,23 @@ def device_identity(expected_sha: str) -> dict[str, str]:
         raise LiveError("expected APK SHA required")
     if sha != expected_sha.lower():
         raise LiveError("installed base APK SHA mismatch")
-    prefs = adb("shell",
-                f"run-as {PACKAGE} cat shared_prefs/mirax_session.xml")
-    prefs_sha = hashlib.sha256(prefs.encode("utf-8")).hexdigest()
-    return {"serial": SERIAL, "model": model, "sdk": sdk,
+    _, prefs_sha = _session_prefs()
+    return {"serial": serial, "model": model, "sdk": sdk,
             "apk_path": match.group(1), "apk_sha256": sha,
             "prefs_sha256": prefs_sha}
 
 
-def check_device_identity() -> None:
-    """Refuse forbidden serials and non-9469X models."""
+def check_device_identity() -> tuple[str, str]:
+    """Return the observed serial and model only if both are approved."""
     serial = adb("get-serialno").strip()
-    if serial == FORBIDDEN or FORBIDDEN in serial:
+    if FORBIDDEN in serial:
         raise LiveError("forbidden device attached")
-    model = adb("shell", "getprop",
-                "ro.product.model").strip()
+    if serial != SERIAL:
+        raise LiveError(f"unexpected serial: {serial!r}")
+    model = adb("shell", "getprop", "ro.product.model").strip()
     if model != MODEL:
         raise LiveError(f"unexpected model: {model}")
+    return serial, model
 
 
 def check_display_readonly() -> None:
@@ -975,10 +1320,12 @@ def sync_pings(prefix: str, count: int = 10) -> list[QpcPing]:
 
 def _write_json(path: Path, payload: object) -> None:
     """Write UTF-8 JSON without overwriting."""
-    if path.exists():
-        raise LiveError(f"refuse to overwrite: {path.name}")
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True),
-                    encoding="utf-8")
+    text = json.dumps(payload, indent=2, sort_keys=True)
+    try:
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(text)
+    except FileExistsError as error:
+        raise LiveError(f"refuse to overwrite: {path.name}") from error
 
 
 MODE_RE: Final[re.Pattern[str]] = re.compile(
@@ -1059,15 +1406,20 @@ def _extend_miracast(
         Miracast GDI device name.
     """
     time.sleep(1.5)
-    rc, out = _run_extend(
-        ["-Action", "Extend", "-AllowDisplaySwitchFallback",
-         "-WaitSeconds", "8"], timeout=60)
+    rc, out = _run_extend(["-Action", "Extend", "-WaitSeconds", "8"],
+                          timeout=60)
     payload = _save_extend_json(run_dir, "extend_result.json", out)
+    status = payload.get("setStatus")
+    if rc == 5 or status == 5:
+        raise LiveError("extend failed: ERROR_ACCESS_DENIED")
+    if rc != 0 or type(status) is not int or status != 0:
+        raise LiveError(f"extend failed: rc={rc}, setStatus={status}")
     miracast = payload.get("miracast")
-    if rc != 0 or not isinstance(miracast, dict):
+    if not isinstance(miracast, dict):
         raise LiveError("extend failed: no Miracast target")
-    if bool(miracast.get("primary")) is True:
-        raise LiveError("extend failed: Miracast is primary")
+    if (miracast.get("primary") is not False
+            or miracast.get("baseTechnology") != 15):
+        raise LiveError("extend failed: non-primary Miracast not verified")
     dev = miracast.get("deviceName")
     if not isinstance(dev, str) or not dev:
         raise LiveError("extend failed: no Miracast target")
@@ -1118,6 +1470,317 @@ def _enable_cast_input(run_dir: Path) -> dict[str, object]:
     return payload
 
 
+def _require_activity_focus(activity: str, window: str | None = None, *,
+                            focus_log: list[str] | None = None,
+                            deadline: float | None = None) -> str:
+    """Verify an exact focused Mirax window, optionally pinning its token."""
+    output = adb("shell", "dumpsys", "window",
+                 timeout=_tap_timeout(5, deadline))
+    focus = re.findall(r"^\s*mCurrentFocus=([^\r\n]+)", output, re.M)
+    if focus_log is not None:
+        focus_log.extend([f"mCurrentFocus={value}" for value in focus]
+                         or ["(no mCurrentFocus line)"])
+    package = re.escape(PACKAGE)
+    component = rf"{package}/(?:{package})?\.{re.escape(activity)}"
+    pattern = rf"Window\{{[0-9a-fA-F]+ u0 {component}\}}"
+    if len(focus) != 1 or re.fullmatch(pattern, focus[0].strip()) is None:
+        raise LiveError(f"{activity} not focused for input")
+    current = focus[0].strip()
+    if window is not None and current != window:
+        raise LiveError(f"{activity} input window changed")
+    return current
+
+
+def _require_picture_focus(window: str | None = None) -> str:
+    """Refuse to inject UIBC stimuli into any other Android window."""
+    return _require_activity_focus("PictureActivity", window)
+
+
+def _dispatch_mixed_uibc(require_ownership: Callable[[], None]) -> None:
+    """Stream one guarded HID report at a time, then one Android J key."""
+    descriptor = bytes.fromhex(
+        "05 01 09 02 A1 01 09 01 A1 00 05 09 19 01 29 03 15 00 25 01 "
+        "95 03 75 01 81 02 95 01 75 05 81 03 05 01 09 30 09 31 09 38 "
+        "15 81 25 7F 75 08 95 03 81 06 C0 C0")
+    events = [
+        ({"command": "register", "name": "Mirax bench mouse", "bus": "usb",
+          "vid": 0x1209, "pid": 1, "descriptor": list(descriptor)}, 1.0),
+        ({"command": "report", "report": [2, 0, 0, 0]}, 0.1),
+        ({"command": "report", "report": [0, 0, 0, 0]}, 0.65),
+        ({"command": "report", "report": [0, 0, 0, 1]}, 0.65),
+    ]
+    with subprocess.Popen(
+        [*adb_base(), "shell", "-T", "hid", "-"], stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL, text=True, encoding="ascii",
+    ) as mouse:
+        rc = None
+        try:
+            if mouse.stdin is None:
+                raise LiveError("HID stdin missing")
+            with mouse.stdin as pipe:
+                for event, delay in events:
+                    if event["command"] == "report":
+                        require_ownership()
+                    pipe.write(json.dumps({"id": 1, **event}) + "\n")
+                    pipe.flush()
+                    time.sleep(delay)
+        finally:
+            # EOF unregisters the mouse without submitting later reports.
+            try:
+                rc = mouse.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                mouse.kill()
+        if rc is None:
+            raise LiveError("HID dispatch timed out")
+        if rc != 0:
+            raise LiveError("HID dispatch failed")
+    require_ownership()
+    adb("shell", "input", "keyboard", "keyevent", "KEYCODE_J", timeout=5)
+
+
+def _wait_stimulus_ready(proc: subprocess.Popen[bytes], ready: Path, *,
+                         timeout: float = 30) -> tuple[int, int, int]:
+    """Wait for the verified HWND and physical center, or fail on exit."""
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None:
+        match = re.fullmatch(r"([1-9]\d*) (-?\d+) (-?\d+)\n",
+                             _read_text(ready))
+        if match is not None:
+            return int(match[1]), int(match[2]), int(match[3])
+        if time.monotonic() >= deadline:
+            raise LiveError(f"stimulus not ready: {ready.name}")
+        time.sleep(0.2)
+    raise LiveError(f"stimulus exited before {ready.name}")
+
+
+def _require_dispatch_ownership(proc: subprocess.Popen[bytes],
+                                target: tuple[int, int, int], *,
+                                mixed: bool = False,
+                                check_cursor: bool = True) -> None:
+    """Check the original Windows target before input."""
+    if proc.poll() is not None:
+        raise LiveError("stimulus exited during dispatch")
+    hwnd, x, y = target
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    owner = user32.WindowFromPhysicalPoint
+    owner.argtypes = (wintypes.POINT,)
+    owner.restype = wintypes.HWND
+    if owner(wintypes.POINT(x, y)) != hwnd:
+        raise LiveError("stimulus no longer owns its target center")
+    if mixed:
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        if user32.GetForegroundWindow() != hwnd:
+            raise LiveError("stimulus lost foreground")
+        cursor = wintypes.POINT()
+        if check_cursor and (
+                not user32.GetPhysicalCursorPos(ctypes.byref(cursor))
+                or owner(cursor) != hwnd):
+            raise LiveError("stimulus lost cursor ownership")
+
+
+def _run_stimulus(run_dir: Path, miracast_dev: str, mixed: bool) -> str:
+    """Run stimulus stages and return the verified Android window token."""
+    picture_window = _require_picture_focus()
+    center = surface_center(run_dir, picture_window)
+    cx, cy = center
+    stim = run_dir / "stimulus.json"
+    ready = run_dir / "stimulus.ready"
+    mixed_ready = run_dir / "stimulus.mixed.ready"
+    script = Path(__file__).resolve().parent / "latency_stimulus.ps1"
+    # Keep the tap pacing and leave Phase A time for fresh UI dumps.
+    args = [PS_WIN, "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+            "-File", str(script), "-OutJson", str(stim), "-ReadyFile",
+            str(ready), "-UibcWindowSeconds", str(TAP_WINDOW_SECONDS),
+            "-SelfPulses", "15"]
+    if miracast_dev:
+        args += ["-RequireSecondary", "-ExpectedDeviceName", miracast_dev]
+    if mixed:
+        args += ["-MixedReadyFile", str(mixed_ready),
+                 "-MixedTailSeconds", str(MIXED_TAIL_SECONDS)]
+    with (run_dir / "stimulus.stderr.txt").open("xb") as error_log:
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                                stderr=error_log)
+    original_cursor: wintypes.POINT | None = None
+    try:
+        target = _wait_stimulus_ready(proc, ready)
+        adb("shell", "log", "-t", "MIRAX_STIM", "TAP_START")
+        freq = qpc_frequency()
+        taps: list[dict[str, object]] = []
+        for idx in range(TAP_COUNT):
+            deadline = time.monotonic() + TAP_DISPATCH_TIMEOUT_SECONDS
+            surface_center(run_dir, picture_window, expected_center=center,
+                           deadline=deadline)
+            _require_dispatch_ownership(proc, target)
+            tick = qpc_ticks()
+            adb("shell", "input", "touchscreen", "tap", str(cx), str(cy),
+                timeout=_tap_timeout(TAP_DISPATCH_TIMEOUT_SECONDS, deadline))
+            taps.append({"index": idx, "qpc_ns": qpc_to_ns(tick, freq)})
+            time.sleep(TAP_PACE_SECONDS)
+        adb("shell", "log", "-t", "MIRAX_STIM", "TAP_END")
+        # Snapshot before the Mixed phase can evict Phase A marks.
+        (run_dir / TAP_LOG_NAME).write_text(
+            adb("logcat", "-d", "-v", "monotonic", "MiraxUibc:V",
+                "MIRAX_SYNC:I", "MIRAX_STIM:I", "*:S", timeout=30),
+            encoding="utf-8")
+        _write_json(run_dir / "tap_dispatch.json", taps)
+        if mixed:
+            rc = None
+            try:
+                target = _wait_stimulus_ready(
+                    proc, mixed_ready, timeout=TAP_WINDOW_SECONDS + 30)
+                _require_picture_focus(picture_window)
+                _require_dispatch_ownership(proc, target, mixed=True,
+                                            check_cursor=False)
+                # Own the move and recovery outside the killable stimulus.
+                user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+                cursor = wintypes.POINT()
+                if not user32.GetPhysicalCursorPos(ctypes.byref(cursor)):
+                    raise LiveError("stimulus cursor position unavailable")
+                original_cursor = cursor
+                if not user32.SetPhysicalCursorPos(target[1], target[2]):
+                    raise LiveError("stimulus cursor positioning failed")
+
+                def require_mixed_ownership() -> None:
+                    """Check Android surface and Windows cursor ownership."""
+                    surface_center(run_dir, picture_window,
+                                   expected_center=center)
+                    _require_dispatch_ownership(proc, target, mixed=True)
+
+                require_mixed_ownership()
+                _dispatch_mixed_uibc(require_mixed_ownership)
+            finally:
+                # Give PowerShell time for the full Mixed tail after refusal.
+                try:
+                    rc = proc.wait(timeout=MIXED_TAIL_SECONDS + 10)
+                except subprocess.TimeoutExpired:
+                    pass
+            if rc is None:
+                raise LiveError("stimulus timeout")
+        else:
+            rc = proc.wait(timeout=TAP_WINDOW_SECONDS + 30)
+        if rc != 0 or not stim.is_file():
+            raise LiveError("stimulus failed; see stimulus.stderr.txt")
+        return picture_window
+    except subprocess.TimeoutExpired as error:
+        raise LiveError("stimulus timeout") from error
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+        finally:
+            if original_cursor is not None and not user32.SetPhysicalCursorPos(
+                    original_cursor.x, original_cursor.y):
+                message = "stimulus cursor restoration failed"
+                if sys.exception() is None:
+                    raise LiveError(message)
+                print(message, file=sys.stderr)
+
+
+def _recover_connection(worker: threading.Thread, errors: list[str], *,
+                        picture_window: str | None,
+                        baseline_prefs_sha: str) -> None:
+    """Collect FIN via guarded UI and verify broadcast prefs were restored."""
+    if picture_window is not None:
+        try:
+            _require_picture_focus(picture_window)
+            adb_quiet("shell", "input", "keyevent", "KEYCODE_BACK")
+            time.sleep(0.9)
+            if find_and_tap("End connection", "PictureActivity") is not None:
+                time.sleep(0.8)
+                find_and_tap("End connection", "PictureActivity")
+        except LiveError as error:
+            errors.append(f"picture cleanup: {error}")
+    worker.join(timeout=12)
+    for attempt in range(1, 6):
+        try:
+            adb_quiet("shell", "am", "start", "-W", "-n",
+                      f"{PACKAGE}/{PACKAGE}.MainActivity", timeout=5)
+            time.sleep(1.5)
+            if find_and_tap("Stop broadcast", "MainActivity") is not None:
+                time.sleep(1.5)
+            break
+        except LiveError as error:
+            if attempt == 5:
+                errors.append(f"broadcast cleanup: {error}")
+    worker.join(timeout=8)
+    try:
+        prefs, prefs_sha = _session_prefs()
+        if prefs_sha != baseline_prefs_sha:
+            raise LiveError("prefs hash differs from baseline")
+        root = ET.fromstring(prefs)
+        flags = root.findall("*[@name='advertising_enabled']")
+        if (root.tag != "map" or len(flags) != 1 or flags[0].tag != "boolean"
+                or flags[0].get("value") != "false"):
+            raise LiveError("advertising_enabled not verified false")
+    except (LiveError, ET.ParseError) as error:
+        errors.append(f"broadcast prefs verification: {error}")
+
+
+def _restore_topology(run_dir: Path) -> None:
+    """Restore the snapshot and verify the sole physical display."""
+    rc, out = _run_extend(["-Action", "Restore", "-SnapshotPath",
+                           str(run_dir / "topology_pre.json")], timeout=60)
+    restored = _save_extend_json(run_dir, "topology_restore.json", out)
+    status = restored.get("status")
+    active_paths = restored.get("activePaths")
+    if (rc != 0 or type(status) is not int or status != 0
+            or type(active_paths) is not int or active_paths != 1):
+        raise LiveError(f"topology restore not verified: rc={rc}, "
+                        f"status={status}, activePaths={active_paths}")
+    rc, out = _run_extend(["-Action", "InspectMiracast"], timeout=60)
+    post = _save_extend_json(run_dir, "topology_post.json", out)
+    paths = post.get("paths")
+    if (rc != 0 or post.get("activePaths") != 1
+            or post.get("miracast", True) is not None
+            or not isinstance(paths, list) or len(paths) != 1
+            or not isinstance(paths[0], dict)
+            or paths[0].get("friendlyName") != "HDP-V104"
+            or paths[0].get("active") is not True
+            or paths[0].get("primary") is not True):
+        raise LiveError("topology restore did not leave sole primary HDP-V104")
+
+
+def _cleanup_live_device(run_dir: Path, errors: list[str], *,
+                         force_stop: bool, restore: bool) -> None:
+    """Attempt every owned cleanup step and retain failures independently."""
+    steps = [
+        ("reverse removal", ("reverse", "--remove-all")),
+        ("sentinel removal", ("shell", "-T",
+                              f"run-as {PACKAGE} rm -f {SENTINEL}")),
+        ("UI dump removal", ("shell", f"rm -f {UI_DUMP}")),
+        ("reverse verification", ("reverse", "--list")),
+        ("sentinel verification", ("shell", "-T", f"run-as {PACKAGE} sh -c "
+                                   f"'test ! -e {SENTINEL} && "
+                                   f"test ! -L {SENTINEL}'")),
+    ]
+    if force_stop:
+        steps.insert(0, ("app stop", ("shell", "am", "force-stop", PACKAGE)))
+    for step, args in steps:
+        try:
+            out = adb(*args)
+            if args == ("reverse", "--list") and out.strip():
+                raise LiveError("adb reverse list is not empty")
+        except LiveError as error:
+            errors.append(f"{step}: {error}")
+    if restore:
+        try:
+            _restore_topology(run_dir)
+        except (LiveError, OSError, subprocess.SubprocessError) as error:
+            errors.append(f"topology recovery: {error}")
+    try:
+        p2p = adb("shell", "dumpsys", "wifip2p")
+        (run_dir / "p2p_post.txt").write_text(p2p, encoding="utf-8")
+        states = re.findall(r"(?m)^\s*curState\s*=\s*(\w+)\s*$", p2p)
+        groups = re.findall(r"(?m)^\s*mGroup[ \t]+([^\r\n]+)", p2p)
+        formed = re.findall(r"\bgroupFormed\s*[:=]\s*(true|false)\b", p2p)
+        if (set(states) != {"InactiveState"} or set(formed) != {"false"}
+                or {group.strip() for group in groups} != {"null"}):
+            raise LiveError("P2P inactivity not verified")
+    except (LiveError, OSError) as error:
+        errors.append(f"P2P recovery: {error}")
+
+
 def live_run(label: str, expected_sha: str, *,
              extend_mode: bool = False,
              target_mode: tuple[int, int, int] | None = None,
@@ -1130,58 +1793,100 @@ def live_run(label: str, expected_sha: str, *,
         expected_sha: Required base APK SHA-256.
         extend_mode: Enable Extend topology control.
         target_mode: Optional (w, h, hz) Miracast mode.
+        enable_cast_input: Enable Cast permission and test all input classes
+            when running in Extend mode.
 
     Returns:
         Path to latency_report.json.
     """
-    check_device_identity()
     dev_pre = device_identity(expected_sha)
     check_display_readonly()
     check_powercfg()
     run_dir = make_run_dir()
-    (run_dir / "label.txt").write_text(label, encoding="utf-8")
+    mixed = extend_mode and enable_cast_input
     token = secrets.token_bytes(16)
-    server = socket.socket()
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", PORT))
-    server.listen(1)
-    server.settimeout(120.0)
-    accepted: dict[str, object] = {}
+    trace_tmp = TEMP_ROOT / f"trace_{secrets.token_hex(16)}.csv"
+    trace_partial = trace_tmp.with_suffix(".incomplete.csv")
+    server: socket.socket | None = None
+    peer: socket.socket | None = None
+    stopping = threading.Event()
+    trace_ready = False
     errors: list[str] = []
+    cleanup_errors: list[str] = []
+    logcat_sizes: dict[str, int] | None = None
 
     def accept() -> None:
         """Accept one collector peer and promote its CSV."""
+        nonlocal peer, trace_ready
+        assert server is not None
+        deadline = time.monotonic() + 120
         try:
-            peer, _ = server.accept()
-            with peer:
-                peer.settimeout(120.0)
-                accepted["peer"] = True
-                tmp = TEMP_ROOT / f"trace_{secrets.token_hex(16)}.csv"
-                collect(peer, token, tmp, require_grant=False)
-                accepted["csv"] = str(tmp)
-        except (OSError, ValueError) as error:
-            errors.append(f"collector: {type(error).__name__}")
+            while not stopping.is_set():
+                try:
+                    conn, _ = server.accept()
+                except TimeoutError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    continue
+                with conn:
+                    peer = conn
+                    if not stopping.is_set():
+                        collect(conn, token, trace_tmp, require_grant=False)
+                        trace_ready = True
+                return
+        except (IncompleteTrace, OSError, ValueError) as error:
+            if not stopping.is_set():
+                errors.append(f"collector: {type(error).__name__}: {error}")
 
-    worker = threading.Thread(target=accept, daemon=True)
-    p2p_group_formed = False
+    owns_device_cleanup = False
+    session_started = False
+    recovered = False
+    worker_started = False
     snap_saved = False
+    failure: BaseException | None = None
     miracast_dev = ""
     try:
-        if extend_mode:
-            pre = run_dir / "topology_pre.json"
-            src, _ = _run_extend(["-Action", "Snapshot", "-SnapshotPath",
-                                  str(pre)], timeout=60)
-            if src != 0 or not pre.is_file():
-                raise LiveError("topology snapshot failed")
-            snap_saved = True
+        _write_json(run_dir / "run_mode.json",
+                    {"mixed": mixed, "guard_version": GUARD_VERSION})
+        (run_dir / "label.txt").write_text(label, encoding="utf-8")
+        server = socket.socket()
+        if sys.platform == "win32":
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        server.bind(("127.0.0.1", PORT))
+        server.listen(1)
+        owns_device_cleanup = True
+        server.settimeout(1.0)
+        worker = threading.Thread(target=accept, daemon=True)
+        if trace_tmp.exists() or trace_partial.exists():
+            raise LiveError("collector path already exists")
+        pre = run_dir / "topology_pre.json"
+        src, _ = _run_extend(["-Action", "Snapshot", "-SnapshotPath",
+                              str(pre)], timeout=60)
+        if src != 0 or not pre.is_file():
+            raise LiveError("topology snapshot failed")
+        snap_saved = True
+        session_started = True
         adb_quiet("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         adb_quiet("shell", "wm", "dismiss-keyguard")
         adb_quiet("shell", "am", "force-stop", PACKAGE)
         adb_quiet("reverse", "--remove-all")
         adb_quiet("shell", "-T", f"run-as {PACKAGE} rm -f {SENTINEL}")
         adb_quiet("shell", f"rm -f {UI_DUMP}")
+        # Enlarge before clearing or the Mixed tail can evict Phase A marks.
+        try:
+            logcat_sizes = _logcat_buffer_sizes()
+            adb("logcat", "-G", f"{LOGCAT_BUFFER_MIB}M")
+            resized = _logcat_buffer_sizes()
+            expected = dict.fromkeys(logcat_sizes, LOGCAT_BUFFER_MIB * 1024**2)
+            if resized != expected:
+                raise LiveError(f"expected {expected}, found {resized}")
+        except LiveError as error:
+            message = f"logcat buffer resize: {error}"
+            cleanup_errors.append(message)
+            raise LiveError(f"{message}; artifacts: {run_dir}") from error
         adb_quiet("logcat", "-c")
         worker.start()
+        worker_started = True
         adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
         hexed = token.hex()
         if re.fullmatch(r"[0-9a-f]{32}", hexed) is None:
@@ -1196,11 +1901,9 @@ def live_run(label: str, expected_sha: str, *,
         adb("shell", "am", "start", "-n",
             f"{PACKAGE}/{PACKAGE}.MainActivity")
         time.sleep(2.0)
-        focus = adb("shell", "dumpsys", "window")
-        if "MainActivity" not in focus:
-            raise LiveError("MainActivity not foreground")
+        _require_activity_focus("MainActivity")
         if not ui_contains_text("Stop broadcast"):
-            tapped = find_and_tap("Start broadcast")
+            tapped = find_and_tap("Start broadcast", "MainActivity")
             if tapped is None:
                 raise LiveError("Start broadcast control missing")
             for _ in range(15):
@@ -1222,20 +1925,17 @@ def live_run(label: str, expected_sha: str, *,
             if get_p2p_state()["group_formed"]:
                 formed = True
             picture = "PictureActivity" in focus
-            peer = bool(accepted.get("peer"))
-            if peer and peer_at is None:
+            if peer is not None and peer_at is None:
                 peer_at = time.monotonic()
-            if picture and formed and peer:
+            if picture and formed and peer is not None:
                 break
             # P2P may lag; cast-ok + peer 15s still proceeds.
-            if (picture and peer and peer_at is not None
+            if (picture and peer_at is not None
                     and time.monotonic() - peer_at > 15):
                 break
             time.sleep(2)
         else:
             raise LiveError("PictureActivity/P2P/collector not ready")
-        if not ("PictureActivity" in focus and accepted.get("peer")):
-            raise LiveError("PictureActivity/collector not ready")
         p2p_group_formed = formed
         hand = adb("logcat", "-d", "-v", "monotonic",
                    "MiraxSink:V", "MiraxH264:V", "MiraxUibc:V",
@@ -1245,121 +1945,131 @@ def live_run(label: str, expected_sha: str, *,
                                                       encoding="utf-8")
         if extend_mode:
             miracast_dev = _extend_miracast(run_dir, target_mode)
+        stimulus_error: str | None = None
         if enable_cast_input:
-            _enable_cast_input(run_dir)
+            cast = _enable_cast_input(run_dir)
+            if mixed and (cast.get("returncode") != 0
+                          or cast.get("enabled") is not True
+                          or cast.get("finalState") != "On"):
+                stimulus_error = "Cast input not verified"
             time.sleep(0.8)
-        center = surface_center()
-        if center is not None:
-            cx, cy = center
-        else:
-            size = adb("shell", "wm", "size")
-            match = re.search(r"(\d+)x(\d+)", size)
-            cx, cy = 700, 1100
-            if match is not None:
-                cx = int(match.group(1)) // 2
-                cy = int(match.group(2)) // 2
         before = sync_pings("B", 10)
         _write_json(run_dir / "qpc_before.json",
                     [{"tag": p.tag, "t0_qpc_ns": p.t0_qpc_ns,
                       "t1_qpc_ns": p.t1_qpc_ns} for p in before])
-        stim = run_dir / "stimulus.json"
-        ready = run_dir / "stimulus.ready"
-        script = Path(__file__).resolve().parent / "latency_stimulus.ps1"
-        stim_args = [PS_WIN, "-NoProfile", "-STA", "-ExecutionPolicy",
-                     "Bypass", "-File", str(script), "-OutJson",
-                     str(stim), "-ReadyFile", str(ready),
-                     "-UibcWindowSeconds", "24", "-SelfPulses", "15"]
-        if extend_mode:
-            stim_args += ["-RequireSecondary", "-ExpectedDeviceName",
-                          miracast_dev]
-        proc = subprocess.Popen(
-            stim_args,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            start = time.monotonic()
-            while not ready.is_file():
-                if time.monotonic() - start > 30:
-                    raise LiveError("stimulus not ready")
-                time.sleep(0.2)
-            freq = qpc_frequency()
-            taps: list[dict[str, object]] = []
-            for idx in range(14):
-                tick = qpc_ticks()
-                adb("shell", "input", "tap", str(cx), str(cy))
-                taps.append({"index": idx, "qpc_ns": qpc_to_ns(tick, freq)})
-                time.sleep(1.5)
-            _write_json(run_dir / "tap_dispatch.json", taps)
+        picture_window = None
+        if stimulus_error is None:
             try:
-                proc.wait(timeout=120)
-            except subprocess.TimeoutExpired as error:
-                raise LiveError("stimulus timeout") from error
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
+                picture_window = _run_stimulus(run_dir, miracast_dev, mixed)
+            except (LiveError, OSError) as error:
+                stimulus_error = f"stimulus: {error}"
+        if stimulus_error is not None:
+            errors.append(stimulus_error)
+            _write_json(run_dir / "stimulus_error.json",
+                        {"error": stimulus_error})
         after = sync_pings("A", 10)
         _write_json(run_dir / "qpc_after.json",
                     [{"tag": p.tag, "t0_qpc_ns": p.t0_qpc_ns,
                       "t1_qpc_ns": p.t1_qpc_ns} for p in after])
         full = adb("logcat", "-d", "-v", "monotonic", "MiraxSink:V",
                    "MiraxH264:V", "MiraxUibc:V", "MiraxTouch:V",
-                   "MIRAX_SYNC:I", "*:S", timeout=30)
+                   "MIRAX_SYNC:I", "MIRAX_STIM:I", "*:S", timeout=30)
         (run_dir / "logcat_monotonic.txt").write_text(full,
                                                       encoding="utf-8")
-        adb_quiet("shell", "input", "keyevent", "KEYCODE_BACK")
-        time.sleep(0.9)
-        if find_and_tap("End connection") is not None:
-            time.sleep(0.8)
-            find_and_tap("End connection")
-        worker.join(timeout=12)
-        adb_quiet("shell", "am", "start", "-n",
-                  f"{PACKAGE}/{PACKAGE}.MainActivity")
-        time.sleep(1.0)
-        if ui_contains_text("Stop broadcast"):
-            find_and_tap("Stop broadcast")
-            time.sleep(1.5)
-        worker.join(timeout=8)
-        adb_quiet("reverse", "--remove-all")
-        adb_quiet("shell", "-T", f"run-as {PACKAGE} rm -f {SENTINEL}")
-        adb_quiet("shell", f"rm -f {UI_DUMP}")
-        csv_src = accepted.get("csv")
-        if not isinstance(csv_src, str) or not Path(csv_src).is_file():
+        _recover_connection(worker, errors, picture_window=picture_window,
+                            baseline_prefs_sha=dev_pre["prefs_sha256"])
+        recovered = True
+        if not trace_ready or not trace_tmp.is_file():
             raise LiveError("trace CSV missing after FIN")
-        Path(csv_src).replace(run_dir / "trace.csv")
-        check_device_identity()
+        trace_tmp.replace(run_dir / "trace.csv")
         dev_post = device_identity(expected_sha)
+        prefs_unchanged = dev_pre["prefs_sha256"] == dev_post["prefs_sha256"]
         summary = {"status": "complete", "errors": errors,
                    "label": label, "device_pre": dev_pre,
                    "device_post": dev_post,
-                   "prefs_unchanged": (dev_pre["prefs_sha256"]
-                                       == dev_post["prefs_sha256"]),
+                   "prefs_unchanged": prefs_unchanged,
                    "p2p_group_formed": p2p_group_formed}
         if extend_mode:
             summary["extend_mode"] = True
             if target_mode is not None:
                 summary["target_mode"] = list(target_mode)
-        _write_json(run_dir / "summary.json", summary)
-        try:
-            traced = trace_summary.summarize(run_dir)
-        except (OSError, ValueError) as error:
-            traced = {"error": f"{type(error).__name__}"}
-        report = analyze_run_dir(run_dir)
-        report["trace_summary"] = traced
-        (run_dir / "latency_report.json").write_text(
-            json.dumps(report, indent=2, sort_keys=True),
-            encoding="utf-8")
-        return run_dir / "latency_report.json"
+    except BaseException as error:
+        failure = error
     finally:
-        if snap_saved:
+        stopping.set()
+        if peer is not None:
             try:
-                _, rout = _run_extend(
-                    ["-Action", "Restore", "-SnapshotPath",
-                     str(run_dir / "topology_pre.json")],
-                    timeout=60)
-                _save_extend_json(run_dir, "topology_restore.json",
-                                  rout)
-            except (LiveError, OSError, subprocess.SubprocessError):
-                pass
-        server.close()
+                peer.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # The peer may already have closed; check the worker.
+        if logcat_sizes is not None:
+            _restore_logcat_buffers(logcat_sizes, cleanup_errors)
+        if owns_device_cleanup:
+            _cleanup_live_device(run_dir, cleanup_errors, restore=snap_saved,
+                                 force_stop=session_started and not recovered)
+        if server is not None:
+            try:
+                server.close()
+            except OSError as error:
+                cleanup_errors.append(f"collector listener cleanup: {error}")
+        if worker_started:
+            worker.join(timeout=5)
+            if worker.is_alive():
+                cleanup_errors.append("collector worker did not stop")
+            else:
+                # Keep raw failed traces without promoting them as complete.
+                for source, name in ((trace_tmp, "trace.csv"),
+                                     (trace_partial, "trace.incomplete.csv")):
+                    try:
+                        if source.is_file():
+                            source.replace(run_dir / name)
+                    except OSError as error:
+                        cleanup_errors.append(f"collector spool: {error}")
+        for name in ("stimulus.ready", "stimulus.mixed.ready"):
+            try:
+                (run_dir / name).unlink(missing_ok=True)
+            except OSError as error:
+                cleanup_errors.append(f"{name} cleanup: {error}")
+    report_path = run_dir / "latency_report.json"
+    if failure is None and not cleanup_errors:
+        try:
+            # Canonical analysis requires this receipt. Publish it only after
+            # cleanup, and withdraw it if analysis or another gate fails.
+            _write_json(run_dir / "summary.json", summary)
+            report = analyze_run_dir(run_dir)
+            _write_json(report_path, report)
+            uibc = report["uibc_rtt"]
+            assert isinstance(uibc, dict)
+            if stimulus_error is not None:
+                raise LiveError(f"{stimulus_error}; artifacts: {run_dir}")
+            if errors or uibc["status"] != "ok":
+                raise LiveError(f"UIBC verification failed: {uibc['status']}, "
+                                f"missing={uibc['missing_input_classes']}; "
+                                f"artifacts: {run_dir}")
+            if not prefs_unchanged:
+                raise LiveError("post-run prefs hash differs from baseline; "
+                                f"artifacts: {run_dir}")
+            completion_error = _completion_error(run_dir, report)
+            if completion_error is not None:
+                raise LiveError(f"{completion_error}; artifacts: {run_dir}")
+        except BaseException as error:
+            failure = error
+    if failure is not None or cleanup_errors:
+        original = (None if failure is None else
+                    f"{type(failure).__name__}: {failure}")
+        try:
+            (run_dir / "summary.json").unlink(missing_ok=True)
+        except OSError as error:
+            cleanup_errors.append(f"summary.json withdrawal: {error}")
+        failure_path = run_dir / "run_failure.json"
+        if not failure_path.exists():
+            _write_json(failure_path, {"error": original, "errors": errors,
+                                       "cleanup_errors": cleanup_errors})
+        if failure is not None:
+            raise failure
+        details = "; ".join(cleanup_errors)
+        raise LiveError(f"cleanup failed: {details}; artifacts: {run_dir}")
+    return report_path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1373,10 +2083,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--enable-cast-input", action="store_true")
     args = parser.parse_args(argv)
     if args.analyze_only is not None:
-        report = analyze_run_dir(args.analyze_only)
-        print(json.dumps({"frames": report.get("frames"),
-                          "spikes": report.get("spikes")}))
-        return 0
+        try:
+            report = analyze_run_dir(args.analyze_only)
+            _write_json(args.analyze_only / "latency_report.reanalysis.json",
+                        report)
+            completion_error = _completion_error(args.analyze_only, report)
+        except (LiveError, OSError, ValueError) as error:
+            print(f"analysis failed: {error}", file=sys.stderr)
+            return 1
+        uibc = report["uibc_rtt"]
+        assert isinstance(uibc, dict)
+        print(json.dumps({"frames": report["frames"],
+                          "spikes": report["spikes"],
+                          "uibc_status": uibc["status"]}))
+        if completion_error is not None:
+            print(f"analysis not accepted: {completion_error}",
+                  file=sys.stderr)
+        return int(completion_error is not None or uibc["status"] != "ok")
     if not args.label or not args.expected_apk_sha:
         parser.error("live mode requires --label and --expected-apk-sha")
     mode: tuple[int, int, int] | None = None
@@ -1390,7 +2113,7 @@ def main(argv: list[str] | None = None) -> int:
                        extend_mode=args.extend_mode,
                        target_mode=mode,
                        enable_cast_input=args.enable_cast_input)
-    except LiveError as error:
+    except (LiveError, OSError, subprocess.SubprocessError) as error:
         print(f"live failed: {error}", file=sys.stderr)
         return 1
     print(str(out))

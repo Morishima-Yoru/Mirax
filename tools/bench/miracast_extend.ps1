@@ -8,6 +8,7 @@ param(
     [int]$Height = 0,
     [int]$RefreshHz = 60,
     [int]$WaitSeconds = 6,
+    # Accepted for compatibility with frozen runners; ignored.
     [switch]$AllowDisplaySwitchFallback,
     [switch]$ValidateOnly
 )
@@ -765,15 +766,6 @@ public static class MiracastExtendControl
         $preDatabaseFailed = ($preDatabase.queryStatus -eq $null -or $preDatabase.queryStatus -ne 0)
         $setStatus = [MiracastExtendControl]::SetExtend()
         $usedFallback = $false
-        $insp = [MiracastExtendControl]::Inspect()
-        if (($setStatus -ne 0 -or $insp.distinctSources -eq $null -or $insp.distinctSources -lt 2) -and $AllowDisplaySwitchFallback) {
-            try {
-                $ds = Join-Path $env:SystemRoot 'System32\DisplaySwitch.exe'
-                if (-not (Test-Path $ds)) { $ds = 'DisplaySwitch.exe' }
-                & $ds /extend
-                $usedFallback = $true
-            } catch { $usedFallback = $true }
-        }
         $end = [DateTime]::UtcNow.AddSeconds([Math]::Max(0, $WaitSeconds))
         while ($true) {
             $insp = [MiracastExtendControl]::Inspect()
@@ -821,6 +813,7 @@ public static class MiracastExtendControl
         [Console]::Out.WriteLine((ConvertTo-Json -InputObject $record -Compress -Depth 10))
         $hasExtend = ($insp.distinctSources -ne $null -and $insp.distinctSources -ge 2 -and $insp.miracast -ne $null -and -not $insp.miracast.primary)
         if ($setStatus -eq 5) { exit 5 }
+        if ($setStatus -ne 0) { exit 1 }
         if (-not $hasExtend) { exit 1 }
         exit 0
     }
