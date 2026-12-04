@@ -13,6 +13,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -38,7 +40,9 @@ import android.graphics.Rect
 import android.graphics.RectF
 import me.trinitrix.mirax.session.PicturePlacement
 import me.trinitrix.mirax.session.PictureContactState
+import me.trinitrix.mirax.session.PictureMouseState
 import me.trinitrix.mirax.session.PictureRotationReport
+import me.trinitrix.mirax.session.pictureKeyboardUsage
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.PictureTouchMap
 import me.trinitrix.mirax.session.H264Level51
@@ -100,12 +104,16 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var bufferH: Int = 0
     private var currentFixedW: Int = 0
     private var currentFixedH: Int = 0
-    private val pictureContacts = PictureContactState(UibcPackets.MAX_CONTACTS, UibcTouchChannel.inputGeneration())
+    private var pictureInputGeneration = UibcTouchChannel.inputGeneration()
+    private val pictureContacts = PictureContactState(UibcPackets.MAX_CONTACTS, pictureInputGeneration)
     private var lastPictureFrame: PictureTouchMap.AppliedFrame? = null
     private val lastPictureViewport = Rect()
     private val pictureInputFrames = PictureTouchMap.AppliedFrameState()
     private val visiblePictureBounds = Rect()
     private var lastInputAllowed = false
+    private val pictureMouse = PictureMouseState()
+    private var desktopInputGeneration: Long? = null
+    private var projectionResumed = false
     private var prewarmId: String? = null
     private var hasDecoderSurface = false
 
@@ -131,6 +139,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             prewarmId = id
         }
+        current()?.endDesktopInput()
         showing = WeakReference(this)
         lockedDirectionIsLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -145,6 +154,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
         }
         surfaceView = SurfaceView(this).apply {
+            id = R.id.picture_surface
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -152,13 +162,18 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
             isClickable = true
             setOnTouchListener { _, event ->
-                forwardPictureTouch(event)
-                true
+                if (isMouseEvent(event)) forwardPictureMouse(event) else {
+                    forwardPictureTouch(event)
+                    true
+                }
             }
             setOnHoverListener { _, event ->
-                forwardPictureHover(event)
-                true
+                if (isMouseEvent(event)) forwardPictureMouse(event) else {
+                    forwardPictureHover(event)
+                    true
+                }
             }
+            setOnGenericMotionListener { _, event -> isMouseEvent(event) && forwardPictureMouse(event) }
             addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
                 pictureInputFrames.layoutApplied(width = right - left, height = bottom - top)
                 updateCursorGeometry()
@@ -299,9 +314,25 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             hideSystemBars()
-        } else if (!hasFocus) {
+        } else {
+            endDesktopInput()
             finishPrewarmBeforePlay()
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.isFromSource(InputDevice.SOURCE_KEYBOARD) &&
+            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
+        ) {
+            val usage = pictureKeyboardUsage(event.keyCode)
+            val generation = usage?.let { admitDesktopInput(UibcPackets.HID_KEYBOARD) }
+            if (usage != null && generation != null) {
+                val down = event.action == KeyEvent.ACTION_DOWN
+                // The source repeats held keys; repeats cannot start a new press after a reset.
+                if ((down && event.repeatCount > 0) || UibcTouchChannel.submitKey(usage, down, generation)) return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -315,6 +346,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        projectionResumed = true
         hideSystemBars()
         // Projection is foreground again — hide the ball without ending the connection.
         val session = MiraxApp.instance.session
@@ -338,8 +370,14 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    override fun onPause() {
+        projectionResumed = false
+        endDesktopInput()
+        super.onPause()
+    }
+
     override fun onStop() {
-        endPictureContacts()
+        endPictureInput()
         pictureContacts.cancelAll()
         super.onStop()
         stopDebugOverlayUpdates()
@@ -370,7 +408,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
-        endPictureContacts()
+        endPictureInput()
         if (::debugOverlay.isInitialized) debugOverlay.onPositionChanged = null
         stopDebugOverlayUpdates()
         endConnectionDialog?.dismiss()
@@ -403,7 +441,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        endPictureContacts()
+        endPictureInput()
         hasDecoderSurface = false
         if (current() === this) SinkConnectionController.decoder.attachSurface(null)
     }
@@ -461,6 +499,9 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (!inputAllowed) {
             endPictureContacts()
         }
+        if (!snapshot.touchEnabled || !snapshot.showPicture || snapshot.pictureGeometryMode == null || snapshot.controlPanelExpanded) {
+            endDesktopInput()
+        }
         lastInputAllowed = inputAllowed
         if (!snapshot.showPicture && prewarmId == null) {
             finish()
@@ -515,7 +556,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         ) {
             return
         }
-        endPictureContacts()
+        endPictureInput()
         view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
         view.post { layoutPicture() }
     }
@@ -1056,7 +1097,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (endConnectionDialog?.isShowing == true) {
             return
         }
-        endPictureContacts()
+        endPictureInput()
         endConnectionDialog = MaterialAlertDialogBuilder(this)
             .setMessage(R.string.end_connection_confirm_message)
             .setNegativeButton(android.R.string.cancel, null)
@@ -1153,7 +1194,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val panelWidth = stage.width - stage.paddingLeft - stage.paddingRight
         val panelHeight = stage.height - stage.paddingTop - stage.paddingBottom
         if (picture == null || picture.width <= 0 || picture.height <= 0 || panelWidth <= 0 || panelHeight <= 0) {
-            endPictureContacts()
+            endPictureInput()
             lastPictureFrame = null
             pictureInputFrames.clear()
             updateCursorGeometry()
@@ -1185,7 +1226,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             height = targetH,
         )
         if (lastPictureFrame != null && (lastPictureFrame != frame || lastPictureViewport != viewport)) {
-            endPictureContacts()
+            endPictureInput()
         }
         lastPictureFrame = frame
         lastPictureViewport.set(viewport)
@@ -1221,10 +1262,16 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         updateCursorGeometry()
     }
 
-    /** Release locally owned pointers before the picture or its input state changes. */
+    /** Release every input device before a picture lifecycle or geometry change. */
+    private fun endPictureInput() {
+        endPictureContacts()
+        endDesktopInput()
+    }
+
+    /** Release locally owned pointers without interrupting keyboard and mouse. */
     private fun endPictureContacts() {
         if (pictureContacts.hasContacts() || pictureContacts.hasPenHover()) {
-            UibcTouchChannel.liftAll()
+            UibcTouchChannel.liftAll(pictureInputGeneration)
         }
         pictureContacts.endAll()
     }
@@ -1246,9 +1293,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    /** Observe a transport reset before accepting another Android motion sample. */
-    private fun observeInputGeneration() {
-        pictureContacts.observeInputGeneration(UibcTouchChannel.inputGeneration())
+    /** @return the transport generation used to admit and forward this motion sample. */
+    private fun observePictureInputGeneration(): Long {
+        val generation = UibcTouchChannel.inputGeneration()
+        pictureContacts.observeInputGeneration(generation)
+        pictureInputGeneration = generation
+        return generation
     }
 
     /**
@@ -1260,6 +1310,31 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun canForwardPictureInput(snapshot: SessionSnapshot): Boolean =
         snapshot.touchEnabled && snapshot.showPicture && snapshot.pictureGeometryMode != null &&
             UibcTouchChannel.canForwardInput()
+
+    /** @return the current input generation only for a focused, applied picture and a negotiated device. */
+    private fun admitDesktopInput(hidType: Int): Long? {
+        val snapshot = MiraxApp.instance.session.snapshot()
+        if (!projectionResumed || !hasWindowFocus() || !ownsPictureWindow() || !hasDecoderSurface ||
+            !surfaceView.isShown || controlPanelRoot.visibility == View.VISIBLE || snapshot.controlPanelExpanded ||
+            !snapshot.showPicture || !snapshot.touchEnabled || pictureInputFrames.admit(snapshot.pictureGeometryMode) == null
+        ) {
+            endDesktopInput()
+            return null
+        }
+        val generation = UibcTouchChannel.inputGeneration()
+        if (desktopInputGeneration != generation) {
+            pictureMouse.reset()
+            desktopInputGeneration = generation
+        }
+        return generation.takeIf { UibcTouchChannel.canForwardInput(hidType) }
+    }
+
+    /** Clear relative state and release desktop input owned by this projection window. */
+    private fun endDesktopInput(mouseOnly: Boolean = false) {
+        pictureMouse.reset()
+        if (current() === this) desktopInputGeneration?.let { UibcTouchChannel.releaseDesktopInput(it, mouseOnly) }
+        if (!mouseOnly) desktopInputGeneration = null
+    }
 
     /** @return movable phone control bounds in picture-view coordinates, if visible. */
     private fun debugControlBounds(): RectF? {
@@ -1274,9 +1349,10 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
     /** Only contacts underneath the moved phone control lose Windows ownership. */
     private fun endCoveredContacts() {
         val bounds = debugControlBounds() ?: return
+        if (pictureMouse.isCovered(bounds::contains)) endDesktopInput(mouseOnly = true)
         val ended = pictureContacts.endCovered { x, y -> bounds.contains(x, y) }
         if (ended.touchSlots.isNotEmpty() || ended.pen) {
-            UibcTouchChannel.releaseCovered(ended.touchSlots, ended.pen)
+            UibcTouchChannel.releaseCovered(ended.touchSlots, ended.pen, pictureInputGeneration)
         }
     }
 
@@ -1364,11 +1440,48 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         cursorView.translationY = y.translation(cursorPictureY)
     }
 
+    /** Forward mouse events separately so clicks never allocate finger or pen slots. */
+    private fun forwardPictureMouse(event: MotionEvent): Boolean {
+        val generation = admitDesktopInput(UibcPackets.HID_MOUSE) ?: return false
+        val action = event.actionMasked
+        val x = event.x
+        val y = event.y
+        if (action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_CANCEL ||
+            !x.isFinite() || !y.isFinite() || !isInsideVisiblePicture(x, y)
+        ) {
+            endDesktopInput(mouseOnly = true)
+            return true
+        }
+        val held = when (action) {
+            MotionEvent.ACTION_UP -> 0
+            MotionEvent.ACTION_BUTTON_RELEASE -> event.buttonState and event.actionButton.inv()
+            else -> event.buttonState
+        } and UibcPackets.MOUSE_BUTTON_MASK
+        val pressed = when (action) {
+            MotionEvent.ACTION_DOWN -> held
+            MotionEvent.ACTION_BUTTON_PRESS -> held and event.actionButton
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_SCROLL,
+            -> 0
+            else -> return false
+        }
+        val wheel = if (action == MotionEvent.ACTION_SCROLL) event.getAxisValue(MotionEvent.AXIS_VSCROLL) else 0f
+        val pan = if (action == MotionEvent.ACTION_SCROLL) event.getAxisValue(MotionEvent.AXIS_HSCROLL) else 0f
+        return UibcTouchChannel.submitMouse(
+            pictureMouse.sample(x, y, held, pressed, if (wheel.isFinite()) wheel else 0f, if (pan.isFinite()) pan else 0f),
+            generation,
+        )
+    }
+
+    private fun isMouseEvent(event: MotionEvent): Boolean = event.pointerCount == 1 && isMouse(event, 0)
+
+    private fun isMouse(event: MotionEvent, index: Int): Boolean = event.getToolType(index) == MotionEvent.TOOL_TYPE_MOUSE
+
     private fun forwardPictureHover(event: MotionEvent) {
-        observeInputGeneration()
+        val inputGeneration = observePictureInputGeneration()
         val snapshot = MiraxApp.instance.session.snapshot()
         val frame = pictureInputFrames.admit(snapshot.pictureGeometryMode)
-        val generation = pictureInputFrames.appliedGeneration()
+        val frameGeneration = pictureInputFrames.appliedGeneration()
         val inputAllowed = canForwardPictureInput(snapshot)
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
@@ -1388,7 +1501,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         Log.v("PictureHover", "hover: action=${event.actionMasked} barrel=$barrel eraser=$isEraser")
         when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
-                val pixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index)) ?: return
+                val pixel = pictureInputFrames.pixelFor(frameGeneration, event.getX(index), event.getY(index)) ?: return
                 val x = pixel.first
                 val y = pixel.second
                 if (!pictureContacts.penHover(
@@ -1396,7 +1509,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         event.getX(index), event.getY(index),
                         entering = event.actionMasked == MotionEvent.ACTION_HOVER_ENTER,
                     )) {
-                    releaseOutsideContacts()
+                    releaseOutsideContacts(inputGeneration)
                     return
                 }
                 UibcTouchChannel.submitPen(
@@ -1409,6 +1522,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         eraser = isEraser,
                         pressure = 0,
                     ),
+                    inputGeneration,
                 )
             }
             MotionEvent.ACTION_HOVER_EXIT -> {
@@ -1416,7 +1530,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (!wasHovering) {
                     return
                 }
-                val pixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index)) ?: return
+                val pixel = pictureInputFrames.pixelFor(frameGeneration, event.getX(index), event.getY(index)) ?: return
                 val x = pixel.first
                 val y = pixel.second
                 UibcTouchChannel.submitPen(
@@ -1429,16 +1543,17 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         eraser = false,
                         pressure = 0,
                     ),
+                    inputGeneration,
                 )
             }
         }
     }
 
     private fun forwardPictureTouch(event: MotionEvent) {
-        observeInputGeneration()
+        val inputGeneration = observePictureInputGeneration()
         val snapshot = MiraxApp.instance.session.snapshot()
         val frame = pictureInputFrames.admit(snapshot.pictureGeometryMode)
-        val generation = pictureInputFrames.appliedGeneration()
+        val frameGeneration = pictureInputFrames.appliedGeneration()
         val inputAllowed = canForwardPictureInput(snapshot)
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
@@ -1464,7 +1579,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val pointerId = event.getPointerId(index)
                 val isTarget = event.actionIndex == index
                 val insidePicture = isInsideVisiblePicture(event.getX(index), event.getY(index))
-                val pixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index))
+                val pixel = pictureInputFrames.pixelFor(frameGeneration, event.getX(index), event.getY(index))
                 val x = pixel?.first
                 val y = pixel?.second
                 if (x != null && y != null) {
@@ -1473,7 +1588,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         pictureContacts.penDown(pointerId, insidePicture)
                     }
                     if (pictureContacts.penMove(pointerId, insidePicture, event.getX(index), event.getY(index))) {
-                        forwardStylusTouch(event, index, x, y)
+                        forwardStylusTouch(event, index, x, y, inputGeneration)
                     }
                 }
                 if (isTarget && (event.actionMasked == MotionEvent.ACTION_UP ||
@@ -1483,7 +1598,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
         if (hasStylus && event.pointerCount == 1) {
-            releaseOutsideContacts()
+            releaseOutsideContacts(inputGeneration)
             finishPictureGesture(event)
             return
         }
@@ -1492,8 +1607,8 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val index = event.actionIndex
-                if (!isStylus(event, index)) {
-                    val downPixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index))
+                if (!isStylus(event, index) && !isMouse(event, index)) {
+                    val downPixel = pictureInputFrames.pixelFor(frameGeneration, event.getX(index), event.getY(index))
                     if (downPixel != null) {
                         pictureContacts.touchDown(
                             event.getPointerId(index), isInsideVisiblePicture(event.getX(index), event.getY(index)),
@@ -1501,12 +1616,12 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         )
                     }
                 }
-                submitContacts(event, generation, liftingPointerId = null)
+                submitContacts(event, frameGeneration, inputGeneration, liftingPointerId = null)
             }
-            MotionEvent.ACTION_MOVE -> submitContacts(event, generation, liftingPointerId = null)
+            MotionEvent.ACTION_MOVE -> submitContacts(event, frameGeneration, inputGeneration, liftingPointerId = null)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val pointerId = event.getPointerId(event.actionIndex)
-                submitContacts(event, generation, liftingPointerId = pointerId)
+                submitContacts(event, frameGeneration, inputGeneration, liftingPointerId = pointerId)
                 pictureContacts.touchUp(pointerId)
                 finishPictureGesture(event)
             }
@@ -1518,6 +1633,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
         index: Int,
         x: Int,
         y: Int,
+        inputGeneration: Long,
     ) {
         val tool = event.getToolType(index)
         val isEraser = tool == MotionEvent.TOOL_TYPE_ERASER
@@ -1535,6 +1651,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     eraser = false,
                     pressure = 0,
                 ),
+                inputGeneration,
             )
             return
         }
@@ -1554,6 +1671,7 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     eraser = isEraser,
                     pressure = 0,
                 ),
+                inputGeneration,
             )
         } else {
             // Down or Move
@@ -1569,18 +1687,19 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     eraser = isEraser,
                     pressure = pressure,
                 ),
+                inputGeneration,
             )
         }
     }
 
-    private fun submitContacts(event: MotionEvent, generation: Long, liftingPointerId: Int?) {
+    private fun submitContacts(event: MotionEvent, frameGeneration: Long, inputGeneration: Long, liftingPointerId: Int?) {
         val contacts = ArrayList<UibcContact>()
         for (index in 0 until event.pointerCount) {
-            if (isStylus(event, index)) {
+            if (isStylus(event, index) || isMouse(event, index)) {
                 continue
             }
             val pointerId = event.getPointerId(index)
-            val pixel = pictureInputFrames.pixelFor(generation, event.getX(index), event.getY(index)) ?: continue
+            val pixel = pictureInputFrames.pixelFor(frameGeneration, event.getX(index), event.getY(index)) ?: continue
             val x = pixel.first
             val y = pixel.second
             val insidePicture = isInsideVisiblePicture(event.getX(index), event.getY(index))
@@ -1595,15 +1714,15 @@ class PictureActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 ),
             )
         }
-        releaseOutsideContacts()
-        UibcTouchChannel.submit(contacts)
+        releaseOutsideContacts(inputGeneration)
+        UibcTouchChannel.submit(contacts, inputGeneration)
     }
 
     /** Send terminal reports before the next active frame drops the ended slots. */
-    private fun releaseOutsideContacts() {
+    private fun releaseOutsideContacts(inputGeneration: Long) {
         val ended = pictureContacts.takeOutsideReleases()
         if (ended.touchSlots.isNotEmpty() || ended.pen) {
-            UibcTouchChannel.releaseCovered(ended.touchSlots, ended.pen)
+            UibcTouchChannel.releaseCovered(ended.touchSlots, ended.pen, inputGeneration)
         }
     }
 

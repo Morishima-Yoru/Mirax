@@ -4,6 +4,7 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.Surface
@@ -23,6 +24,7 @@ import me.trinitrix.mirax.session.SessionEffect
 import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.session.TileState
 import me.trinitrix.mirax.session.WfdOwner
+import me.trinitrix.mirax.wfd.WfdDisplaySize
 import me.trinitrix.mirax.wifi.WifiRadio
 import me.trinitrix.mirax.wm.WmSize
 
@@ -320,12 +322,7 @@ object SessionHost {
      *     displayId: Specific display, or null for the default display.
      */
     internal fun pictureRotationDegrees(context: Context, displayId: Int?): Int {
-        val manager = context.getSystemService(DisplayManager::class.java) ?: return 0
-        val display = if (displayId == null) {
-            manager.getDisplay(Display.DEFAULT_DISPLAY)
-        } else {
-            manager.getDisplay(displayId)
-        } ?: return 0
+        val display = findDisplay(context, displayId) ?: return 0
         return when (display.rotation) {
             Surface.ROTATION_0 -> 0
             Surface.ROTATION_90 -> 90
@@ -335,6 +332,20 @@ object SessionHost {
         }
     }
 
+    /** Capture the projection display's paired pixel and DPI axes once for EDID and HID. */
+    @Suppress("DEPRECATION")
+    internal fun pictureDisplaySize(context: Context, displayId: Int): WfdDisplaySize {
+        val display = PictureActivity.current()?.window?.decorView?.display
+            ?: findDisplay(context, displayId)
+            ?: return WfdDisplaySize.UNKNOWN
+        // Real metrics pair pixels and physical DPI in the display's current orientation.
+        val metrics = DisplayMetrics()
+        display.getRealMetrics(metrics)
+        return WfdDisplaySize.fromPixels(metrics.widthPixels, metrics.heightPixels, metrics.xdpi, metrics.ydpi)
+    }
+
+    private fun findDisplay(context: Context, displayId: Int?): Display? =
+        context.getSystemService(DisplayManager::class.java)?.getDisplay(displayId ?: Display.DEFAULT_DISPLAY)
 }
 
 /**
