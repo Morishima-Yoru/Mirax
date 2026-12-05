@@ -46,6 +46,7 @@ import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Retiremen
 import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RetirementTrace.Point
 import me.trinitrix.mirax.gesture.internal.GestureProtectionController.State
 import me.trinitrix.mirax.host.PrivilegeProbe
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.lsposed.hiddenapibypass.HiddenApiBypass
@@ -55,8 +56,9 @@ import rikka.shizuku.Shizuku
  * Real App-UID component capability checks, not Advanced/Projection/Windows acceptance.
  *
  * Controller execution requires an external 60,000ms guardian and owned native snapshots already running.
- * Each case has an independent off-main 45,000ms close TTL. Missing pregranted shell Shizuku fails;
- * nothing grants permission, borrows framework privilege, injects input, or starts production globally.
+ * Each controller case has an independent off-main 45,000ms close TTL. The watchdog mode is selected
+ * with `-e pgeWatchdogMode shizuku` (default) or `-e pgeWatchdogMode root-helper`; an absent root
+ * fixture skips the root-only checks. Nothing grants permission, borrows privilege, or injects input.
  * Framework launch/runOnMainSync only arrange the ordinary Activity and marshal H MAIN work.
  * NORMAL CLOSED is local ownership. The stall case records the client FD and receiver, then RENDERER_RETIRED or NEVER_CREATED.
  */
@@ -79,13 +81,38 @@ class GestureProtectionCapabilityDeviceTest {
         }
     }
 
+    private enum class WatchdogSource { SHIZUKU, ROOT_HELPER }
+
+    /** @return The explicitly selected and verified watchdog source, never an alternate source. */
+    private fun requireWatchdogSource(): WatchdogSource = when (
+        val mode = InstrumentationRegistry.getArguments().getString("pgeWatchdogMode", "shizuku")
+    ) {
+        "shizuku" -> {
+            assertThat(Shizuku.pingBinder()).isTrue()
+            assertThat(Shizuku.checkSelfPermission()).isEqualTo(PackageManager.PERMISSION_GRANTED)
+            val uid = Shizuku.getUid()
+            assertThat(uid).isIn(GestureLeaseUserService.ALLOWED_SERVICE_UIDS)
+            Log.i(TAG, "verified_watchdog_mode=SHIZUKU shizukuBinder=true granted=true uid=$uid")
+            WatchdogSource.SHIZUKU
+        }
+        "root-helper" -> {
+            val uid = PrivilegeProbe.helperUid()
+            assumeTrue("No live Helper fixture for the root-only case", uid != null)
+            assertThat(uid).isEqualTo(0)
+            assertThat(Shizuku.pingBinder()).isFalse()
+            Log.i(TAG, "verified_watchdog_mode=ROOT_HELPER shizukuBinder=false uid=$uid")
+            WatchdogSource.ROOT_HELPER
+        }
+        else -> error("Unknown pgeWatchdogMode: $mode")
+    }
+
     /**
-     * Checks only a live privileged watchdog source while preserving the ordinary App identity.
+     * Checks the selected privileged watchdog source while preserving the ordinary App identity.
      *
      * Creates no controller, root, lease, or Activity; never requests grants or uses UiAutomation.
      */
     @Test
-    fun pregrantedShellCapabilityPreservesOrdinaryAppIdentity() {
+    fun expectedWatchdogSourcePreservesOrdinaryAppIdentity() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
         val appUid = Process.myUid()
         assertThat(appUid).isAtLeast(10_000)
@@ -94,16 +121,10 @@ class GestureProtectionCapabilityDeviceTest {
         assertThat(Application.getProcessName()).isEqualTo(context.packageName)
         assertThat(context.packageManager.getPackagesForUid(appUid)?.singleOrNull())
             .isEqualTo(context.packageName)
-        val shizukuReady = Shizuku.pingBinder() &&
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED &&
-            Shizuku.getUid() in GestureLeaseUserService.ALLOWED_SERVICE_UIDS
-        val helperUid = PrivilegeProbe.helperUid()
-        val helperReady = helperUid != null && helperUid in GestureLeaseUserService.ALLOWED_SERVICE_UIDS
-        assertThat(shizukuReady || helperReady).isTrue()
+        val source = requireWatchdogSource()
         assertThat(Process.myUid()).isEqualTo(appUid)
         assertThat(context.applicationInfo.uid).isEqualTo(appUid)
-        Log.i(TAG, "pregranted_watchdog_capability pid=${Process.myPid()} appUid=$appUid " +
-            "shizukuReady=$shizukuReady helperUid=$helperUid")
+        Log.i(TAG, "pregranted_watchdog_capability pid=${Process.myPid()} appUid=$appUid source=$source")
     }
 
     /** A short real attachment/renewal/close must preserve the preexisting ordinary H/S0 identities. */
@@ -173,7 +194,14 @@ class GestureProtectionCapabilityDeviceTest {
         val retirementTrace = if (stallMain) RetirementTrace() else null
         val probeDiagnostic = if (stallMain) HostRootNativeRetirementProbe.Diagnostic() else null
         val retirementProbeFailure = if (stallMain) AtomicReference<Throwable?>(null) else null
-        val bindings = AndroidGestureActivationBindings(context, retirementTrace, { ownContext -> View(ownContext) })
+        val helperSpawnAttempted = AtomicBoolean(false)
+        val helper = object : HelperGestureTransport by SocketHelperGestureTransport {
+            override fun spawnGestureLease(slot: BrokerSlot, tag: String, nonce: String): String {
+                helperSpawnAttempted.set(true)
+                return SocketHelperGestureTransport.spawnGestureLease(slot, tag, nonce)
+            }
+        }
+        val bindings = AndroidGestureActivationBindings(context, retirementTrace, { View(it) }, helper)
         val controller = GestureProtectionController(bindings)
         val terminal = CompletableDeferred<Observation>()
         val ttl = scope.launch {
@@ -202,24 +230,17 @@ class GestureProtectionCapabilityDeviceTest {
 
         try {
             val setupDeadline = minOf(workDeadline, caseStart + 10_000L)
-            bounded(scope, setupDeadline, "pregranted environment") {
+            val expectedSource = bounded(scope, setupDeadline, "pregranted environment") {
                 check(GestureSessionProcess.supportsSdk(Build.VERSION.SDK_INT)) { "Platform is below minSdk 34" }
                 check(context.packageName == "me.trinitrix.mirax" &&
                     Application.getProcessName() == context.packageName &&
                     Process.myUid() == context.applicationInfo.uid) { "Ordinary target App-UID H required" }
-                // MainActivity may request Shizuku itself when missing; fail before launching it.
-                // Real attach needs a live privileged watchdog source; never grants, only reads the preflight.
-                val shizukuReady = Shizuku.pingBinder() &&
-                    Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED &&
-                    Shizuku.getUid() in GestureLeaseUserService.ALLOWED_SERVICE_UIDS
-                val helperUid = PrivilegeProbe.helperUid()
-                val helperReady = helperUid != null && helperUid in GestureLeaseUserService.ALLOWED_SERVICE_UIDS
-                check(shizukuReady || helperReady) {
-                    "Preflight unavailable: no live privileged watchdog source"
-                }
+                // MainActivity may request Shizuku itself; verify the mode before launching it.
+                val source = requireWatchdogSource()
                 check(HiddenApiBypass.addHiddenApiExemptions("Landroid/view/ViewRootImpl;")) {
                     "Read-only ordinary root/session reflection unavailable"
                 }
+                source
             }
             val scenario = bounded(scope, setupDeadline, "ordinary MainActivity launch") {
                 launchInFlight.set(true)
@@ -267,7 +288,10 @@ class GestureProtectionCapabilityDeviceTest {
                 requireNotNull(result.get()).getOrThrow()
             }
             val first = attachedState(controller, minOf(workDeadline, SystemClock.elapsedRealtime() + 5_000L))
-            phase(run, "attached", first)
+            // Only the real Helper transport can publish a W following this spawn path.
+            val actualSource = if (helperSpawnAttempted.get()) WatchdogSource.ROOT_HELPER else WatchdogSource.SHIZUKU
+            assertThat(actualSource).isEqualTo(expectedSource)
+            phase(run, "attached watchdogSource=$actualSource", first)
             val renewed = attachedState(controller, minOf(workDeadline, SystemClock.elapsedRealtime() + 2_000L),
                 afterDeadline = first.effectiveDeadlineMs)
             assertThat(renewed.epoch).isEqualTo(first.epoch)

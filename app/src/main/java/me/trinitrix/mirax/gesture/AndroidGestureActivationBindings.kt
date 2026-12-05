@@ -3,7 +3,6 @@ package me.trinitrix.mirax.gesture
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Binder
@@ -33,8 +32,8 @@ import rikka.shizuku.Shizuku
 
 /**
  * Real separate Shizuku/AMS bindings, independent IO/default timers, H MAIN heartbeats, and one process-lifetime H root looper.
- * When the Shizuku Binder is absent, preflight and per-epoch connections fall back to the Helper-spawned
- * watchdog path through one shared [HelperGestureActivationBindings]; a denied Shizuku grant never falls back.
+ * When the Shizuku Binder is absent, per-epoch connections come from one shared [HelperGestureConnections];
+ * a denied Shizuku grant never falls back.
  *
  * That [HandlerThread] starts once and is never quit or replaced. The companion stores only the thread and its [Handler].
  * [contentFactory] runs on the root looper inside [HostRootLifetime.create], never on MAIN.
@@ -59,8 +58,8 @@ internal class AndroidGestureActivationBindings(
     @Volatile
     private var platform: GesturePlatformContract? = null
 
-    private val helperFallback: HelperGestureActivationBindings by lazy {
-        HelperGestureActivationBindings(applicationContext, retirementTrace, contentFactory, helper)
+    private val helperConnections: HelperGestureConnections by lazy {
+        HelperGestureConnections(applicationContext, helper)
     }
 
     override val hostPid: Int get() = Process.myPid()
@@ -106,7 +105,7 @@ internal class AndroidGestureActivationBindings(
     }
 
     /**
-     * Helper fallback probe; identical failures to `HelperGestureActivationBindings.checkHelper`.
+     * Helper fallback probe; identical failures to `HelperGestureConnections` spawn path.
      *
      * @return Null when a usable Helper is present, otherwise an honest typed denial.
      */
@@ -131,7 +130,7 @@ internal class AndroidGestureActivationBindings(
      */
     override fun connection(tag: String, slot: BrokerSlot, events: Events): Connection =
         if (shizukuGrantOk()) AndroidConnection(tag, slot, events)
-        else helperFallback.connection(tag, slot, events)
+        else helperConnections.connection(tag, slot, events)
 
     /** The real Android boundary admits one extra unarmed binding pair for standby prewarm. */
     override val standbySupported: Boolean get() = true
@@ -218,30 +217,7 @@ internal class AndroidGestureActivationBindings(
                 events.lost(Member.WATCHDOG, "null binding")
             }
         }
-        private val managedConnection = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-                if (binder == null) {
-                    events.lost(Member.MANAGED, "null connected Binder")
-                    return
-                }
-                try {
-                    val service = IManagedSessionBroker.Stub.asInterface(binder)
-                        ?: error("No G interface")
-                    events.managedConnected(service)
-                } catch (error: Exception) {
-                    events.lost(Member.MANAGED, "G interface conversion failed", error)
-                }
-            }
-            override fun onServiceDisconnected(name: ComponentName?) {
-                events.lost(Member.MANAGED, "service disconnected")
-            }
-            override fun onBindingDied(name: ComponentName?) {
-                events.lost(Member.MANAGED, "binding died")
-            }
-            override fun onNullBinding(name: ComponentName?) {
-                events.lost(Member.MANAGED, "null binding")
-            }
-        }
+        private val managed = ManagedSessionBinding(applicationContext, slot, events)
 
         init {
             try {
@@ -255,15 +231,11 @@ internal class AndroidGestureActivationBindings(
 
         override fun bindWatchdog() { Shizuku.bindUserService(args, watchdogConnection) }
 
-        override fun bindManaged() {
-            val target = if (slot == BrokerSlot.A) ManagedSessionBrokerSlotA::class.java else ManagedSessionBrokerSlotB::class.java
-            check(applicationContext.bindService(Intent(applicationContext, target),
-                managedConnection, Context.BIND_AUTO_CREATE)) { "AMS refused dedicated G binding" }
-        }
+        override fun bindManaged() = managed.bind()
 
         override fun removeWatchdog() { Shizuku.unbindUserService(args, watchdogConnection, true) }
 
-        override fun unbindManaged() { applicationContext.unbindService(managedConnection) }
+        override fun unbindManaged() = managed.unbind()
 
         override fun stopWatchingManager() { Shizuku.removeBinderDeadListener(managerDied) }
     }
