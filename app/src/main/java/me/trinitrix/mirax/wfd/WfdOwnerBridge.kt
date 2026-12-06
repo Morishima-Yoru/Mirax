@@ -60,7 +60,11 @@ object WfdOwnerBridge {
     private val helperDrainScheduled = AtomicBoolean(false)
     private val rootHelperAdapter = RootSocketHelperAdapter()
     private val manualAdbHelperAdapter = ManualAdbSocketHelperAdapter()
-    private val groupRoute = OwnerGroupRoute(activeOwner) { owner -> selectTransport(owner) }
+
+    /** Selects the endpoint for both observation and guarded END. */
+    @Volatile
+    internal var groupTransport: (WfdOwner) -> WfdOwnerTransport? = ::selectTransport
+    private val groupRoute = OwnerGroupRoute(activeOwner) { owner -> groupTransport(owner) }
     private var boundArgs: Shizuku.UserServiceArgs? = null
     private var userServiceConnection: ServiceConnection? = null
     private var pendingShizukuCommand: WfdAdvertiseCommand? = null
@@ -101,6 +105,7 @@ object WfdOwnerBridge {
         userServiceConnection = null
         pendingShizukuCommand = null
         appContext = null
+        groupTransport = ::selectTransport
         helperExchange = ::defaultExchangeHelper
         ioRunner = { task -> ioScope.launch { task.run() } }
         mainPoster = { task -> mainHandler.post(task) }
