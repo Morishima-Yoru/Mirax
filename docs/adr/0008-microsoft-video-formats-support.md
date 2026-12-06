@@ -8,7 +8,7 @@ Windows 的 Miracast Source 可支援 `[MS-WFDPE]` 協定擴充。針對 Surface
 ## 決策
 1. **定位與職責**：將 `microsoft_video_formats` 定位為「次級高解析度相容備援格式」。第一順位仍保留給 `microsoft_custom_video_formats` (2176×1812 原寸)，標準 CEA/VESA 點陣圖為第三順位。
 2. **領域模型分離**：將 21 組 3:2 模式由專屬的 `MicrosoftVideoModes` 領域物件管理其 48 位元索引、解析度與編解碼，不直接混入 `StandardVideoModes` 之標準 CEA/VESA/HH 清單中，避免點陣圖跨界混淆。
-3. **動態能力宣告 (M3)**：RTSP M3 產生的 48 位元 Hex 遮罩嚴格與使用者在影像設定中勾選的模式集合連動，且受晶片硬體解碼器上限過濾（剔除超過 4096 水平寬度與 H.264 Level 5.1 像素率上限之 4500×3000 等模式）。
+3. **動態能力宣告 (M3)**：RTSP M3 的 48 位元十六進位遮罩只包含使用者勾選且符合靜態限制的模式：寬度不得超過 4096 像素，且須符合 H.264 Level 5.1 的每幀與每秒 macroblock 上限。此處不探測 `MediaCodec` 的實機解碼能力。
 4. **預設狀態**：全新安裝時，微軟 3:2 模式預設全數不勾選（Opt-in），維持輕量預設廣播集合。
 5. **EDID 連動**：當使用者將 3:2 模式指定為首選模式（`preferredMode`）時，`wfd_display_edid` 直接為其產出 EDID 詳細時間描述符（DTD），引導 Windows Source 優先採用。
 6. **M4 決策階層**：`RtspSinkSession.applyParameters()` 解析 M4 `SET_PARAMETER` 時，遵循 `microsoft_custom_video_formats` > `microsoft_video_formats` > `wfd_video_formats` / `wfdx_video_formats` 之優先權順位。

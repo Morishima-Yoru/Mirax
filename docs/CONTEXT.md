@@ -103,7 +103,7 @@ _Avoid_: 畫布, 顯示層, ViewportContainer
 _Avoid_: Session實例, 永久連線
 
 **活動連線階段**:
-活動連線內部的生命週期階段。四種：無、協商中、供給凍結、播放中、已結束。
+活動連線內部的生命週期階段。五種：無、協商中、供給凍結、播放中、已結束。
 _Avoid_: SessionPhase, 階段狀態
 英文代碼術語：`ConnectionPhase { NONE, NEGOTIATING, OFFER_FROZEN, PLAYING, ENDED }`
 
@@ -119,7 +119,7 @@ _Avoid_: 歷史記錄, LogBuffer
 ## E2E 測試與驗證
 
 **端到端測試 (E2E Test)**:
-Mirax 的兩層驗證：Tier 1 以合成來源對工作階段、解碼與 UI 做可重現的斷言；Tier 2 以真實 Windows 11 來源驗證 Wi-Fi Direct／Win+K 互通及原生輸入。Logcat 僅為診斷佐證。C4a 已退役舊 Win+K PowerShell 腳本；C4b 將新增 Tier 1 測試工具，C4c 將執行 Tier 1 並發布 Tier 2 驗收結果。
+Mirax 的兩層驗證：Tier 1 以合成來源對工作階段、解碼與 UI 做可重現的斷言；Tier 2 以真實 Windows 11 來源驗證 Wi-Fi Direct／Win+K 互通及原生輸入。Logcat 僅為診斷佐證。C4a 已退役舊 Win+K PowerShell 腳本；C4b 已將 Tier 1 測試工具接入 `debug`、`test`、`androidTest` 原始碼集；C4c（#128）已完成 Tier 1 並發布 [Tier 2 人工驗收清單](research/c4c-tier2-hitl-signoff.md)。Tier 2 尚未實測或簽核，狀態為 UNKNOWN。
 _Avoid_: 單元測試, 局部測試
 
 **UI 階層傾印 (UiAutomator Dump)**:

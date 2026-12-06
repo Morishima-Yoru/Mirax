@@ -12,12 +12,12 @@
 
 我們選擇將 `MiraxSession` 拆解並深化，將其轉變為一個 Facade (外觀模式) 路由器：
 
-1. **保留外部測試接縫 (Seam)**：`MiraxSession` 繼續保留 `handle(SessionAction)` 和 `snapshot()` 作為外部的唯一接縫，維持測試的槓桿效應 (leverage)。
+1. **保留外部測試接縫 (Seam)**：`MiraxSession` 保留 `handle(SessionAction)` 與 `snapshot()`；宿主與測試也可透過 `report(...)` 輸入權限等環境狀態。
 2. **拆解為深層模組 (Deep Modules)**：
    - `AdvertisingState`：專注於 WFD 擁有權與啟動邏輯。
    - `CapsAndProvisioning`：專注於解析度模式檢查與一次性 `wm size` 的寫入。
-   - `DisplayPreferences`：專注於底部操作區 (bottom handle)、懸浮球以及畫面縮放等 UI 偏好設定。
-3. **萃取外部 Adapter**：將 RTSP 的連線診斷日誌完全移出 Session，定義一個新的 `ConnectionDiagnosticRepository` 介面，讓字串拼接的邏輯不再污染核心領域狀態。
+   - `DisplayPreferences`：管理懸浮球、畫面縮放及投放面板入口等 UI 偏好。依 [ADR 0006](0006-projection-control-entry.md)，面板入口為邊緣把手或長按音量鍵，取代底部操作區。
+3. **萃取連線診斷**：由 `ConnectionDiagnosticsRepository` 具體類別管理連線診斷日誌與暫存紀錄，將日誌拼接移出核心連線狀態。
 
 ## 後果
 

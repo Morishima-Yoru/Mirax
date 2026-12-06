@@ -45,8 +45,8 @@ controls, error feedback, and accessibility `contentDescription` attributes.
 - Renderers MUST consume locale-resolved strings resolved through Android resource mechanisms
   (`res/values/strings.xml` as English default, `res/values-zh-rTW/strings.xml` for Traditional Chinese).
 - Logic reuses the existing baseline locale architecture: `LanguagePreference` (`FOLLOW_SYSTEM`,
-  `TRADITIONAL_CHINESE`, `ENGLISH`), `AppLanguage`, and resolution logic in `SessionTypes.kt:104-119`,
-  `MiraxSession.kt:591-603`, and `HostEnvironment.kt:21-38`. Other system languages fall back
+  `TRADITIONAL_CHINESE`, `ENGLISH`), `AppLanguage`, and resolution logic in `SessionTypes.kt:135-150`,
+  `MiraxSession.kt:636-648`, and `HostEnvironment.kt:21-38`. Other system languages fall back
   to English as the current repository baseline.
 - Global device locale must not be mutated. User receiver and source names are treated as raw user
   data and must not be auto-translated. Raw diagnostic codes remain technical facts, but surrounding

@@ -40,17 +40,17 @@ Supported paths in priority order: **Shizuku** (shell UID 2000) -> **Rooted** (`
 |--------|------------------------------|
 | **Shizuku** | Install Shizuku and authorize Mirax. Shell UID 2000 can call `setWfdInfo` on builds that grant that permission to `com.android.shell`. |
 | **Rooted** | Magisk / KernelSU / `su`. Mirax starts the helper entry as UID 0 so the sink beacon runs with full WFD permission. |
-| **Manual ADB helper** | Build and launch the helper JAR from a connected PC. This is the fallback when Shizuku and root are unavailable. |
+| **Manual ADB helper** | No Shizuku or root. On compatible devices, sideload the APK and start its embedded helper from a connected PC over ADB. |
 
-To start the manual ADB helper from the repository root:
+> **Unix-socket limit:** On builds that use `@mirax-helper` for manual ADB (including `aa4a143`), this fallback does not work on `HA1CSQTM` (Android 14, SELinux enforcing). SELinux denies `connectto` from Mirax (`untrusted_app`) to the shell helper (UID 2000), even when the helper starts. Use authorized Shizuku or the UID 0 helper instead on this setup. See [ADR 0007](docs/adr/0007-prevent-gesture-exit.md).
+
+Prerequisites: Mirax APK installed, USB debugging on, and one authorized device listed by `adb devices`. No local build or `adb push` needed. Run from PowerShell 7.3+ on the PC:
 
 ```powershell
-.\gradlew.bat :wfd-helper:packageHelperJar
-adb push .\wfd-helper\build\outputs\helper\mirax-helper.jar /data/local/tmp/mirax-helper.jar
-adb shell "CLASSPATH=/data/local/tmp/mirax-helper.jar app_process /system/bin me.trinitrix.mirax.helper.Helper"
+adb shell 'CLASSPATH=$(pm path me.trinitrix.mirax | cut -d: -f2 | tr -d "\r") app_process /system/bin me.trinitrix.mirax.helper.Helper'
 ```
 
-Leave the ADB shell command running while Mirax uses the helper. Mirax prefers authorized Shizuku, then its root-started helper, then this manual ADB helper.
+Leave the ADB shell command running while Mirax uses the helper. Mirax prefers authorized Shizuku, then its root-started helper, then this manual ADB helper. The helper runs from the installed APK, so versions always match.
 
 ## Build from source
 
@@ -63,7 +63,7 @@ Output: `app/build/outputs/apk/release/`.
 ## Code layout
 
 - [`app/`](app/) — Android sink UI and receive path
-- [`wfd-helper/`](wfd-helper/) — Standalone Gradle module for the privileged WFD beacon and helper entry (embedded into `:app` for Shizuku user-service and root `app_process`, and packaged via `:wfd-helper:packageHelperJar` for manual ADB)
+- [`wfd-helper/`](wfd-helper/) — Standalone Gradle module for the privileged WFD beacon and helper entry (embedded into `:app` for all three paths; `:wfd-helper:packageHelperJar` is dev/test only)
 - [`tools/pointer-probe/`](tools/pointer-probe/) — Windows Win32 touch/pen probe for Tier 2 HITL verification
 - [`docs/research/`](docs/research/) — Key research notes
 

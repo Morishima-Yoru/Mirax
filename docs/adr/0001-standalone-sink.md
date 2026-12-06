@@ -28,5 +28,5 @@ S Pen 不在範圍內。
 
 - 解析度必須在 sink 自己的 RTSP 能力裡廣告，並由 Windows 在 M4 選定。手機排版改不了來源比例。
 - `2176×1812` 要靠 `microsoft_custom_video_formats` 這類 literal 模式。這台 host 是否查詢並選用它，仍待新 sink 的一次協商日誌。
-- 發現階段繼續依賴 shell 身分，直到另有已驗證的啟動方式。
+- 發現不再僅依賴 shell 身分，也支援 UID 0 Root Helper。[#91](https://github.com/Morishima-Yoru/Mirax/issues/91) 已在實機驗證 Root Helper 啟動與 App 的 Unix socket 連線；該輪未單獨驗證 root 廣告或 Win+K 互通。
 - Samsung 路徑的量測只留在研究紀錄裡，用來說明為什麼 16:9 填不滿這塊畫面。

@@ -1,6 +1,6 @@
 # ADR 0009: C 待機主題以前後景共同視差保留內容可讀性
 
-狀態：接受（Prototype）；網頁已接入裝置方向感測，Android 原生感測器整合尚未實作。
+狀態：接受（Prototype）；Android 原生待機也已接入裝置方向感測，接線不等同於實機驗收。
 
 > Archive note: the prototype verify scripts below are archived in 0.0.8.
 > They remain readable at immutable commit
@@ -40,9 +40,9 @@
 
 來源：[W3C Device Orientation](https://www.w3.org/TR/orientation-event/)、[MDN requestPermission](https://developer.mozilla.org/en-US/docs/Web/API/DeviceOrientationEvent/requestPermission_static)、[W3C Secure Contexts](https://www.w3.org/TR/secure-contexts/#is-origin-trustworthy)、[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve)。
 
-## Android 後續
+## Android 現況
 
-Android 未來由裝置 orientation／gyroscope 提供同樣的正規化輸入，由當下移動方向與速率正規化後沿用此效果預算，不使用固定啟動中心；感測器不可用、資料無效或使用者減少動態時，fallback 為中立靜態背景，不要求額外操作。此 ADR 不實作 Android 感測器、權限或生命週期接線。
+`StandbyHomeHost` 已接入 `AndroidStandbyMotion`，透過 `AndroidStandbyParallaxSource` 讀取 `TYPE_ROTATION_VECTOR`。待機生命週期依前景可見性與 Matter 圖層是否就緒控制感測器啟停；沒有有效感測資料時，視差維持或回到中立。這是原生接線現況，不代表實機方向映射或觀感已驗收。
 
 此裝飾性視差不旋轉投放畫面、不改變一般觸控座標，也不取代 [ADR 0005](0005-projection-orientation-lock.md) 的投放期間鎖定轉向。
 
