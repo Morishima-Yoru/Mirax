@@ -50,6 +50,7 @@ class SyntheticSourceTest {
                     }
                     assertThat(session.state).isEqualTo("PLAYING")
                     assertThat(session.selectedMode).isEqualTo(mode)
+                    assertThat(session.rtcpServerPort).isEqualTo(source.rtcpServerPort)
                     assertThat(session.uibcHidType).isEqualTo(UibcPackets.HID_SINGLE_TOUCH)
                     val demux = MpegTsDepacketizer()
                     var nextSequence = 0

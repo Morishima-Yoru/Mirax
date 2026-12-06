@@ -42,13 +42,14 @@ internal class SyntheticRtp {
             val payload = ByteArray(packets.size * TS_SIZE)
             packets.forEachIndexed { index, packet -> packet.copyInto(payload, index * TS_SIZE) }
             MpegTsDepacketizer.rtpWrap(payload).also { packet ->
-                ByteBuffer.wrap(packet).putShort(2, sequence++.toShort()).putInt(4, pts.toInt())
+                ByteBuffer.wrap(packet).putShort(2, sequence++.toShort()).putInt(4, pts.toInt()).putInt(8, SSRC)
             }
         }
     }
 
     companion object {
         const val FRAME_RATE = 15
+        const val SSRC = 1
         private const val TS_SIZE = 188
         private const val TS_PAYLOAD = TS_SIZE - 4
         private val EMPTY = byteArrayOf()

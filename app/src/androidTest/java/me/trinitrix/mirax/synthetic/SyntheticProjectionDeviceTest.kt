@@ -1,10 +1,16 @@
 package me.trinitrix.mirax.synthetic
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.DialogInterface
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Point
 import android.graphics.Rect
+import android.net.wifi.WifiManager
 import android.os.SystemClock
+import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.SurfaceView
@@ -17,10 +23,13 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.UiDevice
 import com.google.common.truth.Truth.assertThat
 import java.io.DataInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.session.ControlPanelEntry
@@ -36,6 +45,7 @@ import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.wfd.DebugOverlayView
 import me.trinitrix.mirax.wfd.ManualAdbSocketHelperAdapter
+import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
 import me.trinitrix.mirax.wfd.P2pGroupState
 import me.trinitrix.mirax.wfd.P2pNetworkBinder
 import me.trinitrix.mirax.wfd.SinkConnectionController
@@ -51,10 +61,11 @@ import org.junit.runner.RunWith
 class SyntheticProjectionDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
 
-    /** PLAY decodes fresh frames, opens the picture, forwards a tap and ends via the panel. */
+    /** PLAY shows fresh frames, exchanges RTCP/cursor, forwards finger and pen, and exercises the panel. */
     @Test(timeout = 45_000)
     fun loopbackPlayback_touch_panelDisconnect() {
         val context = instrumentation.targetContext
+        val sessionContext = SyntheticWifiContext(context.applicationContext)
         val session = MiraxApp.instance.session
         val original = onMain {
             val snapshot = session.snapshot()
@@ -108,7 +119,7 @@ class SyntheticProjectionDeviceTest {
                     session.report(PrivilegeReport(helperRunning = true))
                     session.report(WifiReport(enabled = true))
                     session.handle(SessionAction.SetAdvertising(true))
-                    SessionHost.commit(context)
+                    SessionHost.commit(sessionContext)
                 }
                 await("current owner group observation") {
                     val observation = WfdOwnerBridge.groupSnapshotV2() ?: return@await false
@@ -119,9 +130,19 @@ class SyntheticProjectionDeviceTest {
                     assertThat((observation.state as P2pGroupState.Up).sourceAddress).isEqualTo(SyntheticSource.ADDRESS)
                     true
                 }
-                await("PLAY to request projection") {
-                    source.checkServing()
-                    requestedProjection.count == 0L
+                try {
+                    await("PLAY to request projection") {
+                        source.checkServing()
+                        requestedProjection.count == 0L
+                    }
+                } catch (err: Exception) {
+                    val snapshot = onMain { session.snapshot() }
+                    val advertise = if (snapshot.wfdAdvertise == null) "null" else "present"
+                    throw AssertionError(
+                        "PLAY await failed: phase=${snapshot.phase}, advertisingEnabled=${snapshot.advertisingEnabled}, " +
+                            "wfdOwner=${snapshot.wfdOwner}, wfdAdvertise=$advertise",
+                        err,
+                    )
                 }
                 // Fulfill the normal owner launch effect through instrumentation, not privileged IPC.
                 ActivityScenario.launch<PictureActivity>(Intent(context, PictureActivity::class.java)).use {
@@ -141,25 +162,31 @@ class SyntheticProjectionDeviceTest {
                                 stats.framesDecoded >= 2 && decoder.lastFrameElapsedRealtimeMs > startingAt
                         }
                     }
+                    assertRtcpExchange(source)
+                    assertCursorPosition(source)
                     source.acceptUibc().use { peer ->
                         val input = DataInputStream(peer.getInputStream().buffered())
                         val descriptor = checkNotNull(SyntheticHidcReport.read(input))
                         assertThat(descriptor.hidType).isEqualTo(UibcPackets.HID_SINGLE_TOUCH)
                         assertThat(descriptor.usage).isEqualTo(UibcPackets.USAGE_REPORT_DESCRIPTOR)
                         assertThat(descriptor.payload).isEqualTo(UibcPackets.digitizerDescriptor(320, 240, 2))
-                        tap(onMain { picturePoint(checkNotNull(PictureActivity.current())) })
+                        val (down, move) = onMain { picturePoints(checkNotNull(PictureActivity.current())) }
+                        tap(down)
                         assertFingerTap(input)
-                        onMain {
-                            val handle = checkNotNull(PictureActivity.current()).controlButton
-                            assertThat(handle.boundsOnScreen()).isNotNull()
-                            assertThat(handle.performClick()).isTrue()
-                        }
-                        await("projection control panel") {
+                        assertPenStroke(input, down, move)
+                        openPanel(session)
+                        assertThat(device.pressBack()).isTrue()
+                        val framesAtCollapse = decoder.getDebugStats().framesDecoded
+                        await("collapsed panel with continued playback") {
                             onMain {
-                                session.snapshot().controlPanelExpanded &&
-                                    PictureActivity.current()?.controlPanelRoot?.boundsOnScreen() != null
+                                val snapshot = session.snapshot()
+                                !snapshot.controlPanelExpanded && snapshot.phase == ScreenPhase.CONNECTED &&
+                                    snapshot.showPicture && PictureActivity.current()?.controlPanelRoot?.visibility == View.GONE &&
+                                    decoder.getDebugStats().framesDecoded > framesAtCollapse
                             }
                         }
+                        Log.i(TAG, "Panel collapsed while CONNECTED; decoder produced another frame")
+                        openPanel(session)
                         onMain { check(checkNotNull(PictureActivity.current()).controlPanelEndButton.performClick()) }
                         await("end connection confirmation") {
                             onMain { PictureActivity.current()?.endConnectionDialog?.isShowing == true }
@@ -186,7 +213,7 @@ class SyntheticProjectionDeviceTest {
                         session.report(PrivilegeReport())
                         session.report(originalWifi)
                         session.applyProjectionSettings(original)
-                        SessionHost.commit(context)
+                        SessionHost.commit(sessionContext)
                     } finally {
                         P2pNetworkBinder.socketBinder = originalBinder
                         WfdOwnerBridge.groupTransport = originalTransport
@@ -206,6 +233,50 @@ class SyntheticProjectionDeviceTest {
         handle(SessionAction.SetPreventGestureExit(settings.preventGestureExit))
     }
 
+    private fun assertRtcpExchange(source: SyntheticSource) {
+        val reply = source.exchangeRtcp()
+        val report = ByteBuffer.wrap(reply.data)
+        assertThat(reply.address.hostAddress).isEqualTo(SyntheticSource.ADDRESS)
+        assertThat(reply.port).isEqualTo(19_001)
+        assertThat(report.getInt(0)).isEqualTo(0x81C90007.toInt())
+        assertThat(report.getInt(8)).isEqualTo(SyntheticRtp.SSRC)
+        Log.i(TAG, "RTCP RR from ${reply.address.hostAddress}:${reply.port} echoed SR LSR=0x${report.getInt(24).toString(16)}")
+    }
+
+    private fun assertCursorPosition(source: SyntheticSource) {
+        val observed = AtomicReference<Point?>()
+        val original = onMain {
+            checkNotNull(MicrosoftCursorChannel.onPosition).also { position ->
+                MicrosoftCursorChannel.onPosition = { x, y ->
+                    position(x, y)
+                    observed.set(Point(x, y))
+                }
+            }
+        }
+        try {
+            val expected = Point(73, 41)
+            source.sendCursorPosition(expected.x, expected.y)
+            await("parsed loopback cursor position $expected") { observed.get() == expected }
+            Log.i(TAG, "Cursor UDP position handled: $expected")
+        } finally {
+            onMain { MicrosoftCursorChannel.onPosition = original }
+        }
+    }
+
+    private fun openPanel(session: MiraxSession) {
+        onMain {
+            val handle = checkNotNull(PictureActivity.current()).controlButton
+            assertThat(handle.boundsOnScreen()).isNotNull()
+            assertThat(handle.performClick()).isTrue()
+        }
+        await("projection control panel") {
+            onMain {
+                session.snapshot().controlPanelExpanded &&
+                    PictureActivity.current()?.controlPanelRoot?.boundsOnScreen() != null
+            }
+        }
+    }
+
     private fun assertFingerTap(input: DataInputStream) {
         var pressedSlot = 0
         repeat(3 * (UibcPackets.MAX_CONTACTS + 1)) {
@@ -222,14 +293,51 @@ class SyntheticProjectionDeviceTest {
         error("No paired finger-down and finger-up reports reached the source")
     }
 
-    private fun picturePoint(activity: PictureActivity): Point {
+    private fun assertPenStroke(input: DataInputStream, down: Point, move: Point) {
+        val downTime = SystemClock.uptimeMillis()
+        val stylus = MotionEvent.TOOL_TYPE_STYLUS
+        injectPointer(down, stylus, MotionEvent.ACTION_DOWN, downTime)
+        val moved = try {
+            val started = readPenPosition(input, 0x21)
+            injectPointer(move, stylus, MotionEvent.ACTION_MOVE, downTime)
+            readPenPosition(input, 0x21).also { assertThat(it).isNotEqualTo(started) }
+        } finally {
+            injectPointer(move, stylus, MotionEvent.ACTION_UP, downTime)
+        }
+        assertThat(readPenPosition(input, 0x20)).isEqualTo(moved)
+        Log.i(TAG, "UIBC pen DOWN/MOVE/UP received; released at $moved")
+    }
+
+    private fun readPenPosition(input: DataInputStream, expectedFlags: Int): Point {
+        repeat(UibcPackets.MAX_CONTACTS + 1) {
+            val report = checkNotNull(SyntheticHidcReport.read(input)) { "UIBC closed before the pen report" }
+            assertThat(report.hidType).isEqualTo(UibcPackets.HID_SINGLE_TOUCH)
+            val payload = report.payload
+            if (report.usage == UibcPackets.USAGE_INPUT_REPORT && payload.size == 8 &&
+                payload[0].toInt() == UibcPackets.MAX_CONTACTS + 1) {
+                val data = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+                assertThat(payload[1].toInt()).isEqualTo(expectedFlags)
+                val pressure = data.getShort(6).toInt()
+                if (expectedFlags == 0x21) assertThat(pressure).isIn(1..UibcPackets.MAX_PEN_PRESSURE)
+                else assertThat(pressure).isEqualTo(0)
+                return Point(data.getShort(2).toInt(), data.getShort(4).toInt())
+            }
+        }
+        error("No pen report with expected flags 0x${expectedFlags.toString(16)} reached the source")
+    }
+
+    private fun picturePoints(activity: PictureActivity): Pair<Point, Point> {
         val content = activity.findViewById<ViewGroup>(android.R.id.content)
         val surface = checkNotNull(content.descendants.filterIsInstance<SurfaceView>().single().boundsOnScreen())
         val overlay = checkNotNull(content.descendants.filterIsInstance<DebugOverlayView>().single().boundsOnScreen())
         val handle = checkNotNull(activity.controlButton.boundsOnScreen())
         return listOf(surface.centerX(), surface.left + surface.width() / 4).flatMap { x ->
-            listOf(surface.centerY(), surface.top + 3 * surface.height() / 4).map { y -> Point(x, y) }
-        }.first { !overlay.contains(it.x, it.y) && !handle.contains(it.x, it.y) }
+            listOf(surface.centerY(), surface.top + 3 * surface.height() / 4).map { y ->
+                Point(x, y) to Point(x + surface.width() / 16, y)
+            }
+        }.first { (down, move) ->
+            listOf(down, move).all { surface.contains(it.x, it.y) && !overlay.contains(it.x, it.y) && !handle.contains(it.x, it.y) }
+        }
     }
 
     private fun View.boundsOnScreen(): Rect? {
@@ -243,23 +351,27 @@ class SyntheticProjectionDeviceTest {
 
     private fun tap(point: Point) {
         val downTime = SystemClock.uptimeMillis()
-        val properties = arrayOf(MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER })
-        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
-            val coordinates = arrayOf(MotionEvent.PointerCoords().apply {
-                x = point.x.toFloat()
-                y = point.y.toFloat()
-                pressure = if (action == MotionEvent.ACTION_DOWN) 1f else 0f
-                size = 1f
-            })
-            val event = MotionEvent.obtain(
-                downTime, SystemClock.uptimeMillis(), action, 1, properties, coordinates,
-                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
-            )
-            try {
-                assertThat(instrumentation.uiAutomation.injectInputEvent(event, true)).isTrue()
-            } finally {
-                event.recycle()
-            }
+        injectPointer(point, MotionEvent.TOOL_TYPE_FINGER, MotionEvent.ACTION_DOWN, downTime)
+        injectPointer(point, MotionEvent.TOOL_TYPE_FINGER, MotionEvent.ACTION_UP, downTime)
+    }
+
+    private fun injectPointer(point: Point, tool: Int, action: Int, downTime: Long) {
+        val source = if (tool == MotionEvent.TOOL_TYPE_STYLUS) InputDevice.SOURCE_STYLUS else InputDevice.SOURCE_TOUCHSCREEN
+        val properties = arrayOf(MotionEvent.PointerProperties().apply { id = 0; toolType = tool })
+        val coordinates = arrayOf(MotionEvent.PointerCoords().apply {
+            x = point.x.toFloat()
+            y = point.y.toFloat()
+            pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
+            size = 1f
+        })
+        val event = MotionEvent.obtain(
+            downTime, SystemClock.uptimeMillis(), action, 1, properties, coordinates,
+            0, 0, 1f, 1f, 0, 0, source, 0,
+        )
+        try {
+            assertThat(instrumentation.uiAutomation.injectInputEvent(event, true)).isTrue()
+        } finally {
+            event.recycle()
         }
     }
 
@@ -276,5 +388,29 @@ class SyntheticProjectionDeviceTest {
         val task = FutureTask<T> { block() }
         instrumentation.runOnMainSync(task)
         return task.get()
+    }
+
+    /**
+     * Keeps the device's sticky Wi-Fi state from replacing the synthetic report.
+     *
+     * @param base The real application context that owns receiver registration and cleanup.
+     */
+    private class SyntheticWifiContext(base: Context) : ContextWrapper(base) {
+        override fun getApplicationContext(): Context = this
+
+        override fun registerReceiver(receiver: BroadcastReceiver?, filter: IntentFilter, flags: Int): Intent? {
+            val isolatedFilter = if (receiver != null && filter.countActions() == 1 &&
+                filter.hasAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+            ) {
+                IntentFilter("me.trinitrix.mirax.synthetic.IGNORED_WIFI_STATE_CHANGED")
+            } else {
+                filter
+            }
+            return super.registerReceiver(receiver, isolatedFilter, flags)
+        }
+    }
+
+    private companion object {
+        const val TAG = "MiraxTier1Test"
     }
 }

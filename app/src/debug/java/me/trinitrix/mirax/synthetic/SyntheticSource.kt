@@ -8,14 +8,17 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
+import me.trinitrix.mirax.wfd.MicrosoftCursorPackets
 import me.trinitrix.mirax.wfd.PrimarySinkBeacon
 import me.trinitrix.mirax.wfd.rtsp.RtspMessageBuffer
 
-/** Single-session IPv4 loopback source for the Tier 1 RTSP, video and UIBC receive chain. */
+/** Single-session IPv4 loopback source for Tier 1 RTSP, RTP, RTCP, cursor and UIBC. */
 internal class SyntheticSource(
     private val accessUnit: ByteArray,
     listenPort: Int = PrimarySinkBeacon.RTSP_CONTROL_PORT,
@@ -24,6 +27,8 @@ internal class SyntheticSource(
     private val loopback = InetAddress.getByName(ADDRESS)
     private val uibcListener = ServerSocket()
     private val controlListener = ServerSocket()
+    private val rtpSocket = DatagramSocket(null)
+    private val rtcpSocket = DatagramSocket(null)
     private val closing = AtomicBoolean()
     private val controlPeer = AtomicReference<Socket?>()
     private val serving = FutureTask {
@@ -36,11 +41,14 @@ internal class SyntheticSource(
 
     val controlPort: Int get() = controlListener.localPort
     val streamUrl: String get() = "rtsp://$ADDRESS:$controlPort/wfd1.0/streamid=0"
+    val rtcpServerPort: Int get() = rtcpSocket.localPort
 
     init {
         try {
             uibcListener.listen(0)
             controlListener.listen(listenPort)
+            rtpSocket.bind(InetSocketAddress(loopback, 0))
+            rtcpSocket.bind(InetSocketAddress(loopback, 0))
             worker.start()
         } catch (err: Exception) {
             close()
@@ -50,6 +58,34 @@ internal class SyntheticSource(
 
     /** @return the sink's UIBC TCP connection; the caller owns the accepted socket. */
     fun acceptUibc(): Socket = uibcListener.accept().apply { soTimeout = TIMEOUT_MS }
+
+    /** Sends an SR after PLAY. @return the RR that echoes this SR's NTP midpoint. */
+    fun exchangeRtcp(): DatagramPacket {
+        val report = ByteBuffer.allocate(28)
+            .put(0x80.toByte()).put(200.toByte()).putShort(6)
+            .putInt(SyntheticRtp.SSRC).putLong(SR_NTP).array()
+        rtcpSocket.send(DatagramPacket(report, report.size, loopback, rtpPort + 1))
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS.toLong())
+        while (true) {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            check(remainingMs > 0) { "No RTCP RR acknowledged the synthetic SR" }
+            rtcpSocket.soTimeout = remainingMs.toInt()
+            val reply = DatagramPacket(ByteArray(256), 256)
+            rtcpSocket.receive(reply)
+            // RRs sent before the SR have a zero LSR field.
+            if (reply.length == 32 && ByteBuffer.wrap(reply.data).getInt(24) == (SR_NTP ushr 16).toInt()) return reply
+        }
+    }
+
+    /** Sends an MS-WDHCE position datagram to the sink's loopback cursor port. */
+    fun sendCursorPosition(x: Int, y: Int) {
+        val header = MicrosoftCursorPackets.RTP_HEADER_BYTES
+        val packet = ByteBuffer.allocate(header + 7)
+            .put(0, 0x80.toByte()).put(1, 96).apply { position(header) }
+            .put(MicrosoftCursorPackets.MSG_POSITION.toByte()).putShort(7)
+            .putShort(x.toShort()).putShort(y.toShort()).array()
+        rtpSocket.send(DatagramPacket(packet, packet.size, loopback, MicrosoftCursorChannel.UDP_PORT))
+    }
 
     /** Surfaces script errors before a downstream readiness assertion times out. */
     fun checkServing() {
@@ -68,6 +104,8 @@ internal class SyntheticSource(
         if (!closing.compareAndSet(false, true)) return
         controlListener.close()
         uibcListener.close()
+        rtpSocket.close()
+        rtcpSocket.close()
         controlPeer.get()?.close()
         worker.join(TIMEOUT_MS.toLong())
         check(!worker.isAlive) { "Synthetic RTSP worker did not stop" }
@@ -103,7 +141,8 @@ internal class SyntheticSource(
         rtsp.request("SET_PARAMETER $parametersUrl", body = "wfd_trigger_method: SETUP\r\n")
         val setup = rtsp.expect("SETUP $streamUrl")
         check(setup.header("Transport") == transport) { "Unexpected M6 Transport: ${setup.header("Transport")}" }
-        rtsp.reply(setup, "Session: $SESSION;timeout=30\r\nTransport: $transport\r\n")
+        val serverPorts = "server_port=${rtpSocket.localPort}-$rtcpServerPort"
+        rtsp.reply(setup, "Session: $SESSION;timeout=30\r\nTransport: $transport;$serverPorts\r\n")
         val play = rtsp.expect("PLAY $streamUrl")
         check(play.header("Session") == SESSION) { "M7 must use the bare Session ID" }
         rtsp.reply(play, "Session: $SESSION\r\n")
@@ -117,31 +156,29 @@ internal class SyntheticSource(
         val mux = SyntheticRtp()
         val target = InetSocketAddress(loopback, rtpPort)
         val framePeriod = TimeUnit.SECONDS.toNanos(1) / SyntheticRtp.FRAME_RATE
-        DatagramSocket(InetSocketAddress(loopback, 0)).use { socket ->
-            while (!closing.get()) {
-                val nextFrame = System.nanoTime() + framePeriod
-                // Repeat an independent IDR so late surface attachment still receives SPS/PPS and a keyframe.
-                for (packet in mux.frame(accessUnit)) socket.send(DatagramPacket(packet, packet.size, target))
-                while (System.nanoTime() < nextFrame) {
-                    val message = try {
-                        rtsp.read(nextFrame) ?: return
-                    } catch (_: SocketTimeoutException) {
-                        break
-                    }
-                    rtsp.checkSequence(message)
-                    when (message.startLine) {
-                        "SET_PARAMETER $streamUrl RTSP/1.0" -> {
-                            check(message.body == IDR || message.body == "wfd_uibc_setting: enable\r\n") {
-                                "Unexpected streaming parameter: ${message.body}"
-                            }
-                            rtsp.reply(message)
+        while (!closing.get()) {
+            val nextFrame = System.nanoTime() + framePeriod
+            // Repeat an independent IDR so late surface attachment still receives SPS/PPS and a keyframe.
+            for (packet in mux.frame(accessUnit)) rtpSocket.send(DatagramPacket(packet, packet.size, target))
+            while (System.nanoTime() < nextFrame) {
+                val message = try {
+                    rtsp.read(nextFrame) ?: return
+                } catch (_: SocketTimeoutException) {
+                    break
+                }
+                rtsp.checkSequence(message)
+                when (message.startLine) {
+                    "SET_PARAMETER $streamUrl RTSP/1.0" -> {
+                        check(message.body == IDR || message.body == "wfd_uibc_setting: enable\r\n") {
+                            "Unexpected streaming parameter: ${message.body}"
                         }
-                        "TEARDOWN $streamUrl RTSP/1.0" -> {
-                            rtsp.reply(message)
-                            return
-                        }
-                        else -> error("Unexpected streaming RTSP request: ${message.startLine}")
+                        rtsp.reply(message)
                     }
+                    "TEARDOWN $streamUrl RTSP/1.0" -> {
+                        rtsp.reply(message)
+                        return
+                    }
+                    else -> error("Unexpected streaming RTSP request: ${message.startLine}")
                 }
             }
         }
@@ -218,6 +255,7 @@ internal class SyntheticSource(
         const val ADDRESS = "127.0.0.1"
         private const val TIMEOUT_MS = 5000
         private const val SESSION = "12345678"
+        private const val SR_NTP = 0x0123_4567_89AB_CDEFL
         private const val OK = "RTSP/1.0 200 OK"
         private const val IDR = "wfd_idr_request\r\n"
     }
