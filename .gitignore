@@ -25,7 +25,7 @@ captures/
 *.hprof
 
 # Compiled pointer probe (keep its source)
-/scripts/pointer-probe/*.exe
+/tools/pointer-probe/*.exe
 
 # Keystores (keep the public AOSP platform test key)
 *.jks
@@ -47,7 +47,6 @@ receiver/
 !gradle/wrapper/gradle-wrapper.jar
 
 # Ad-hoc script captures
-/scripts/after-click.png
 .playwright-mcp/
 
 # Local prototype review state

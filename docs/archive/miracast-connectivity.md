@@ -78,4 +78,4 @@ Microsoft 將 `New-NetFirewallRule -DynamicTarget` 的 `WifiDirectDisplay` 定�
 
 ## 重測安全
 
-handoff 要求只有 OCR 確認 Cast 清單中的精確 Fold 裝置列時才點選。檢查目前 [`click-fold.ps1`](../../scripts/click-fold.ps1) 發現：腳本會先遍歷 Cast window 的 UI Automation 名稱，只要名稱符合 `Fold|Renathan` 就設定點擊目標，並在 OCR 執行前離開該分支；OCR 是 UIA 未命中時才走的後備路徑。因此目前腳本**沒有強制 OCR gate**，不符合 OCR-only 重測條件。修正此閘門前，不要用該腳本進行重測；不得改用預設座標、後備座標或點選其他裝置。
+handoff 要求只有 OCR 確認 Cast 清單中的精確 Fold 裝置列時才點選。當時檢查 `scripts/click-fold.ps1`（已於 C4a 退役）發現：腳本會先遍歷 Cast window 的 UI Automation 名稱，只要名稱符合 `Fold|Renathan` 就設定點擊目標，並在 OCR 執行前離開該分支；OCR 是 UIA 未命中時才走的後備路徑。因此該腳本**沒有強制 OCR gate**，不符合當時的 OCR-only 重測條件。重測不得改用預設座標、後備座標或點選其他裝置。

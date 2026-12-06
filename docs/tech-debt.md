@@ -103,29 +103,13 @@ val cameraCutoutAffectsLayout: Boolean = false,
 
 ### 7. Limited Connected-Device Automation
 
-**Directory:** `app/src/androidTest/`, `scripts/pointer-probe/`
+**Directory:** `app/src/androidTest/`, `tools/pointer-probe/`
 
 **Issue:** Android instrumentation covers UI and input injection, but live Windows Miracast acceptance still requires an external source and native Windows pointer probe; it is not part of CI.
 
 **Impact:** JVM and Android instrumentation alone cannot detect every Windows receiver, Wi-Fi Display, or audio playback regression.
 
 **Priority:** HIGH - Critical for regression prevention
-
----
-
-### 8. PowerShell Scripts as Manual Test Helpers
-
-**Directory:** `scripts/`
-
-**Issue:** 20+ PowerShell scripts for manual E2E verification (click-fold, connect-ui, monitor-discovery, etc.)
-
-**Impact:** 
-- Not automated, not in CI
-- Windows-only (PowerShell)
-- No assertions, just UI automation
-- Brittle - depend on specific UI hierarchy
-
-**Consideration:** Migrate to Android UiAutomator tests in `androidTest/`
 
 ---
 
@@ -140,7 +124,6 @@ val cameraCutoutAffectsLayout: Boolean = false,
 | 🟢 LOW | Persistence granularity inconsistency | Medium | Race conditions |
 | 🟢 LOW | DisplayPreferences / SessionSettings duality | High | Architecture |
 | 🟢 LOW | MiraxSession further decomposition | High | Maintainability |
-| 🟢 LOW | PowerShell → UiAutomator migration | High | Test automation |
 
 ---
 
@@ -151,4 +134,3 @@ val cameraCutoutAffectsLayout: Boolean = false,
 - `app/src/main/java/me/trinitrix/mirax/SessionPreferences.kt`
 - `app/src/main/java/me/trinitrix/mirax/session/MiraxSession.kt`
 - `app/src/test/java/me/trinitrix/mirax/session/MiraxSessionTest.kt` (unit tests only)
-- `scripts/*.ps1` (manual test helpers)

@@ -11,7 +11,7 @@ import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionEffect
 import me.trinitrix.mirax.session.SessionSettings
 import me.trinitrix.mirax.session.SessionSnapshot
-import me.trinitrix.mirax.session.TestConnectionHistory
+import me.trinitrix.mirax.data.history.TestConnectionHistory
 import me.trinitrix.mirax.session.SinkAttemptSource
 import me.trinitrix.mirax.session.TileState
 import me.trinitrix.mirax.session.VideoMode

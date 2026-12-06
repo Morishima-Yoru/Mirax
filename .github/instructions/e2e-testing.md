@@ -1,8 +1,8 @@
 # E2E Testing & Verification Guide
 
-> Transition note: this guide covers current Android app-side `adb` + `UiAutomator` procedures. It will be finalized for the Two-Tier E2E architecture (Tier 1 Synthetic Miracast Source + Tier 2 Real Win11 HITL checklist) in `#95` (owned-by-C4).
+> **Two-Tier E2E (`#95`):** C4a retired the legacy Win+K `scripts/*.ps1` helpers. C4b will add the **Tier 1 Synthetic Miracast Source** harness in the `debug`, `test`, and `androidTest` source sets for deterministic Android-side checks. **Tier 2 Real Win11 HITL smoke** uses manual Win+K and the Windows Win32 touch/pen probe at `tools/pointer-probe/MultiTouchProbe.cs` to verify real Windows interoperability. C4c will run Tier 1 and publish the Tier 2 signoff.
 
-This guide outlines the End-to-End (E2E) testing procedures for the Mirax application using `adb` and `UiAutomator`. It replaces legacy desktop GUI automation with reliable Android app-level automation.
+This guide covers Android-side `adb` and `UiAutomator` procedures for both tiers.
 
 ---
 
@@ -13,8 +13,8 @@ To perform device-side App UI testing, we recommend setting up one of the follow
 - **AndroidX UiAutomator**: `androidx.test.uiautomator:uiautomator` (for native instrumentation tests)
 
 **Key Verification Targets**:
-- **View Hierarchy (UiAutomator)**: Verifies that layout nodes (e.g., `DebugOverlayView`) are correctly mounted, visible, and possess correct boundaries on the Android device.
-- **Logcat (ADB)**: Monitors realtime state transitions in the Mirax engine (codec, session, P2P network).
+- **View Hierarchy (UiAutomator)**: Checks exposed Android nodes for visibility and non-empty bounds.
+- **Logcat (ADB)**: Provides diagnostic context for codec, session, and P2P state.
 
 ---
 
@@ -28,14 +28,14 @@ To perform device-side App UI testing, we recommend setting up one of the follow
    ```pwsh
    adb logcat -c
    ```
-   * **Output location**: Write every experiment artifact — logcat dumps, probe logs, UI screenshots — into a single per-run directory under the OpenCode temp dir (`C:/Users/User/AppData/Local/Temp/opencode/mirax/<run-name>/`). Never scatter logs or screenshots into `scripts/`, the repo root, or the working tree.
+   * **Output location**: Write every experiment artifact — logcat dumps, probe logs, UI screenshots — into a single per-run directory under the OpenCode temp dir (`C:/Users/User/AppData/Local/Temp/opencode/mirax/<run-name>/`). Never scatter logs or screenshots into the repo root or working tree.
 
 ---
 
 ## 3. End-to-End Execution Flow
 
-### Step A: App Launch & P2P State
-Instead of driving Windows, trigger the Android app's required states via App automation bindings (UIAutomator) or intent broadcasts:
+### Step A: App Launch & Source Setup
+Launch the Android app with `adb` or UiAutomator. For Tier 1, use the synthetic source once the harness is available. For Tier 2, the operator selects the intended sink in Win+K:
 ```pwsh
 # Launch app via ADB
 adb shell monkey -p <mirax.package.name> -c android.intent.category.LAUNCHER 1
@@ -44,49 +44,41 @@ adb shell monkey -p <mirax.package.name> -c android.intent.category.LAUNCHER 1
 ### Step A1: Shizuku authorization dialog (standing pre-authorization)
 The user has granted standing pre-authorization for future Mirax device tests: when a Shizuku authorization dialog appears, handle it via adb without waiting for the user. Use `adb -s <serial>` with the user-specified serial; confirm via UiAutomator dump that the foreground dialog is Shizuku's `Allow <AppLabel> to access Shizuku?` prompt (app label only, no package name in the dialog); attribute the requester to the Mirax package under test via launch context, foreground app, or activity task/caller info, never from dialog text alone. If the requester cannot be confirmed as the current Mirax test package, stop and ask. Tap `Allow` at its actual reported bounds, never hardcoded coordinates; then verify the dialog is gone, the Mirax test app is foreground again, and record the handling. Other devices, apps, permissions, WFD prompts, or data changes are out of scope: stop and wait.
 
-### Step B: Monitor Logcat Assertions
-While the app is running and a connection is established, assert the following logs:
+### Step B: Assert Outcomes and Collect Diagnostics
+Tier 1 passes on deterministic assertions: the session reaches the expected state, the decoder produces frames, and the projection UI is visible (including the Debug Overlay when enabled). For Tier 2, record the real Win11 connection, rendered picture, and native touch/pen evidence.
+
+Use logcat for diagnosis and supporting evidence only; log messages do not determine pass or fail.
 ```pwsh
-# Fetch logs for the last 60 seconds
 adb logcat -d -t 60 -s MiraxWfdBeacon:V MiraxSession:V MiraxSink:V MiraxH264:V PictureActivity:V
 ```
-**Assertion Criteria**:
-- `MiraxWfdBeacon`: Must contain `P2P group up`
-- `MiraxSession`: Must contain `resolveWfdAdvertise ok owner=HELPER`
-- `MiraxSink`: Must contain `sync command ... running=true`
-- `PictureActivity`: Must contain `updateDebugOverlay called, showDebugOverlay=true, showPicture=true`
 
 ---
 
 ## 4. UI Component Assertions (UiAutomator)
 
-When the stream is active and `PictureActivity` is in the foreground, assert the UI hierarchy to ensure the Debug Overlay is visible:
+When the stream is active and `PictureActivity` is in the foreground, check the enabled Debug Overlay's visibility and bounds. Use an in-process view assertion if the hierarchy does not expose the custom view. Use a screenshot to verify Canvas pixels; text selectors cannot read the drawn labels.
 
 ### Via direct ADB Dump (Fallback)
 ```pwsh
 adb shell "uiautomator dump /sdcard/dump.xml && cat /sdcard/dump.xml" | Select-String "DebugOverlayView"
 ```
-*Expected*: A `DebugOverlayView` (or expected debug-overlay) node must exist with visible, non-empty bounds, indicating the overlay is successfully drawn and not hidden. Never assert hardcoded single-device pixel bounds.
+*Expected*: If exposed, the `DebugOverlayView` (or expected debug-overlay) node has visible, non-empty bounds. Never assert hardcoded single-device pixel bounds.
 
 ### Via Python UIAutomator2 (Preferred)
-Example validation script pattern:
+Example foreground check:
 ```python
 import uiautomator2 as u2
 d = u2.connect() # connects via adb
-# Assert app is in foreground
 assert d.app_current()['package'] == "<mirax.package.name>"
-# Assert overlay text/component exists
-assert d(textContains="DEBUG OVERLAY").exists
-assert d(textContains="REAL-TIME PLOTS").exists
 ```
 
 ---
 
 ## 5. Typical Troubleshooting
 
-| Issue | Verification | Remediation Command |
+| Issue | Check | Where to look |
 |---|---|---|
-| Connection not initiated | PrivilegeProbe failed or P2P failed | `adb logcat -d -t 50 -s MiraxWfdBeacon:V PrivilegeProbe:V` |
-| `PictureActivity` does not open | Missing `BringProjectionToFront` effect | Check `MiraxSession.enterPlay()` implementation |
-| Overlay not updating | UI handler missing in `onResume` | Check `PictureActivity.onResume()` for `startDebugOverlayUpdates()` |
-| Overlay node missing in Dump | `showDebugOverlay` state is false | Check `DebugOverlayView.visibility` and Session snapshot state |
+| Connection not initiated | Tier 1: source fixture startup. Tier 2: Win+K target selection, WFD privilege, and Wi-Fi Direct group. | `adb logcat -d -t 50 -s MiraxWfdBeacon:V MiraxPrivilege:V` |
+| `PictureActivity` does not open | Session state and `BringProjectionToFront` effect | `MiraxSession.enterPlay()` and `SessionHost` effect handling |
+| Overlay not updating | `showDebugOverlay` and `showPicture` while projection is active | `ProjectionDebugOverlayController.startUpdates()` and decoder stats |
+| Overlay node missing from dump | Overlay disabled or not exposed in the hierarchy | Check `DebugOverlayView` visibility and bounds in-process; use a screenshot for drawn content |

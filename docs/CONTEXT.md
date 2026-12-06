@@ -118,24 +118,28 @@ _Avoid_: 歷史記錄, LogBuffer
 
 ## E2E 測試與驗證
 
-**端到端測試 (E2E Test)** [legacy/transitioning, owned-by-C4 `#95`]:
-從電腦（Windows 投射端）自動化發起 Miracast 投射，在手機端（Mirax 接收端）經 Wi-Fi Direct 連線、RTSP 協商、H.264 解碼串流至 `PictureActivity` 前景顯示，並驗證即時除錯疊層（Debug Overlay）完整呈現的閉環檢驗流程。Windows 11 Win+K GUI 點擊正退役中，過渡為 Tier 1 Synthetic Miracast Source 自動化 E2E + Tier 2 Real Win11 HITL smoke 驗證；`scripts/*.ps1` 刪除時由 C4 替換本節精確詞彙。
+**端到端測試 (E2E Test)**:
+Mirax 的兩層驗證：Tier 1 以合成來源對工作階段、解碼與 UI 做可重現的斷言；Tier 2 以真實 Windows 11 來源驗證 Wi-Fi Direct／Win+K 互通及原生輸入。Logcat 僅為診斷佐證。C4a 已退役舊 Win+K PowerShell 腳本；C4b 將新增 Tier 1 測試工具，C4c 將執行 Tier 1 並發布 Tier 2 驗收結果。
 _Avoid_: 單元測試, 局部測試
 
 **UI 階層傾印 (UiAutomator Dump)**:
 透過 `adb shell "uiautomator dump /sdcard/dump.xml"` 取得手機當前畫面節點樹 XML，作為視圖節點（如 `DebugOverlayView`）是否存在與可見的客觀真實依據（Ground Truth）。
 _Avoid_: 純日誌推定, 盲測
 
-**投射自動化腳本 (click-fold.ps1)** [legacy/transitioning, owned-by-C4 `#95`]:
-位於 `scripts/click-fold.ps1` 的 PowerShell 測試腳本。自動呼叫 Windows 控制中心（Win+K 快速設定），利用 OCR 識別掃描到的裝置名稱正則（`-DeviceMatch`）並點選連線，並留存前後螢幕擷圖。Win+K GUI 點擊退役後由 Tier 1 Synthetic Source 取代。
-_Avoid_: 手動投射, 人工點擊
+**合成投射源 (Tier 1 Synthetic Miracast Source)**:
+由 C4b 接入 `debug`、`test`、`androidTest` 原始碼集的測試來源，提供可重現的協商及串流輸入，以驗證 Android 端工作階段、解碼與投射 UI，不驗證真實 Windows 或 Wi-Fi Direct 互通。
+_Avoid_: 真實 Win+K 投射, 桌面點擊自動化
+
+**真實 Win11 HITL 冒煙 (Tier 2 Real Win11 HITL Smoke)**:
+操作員在 Windows 11 用 Win+K 手動連線至 Mirax，核對實機投射與顯示，並使用 [`tools/pointer-probe/MultiTouchProbe.cs`](../tools/pointer-probe/MultiTouchProbe.cs) 驗證 Win32 觸控與手寫筆事件。
+_Avoid_: CI 自動化, 合成來源
 
 **除錯疊層 (Debug Overlay)**:
 位於 `PictureActivity` 右上角半透明疊層（`DebugOverlayView`），經由節點可見性與非空 bounds 驗證。由 500ms 週期性 Handler 定時觸發 `updateDebugOverlay()`，繪製串流數據（Decoder/Input/Output/Frames/Bitrate）與即時折線圖（FPS, Latency, Bandwidth）。
 _Avoid_: 浮動按鈕, 吐司訊息
 
-**多模態視覺檢驗 (OCR 檢驗)** [legacy/transitioning, owned-by-C4 `#95`]:
-利用 `click-fold.ps1` 產生的螢幕擷圖與本機 OCR 引擎識別畫面上實際繪製出的文字（如 `DEBUG OVERLAY`, `STREAM INFO`, `1280X720@60`），確認像素層級的正確繪出。過渡為 Tier 1/Tier 2 兩層驗證後由 C4 重寫。
+**視覺真值核對 (Visual Ground Truth)**:
+用 Android 裝置的螢幕擷圖與人工檢視或 OCR，核對實際繪出的除錯疊層及文字（如 `DEBUG OVERLAY`、`REAL-TIME PLOTS`）。日誌與 UI 節點不能證明畫面像素正確，不以單一裝置的固定座標做斷言。
 _Avoid_: 無視覺驗證
 
 

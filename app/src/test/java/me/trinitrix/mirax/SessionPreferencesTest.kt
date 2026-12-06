@@ -10,7 +10,7 @@ import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionSettings
 import me.trinitrix.mirax.session.StandardVideoModes
-import me.trinitrix.mirax.session.TestConnectionHistory
+import me.trinitrix.mirax.data.history.TestConnectionHistory
 import me.trinitrix.mirax.session.VideoMode
 import org.junit.Before
 import org.junit.Test

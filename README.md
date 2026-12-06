@@ -64,7 +64,7 @@ Output: `app/build/outputs/apk/release/`.
 
 - [`app/`](app/) — Android sink UI and receive path
 - [`wfd-helper/`](wfd-helper/) — Standalone Gradle module for the privileged WFD beacon and helper entry (embedded into `:app` for Shizuku user-service and root `app_process`, and packaged via `:wfd-helper:packageHelperJar` for manual ADB)
-- [`scripts/`](scripts/) — Win+K helpers (transitioning to the two-tier E2E harness in `#95`, owned-by-C4)
+- [`tools/pointer-probe/`](tools/pointer-probe/) — Windows Win32 touch/pen probe for Tier 2 HITL verification
 - [`docs/research/`](docs/research/) — Key research notes
 
 ## Documentation map

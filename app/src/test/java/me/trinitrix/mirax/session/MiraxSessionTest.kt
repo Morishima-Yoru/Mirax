@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.session
 
 import com.google.common.truth.Truth.assertThat
+import me.trinitrix.mirax.data.history.TestConnectionHistory
 import org.junit.Before
 import org.junit.Test
 
