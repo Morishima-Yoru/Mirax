@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <provider android:authorities="me.trinitrix.mirax.helper.rendezvous" />
+    </queries>
+    <!-- AGP configures the first instrumentation from the DSL. -->
+    <instrumentation
+        android:name="androidx.test.runner.AndroidJUnitRunner"
+        android:targetPackage="me.trinitrix.mirax" />
+    <instrumentation
+        android:name="me.trinitrix.mirax.helper.HelperCommandOtherApp"
+        android:targetPackage="me.trinitrix.mirax.test" />
+</manifest>

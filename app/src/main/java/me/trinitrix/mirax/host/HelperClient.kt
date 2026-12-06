@@ -2,16 +2,33 @@ package me.trinitrix.mirax.host
 
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.os.Binder
+import android.os.IBinder
+import android.os.Parcel
+import android.os.SystemClock
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import me.trinitrix.mirax.helper.Helper
+import me.trinitrix.mirax.helper.HelperCommandChannel
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.channels.SocketChannel
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * A refused or missing helper endpoint; no command was sent.
@@ -19,12 +36,16 @@ import java.util.concurrent.TimeUnit
  */
 internal class HelperUnavailableException(cause: IOException) : IOException("Helper is not listening", cause)
 
-/** Exchanges one newline-delimited command with the privileged helper. */
+/** Exchanges one newline-delimited command over authenticated root Unix or the shell Binder. */
 object HelperClient {
     private const val TAG = "MiraxHelperClient"
     private val deadlines = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "mirax-helper-client-timeouts").apply { isDaemon = true }
     }
+    private val binderWorkers = ThreadPoolExecutor(0, 8, 30, TimeUnit.SECONDS, SynchronousQueue()) { task ->
+        Thread(task, "mirax-helper-binder").apply { isDaemon = true }
+    }
+    private val nonceRandom by lazy { SecureRandom() }
 
     /**
      * @param command command without the trailing newline
@@ -70,48 +91,164 @@ object HelperClient {
     ): String {
         if (maxSingleLineBytes != null) require(maxSingleLineBytes > 0) { "Bound must be positive" }
         require(timeoutMs > 0) { "Helper timeout must be positive" }
-        LocalSocket().use { socket ->
-            val deadline = deadlines.schedule({
-                try {
-                    socket.close()
-                } catch (err: IOException) {
-                    Log.w(TAG, "closing timed-out exchange failed", err)
-                }
-            }, timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-            try {
-                try {
-                    socket.connect(LocalSocketAddress(Helper.SOCKET_NAME))
-                } catch (err: IOException) {
-                    // LocalSocket JNI throws plain IOException(strerror), not ErrnoException.
-                    val message = err.message
-                    if (message != null &&
-                        (message == Os.strerror(OsConstants.ENOENT) ||
-                            message == Os.strerror(OsConstants.ECONNREFUSED))
-                    ) {
-                        throw HelperUnavailableException(err)
-                    }
-                    throw err
-                }
-                socket.setSoTimeout(timeoutMs)
-                socket.outputStream.write("$command\n".toByteArray(StandardCharsets.UTF_8))
-                socket.outputStream.flush()
-                val response = if (maxSingleLineBytes != null && !readAll) {
-                    readBoundedLine(socket.inputStream, maxSingleLineBytes, command)
-                } else {
-                    socket.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
-                        if (readAll) reader.readText() else reader.readLine()
-                    }
-                }
-                if (response.isNullOrEmpty()) throw IOException("Helper returned an empty response to $command")
-                return response
-            } catch (err: HelperUnavailableException) {
-                throw err
-            } catch (err: Exception) {
-                throw IOException("Helper exchange failed or timed out: $command", err)
-            } finally {
-                deadline.cancel(false)
-            }
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        val label = command.substringBefore('\t').substringBefore(' ')
+        val frame = "$command\n".toByteArray(StandardCharsets.UTF_8)
+        if (command.isEmpty() || '\n' in command || frame.size > Helper.MAX_COMMAND_BYTES + 1) {
+            throw IOException("Invalid helper command frame")
         }
+        try {
+            val unixMissing = LocalSocket().use { socket ->
+                val watchdog = deadlines.schedule({
+                    try {
+                        socket.close()
+                    } catch (err: IOException) {
+                        Log.w(TAG, "closing timed-out exchange failed", err)
+                    }
+                }, remaining(deadline, "Unix connect").toLong(), TimeUnit.MILLISECONDS)
+                try {
+                    try {
+                        socket.connect(LocalSocketAddress(Helper.SOCKET_NAME))
+                    } catch (err: IOException) {
+                        // LocalSocket JNI throws IOException(strerror), without a typed errno.
+                        if (err.message == Os.strerror(OsConstants.ENOENT) ||
+                            err.message == Os.strerror(OsConstants.ECONNREFUSED)
+                        ) return@use err
+                        throw err
+                    }
+                    val uid = socket.peerCredentials.uid
+                    if (uid != 0) throw SecurityException("unexpected Unix helper UID $uid")
+                    socket.soTimeout = remaining(deadline, "Unix command")
+                    socket.outputStream.write(frame)
+                    socket.outputStream.flush()
+                    return readReply(socket.inputStream, uid, label, readAll, maxSingleLineBytes, deadline)
+                } finally {
+                    watchdog.cancel(false)
+                }
+            }
+            SocketChannel.open().use { wake ->
+                // Native synchronous Binder calls cannot be interrupted; keep both the caller's
+                // wait and the number of outstanding workers bounded even on a stalled peer.
+                val call = binderWorkers.submit<String> {
+                    exchangeBinder(wake, unixMissing, frame, label, readAll, maxSingleLineBytes, deadline)
+                }
+                try {
+                    return call.await(deadline, "Binder exchange")
+                } finally {
+                    call.cancel(true)
+                }
+            }
+        } catch (err: HelperUnavailableException) {
+            throw err
+        } catch (err: Exception) {
+            if (err is InterruptedException) Thread.currentThread().interrupt()
+            throw IOException("Helper exchange failed or timed out: $label", err)
+        }
+    }
+
+    private fun exchangeBinder(
+        wake: SocketChannel,
+        unixMissing: IOException,
+        frame: ByteArray,
+        label: String,
+        readAll: Boolean,
+        maxSingleLineBytes: Int?,
+        deadline: Long,
+    ): String {
+        val tcp = wake.socket()
+        try {
+            tcp.connect(HelperCommandChannel.WAKE_ADDRESS, remaining(deadline, "TCP wake connect"))
+        } catch (err: ConnectException) {
+            if ((err.cause as? ErrnoException)?.errno == OsConstants.ECONNREFUSED ||
+                (err.cause == null && err.message == Os.strerror(OsConstants.ECONNREFUSED))
+            ) {
+                remaining(deadline, "TCP wake connect")
+                err.addSuppressed(unixMissing)
+                throw HelperUnavailableException(err)
+            }
+            throw err
+        }
+        val nonce = ByteArray(16).also(nonceRandom::nextBytes).toHexString()
+        val registry = HelperCommandRendezvousProvider.registry
+        val offer = registry.register(nonce, deadline, SystemClock.elapsedRealtime())
+            ?: throw IOException("Helper command rendezvous full or expired")
+        val id = HelperCommandChannel.nonceId(nonce)
+        val started = SystemClock.elapsedRealtime()
+        try {
+            Log.d(TAG, "register nonce_id=$id")
+            tcp.getOutputStream().write("$nonce\n".toByteArray(StandardCharsets.US_ASCII))
+            val (uid, endpoint) = offer.await(deadline, "Binder rendezvous")
+            if (!HelperCommandChannel.isPublisherUid(uid) || endpoint is Binder) {
+                throw SecurityException("unverified command Binder")
+            }
+            wake.configureBlocking(false)
+            val received = wake.read(ByteBuffer.allocate(1))
+            if (received < 0 || !endpoint.isBinderAlive) throw EOFException("Helper transport dropped before command")
+            if (received != 0) throw IOException("Unexpected TCP wake response")
+            wake.configureBlocking(true)
+            Log.d(TAG, "handoff nonce_id=$id publisher_uid=$uid elapsed_ms=${SystemClock.elapsedRealtime() - started}")
+            remaining(deadline, "Binder command")
+            val bytes = transact(endpoint, nonce, deadline, frame)
+            tcp.soTimeout = remaining(deadline, "TCP wake EOF")
+            if (tcp.getInputStream().read() != -1) throw IOException("Unexpected TCP wake response")
+            Log.d(TAG, "reply nonce_id=$id binder_reply_bytes=${bytes.size} tcp_reply_bytes=0")
+            return readReply(bytes.inputStream(), uid, label, readAll, maxSingleLineBytes, deadline)
+        } finally {
+            registry.cancel(nonce)
+        }
+    }
+
+    private fun transact(endpoint: IBinder, nonce: String, deadline: Long, frame: ByteArray): ByteArray {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(HelperCommandChannel.DESCRIPTOR)
+            data.writeString(nonce)
+            data.writeLong(deadline)
+            data.writeByteArray(frame)
+            if (!endpoint.transact(HelperCommandChannel.TRANSACTION_EXCHANGE, data, reply, 0)) {
+                throw IOException("Helper Binder transaction not handled")
+            }
+            reply.readException()
+            val bytes = reply.createByteArray() ?: throw IOException("Missing helper Binder response")
+            reply.enforceNoDataAvail()
+            return bytes
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
+    private fun readReply(
+        input: InputStream,
+        publisherUid: Int,
+        label: String,
+        readAll: Boolean,
+        maxSingleLineBytes: Int?,
+        deadline: Long,
+    ): String {
+        val response = if (readAll) input.reader(StandardCharsets.UTF_8).readText()
+            else readBoundedLine(input, maxSingleLineBytes ?: Int.MAX_VALUE, label)
+        remaining(deadline, "Helper reply")
+        if (response.isEmpty()) throw EOFException("Empty helper response to $label")
+        if (label == "UID" && (if (readAll) response.removeSuffix("\n") else response) != publisherUid.toString()) {
+            throw SecurityException("Helper UID response does not match authenticated UID")
+        }
+        return response
+    }
+
+    private fun remaining(deadline: Long, step: String): Int {
+        val left = deadline - SystemClock.elapsedRealtime()
+        if (left <= 0) throw SocketTimeoutException("$step deadline")
+        return left.toInt()
+    }
+
+    private fun <T> Future<T>.await(deadline: Long, step: String): T = try {
+        get(remaining(deadline, step).toLong(), TimeUnit.MILLISECONDS)
+    } catch (err: ExecutionException) {
+        throw err.cause ?: err
+    } catch (err: TimeoutException) {
+        throw SocketTimeoutException("$step deadline").apply { initCause(err) }
     }
 
     /**
