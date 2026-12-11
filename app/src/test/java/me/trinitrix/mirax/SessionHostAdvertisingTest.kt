@@ -91,10 +91,18 @@ class SessionHostAdvertisingTest {
         assertThat(arming.advertisingEnabled).isTrue()
         assertThat(sinkCommands).containsExactly(true)
 
-        session.enterMockConnected()
+        session.handle(SessionAction.SetAdvertising(false))
+        check(
+            session.presentConnection(
+                offeredModes = setOf(VideoMode(1920, 1080, 60)),
+                selectedMode = VideoMode(1920, 1080, 60),
+                sourceName = "Staging Source",
+            ),
+        ) { "Fixture must present a connected picture" }
         session.report(OverlayPermissionReport(granted = true))
         session.handle(SessionAction.LeftProjectionToHome)
         assertThat(session.snapshot().showFloatingBall).isTrue()
+        session.handle(SessionAction.SetAdvertising(true))
         session.handle(SessionAction.BeaconFailed)
         val failed = SessionHost.commitAdvertising(session, syncAdvertise, applyEffects, publish, syncSink)
         SessionHost.commitAdvertising(session, syncAdvertise, applyEffects, publish, syncSink)

@@ -211,7 +211,6 @@
     <string name="status_prevent_gesture_exit_cleanup_failed">無法使用 · 保護視窗清理失敗</string>
     <string name="status_prevent_gesture_exit_entry_unreachable">無法使用 · 所選投放控制入口無法使用</string>
     <string name="status_prevent_gesture_exit_unavailable">無法使用 · 無法啟動保護</string>
-    <string name="mock_projection_debug">模擬投放（除錯）</string>
     <string name="broadcast_auto_stop">自動結束廣播</string>
     <string name="broadcast_auto_stop_value">%1$d 分鐘</string>
     <string name="broadcast_auto_stop_off">停用</string>

@@ -20,6 +20,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.UiDevice
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.mock.MockProjection
+import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureRotationReport
 import me.trinitrix.mirax.session.PictureScale
@@ -93,54 +95,52 @@ class PictureRotationLayoutTest {
                 session.handle(SessionAction.SetControlPanelEntry(ControlPanelEntry.VOLUME_KEYS))
             }
             device.executeShellCommand("cmd window user-rotation lock 0")
-            val active = ActivityScenario.launch<PictureActivity>(
-                Intent(app, PictureActivity::class.java).putExtra("mirax_mock_session", true),
-            )
-            scenario = active
-            var initialActivity: PictureActivity? = null
-            active.onActivity { activity ->
-                initialActivity = activity
-                session.handle(SessionAction.CollapseControlPanel)
-                PictureActivity.refreshIfShowing()
-                holder = pictureSurface(activity).holder.also { it.addCallback(painter) }
-            }
-            awaitScene(active, 0, artifacts, "initial")
-            painter.draw(checkNotNull(holder))
-            for ((label, rotation) in checkpoints) {
-                if (label != "before") device.executeShellCommand("cmd window user-rotation lock $rotation")
-                awaitScene(active, rotation, artifacts, label)
-                assertComposition(active, rotation, artifacts, label)
-                active.onActivity { activity ->
-                    assertThat(activity).isSameInstanceAs(initialActivity)
-                    val snapshot = session.snapshot()
-                    assertThat(snapshot.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
-                    assertThat(snapshot.pictureScale).isEqualTo(PictureScale.PROPORTIONAL)
-                    assertThat(session.exportSettings().preferredMode).isEqualTo(originalSettings.preferredMode)
-                    assertThat(snapshot.controlPanelExpanded).isFalse()
+            MockProjectionRule(MockProjection.Scenario(panelExpanded = false)).launch { active ->
+                scenario = active
+                var initialActivity: PictureActivity? = null
+                try {
+                    active.onActivity { activity ->
+                        initialActivity = activity
+                        holder = pictureSurface(activity).holder.also { it.addCallback(painter) }
+                    }
+                    awaitScene(active, 0, artifacts, "initial")
+                    painter.draw(checkNotNull(holder))
+                    for ((label, rotation) in checkpoints) {
+                        if (label != "before") device.executeShellCommand("cmd window user-rotation lock $rotation")
+                        awaitScene(active, rotation, artifacts, label)
+                        assertComposition(active, rotation, artifacts, label)
+                        active.onActivity { activity ->
+                            assertThat(activity).isSameInstanceAs(initialActivity)
+                            val snapshot = session.snapshot()
+                            assertThat(snapshot.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
+                            assertThat(snapshot.pictureScale).isEqualTo(PictureScale.PROPORTIONAL)
+                            assertThat(session.exportSettings().preferredMode).isEqualTo(originalSettings.preferredMode)
+                            assertThat(snapshot.controlPanelExpanded).isFalse()
+                        }
+                    }
+                } finally {
+                    instrumentation.runOnMainSync { holder?.removeCallback(painter) }
                 }
             }
+            scenario = null
         } finally {
             try {
-                instrumentation.runOnMainSync { holder?.removeCallback(painter) }
-                scenario?.close()
-            } finally {
-                try {
-                    instrumentation.runOnMainSync {
-                        session.handle(SessionAction.ConnectionEnded)
-                        session.handle(SessionAction.SetPictureScale(original.pictureScale))
-                        session.handle(SessionAction.SetOrientationLock(original.orientationLockEnabled))
-                        session.handle(SessionAction.SetCameraCutoutAffectsLayout(original.cameraCutoutAffectsLayout))
-                        session.handle(SessionAction.SetShowDebugOverlay(original.showDebugOverlay))
-                        session.handle(SessionAction.SetControlPanelEntry(original.controlPanelEntry))
-                        session.report(PictureRotationReport(originalDisplayRotation * 90))
-                    }
-                    restorePreferences(preferences, persisted)
-                } finally {
-                    if (originalRotation == "free") {
-                        device.executeShellCommand("cmd window user-rotation lock $originalAngle")
-                    }
-                    device.executeShellCommand("cmd window user-rotation $originalRotation")
+                instrumentation.runOnMainSync {
+                    // The rule already ended the connection and returned to
+                    // idle; restore only this case's own display settings.
+                    session.handle(SessionAction.SetPictureScale(original.pictureScale))
+                    session.handle(SessionAction.SetOrientationLock(original.orientationLockEnabled))
+                    session.handle(SessionAction.SetCameraCutoutAffectsLayout(original.cameraCutoutAffectsLayout))
+                    session.handle(SessionAction.SetShowDebugOverlay(original.showDebugOverlay))
+                    session.handle(SessionAction.SetControlPanelEntry(original.controlPanelEntry))
+                    session.report(PictureRotationReport(originalDisplayRotation * 90))
                 }
+                restorePreferences(preferences, persisted)
+            } finally {
+                if (originalRotation == "free") {
+                    device.executeShellCommand("cmd window user-rotation lock $originalAngle")
+                }
+                device.executeShellCommand("cmd window user-rotation $originalRotation")
             }
         }
     }

@@ -135,12 +135,6 @@ class MiraxSession(
         maybeEndHomeStayWithoutBall()
     }
 
-    /** Enter a mock connected state with [mode] and a visible source [name]. */
-    fun enterMockConnected(mode: VideoMode = VideoMode(1920, 1080, 60), name: String = "Mock Device") {
-        activeConnection.enterMockConnected(mode)
-        sourceDeviceName = name
-    }
-
     fun handle(action: SessionAction) {
         when (action) {
             SessionAction.OpenApp -> onOpenApp()
@@ -586,6 +580,44 @@ class MiraxSession(
             activeConnection.onPlayStarted()
             enqueueEffect(SessionEffect.BringProjectionToFront)
         }
+    }
+
+    /**
+     * Drive the session to the connected picture through the generic path.
+     *
+     * The caller supplies the pre-play evidence: the advertised offer set,
+     * the source-selected mode and the display name. The session validates
+     * the mode against the same rules as a real negotiation and freezes the
+     * offer before entering PLAY, so this path carries its own evidence and
+     * needs no separate mock branch.
+     *
+     * @param offeredModes modes frozen as this connection's M3 offer.
+     * @param selectedMode mode the source selected from the offer.
+     * @param sourceName peer display name, null when unavailable.
+     * @return true when the session reached the connected picture.
+     */
+    internal fun presentConnection(
+        offeredModes: Set<VideoMode>,
+        selectedMode: VideoMode,
+        sourceName: String?,
+    ): Boolean {
+        if (offeredModes.isEmpty() || selectedMode !in offeredModes) return false
+        if (!H264Level51.fits(selectedMode)) {
+            Log.w(TAG, "PresentConnection ${selectedMode.format()} exceeds Level 5.1, rejecting")
+            return false
+        }
+        handle(SessionAction.SetAdvertising(false))
+        handle(SessionAction.BeginConnectionRun(remoteHost = "", sourceDeviceName = sourceName))
+        activeConnection.freezeOffer(
+            offeredModes = offeredModes,
+            preferredMode = selectedMode,
+            touchEnabled = true,
+            rotationDegrees = 0,
+        )
+        handle(SessionAction.SourceSelectedMode(selectedMode))
+        activeConnection.enterPlay()
+        activeConnection.onPlayStarted()
+        return snapshot().showPicture
     }
 
     private fun clearConnectionEphemerals() {

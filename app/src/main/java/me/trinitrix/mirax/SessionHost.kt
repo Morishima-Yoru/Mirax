@@ -612,14 +612,6 @@ object SessionHost {
     }
 
     /**
-     * Enter mock connected state for debug / E2E verification without real remote device.
-     */
-    fun enterMockConnected(context: Context): SessionSnapshot {
-        MiraxApp.instance.session.enterMockConnected()
-        return commit(context)
-    }
-
-    /**
      * Refresh privilege, overlay grant, and push status surfaces without a user action.
      */
     fun refreshPrivilegeAndSurfaces(context: Context): SessionSnapshot {

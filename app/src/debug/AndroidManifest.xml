@@ -12,6 +12,13 @@
             android:exported="true"
             android:label="@string/picture_title"
             tools:replace="android:exported" />
+        <receiver
+            android:name=".mock.MockProjectionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="me.trinitrix.mirax.mock.PROJECTION" />
+            </intent-filter>
+        </receiver>
         <activity
             android:name="me.trinitrix.mirax.standbyprobe.StandbyProbeActivity"
             android:exported="false"

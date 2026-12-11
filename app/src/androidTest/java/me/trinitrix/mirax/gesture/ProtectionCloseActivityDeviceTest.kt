@@ -22,6 +22,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.mock.MockProjection
+import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
@@ -410,32 +412,31 @@ class ProtectionCloseActivityDeviceTest {
             assertThat(session.snapshot().preventGestureExit).isFalse()
             assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
 
-            val intent = Intent(context, PictureActivity::class.java).putExtra(MOCK_SESSION_EXTRA, true)
-            val owned = ActivityScenario.launch<PictureActivity>(intent)
-            scenario = owned
-            lateinit var activity: PictureActivity
-            owned.onActivity { activity = it }
-            val coordinator = activity.gestureProtection
-            val dormant = controllerOf(coordinator)
-            controller = dormant
-            assertThat(hasActiveEpoch(dormant)).isFalse()
-            val notStarted = dormant.state.value as? State.Closed
-                ?: throw AssertionError("Dormant controller published ${dormant.state.value}")
-            assertThat(notStarted.epoch).isEqualTo(0L)
-            assertThat(notStarted.reason).isEqualTo(Reason.NOT_STARTED)
+            val rule = MockProjectionRule(MockProjection.Scenario(panelExpanded = false))
+            rule.launch { owned ->
+                scenario = owned
+                lateinit var activity: PictureActivity
+                owned.onActivity { activity = it }
+                val coordinator = activity.gestureProtection
+                val dormant = controllerOf(coordinator)
+                controller = dormant
+                assertThat(hasActiveEpoch(dormant)).isFalse()
+                val notStarted = dormant.state.value as? State.Closed
+                    ?: throw AssertionError("Dormant controller published ${dormant.state.value}")
+                assertThat(notStarted.epoch).isEqualTo(0L)
+                assertThat(notStarted.reason).isEqualTo(Reason.NOT_STARTED)
 
-            // The debug mock starts with the panel expanded; collapse it through the existing session path.
-            owned.onActivity { it.onBackPressedDispatcher.onBackPressed() }
-            owned.onActivity { current ->
-                assertThat(current.currentSnapshot().controlPanelExpanded).isFalse()
-                assertThat(current.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
+                owned.onActivity { current ->
+                    assertThat(current.currentSnapshot().controlPanelExpanded).isFalse()
+                    assertThat(current.controlPanelRoot.visibility).isNotEqualTo(View.VISIBLE)
+                }
+
+                val opened = Fixture(owned, activity, coordinator, dormant, mainHandlerOf(coordinator))
+                fixture = opened
+                body(opened)
+                assertThat(hasActiveEpoch(dormant)).isFalse()
+                assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
             }
-
-            val opened = Fixture(owned, activity, coordinator, dormant, mainHandlerOf(coordinator))
-            fixture = opened
-            body(opened)
-            assertThat(hasActiveEpoch(dormant)).isFalse()
-            assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
         } catch (error: Throwable) {
             bodyError = error
             throw error
@@ -621,7 +622,6 @@ class ProtectionCloseActivityDeviceTest {
         private const val TAG = "ProtectionCloseActivityTest"
         private const val PREFS_NAME = "mirax_session"
         private const val KEY_PREVENT_GESTURE_EXIT = "prevent_gesture_exit"
-        private const val MOCK_SESSION_EXTRA = "mirax_mock_session"
 
         /** Injected observation epoch; no real controller.start() ever creates it. */
         private const val INJECTED_EPOCH = 7L

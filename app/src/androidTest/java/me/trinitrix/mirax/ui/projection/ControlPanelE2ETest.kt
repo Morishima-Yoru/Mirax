@@ -22,6 +22,8 @@ import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.mock.MockProjection
+import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.SessionAction
 import org.junit.After
@@ -33,8 +35,8 @@ import java.util.Locale
 /**
  * End-to-end integration tests for the control panel (issue #22).
  *
- * These tests use the mock session feature (intent extra mirax_mock_session=true)
- * to launch PictureActivity without a real Miracast connection.
+ * These tests use [MockProjectionRule] to present a replayable mock scenario
+ * on the real PictureActivity without a real Miracast connection.
  *
  * Run with: ./gradlew connectedAndroidTest
  */
@@ -126,24 +128,19 @@ class ControlPanelE2ETest {
     /** Verify the debug mock opens the control panel on launch. */
     @Test
     fun testMockSession_controlPanelVisibleByDefault() {
-        val intent = Intent(context, PictureActivity::class.java).apply {
-            putExtra("mirax_mock_session", true)
+        MockProjectionRule().launch { scenario ->
+            lateinit var closeLabel: String
+            var minTouchSize = 0
+            scenario.onActivity { activity ->
+                assertThat((activity.application as MiraxApp).session.snapshot().controlPanelExpanded).isTrue()
+                closeLabel = activity.getString(R.string.control_panel_close)
+                minTouchSize = (48 * activity.resources.displayMetrics.density).toInt()
+            }
+            waitForObject(By.text(MockProjection.DEFAULT_NAME), launchTimeoutMs)
+            val closeButton = waitForObject(By.desc(closeLabel), launchTimeoutMs)
+            assertThat(closeButton.visibleBounds.width()).isAtLeast(minTouchSize)
+            assertThat(closeButton.visibleBounds.height()).isAtLeast(minTouchSize)
         }
-        val scenario = ActivityScenario.launch<PictureActivity>(intent)
-
-        lateinit var closeLabel: String
-        var minTouchSize = 0
-        scenario.onActivity { activity ->
-            assertThat((activity.application as MiraxApp).session.snapshot().controlPanelExpanded).isTrue()
-            closeLabel = activity.getString(R.string.control_panel_close)
-            minTouchSize = (48 * activity.resources.displayMetrics.density).toInt()
-        }
-        waitForObject(By.text("Mock Device"), launchTimeoutMs)
-        val closeButton = waitForObject(By.desc(closeLabel), launchTimeoutMs)
-        assertThat(closeButton.visibleBounds.width()).isAtLeast(minTouchSize)
-        assertThat(closeButton.visibleBounds.height()).isAtLeast(minTouchSize)
-
-        scenario.close()
     }
 
     /** Verify portrait settings replace the body without hiding status or disconnect. */
@@ -153,11 +150,7 @@ class ControlPanelE2ETest {
         val originalAngle = device.executeShellCommand("settings get system user_rotation").trim()
         try {
             device.executeShellCommand("cmd window user-rotation lock 0")
-            val intent = Intent(context, PictureActivity::class.java).apply {
-                putExtra("mirax_mock_session", true)
-            }
-            val scenario = ActivityScenario.launch<PictureActivity>(intent)
-            try {
+            MockProjectionRule().launch { scenario ->
                 lateinit var settingsLabel: String
                 lateinit var sourceLabel: String
                 lateinit var scaleLabel: String
@@ -192,8 +185,6 @@ class ControlPanelE2ETest {
                 waitForObject(By.text(scaleLabel), launchTimeoutMs)
                 assertThat(waitForObject(By.clazz(ScrollView::class.java), launchTimeoutMs).visibleBounds)
                     .isEqualTo(mainPanelBounds)
-            } finally {
-                scenario.close()
             }
         } finally {
             if (originalRotation == "free" && originalAngle in listOf("0", "1", "2", "3")) {
@@ -206,23 +197,18 @@ class ControlPanelE2ETest {
     /** Verify the panel toggle closes and reopens the debug mock session. */
     @Test
     fun testMockSession_controlPanelExpandsOnToggle() {
-        val intent = Intent(context, PictureActivity::class.java).apply {
-            putExtra("mirax_mock_session", true)
+        MockProjectionRule().launch { scenario ->
+            scenario.onActivity { activity ->
+                val session = (activity.application as MiraxApp).session
+                assertThat(session.snapshot().controlPanelExpanded).isTrue()
+
+                session.handle(me.trinitrix.mirax.session.SessionAction.ToggleControlPanel)
+                assertThat(session.snapshot().controlPanelExpanded).isFalse()
+
+                session.handle(me.trinitrix.mirax.session.SessionAction.ToggleControlPanel)
+                assertThat(session.snapshot().controlPanelExpanded).isTrue()
+            }
         }
-        val scenario = ActivityScenario.launch<PictureActivity>(intent)
-
-        scenario.onActivity { activity ->
-            val session = (activity.application as MiraxApp).session
-            assertThat(session.snapshot().controlPanelExpanded).isTrue()
-
-            session.handle(me.trinitrix.mirax.session.SessionAction.ToggleControlPanel)
-            assertThat(session.snapshot().controlPanelExpanded).isFalse()
-
-            session.handle(me.trinitrix.mirax.session.SessionAction.ToggleControlPanel)
-            assertThat(session.snapshot().controlPanelExpanded).isTrue()
-        }
-
-        scenario.close()
     }
 
     /** Verify tapping a scale button persists the selected picture scale. */
@@ -230,54 +216,46 @@ class ControlPanelE2ETest {
     fun testMockSession_scaleClickPersistsSelection() {
         val originalScale = SessionPreferences.load(context).pictureScale
         val targetScale = if (originalScale == PictureScale.CENTER_CROP) PictureScale.MATCH_EDGES else PictureScale.CENTER_CROP
-        val intent = Intent(context, PictureActivity::class.java).apply {
-            putExtra("mirax_mock_session", true)
-        }
-        val scenario = ActivityScenario.launch<PictureActivity>(intent)
-        try {
-            lateinit var scaleLabel: String
-            scenario.onActivity { activity ->
-                assertThat((activity.application as MiraxApp).session.snapshot().controlPanelExpanded).isTrue()
-                scaleLabel = activity.getString(
-                    if (targetScale == PictureScale.CENTER_CROP) R.string.control_panel_scale_crop
-                    else R.string.control_panel_scale_stretch,
-                )
+        MockProjectionRule().launch { scenario ->
+            try {
+                lateinit var scaleLabel: String
+                scenario.onActivity { activity ->
+                    assertThat((activity.application as MiraxApp).session.snapshot().controlPanelExpanded).isTrue()
+                    scaleLabel = activity.getString(
+                        if (targetScale == PictureScale.CENTER_CROP) R.string.control_panel_scale_crop
+                        else R.string.control_panel_scale_stretch,
+                    )
+                }
+                onView(withText(scaleLabel)).perform(scrollTo(), click())
+                assertThat(SessionPreferences.load(context).pictureScale).isEqualTo(targetScale)
+            } finally {
+                scenario.onActivity { activity -> SessionHost.setPictureScale(activity, originalScale) }
             }
-            onView(withText(scaleLabel)).perform(scrollTo(), click())
-            assertThat(SessionPreferences.load(context).pictureScale).isEqualTo(targetScale)
-        } finally {
-            scenario.onActivity { activity -> SessionHost.setPictureScale(activity, originalScale) }
-            scenario.close()
         }
     }
 
     /** Verify Back only collapses the panel and never requests disconnection. */
     @Test
     fun testMockSession_backKeyLogic() {
-        val intent = Intent(context, PictureActivity::class.java).apply {
-            putExtra("mirax_mock_session", true)
+        MockProjectionRule().launch { scenario ->
+            scenario.onActivity { activity: PictureActivity ->
+                val session = activity.application as me.trinitrix.mirax.MiraxApp
+
+                var snapshot = session.session.snapshot()
+                assertThat(snapshot.controlPanelExpanded).isTrue()
+
+                session.session.handle(me.trinitrix.mirax.session.SessionAction.SystemBack)
+                snapshot = session.session.snapshot()
+                assertThat(snapshot.controlPanelExpanded).isFalse()
+
+                session.session.handle(me.trinitrix.mirax.session.SessionAction.SystemBack)
+                snapshot = session.session.snapshot()
+                assertThat(snapshot.controlPanelExpanded).isFalse()
+                assertThat(snapshot.effects).doesNotContain(me.trinitrix.mirax.session.SessionEffect.ConfirmEndConnection)
+                assertThat(snapshot.phase).isEqualTo(me.trinitrix.mirax.session.ScreenPhase.CONNECTED)
+                session.session.handle(me.trinitrix.mirax.session.SessionAction.AcknowledgeEffects)
+            }
         }
-        val scenario = ActivityScenario.launch<PictureActivity>(intent)
-
-        scenario.onActivity { activity: PictureActivity ->
-            val session = activity.application as me.trinitrix.mirax.MiraxApp
-
-            var snapshot = session.session.snapshot()
-            assertThat(snapshot.controlPanelExpanded).isTrue()
-
-            session.session.handle(me.trinitrix.mirax.session.SessionAction.SystemBack)
-            snapshot = session.session.snapshot()
-            assertThat(snapshot.controlPanelExpanded).isFalse()
-
-            session.session.handle(me.trinitrix.mirax.session.SessionAction.SystemBack)
-            snapshot = session.session.snapshot()
-            assertThat(snapshot.controlPanelExpanded).isFalse()
-            assertThat(snapshot.effects).doesNotContain(me.trinitrix.mirax.session.SessionEffect.ConfirmEndConnection)
-            assertThat(snapshot.phase).isEqualTo(me.trinitrix.mirax.session.ScreenPhase.CONNECTED)
-            session.session.handle(me.trinitrix.mirax.session.SessionAction.AcknowledgeEffects)
-        }
-
-        scenario.close()
     }
 
     /**
@@ -285,32 +263,27 @@ class ControlPanelE2ETest {
      */
     @Test
     fun testMockSession_orientationLockToggle() {
-        val intent = Intent(context, PictureActivity::class.java).apply {
-            putExtra("mirax_mock_session", true)
+        MockProjectionRule().launch { scenario ->
+            scenario.onActivity { activity: PictureActivity ->
+                Thread.sleep(1000)
+
+                val session = activity.application as me.trinitrix.mirax.MiraxApp
+
+                // Initial state - orientation lock off
+                var snapshot = session.session.snapshot()
+                assertThat(snapshot.orientationLockEnabled).isFalse()
+
+                // Toggle orientation lock on
+                session.session.handle(me.trinitrix.mirax.session.SessionAction.SetOrientationLock(true))
+                snapshot = session.session.snapshot()
+                assertThat(snapshot.orientationLockEnabled).isTrue()
+
+                // Toggle orientation lock off
+                session.session.handle(me.trinitrix.mirax.session.SessionAction.SetOrientationLock(false))
+                snapshot = session.session.snapshot()
+                assertThat(snapshot.orientationLockEnabled).isFalse()
+            }
         }
-        val scenario = ActivityScenario.launch<PictureActivity>(intent)
-
-        scenario.onActivity { activity: PictureActivity ->
-            Thread.sleep(1000)
-
-            val session = activity.application as me.trinitrix.mirax.MiraxApp
-
-            // Initial state - orientation lock off
-            var snapshot = session.session.snapshot()
-            assertThat(snapshot.orientationLockEnabled).isFalse()
-
-            // Toggle orientation lock on
-            session.session.handle(me.trinitrix.mirax.session.SessionAction.SetOrientationLock(true))
-            snapshot = session.session.snapshot()
-            assertThat(snapshot.orientationLockEnabled).isTrue()
-
-            // Toggle orientation lock off
-            session.session.handle(me.trinitrix.mirax.session.SessionAction.SetOrientationLock(false))
-            snapshot = session.session.snapshot()
-            assertThat(snapshot.orientationLockEnabled).isFalse()
-        }
-
-        scenario.close()
     }
 
     /**
@@ -318,19 +291,15 @@ class ControlPanelE2ETest {
      */
     @Test
     fun testMockSession_sourceDeviceName() {
-        val intent = Intent(context, PictureActivity::class.java).apply {
-            putExtra("mirax_mock_session", true)
-        }
-        val scenario = ActivityScenario.launch<PictureActivity>(intent)
+        MockProjectionRule().launch { scenario ->
+            scenario.onActivity { activity: PictureActivity ->
+                Thread.sleep(1000)
 
-        scenario.onActivity { activity: PictureActivity ->
-            Thread.sleep(1000)
+                val session = activity.application as me.trinitrix.mirax.MiraxApp
 
-            val session = activity.application as me.trinitrix.mirax.MiraxApp
-
-            // Initial state - mock device name
-            var snapshot = session.session.snapshot()
-            assertThat(snapshot.sourceDeviceName).isEqualTo("Mock Device")
+                // Initial state - mock device name
+                var snapshot = session.session.snapshot()
+                assertThat(snapshot.sourceDeviceName).isEqualTo(MockProjection.DEFAULT_NAME)
 
             // Update source device name
             session.session.handle(me.trinitrix.mirax.session.SessionAction.SetSourceDeviceName("TestSource"))
@@ -341,9 +310,8 @@ class ControlPanelE2ETest {
             session.session.handle(me.trinitrix.mirax.session.SessionAction.SetSourceDeviceName(null))
             snapshot = session.session.snapshot()
             assertThat(snapshot.sourceDeviceName).isNull()
+            }
         }
-
-        scenario.close()
     }
 
     /**
@@ -351,36 +319,31 @@ class ControlPanelE2ETest {
      */
     @Test
     fun testMockSession_endConnectionShowsConfirm() {
-        val intent = Intent(context, PictureActivity::class.java).apply {
-            putExtra("mirax_mock_session", true)
+        MockProjectionRule().launch { scenario ->
+            scenario.onActivity { activity: PictureActivity ->
+                Thread.sleep(1000)
+
+                val session = activity.application as me.trinitrix.mirax.MiraxApp
+
+                // Request end connection
+                session.session.handle(me.trinitrix.mirax.session.SessionAction.RequestEndConnection)
+                var snapshot = session.session.snapshot()
+
+                // Should show confirm dialog
+                assertThat(snapshot.effects).contains(me.trinitrix.mirax.session.SessionEffect.ConfirmEndConnection)
+
+                // Acknowledge and end
+                session.session.handle(me.trinitrix.mirax.session.SessionAction.AcknowledgeEffects)
+                session.session.handle(me.trinitrix.mirax.session.SessionAction.EndConnection)
+
+                snapshot = session.session.snapshot()
+                assertThat(snapshot.phase).isNotEqualTo(me.trinitrix.mirax.session.ScreenPhase.CONNECTED)
+
+                // The confirmed host commit must also retire the live picture surface.
+                SessionHost.confirmEndConnection(activity)
+                assertThat(activity.isFinishing).isTrue()
+            }
         }
-        val scenario = ActivityScenario.launch<PictureActivity>(intent)
-
-        scenario.onActivity { activity: PictureActivity ->
-            Thread.sleep(1000)
-
-            val session = activity.application as me.trinitrix.mirax.MiraxApp
-
-            // Request end connection
-            session.session.handle(me.trinitrix.mirax.session.SessionAction.RequestEndConnection)
-            var snapshot = session.session.snapshot()
-
-            // Should show confirm dialog
-            assertThat(snapshot.effects).contains(me.trinitrix.mirax.session.SessionEffect.ConfirmEndConnection)
-
-            // Acknowledge and end
-            session.session.handle(me.trinitrix.mirax.session.SessionAction.AcknowledgeEffects)
-            session.session.handle(me.trinitrix.mirax.session.SessionAction.EndConnection)
-
-            snapshot = session.session.snapshot()
-            assertThat(snapshot.phase).isNotEqualTo(me.trinitrix.mirax.session.ScreenPhase.CONNECTED)
-
-            // The confirmed host commit must also retire the live picture surface.
-            SessionHost.confirmEndConnection(activity)
-            assertThat(activity.isFinishing).isTrue()
-        }
-
-        scenario.close()
     }
 
     /**
@@ -388,30 +351,25 @@ class ControlPanelE2ETest {
      */
     @Test
     fun testMockSession_initialValues() {
-        val intent = Intent(context, PictureActivity::class.java).apply {
-            putExtra("mirax_mock_session", true)
+        MockProjectionRule().launch { scenario ->
+            scenario.onActivity { activity: PictureActivity ->
+                Thread.sleep(1000)
+
+                val session = activity.application as me.trinitrix.mirax.MiraxApp
+                val snapshot = session.session.snapshot()
+
+                assertThat(snapshot.phase).isEqualTo(me.trinitrix.mirax.session.ScreenPhase.CONNECTED)
+                assertThat(snapshot.handleResolutionText).isEqualTo("1920×1080")
+                assertThat(snapshot.handleRefreshRateHz).isEqualTo(60)
+                assertThat(snapshot.sourceDeviceName).isEqualTo(MockProjection.DEFAULT_NAME)
+                assertThat(snapshot.touchEnabled).isTrue()
+                assertThat(snapshot.pictureScale).isEqualTo(me.trinitrix.mirax.session.PictureScale.PROPORTIONAL)
+                assertThat(snapshot.cameraCutoutAffectsLayout).isFalse()
+                assertThat(snapshot.showDebugOverlay).isFalse()
+                assertThat(snapshot.controlPanelExpanded).isTrue()
+                assertThat(snapshot.orientationLockEnabled).isFalse()
+            }
         }
-        val scenario = ActivityScenario.launch<PictureActivity>(intent)
-
-        scenario.onActivity { activity: PictureActivity ->
-            Thread.sleep(1000)
-
-            val session = activity.application as me.trinitrix.mirax.MiraxApp
-            val snapshot = session.session.snapshot()
-
-            assertThat(snapshot.phase).isEqualTo(me.trinitrix.mirax.session.ScreenPhase.CONNECTED)
-            assertThat(snapshot.handleResolutionText).isEqualTo("1920×1080")
-            assertThat(snapshot.handleRefreshRateHz).isEqualTo(60)
-            assertThat(snapshot.sourceDeviceName).isEqualTo("Mock Device")
-            assertThat(snapshot.touchEnabled).isTrue()
-            assertThat(snapshot.pictureScale).isEqualTo(me.trinitrix.mirax.session.PictureScale.PROPORTIONAL)
-            assertThat(snapshot.cameraCutoutAffectsLayout).isFalse()
-            assertThat(snapshot.showDebugOverlay).isFalse()
-            assertThat(snapshot.controlPanelExpanded).isTrue()
-            assertThat(snapshot.orientationLockEnabled).isFalse()
-        }
-
-        scenario.close()
     }
 
     /** Verify a saved lock applies immediately, even after Back hides the panel. */
@@ -420,29 +378,26 @@ class ControlPanelE2ETest {
         val session = (context as MiraxApp).session
         val originalLock = session.snapshot().orientationLockEnabled
         session.handle(me.trinitrix.mirax.session.SessionAction.SetOrientationLock(true))
-        val intent = Intent(context, PictureActivity::class.java).apply {
-            putExtra("mirax_mock_session", true)
-        }
-        val scenario = ActivityScenario.launch<PictureActivity>(intent)
-        try {
-            var expectedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            scenario.onActivity { activity ->
-                expectedOrientation = if (activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                } else {
-                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        MockProjectionRule().launch { scenario ->
+            try {
+                var expectedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                scenario.onActivity { activity ->
+                    expectedOrientation = if (activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    }
+                    assertThat(activity.requestedOrientation).isEqualTo(expectedOrientation)
                 }
-                assertThat(activity.requestedOrientation).isEqualTo(expectedOrientation)
-            }
-            device.pressBack()
-            scenario.onActivity { activity ->
-                assertThat(session.snapshot().controlPanelExpanded).isFalse()
-                assertThat(activity.requestedOrientation).isEqualTo(expectedOrientation)
-            }
-        } finally {
-            scenario.close()
-            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().runOnMainSync {
-                SessionHost.toggleOrientationLock(context, originalLock)
+                device.pressBack()
+                scenario.onActivity { activity ->
+                    assertThat(session.snapshot().controlPanelExpanded).isFalse()
+                    assertThat(activity.requestedOrientation).isEqualTo(expectedOrientation)
+                }
+            } finally {
+                androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    SessionHost.toggleOrientationLock(context, originalLock)
+                }
             }
         }
     }
@@ -452,25 +407,22 @@ class ControlPanelE2ETest {
     fun testMockSession_displayOnlyTouchDoesNotOpenPanel() {
         val session = (context as MiraxApp).session
         val originalTouchEnabled = session.snapshot().touchEnabled
-        val intent = Intent(context, PictureActivity::class.java).apply {
-            putExtra("mirax_mock_session", true)
-        }
-        val scenario = ActivityScenario.launch<PictureActivity>(intent)
-        try {
-            scenario.onActivity { activity ->
-                session.handle(me.trinitrix.mirax.session.SessionAction.SetTouchEnabled(false))
-                SessionHost.commit(activity)
+        MockProjectionRule().launch { scenario ->
+            try {
+                scenario.onActivity { activity ->
+                    session.handle(me.trinitrix.mirax.session.SessionAction.SetTouchEnabled(false))
+                    SessionHost.commit(activity)
+                }
+                device.pressBack()
+                scenario.onActivity { assertThat(session.snapshot().controlPanelExpanded).isFalse() }
+                device.click(device.displayWidth / 2, device.displayHeight / 2)
+                scenario.onActivity { assertThat(session.snapshot().controlPanelExpanded).isFalse() }
+            } finally {
+                scenario.onActivity { activity ->
+                    session.handle(me.trinitrix.mirax.session.SessionAction.SetTouchEnabled(originalTouchEnabled))
+                    SessionHost.commit(activity)
+                }
             }
-            device.pressBack()
-            scenario.onActivity { assertThat(session.snapshot().controlPanelExpanded).isFalse() }
-            device.click(device.displayWidth / 2, device.displayHeight / 2)
-            scenario.onActivity { assertThat(session.snapshot().controlPanelExpanded).isFalse() }
-        } finally {
-            scenario.onActivity { activity ->
-                session.handle(me.trinitrix.mirax.session.SessionAction.SetTouchEnabled(originalTouchEnabled))
-                SessionHost.commit(activity)
-            }
-            scenario.close()
         }
     }
 
@@ -481,11 +433,7 @@ class ControlPanelE2ETest {
         val originalAngle = device.executeShellCommand("settings get system user_rotation").trim()
         try {
             device.executeShellCommand("cmd window user-rotation lock 1")
-            val intent = Intent(context, PictureActivity::class.java).apply {
-                putExtra("mirax_mock_session", true)
-            }
-            val scenario = ActivityScenario.launch<PictureActivity>(intent)
-            try {
+            MockProjectionRule().launch { scenario ->
                 device.waitForIdle()
                 lateinit var endLabel: String
                 lateinit var statusLabel: String
@@ -546,8 +494,6 @@ class ControlPanelE2ETest {
                 waitForObject(By.text(scaleLabel), launchTimeoutMs)
                 waitForObject(By.text(sourceLabel), launchTimeoutMs)
                 assertThat(scrollView.parent.visibleBounds).isEqualTo(panelBounds)
-            } finally {
-                scenario.close()
             }
         } finally {
             if (originalRotation == "free" && originalAngle in listOf("0", "1", "2", "3")) {

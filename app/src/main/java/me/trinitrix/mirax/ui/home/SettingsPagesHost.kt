@@ -1658,33 +1658,9 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             tag = "prevent-gesture-exit-status"
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
         })
-        if (isDebuggable) {
-            column.addView(MaterialButton(
-                activity,
-                null,
-                com.google.android.material.R.attr.materialButtonOutlinedStyle,
-            ).apply {
-                id = R.id.mock_projection_debug
-                setText(R.string.mock_projection_debug)
-                isAllCaps = false
-                cornerRadius = dp(14)
-                minHeight = dp(48)
-                isEnabled = canStartMockProjection(snapshot)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(12) }
-                setOnClickListener {
-                    val live = MiraxApp.instance.session.snapshot()
-                    if (canStartMockProjection(live)) {
-                        activity.startActivity(
-                            Intent(activity, PictureActivity::class.java)
-                                .putExtra("mirax_mock_session", true),
-                        )
-                    }
-                }
-            })
-        }
+        // Debug builds add their entry below the gesture-exit section through the
+        // build-type view; release renders an empty placeholder instead.
+        column.addView(extraAdvancedEntry(snapshot))
         val autoStopTitle = section(activity.getString(R.string.broadcast_auto_stop)).apply {
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
             layoutParams.width = 0
@@ -1719,8 +1695,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         updateSwitch(root, "prevent-gesture-exit", snapshot.preventGestureExit)
         contentColumn(root).findViewWithTag<TextView>("prevent-gesture-exit-status")?.text =
             preventGestureExitStatusText(snapshot)
-        root.findViewById<MaterialButton>(R.id.mock_projection_debug)?.isEnabled =
-            canStartMockProjection(snapshot)
+        updateExtraAdvancedEntry(root, snapshot)
         restyleChoices(root, "control-panel-entry", snapshot.controlPanelEntry.name)
         contentColumn(root).findViewWithTag<TextView>("auto-stop")?.apply {
             text = formatAutoStop(snapshot.broadcastAutoStopMinutes)
@@ -1729,12 +1704,25 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     }
 
     /**
-     * @param snapshot Session state from the render or a fresh click-time read.
-     * @return Whether the debuggable app is idle, including without a broadcast owner.
+     * Build the Advanced-page extra entry for this build type.
+     *
+     * Debug renders its entry button; release renders an empty placeholder
+     * with no control, label or navigation.
+     *
+     * @param snapshot current session state for the initial entry state.
+     * @return the build-type entry view.
      */
-    private fun canStartMockProjection(snapshot: SessionSnapshot): Boolean =
-        isDebuggable && !snapshot.advertisingEnabled && !snapshot.showPicture &&
-            (snapshot.phase == ScreenPhase.READY || snapshot.phase == ScreenPhase.FROZEN)
+    private fun extraAdvancedEntry(snapshot: SessionSnapshot): View =
+        ExtraAdvancedEntryView.build(activity, snapshot)
+
+    /**
+     * Refresh the build-type extra entry.
+     *
+     * @param root Advanced page root holding the entry.
+     * @param snapshot current session state.
+     */
+    private fun updateExtraAdvancedEntry(root: View, snapshot: SessionSnapshot) =
+        ExtraAdvancedEntryView.update(root, snapshot)
 
     private fun autoStopRow(minutes: Int): LinearLayout {
         return LinearLayout(activity).apply {

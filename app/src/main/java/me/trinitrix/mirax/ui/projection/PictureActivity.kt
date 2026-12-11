@@ -1,6 +1,5 @@
 package me.trinitrix.mirax.ui.projection
 
-import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.os.Bundle
 import android.view.KeyEvent
@@ -24,9 +23,6 @@ import java.lang.ref.WeakReference
 
 /** Fullscreen Miracast host coordinating the projection views and gesture protection lifecycle. */
 class PictureActivity : AppCompatActivity() {
-    private val isDebuggable: Boolean
-        get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-
     internal lateinit var gestureProtection: PictureGestureProtection
         private set
     private val ctrlEnterPress = CtrlEnterPress()
@@ -92,19 +88,11 @@ class PictureActivity : AppCompatActivity() {
             },
         )
 
-        val mockSession = intent.getBooleanExtra("mirax_mock_session", false) && isDebuggable
-        if (mockSession) {
-            SessionHost.enterMockConnected(this)
-            MiraxApp.instance.session.handle(SessionAction.ToggleControlPanel)
-            SessionHost.commit(this)
-        }
         gestureProtection = PictureGestureProtection(applicationContext, this)
         observeInputIdentity()
         syncSystemBars()
         applySession(currentSnapshot())
-        if (!mockSession) {
-            debugOverlay.startUpdates()
-        }
+        debugOverlay.startUpdates()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

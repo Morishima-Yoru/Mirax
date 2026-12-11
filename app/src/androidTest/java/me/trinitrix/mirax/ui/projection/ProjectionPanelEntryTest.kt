@@ -25,6 +25,8 @@ import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.MiraxUi
+import me.trinitrix.mirax.mock.MockProjection
+import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.ProjectionControlButton
 import me.trinitrix.mirax.ProjectionControlsLayer
 import me.trinitrix.mirax.R
@@ -728,18 +730,9 @@ class ProjectionPanelEntryTest {
             val device = UiDevice.getInstance(instrumentation)
             device.wakeUp()
             device.executeShellCommand("wm dismiss-keyguard")
-            val scenario = ActivityScenario.launch<PictureActivity>(
-                Intent(app, PictureActivity::class.java).putExtra("mirax_mock_session", true),
-            )
-            try {
-                scenario.onActivity {
-                    SessionHost.collapseControlPanel(it)
-                    PictureActivity.refreshIfShowing()
-                }
+            MockProjectionRule(MockProjection.Scenario(panelExpanded = false)).launch { scenario ->
                 instrumentation.waitForIdleSync()
                 block(scenario)
-            } finally {
-                scenario.close()
             }
         } finally {
             try {
@@ -779,14 +772,9 @@ class ProjectionPanelEntryTest {
         val gesturePreference = LegacyPanelGesturePreference(app)
         try {
             gesturePreference.pinOff()
-            val scenario = ActivityScenario.launch<PictureActivity>(
-                Intent(app, PictureActivity::class.java).putExtra("mirax_mock_session", true),
-            )
-            try {
+            MockProjectionRule(MockProjection.Scenario(panelExpanded = false)).launch { scenario ->
                 scenario.onActivity { activity ->
                     SessionHost.setPictureScale(activity, PictureScale.PROPORTIONAL)
-                    SessionHost.collapseControlPanel(activity)
-                    PictureActivity.refreshIfShowing()
                 }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 scenario.onActivity { activity ->
@@ -820,12 +808,7 @@ class ProjectionPanelEntryTest {
                 scenario.onActivity {
                     assertThat(app.session.snapshot().controlPanelExpanded).isFalse()
                 }
-            } finally {
-                try {
-                    scenario.onActivity { SessionHost.setPictureScale(it, originalScale) }
-                } finally {
-                    scenario.close()
-                }
+                scenario.onActivity { SessionHost.setPictureScale(it, originalScale) }
             }
         } finally {
             gesturePreference.restore()

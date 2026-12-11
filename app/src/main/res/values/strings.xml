@@ -213,7 +213,6 @@
     <string name="status_prevent_gesture_exit_cleanup_failed">Unavailable · Protection window cleanup failed</string>
     <string name="status_prevent_gesture_exit_entry_unreachable">Unavailable · Selected control panel entry unreachable</string>
     <string name="status_prevent_gesture_exit_unavailable">Unavailable · Protection could not be started</string>
-    <string name="mock_projection_debug">Mock projection (debug)</string>
     <string name="broadcast_auto_stop">Stop broadcast after</string>
     <string name="broadcast_auto_stop_value">%1$d min</string>
     <string name="broadcast_auto_stop_off">Off</string>

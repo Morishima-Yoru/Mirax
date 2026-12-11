@@ -20,6 +20,7 @@ import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.host.OverlayPermission
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionEffect
+import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.session.WfdOwner
 import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.wfd.WfdOwnerBridge
@@ -56,7 +57,13 @@ class ProjectionLaunchDeviceTest {
                 scenario.onActivity { activity ->
                     assertThat(session.snapshot().wfdOwner).isNotEqualTo(WfdOwner.NONE)
                     session.handle(SessionAction.SetFloatingBallEnabled(true))
-                    session.enterMockConnected()
+                    check(
+                        session.presentConnection(
+                            offeredModes = setOf(VideoMode(1920, 1080, 60)),
+                            selectedMode = VideoMode(1920, 1080, 60),
+                            sourceName = "Staging Source",
+                        ),
+                    ) { "Fixture must present a connected picture" }
                     SessionHost.openedMiraxDashboard(activity)
                 }
                 awaitPictureSurface()
@@ -159,7 +166,13 @@ class ProjectionLaunchDeviceTest {
                     assertThat(device.currentPackageName).isNotEqualTo(context.packageName)
                 }
                 instrumentation.runOnMainSync {
-                    session.enterMockConnected()
+                    check(
+                        session.presentConnection(
+                            offeredModes = setOf(VideoMode(1920, 1080, 60)),
+                            selectedMode = VideoMode(1920, 1080, 60),
+                            sourceName = "Staging Source",
+                        ),
+                    ) { "Fixture must present a connected picture" }
                     session.handle(SessionAction.AcknowledgeEffects)
                     if (background) {
                         session.handle(SessionAction.OpenedMiraxDashboard)
