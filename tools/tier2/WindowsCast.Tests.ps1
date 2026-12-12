@@ -2,7 +2,8 @@
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/WindowsCast.ps1"
 
-$waitDefinition = (Get-Command Invoke-MiraxCastTarget).ScriptBlock.Ast.Find({
+$driver = (Get-Command Invoke-MiraxCastTarget).ScriptBlock
+$waitDefinition = $driver.Ast.Find({
   param($node)
   $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Wait-MiraxCastState'
 }, $true)
@@ -138,6 +139,17 @@ Assert-CastRejected 'different booking host' 'The Cast booking is not for this W
 $expired = $reservation.Clone()
 $expired.End = $now.AddMinutes(-1)
 Assert-CastRejected 'expired booking' 'The Cast booking is not current.' -Booking $expired
+
+# The alternate opener cannot run before the real driver's admission checks.
+$opened = [System.Collections.Generic.List[string]]::new()
+$rejection = try {
+  & $driver -Reservation $expired -ActualSerial $expired.Serial -TargetName $expired.SinkName -OpenPicker {
+    $opened.Add('opened')
+    throw 'The expired opener ran.'
+  }
+} catch { $_.Exception.Message }
+Assert-Equal $rejection 'The Cast booking is not current.' 'expired external opener is rejected'
+Assert-Equal $opened.Count 0 'expired booking never calls the external opener'
 
 function Assert-CastWait {
   param([scriptblock] $Observe, $Expected, $Message)

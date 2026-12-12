@@ -72,21 +72,25 @@ function Invoke-MiraxCastTarget {
         Initiates Cast to one booked sink from an exclusive interactive Windows 11 session.
     .DESCRIPTION
         The caller must keep the desktop exclusive and unlocked, with Settings and Control Center closed.
-        On launch, Display Settings must expose the enabled, visible Connect control under Multiple displays.
-        Otherwise the adapter stops without opening Cast; it does not expand the section.
+        By default Display Settings must expose the enabled, visible Connect control under Multiple displays.
+        An explicit picker opener replaces only that launch step. Neither path retries or selects by position.
         Supply the owner-confirmed booking, the independently verified actual device serial, and the exact sink name.
         Dispatched means the Cast row was invoked, not that the sink accepted or connected.
         The caller controls the session, confirms the connection, and owns Cast teardown.
     .PARAMETER Reservation
         One trusted hashtable with nonblank Host, Serial, and SinkName strings and Start/End DateTimeOffset values.
         The current time must be in the booking's [Start, End) interval.
+    .PARAMETER OpenPicker
+        Trusted operator code that opens only the native Cast picker, e.g. authorized Win+K.
+        It must throw on failure. Its output cannot supply a target or replace UI verification.
     .EXAMPLE
         Invoke-MiraxCastTarget -Reservation $trustedBooking -ActualSerial $actualSerial -TargetName $assignedSink
     #>
     param(
         [Parameter(Mandatory)] [object] $Reservation,
         [Parameter(Mandatory)] [object] $ActualSerial,
-        [Parameter(Mandatory)] [object] $TargetName
+        [Parameter(Mandatory)] [object] $TargetName,
+        [ValidateNotNull()] [scriptblock] $OpenPicker
     )
 
     $ErrorActionPreference = 'Stop'
@@ -134,8 +138,11 @@ public static class MiraxCastWindows {
         };
         if (parent != IntPtr.Zero) {
             EnumChildWindows(parent, visit, IntPtr.Zero);
-        } else if (!EnumWindows(visit, IntPtr.Zero)) {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+        } else {
+            if (!EnumWindows(visit, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            // EnumWindows can omit the foreground ShellHost Cast flyout on Windows 11.
+            IntPtr foreground = GetForegroundWindow();
+            if (foreground != IntPtr.Zero && !matches.Contains(foreground)) visit(foreground, IntPtr.Zero);
         }
         return matches.ToArray();
     }
@@ -390,33 +397,38 @@ public static class MiraxCastWindows {
     $launchAttempted = $false
     try {
         Assert-MiraxCastBookingCurrent $booking
-        $openedAt = [DateTimeOffset]::UtcNow
-        $launchAttempted = $true
-        Start-Process 'ms-settings:display'
-        $ownedSettings = Wait-MiraxCastState 20 'No unique fresh foreground Settings frame appeared.' {
+        if ($null -ne $OpenPicker) {
+            $null = & $OpenPicker
+            Assert-MiraxCastBookingCurrent $booking
+        } else {
+            $openedAt = [DateTimeOffset]::UtcNow
+            $launchAttempted = $true
+            Start-Process 'ms-settings:display'
+            $ownedSettings = Wait-MiraxCastState 20 'No unique fresh foreground Settings frame appeared.' {
+                Assert-MiraxCastReadAllowed
+                $handle = [MiraxCastWindows]::GetForegroundWindow()
+                $frame = Get-MiraxSettingsFrame $handle
+                Assert-MiraxCastReadAllowed
+                if ($null -ne $frame -and [MiraxCastWindows]::GetForegroundWindow() -eq $handle) { $frame }
+            }
+            $button = Wait-MiraxCastState 10 'Display Settings did not expose Connect under Multiple displays.' {
+                $frame = Get-MiraxOwnedSettingsFrame
+                Assert-MiraxCastReadAllowed
+                if ([MiraxCastWindows]::GetForegroundWindow() -ne $frame.Handle) { throw 'Display Settings lost foreground.' }
+                Get-MiraxUniqueControl $frame.Content $connectButtonId
+            }
+            $connect = Get-MiraxInvokePattern $button $ownedSettings.SettingsId ([ControlType]::Button) $connectButtonId
             Assert-MiraxCastReadAllowed
-            $handle = [MiraxCastWindows]::GetForegroundWindow()
-            $frame = Get-MiraxSettingsFrame $handle
+            $visibleControlCenters = [MiraxCastWindows]::VisibleWindows([IntPtr]::Zero, $controlCenterClass)
             Assert-MiraxCastReadAllowed
-            if ($null -ne $frame -and [MiraxCastWindows]::GetForegroundWindow() -eq $handle) { $frame }
+            if ($visibleControlCenters.Length -ne 0 -or [MiraxCastWindows]::GetForegroundWindow() -ne $ownedSettings.Handle) {
+                throw 'Display Settings lost foreground or Control Center appeared before Connect.'
+            }
+            Assert-MiraxCastBookingCurrent $booking
+            $connect.Invoke()
         }
-        $button = Wait-MiraxCastState 10 'Display Settings did not expose Connect under Multiple displays.' {
-            $frame = Get-MiraxOwnedSettingsFrame
-            Assert-MiraxCastReadAllowed
-            if ([MiraxCastWindows]::GetForegroundWindow() -ne $frame.Handle) { throw 'Display Settings lost foreground.' }
-            Get-MiraxUniqueControl $frame.Content $connectButtonId
-        }
-        $connect = Get-MiraxInvokePattern $button $ownedSettings.SettingsId ([ControlType]::Button) $connectButtonId
-        Assert-MiraxCastReadAllowed
-        $visibleControlCenters = [MiraxCastWindows]::VisibleWindows([IntPtr]::Zero, $controlCenterClass)
-        Assert-MiraxCastReadAllowed
-        if ($visibleControlCenters.Length -ne 0 -or [MiraxCastWindows]::GetForegroundWindow() -ne $ownedSettings.Handle) {
-            throw 'Display Settings lost foreground or Control Center appeared before Connect.'
-        }
-        Assert-MiraxCastBookingCurrent $booking
-        $connect.Invoke()
 
-        $picker = Wait-MiraxCastState 22 'No unique foreground Cast picker appeared after Connect.' { Get-MiraxCastPicker }
+        $picker = Wait-MiraxCastState 22 'No unique foreground Cast picker appeared.' { Get-MiraxCastPicker }
         $expectedRuntimeKey = Wait-MiraxCastState 22 'The reserved sink did not appear in the Cast picker.' {
             $surface = Get-MiraxOwnedCastPicker
             $rows = @(Get-MiraxCastRows $surface)
