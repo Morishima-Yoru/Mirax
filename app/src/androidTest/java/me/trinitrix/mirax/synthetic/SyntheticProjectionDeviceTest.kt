@@ -23,6 +23,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.UiDevice
 import com.google.common.truth.Truth.assertThat
 import java.io.DataInputStream
+import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
@@ -63,7 +65,13 @@ class SyntheticProjectionDeviceTest {
 
     /** PLAY shows fresh frames, exchanges RTCP/cursor, forwards finger and pen, and exercises the panel. */
     @Test(timeout = 45_000)
-    fun loopbackPlayback_touch_panelDisconnect() {
+    fun loopbackPlayback_touch_panelDisconnect() = loopbackPlayback(initialTouchEnabled = true)
+
+    /** Negotiates HIDC with Touch off, then exercises the local gate without reconnecting. */
+    @Test(timeout = 45_000)
+    fun loopbackPlayback_initiallyOff_liveTouchGate() = loopbackPlayback(initialTouchEnabled = false)
+
+    private fun loopbackPlayback(initialTouchEnabled: Boolean) {
         val context = instrumentation.targetContext
         val sessionContext = SyntheticWifiContext(context.applicationContext)
         val session = MiraxApp.instance.session
@@ -113,7 +121,7 @@ class SyntheticProjectionDeviceTest {
                         }
                     }
                     session.applyProjectionSettings(original.copy(
-                        touchEnabled = true, showDebugOverlay = true, controlPanelEnabled = true,
+                        touchEnabled = initialTouchEnabled, showDebugOverlay = true, controlPanelEnabled = true,
                         controlPanelEntry = ControlPanelEntry.FLOATING_BUTTON, preventGestureExit = false,
                     ))
                     session.report(PrivilegeReport(helperRunning = true))
@@ -145,7 +153,7 @@ class SyntheticProjectionDeviceTest {
                     )
                 }
                 // Fulfill the normal owner launch effect through instrumentation, not privileged IPC.
-                ActivityScenario.launch<PictureActivity>(Intent(context, PictureActivity::class.java)).use {
+                ActivityScenario.launch<PictureActivity>(Intent(context, PictureActivity::class.java)).use { scenario ->
                     val decoder = SinkConnectionController.decoder
                     await("focused picture, visible overlay and fresh decoded video") {
                         source.checkServing()
@@ -170,10 +178,16 @@ class SyntheticProjectionDeviceTest {
                         assertThat(descriptor.hidType).isEqualTo(UibcPackets.HID_SINGLE_TOUCH)
                         assertThat(descriptor.usage).isEqualTo(UibcPackets.USAGE_REPORT_DESCRIPTOR)
                         assertThat(descriptor.payload).isEqualTo(UibcPackets.digitizerDescriptor(320, 240, 2))
-                        val (down, move) = onMain { picturePoints(checkNotNull(PictureActivity.current())) }
-                        tap(down)
-                        assertFingerTap(input)
-                        assertPenStroke(input, down, move)
+                        if (initialTouchEnabled) {
+                            val (down, move) = onMain { picturePoints(checkNotNull(PictureActivity.current())) }
+                            tap(down)
+                            assertFingerTap(input)
+                            assertPenStroke(input, down, move)
+                        } else {
+                            lateinit var activity: PictureActivity
+                            scenario.onActivity { activity = it }
+                            assertLiveTouchGate(source, peer, input, activity, sessionContext)
+                        }
                         openPanel(session)
                         assertThat(device.pressBack()).isTrue()
                         val framesAtCollapse = decoder.getDebugStats().framesDecoded
@@ -277,6 +291,98 @@ class SyntheticProjectionDeviceTest {
         }
     }
 
+    private fun assertLiveTouchGate(
+        source: SyntheticSource,
+        peer: Socket,
+        input: DataInputStream,
+        activity: PictureActivity,
+        sessionContext: Context,
+    ) {
+        val session = MiraxApp.instance.session
+        fun requireFocusedPicture(touchEnabled: Boolean): PictureActivity {
+            val snapshot = session.snapshot()
+            check(PictureActivity.current() === activity && activity.hasWindowFocus() &&
+                snapshot.phase == ScreenPhase.CONNECTED && snapshot.showPicture && !snapshot.controlPanelExpanded &&
+                activity.controlPanelRoot.visibility == View.GONE && !activity.isProtectionWaiting
+            ) { "The scenario's picture must own focus with the panel hidden during playback" }
+            assertThat(snapshot.touchEnabled).isEqualTo(touchEnabled)
+            return activity
+        }
+        fun setTouchEnabled(enabled: Boolean) = onMain {
+            requireFocusedPicture(!enabled)
+            session.handle(SessionAction.SetTouchEnabled(enabled))
+            SessionHost.commit(sessionContext)
+            PictureActivity.refreshIfShowing()
+            requireFocusedPicture(enabled)
+        }
+
+        assertThat(readFingerFrame(input)).isNull()
+        assertThat(readType2Input(input)).isEqualTo(byteArrayOf((UibcPackets.MAX_CONTACTS + 1).toByte(), 0, 0, 0, 0, 0, 0, 0))
+        tap(onMain { picturePoints(requireFocusedPicture(false)).first })
+        assertUibcQuiet(peer, input, "with Touch initially off")
+
+        setTouchEnabled(true)
+        withFingerDown(onMain { picturePoints(requireFocusedPicture(true)).first }) {
+            val slot = checkNotNull(readFingerFrame(input, 0x07)) { "No finger DOWN reached the source" }
+            assertUibcQuiet(peer, input, "while the finger is held with Touch on")
+            setTouchEnabled(false)
+            assertThat(readFingerFrame(input, 0x06)).isEqualTo(slot)
+        }
+
+        tap(onMain { picturePoints(requireFocusedPicture(false)).first })
+        val decoder = SinkConnectionController.decoder
+        val framesAtTap = decoder.getDebugStats().framesDecoded
+        await("continued playback with Touch off") {
+            source.checkServing()
+            onMain {
+                requireFocusedPicture(false)
+                decoder.getDebugStats().framesDecoded > framesAtTap
+            }
+        }
+        assertUibcQuiet(peer, input, "after disabling Touch")
+        source.checkServing()
+    }
+
+    /** @return The slot carrying the expected contact flags, or null for an empty frame. */
+    private fun readFingerFrame(input: DataInputStream, expectedFlags: Int? = null): Int? {
+        var contactSlot: Int? = null
+        for (slot in 1..UibcPackets.MAX_CONTACTS) {
+            val payload = readType2Input(input)
+            check(payload.size == 10 && payload[0].toInt() == slot) { "Expected HIDC finger slot $slot" }
+            val count = payload[9].toInt()
+            if (count == 0) {
+                assertThat(payload.copyOfRange(1, 7)).isEqualTo(ByteArray(6))
+            } else {
+                val flags = payload[1].toInt()
+                check(count == 1 && flags == expectedFlags && payload[2] == 0.toByte() && contactSlot == null) {
+                    "Unexpected HIDC contact in slot $slot: count=$count flags=$flags expected=$expectedFlags"
+                }
+                contactSlot = slot
+            }
+        }
+        return contactSlot
+    }
+
+    private fun readType2Input(input: DataInputStream): ByteArray {
+        val report = checkNotNull(SyntheticHidcReport.read(input)) { "UIBC closed before the type-2 input report" }
+        assertThat(report.hidType).isEqualTo(UibcPackets.HID_SINGLE_TOUCH)
+        assertThat(report.usage).isEqualTo(UibcPackets.USAGE_INPUT_REPORT)
+        return report.payload
+    }
+
+    private fun assertUibcQuiet(peer: Socket, input: DataInputStream, phase: String) {
+        val reportTimeout = peer.soTimeout
+        peer.soTimeout = 1_000
+        try {
+            val firstByte = input.read()
+            error(if (firstByte == -1) "UIBC closed $phase" else "Unexpected UIBC data $phase")
+        } catch (_: SocketTimeoutException) {
+            // Only a timeout before the first byte at a report boundary proves silence.
+        } finally {
+            peer.soTimeout = reportTimeout
+        }
+    }
+
     private fun assertFingerTap(input: DataInputStream) {
         var pressedSlot = 0
         repeat(3 * (UibcPackets.MAX_CONTACTS + 1)) {
@@ -349,10 +455,17 @@ class SyntheticProjectionDeviceTest {
         return bounds
     }
 
-    private fun tap(point: Point) {
+    private fun tap(point: Point) = withFingerDown(point) {}
+
+    private fun withFingerDown(point: Point, whileDown: () -> Unit) {
         val downTime = SystemClock.uptimeMillis()
-        injectPointer(point, MotionEvent.TOOL_TYPE_FINGER, MotionEvent.ACTION_DOWN, downTime)
-        injectPointer(point, MotionEvent.TOOL_TYPE_FINGER, MotionEvent.ACTION_UP, downTime)
+        val finger = MotionEvent.TOOL_TYPE_FINGER
+        try {
+            injectPointer(point, finger, MotionEvent.ACTION_DOWN, downTime)
+            whileDown()
+        } finally {
+            injectPointer(point, finger, MotionEvent.ACTION_UP, downTime)
+        }
     }
 
     private fun injectPointer(point: Point, tool: Int, action: Int, downTime: Long) {

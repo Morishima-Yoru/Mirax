@@ -524,10 +524,25 @@ class WfdProtocolTest {
         assertThat(session.requestIdr()).isEmpty()
     }
 
+    /** Verifies M3 always advertises HIDC and M4 reads the source port, even when touch starts off. */
     @Test
-    fun uibcCapabilityIsNone() {
-        val caps = WfdCapabilityTable(defaults, foldPreferred, "Mirax")
-        assertThat(caps.valueFor("wfd_uibc_capability")).isEqualTo("none")
+    fun uibcCapabilityAdvertisesHidcRegardlessOfInitialTouch() {
+        val expected = "input_category_list=HIDC; generic_cap_list=none; " +
+            "hidc_cap_list=SingleTouch/USB, MultiTouch/USB; port=none"
+        for (touchEnabled in listOf(false, true)) {
+            val session = RtspSinkSession(WfdCapabilityTable(defaults, foldPreferred, "Mirax", touchEnabled))
+            val response = session.handle(
+                "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\n\r\n" +
+                    "wfd_uibc_capability\r\n",
+            ).single()
+            assertThat(response).contains("wfd_uibc_capability: $expected\r\n")
+            session.handle(
+                "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
+                    "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=SingleTouch/USB; port=50010\r\n",
+            )
+            assertThat(session.uibcPort).isEqualTo(50010)
+            assertThat(session.uibcHidType).isEqualTo(2)
+        }
     }
 
     @Test

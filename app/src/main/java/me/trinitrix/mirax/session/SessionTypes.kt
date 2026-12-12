@@ -319,7 +319,7 @@ data class OverlayPermissionReport(
  *     pictureScale: How the picture sits on the panel (等比 / 鋪滿 / 拉伸 / 原寸).
  *     customModes: Ordered custom resolutions. First is preferred when auto wm size is off.
  *     autoAddWmSizeOnConnect: When true, the connection offer prefers the current wm size.
- *     touchEnabled: When true, M3 advertises HIDC. When false, the picture is display-only.
+ *     touchEnabled: Allows live pointer forwarding when the source permits it. M3 advertises HIDC either way.
  *     showDebugMessages: When true, the connecting dashboard shows the live handshake
  *         log. Recording into the connection run is unchanged either way.
  *     cameraCutoutAffectsLayout: When true, dashboard padding also clears the display

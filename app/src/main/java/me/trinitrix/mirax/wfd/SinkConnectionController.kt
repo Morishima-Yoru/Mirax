@@ -927,10 +927,8 @@ object SinkConnectionController {
                         lastSelected = selected
                         note(runToken, "source selected ${selected.width}x${selected.height}@${selected.refreshHz}")
                         postRunAction(runToken, SessionAction.SourceSelectedMode(selected))
-                        if (offer.touchEnabled) {
-                            postRunEffect(runToken) {
-                                UibcTouchChannel.setPictureSize(selected.width, selected.height)
-                            }
+                        postRunEffect(runToken) {
+                            UibcTouchChannel.setPictureSize(selected.width, selected.height)
                         }
                     }
                     val latencyMode = session.latencyMode
@@ -948,10 +946,9 @@ object SinkConnectionController {
                         }
                     }
                     val uibcDecision = "UIBC decision: uibcNoted=$uibcNoted " +
-                        "uibcPort=${session.uibcPort} uibcEnabled=${session.uibcEnabled} " +
-                        "touchEnabled=${offer.touchEnabled}"
+                        "uibcPort=${session.uibcPort} uibcEnabled=${session.uibcEnabled}"
                     postRunEffect(runToken) { Log.d("MiraxUibc", uibcDecision) }
-                    if (!uibcNoted && session.uibcPort > 0 && offer.touchEnabled) {
+                    if (!uibcNoted && session.uibcPort > 0) {
                         uibcNoted = true
                         val host = (socket.remoteSocketAddress as? java.net.InetSocketAddress)
                             ?.address
