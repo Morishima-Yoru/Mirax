@@ -42,6 +42,14 @@ public struct QdcSourceName {
     public uint type; public uint size; public QdcLuid adapterId; public uint id;
     [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string viewGdiDeviceName;
 }
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct QdcTargetName {
+    public uint type; public uint size; public QdcLuid adapterId; public uint id;
+    public uint flags; public uint outputTechnology;
+    public ushort edidManufactureId; public ushort edidProductCodeId; public uint connectorInstance;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string monitorFriendlyDeviceName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string monitorDevicePath;
+}
 public static class QdcApi {
     public const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
     [DllImport("user32.dll")]
@@ -50,6 +58,8 @@ public static class QdcApi {
     public static extern int QueryDisplayConfigRaw(uint flags, ref uint pc, IntPtr paths, ref uint mc, IntPtr modes, IntPtr currentTopologyId);
     [DllImport("user32.dll")]
     public static extern int DisplayConfigGetDeviceInfo(ref QdcSourceName req);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int DisplayConfigGetDeviceInfo(ref QdcTargetName req);
     public static int GetActivePaths(out QdcPathInfo[] paths, out uint rawPc, out uint rawMc) {
         rawPc = 0; rawMc = 0;
         uint pc = 0; uint mc = 0;
@@ -93,6 +103,16 @@ public static class QdcApi {
         req.viewGdiDeviceName = new string((char)0, 32);
         int err = DisplayConfigGetDeviceInfo(ref req);
         gdi = (err == 0) ? req.viewGdiDeviceName : null;
+        return err;
+    }
+    public static int GetTargetMonitorDevicePath(QdcLuid adapterId, uint targetId, out string path) {
+        QdcTargetName req = new QdcTargetName();
+        req.type = 2; // DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME
+        req.size = (uint)Marshal.SizeOf(typeof(QdcTargetName));
+        req.adapterId = adapterId;
+        req.id = targetId;
+        int err = DisplayConfigGetDeviceInfo(ref req);
+        path = (err == 0) ? req.monitorDevicePath : null;
         return err;
     }
 }
@@ -189,6 +209,19 @@ else {
         elseif ($matches.Count -gt 1) { $reason = 'ambiguous-screen-match' }
         elseif ($matches[0].Primary) { $screenName = $matches[0].DeviceName; $screenPrimary = 'true'; $reason = 'miracast-is-primary' }
         else { $screenName = $matches[0].DeviceName; $screenPrimary = 'false'; $result = 'CONFIRMED'; $reason = 'ok' }
+    }
+}
+if ($Inspect -and $result -eq 'CONFIRMED') {
+    try {
+        $monitorDevicePath = $null
+        $targetInfo = $paths[$mi].targetInfo
+        if ([QdcApi]::GetTargetMonitorDevicePath($targetInfo.adapterId, $targetInfo.id, [ref] $monitorDevicePath) -eq 0) {
+            . "$PSScriptRoot/AudioTarget.ps1"
+            $monitorSha256 = Get-MiraxMonitorSha256 $monitorDevicePath
+            if ($monitorSha256) { Write-Output "AUDIO_TARGET monitorSha256=$monitorSha256" }
+        }
+    } catch {
+        # Optional audio attribution must not change the visual topology verdict.
     }
 }
 Write-Output "VERDICT result=$result reason=$reason miracastIdx=$miIdx gdi=$gdiConfirmed screen=$screenName primary=$screenPrimary count=$count clone=$cloneFinal"

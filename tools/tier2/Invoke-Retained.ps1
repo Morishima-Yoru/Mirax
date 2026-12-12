@@ -5,6 +5,7 @@
 .DESCRIPTION
     Use the exclusive authorized console. The operator owns installation, radio and final removal.
     Never start the next leg without an attributable requested stop. A later PLAY establishes readiness.
+    -AudioProbe opts the first leg into a short two-tone fixture on its verified Wi-Fi Direct endpoint.
 #>
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9]+$')][string]$Serial,
@@ -13,6 +14,7 @@ param(
     [Parameter(Mandatory)][string]$SourceHost,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedTree,
     [Parameter(Mandatory)][string]$ArtifactManifest,
+    [switch]$AudioProbe,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
@@ -44,8 +46,9 @@ foreach ($name in 'panel','windows','readiness') {
             $current.host = $SourceHost
             if (($current | ConvertTo-Json -Depth 6) -cne ($binding | ConvertTo-Json -Depth 6)) { throw 'Candidate changed' }
         }
+        $options = @(if ($AudioProbe -and $name -eq 'panel') { '-AudioProbe' })
         pwsh -NoProfile -NonInteractive -STA -File "$PSScriptRoot/Invoke-Leg.ps1" -Serial $Serial -SinkName $SinkName `
-            -AppPid $AppPid -SourceHost $SourceHost -EndPath $endPath -RunDir $dir > "$dest/$name.log" 2>&1
+            -AppPid $AppPid -SourceHost $SourceHost -EndPath $endPath -RunDir $dir @options > "$dest/$name.log" 2>&1
         $rc = $LASTEXITCODE
         $rc > "$dest/$name.exit"
         $trace = Read-MiraxTrace $dir
@@ -70,6 +73,15 @@ foreach ($name in 'panel','windows','readiness') {
                 $frame = Measure-MiraxCaptures $dir $trace.nonce
                 $run.markerAdvanced = $frame.Advanced
                 $run.cornersIntact = $frame.CornersIntact
+            }
+            if ($options.Count -and (Test-Path -LiteralPath "$dir/audio.json")) {
+                try {
+                    $stimulus = Get-Content -LiteralPath "$dir/audio.json" -Raw | ConvertFrom-Json -DateKind String
+                    $run.audioSequence = Get-MiraxAudioSequence $trace $stimulus @(Read-MiraxRows "$dir/clock.jsonl")
+                } catch {
+                    Write-Warning "Incomplete audio observations: $($_.Exception.GetType().Name)"
+                    $run.audioSequence = $null
+                }
             }
         }
         if ($run.unexpectedDrop) { throw 'GLOBAL FAIL: projection ended before the requested action' }

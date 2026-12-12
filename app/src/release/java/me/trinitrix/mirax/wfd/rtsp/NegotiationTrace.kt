@@ -2,6 +2,8 @@ package me.trinitrix.mirax.wfd.rtsp
 
 import android.content.Context
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.PcmObserver
+import java.net.DatagramPacket
 import java.net.InetAddress
 
 /** Negotiation observation is not available in release builds. */
@@ -17,9 +19,12 @@ internal class NegotiationTrace private constructor() {
 
     fun beginExchange(request: String) = Unit
 
-    fun packetEpoch(before: Int, peer: InetAddress?, sender: InetAddress): Int = 0
+    fun packetEpoch(before: Int, peer: InetAddress?, packet: DatagramPacket): Int = 0
 
     fun avcObserver(isCurrent: () -> Boolean): MpegTsDepacketizer.AvcObserver? = null
+
+    /** No PCM observer is installed for release playback. */
+    fun pcmObserver(isCurrent: () -> Boolean): PcmObserver? = null
 
     fun record(request: String, replies: List<String>, acceptedMode: VideoMode?) = Unit
 

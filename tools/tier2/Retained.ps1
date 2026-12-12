@@ -35,6 +35,31 @@ function Get-MiraxLandscape([string]$Display, [string]$Original) {
     return "lock $axis"
 }
 
+# Diagnostic precondition for sending sound. Final credit requires the sealed socket receipt and accepted PCM.
+function Test-MiraxLpcmSelection($Lines, [int]$AppPid) {
+    $sets = @($Lines | Where-Object { $_ -cmatch "\s$AppPid\s+\d+\s+I MiraxSink:\s+RTSP << SET_PARAMETER .+\| wfd2?_audio_codecs:" })
+    if ($sets.Count -ne 1) { return $false }
+    $fields = [regex]::Matches($sets[0], '\| wfd2?_audio_codecs: ([^|]+)')
+    return $fields.Count -eq 1 -and $fields[0].Groups[1].Value.Trim() -ceq 'LPCM 00000002 00'
+}
+
+function Test-MiraxAudioBinding($Initial, $Current) {
+    foreach ($field in 'MonitorSha256','ParentSha256','EndpointSha256','EndpointId') {
+        if (!$Initial.$field -or $Initial.$field -cne $Current.$field) { return $false }
+    }
+    return $true
+}
+
+function Save-MiraxAudioReceipt($Dir, $Stimulus, $Target, $Nonce, [scriptblock]$AfterAudio) {
+    if (!$Stimulus.Succeeded) { throw 'Audio stimulus not confirmed' }
+    # Keep the redacted renderer receipt even if the closing clock batch fails.
+    $Stimulus | Select-Object StartUtc,EndUtc,AHz,BHz,Rate,ToneFrames,QuietFrames,RenderedFrames,Succeeded,
+        @{n='Nonce';e={$Nonce}},@{n='MonitorSha256';e={$Target.MonitorSha256}},
+        @{n='ParentSha256';e={$Target.ParentSha256}},@{n='EndpointSha256';e={$Target.EndpointSha256}} |
+        ConvertTo-Json | Out-File -NoClobber -LiteralPath "$Dir/audio.json"
+    & $AfterAudio
+}
+
 # Access only the assigned live projection; do not reconnect on loss.
 function Confirm-ProjectionFlow($Sample, $Origin, [DateTimeOffset]$Start, $Bound = $null) {
     $rtsp = @($Sample.Connections | Where-Object { $_.LocalPort -eq 7236 -and $_.State -eq 'Established' })

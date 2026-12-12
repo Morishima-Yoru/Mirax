@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.net.DatagramPacket
 import java.net.InetAddress
 import java.nio.file.Files
 
@@ -253,7 +254,8 @@ class NegotiationTraceTest {
         val sei = byteArrayOf(0, 0, 1, 6, 1, 1, 4, 0x80.toByte())
         val withTiming = timed.copyOfRange(0, slice) + sei + timed.copyOfRange(slice, timed.size)
         for (frame in listOf(idr, withTiming)) for (packet in source.frame(frame)) {
-            demux.pushRtp(packet, packet.size, trace.packetEpoch(trace.streamEpoch, peer, peer))
+            val datagram = DatagramPacket(packet, packet.size, peer, 5000)
+            demux.pushRtp(packet, packet.size, trace.packetEpoch(trace.streamEpoch, peer, datagram))
         }
         trace.finish()
 
@@ -294,7 +296,8 @@ class NegotiationTraceTest {
         val demux = MpegTsDepacketizer(trace.avcObserver { active })
         fun frame(epoch: Int = trace.streamEpoch, sender: InetAddress = peer) {
             for (packet in source.frame(idr)) {
-                demux.pushRtp(packet, packet.size, trace.packetEpoch(epoch, peer, sender))
+                val datagram = DatagramPacket(packet, packet.size, sender, 5000)
+                demux.pushRtp(packet, packet.size, trace.packetEpoch(epoch, peer, datagram))
             }
             assertTrue(idr.contentEquals(demux.poll()))
         }
@@ -385,6 +388,176 @@ class NegotiationTraceTest {
         assertTrue(end["bootNs"].asLong >= play["bootNs"].asLong)
         assertEquals("EOF", end["state"].asString)
         assertFalse(json.toString().contains(PRIVATE_URL))
+    }
+
+    /** Read the final socket receipt, including odd-byte writes and silence that reached the output. */
+    @Test
+    fun audio_acceptedStereoWindowsSurviveSplitWritesAndSealAtFirstTerminal() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        trace.record(M3, listOf(M3_REPLY), null)
+        assertNull(trace.pcmObserver { true })
+        trace.setupAudio()
+        trace.observeState("PLAYING")
+        trace.receiveAudio()
+        val accept = checkNotNull(trace.pcmObserver { true })
+        val a = toneWindow(750)
+        val quiet = ByteArray(a.size)
+        val b = toneWindow(1250)
+        val bytes = byteArrayOf(3, 2, 1) + a + a + quiet + b + byteArrayOf(127, 126)
+        accept(bytes, 3, 1)
+        accept(bytes, 4, 1921)
+        accept(bytes, 1925, bytes.size - 1927)
+        accept(quiet, 0, quiet.size - 1)
+        trace.observeState("TEARDOWN")
+        accept(quiet, 0, quiet.size)
+        trace.finish()
+
+        val pcm = checkNotNull(parse(results(cache).single()).getAsJsonObject("pcm"))
+        assertTrue(pcm["valid"].asBoolean)
+        assertFalse(pcm["truncated"].asBoolean)
+        val runs = pcm["runs"].asJsonArray.map { it.asJsonObject }
+        assertEquals(listOf("A", "QUIET", "B"), runs.map { it["kind"].asString })
+        assertEquals(listOf(2, 1, 1), runs.map { it["windows"].asInt })
+        assertTrue(runs.all { it["firstBootNs"].asLong <= it["lastBootNs"].asLong })
+        assertTrue(runs[0]["minPowerPermille"].asInt >= 990)
+        assertEquals(0, runs[1]["maxRms"].asInt)
+        assertTrue(runs[2]["minRms"].asInt in 700..710)
+    }
+
+    @Test
+    fun audio_foreignPacketOrSecondPlaybackInvalidatesOnlyPcm() {
+        val tone = toneWindow(750)
+        for (reason in listOf("foreign", "restarted", "stale")) {
+            val cache = optedInCache()
+            val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+            trace.record(M3, listOf(M3_REPLY), null)
+            trace.setupAudio()
+            trace.observeState("PLAYING")
+            trace.receiveAudio()
+            var current = true
+            val accept = checkNotNull(trace.pcmObserver { current })
+            accept(tone, 0, tone.size)
+            when (reason) {
+                "foreign" -> trace.packetEpoch(
+                    0, InetAddress.getLoopbackAddress(), DatagramPacket(tone, tone.size, InetAddress.getByName("192.0.2.11"), 5000),
+                )
+                "restarted" -> assertNull(trace.pcmObserver { true })
+                "stale" -> current = false
+            }
+            accept(tone, 0, tone.size)
+            trace.observeState("EOF")
+            trace.finish()
+            val receipt = parse(results(cache).single())
+            assertEquals(1, receipt["exchanges"].asJsonArray.size())
+            assertFalse(reason, receipt["pcm"].asJsonObject["valid"].asBoolean)
+            assertFalse(receipt.toString().contains("192.0.2.11"))
+        }
+    }
+
+    @Test
+    fun audio_monoAndOtherFrequenciesDoNotMatchAndRunsAreBounded() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        trace.record(M3, listOf(M3_REPLY), null)
+        trace.setupAudio()
+        trace.observeState("PLAYING")
+        trace.receiveAudio()
+        val accept = checkNotNull(trace.pcmObserver { true })
+        val mono = toneWindow(750, right = false)
+        val unrelated = toneWindow(1050)
+        accept(mono, 0, mono.size)
+        accept(unrelated, 0, unrelated.size)
+        val a = toneWindow(750)
+        val b = toneWindow(1250)
+        repeat(200) {
+            accept(a, 0, a.size)
+            accept(b, 0, b.size)
+        }
+        trace.observeState("EOF")
+        trace.finish()
+        val pcm = parse(results(cache).single()).getAsJsonObject("pcm")
+        val runs = pcm["runs"].asJsonArray
+        assertEquals("OTHER", runs[0].asJsonObject["kind"].asString)
+        assertEquals(2, runs[0].asJsonObject["windows"].asInt)
+        assertTrue(pcm["truncated"].asBoolean)
+        assertTrue(runs.size() <= 96)
+        assertEquals(
+            setOf("kind", "firstBootNs", "lastBootNs", "windows", "maxGapNs", "minRms", "maxRms", "minPowerPermille"),
+            runs[0].asJsonObject.keySet(),
+        )
+    }
+
+    /** A previous source socket may still send from the same RTSP host to the reused sink port. */
+    @Test
+    fun audio_onlyAcceptsTheSetupRtpSourceWithoutSavingItsIdentity() {
+        for (reason in listOf("match", "oldPort", "oldSsrc", "missing", "ambiguous")) {
+            val cache = optedInCache()
+            val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+            trace.record(M3, listOf(M3_REPLY), null)
+            if (reason != "missing") trace.setupAudio(if (reason == "ambiguous") ";server_port=5004-5005" else "")
+            trace.observeState("PLAYING")
+            trace.receiveAudio(if (reason == "oldPort") 5004 else 5000, if (reason == "oldSsrc") 44 else 42)
+            val tone = toneWindow(750)
+            trace.pcmObserver { true }?.invoke(tone, 0, tone.size)
+            trace.observeState("EOF")
+            trace.finish()
+            val receipt = parse(results(cache).single())
+            assertEquals(reason, reason == "match", receipt.getAsJsonObject("pcm")?.get("valid")?.asBoolean == true)
+            assertFalse(receipt.toString().contains("server_port"))
+            assertFalse(receipt.toString().contains("ssrc"))
+        }
+    }
+
+    /** A SETUP that the session accepts but the observer cannot parse must supersede the old sender. */
+    @Test
+    fun audio_repeatSetupWithPaddedStatusNeverCreditsTheEarlierSender() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val mode = VideoMode(1280, 720, 30)
+        val session = RtspSinkSession(WfdCapabilityTable(setOf(mode), mode, FRIENDLY_NAME))
+        val output = ByteArrayOutputStream()
+        session.replyAndFlush(M3, output, trace) {}
+        for ((index, prefix) in listOf("", " \t").withIndex()) {
+            val setup = request("SET_PARAMETER", 3 + index, "wfd_trigger_method: SETUP\r\n")
+            session.replyAndFlush(setup, output, trace) {}
+            val port = 5000 + index * 2
+            val transport = "RTP/AVP/UDP;unicast;client_port=19000-19001;server_port=$port-${port + 1};ssrc=abc1232a"
+            val reply = "${prefix}RTSP/1.0 200 OK\r\nCSeq: ${1 + index * 2}\r\nTransport: $transport\r\n\r\n"
+            session.replyAndFlush(reply, output, trace) {}
+            assertEquals("READY_TO_PLAY", session.state)
+        }
+        session.replyAndFlush(response(4, ""), output, trace) {}
+        assertEquals("PLAYING", session.state)
+        trace.receiveAudio()
+        val tone = toneWindow(750)
+        trace.pcmObserver { true }?.invoke(tone, 0, tone.size)
+        trace.observeState("EOF")
+        trace.finish()
+        val receipt = parse(results(cache).single())
+        assertFalse(receipt.getAsJsonObject("pcm")?.get("valid")?.asBoolean == true)
+    }
+
+    private fun NegotiationTrace.setupAudio(extra: String = "") {
+        val transport = "RTP/AVP/UDP;unicast;client_port=19000-19001;server_port=5000-5001;ssrc=abc1232a$extra"
+        record("RTSP/1.0 200 OK\r\nCSeq: 2\r\nTransport: $transport\r\n\r\n", listOf("PLAY $PRIVATE_URL RTSP/1.0\r\nCSeq: 3\r\n\r\n"), null)
+    }
+
+    private fun NegotiationTrace.receiveAudio(port: Int = 5000, lastByte: Int = 42) {
+        val peer = InetAddress.getLoopbackAddress()
+        val data = byteArrayOf(0x80.toByte(), 33, 0, 1, 0, 0, 0, 0, 0xab.toByte(), 0xc1.toByte(), 0x23, lastByte.toByte())
+        packetEpoch(0, peer, DatagramPacket(data, data.size, peer, port))
+    }
+
+    /** One stereo PCM16 window synthesized independently from the frequency detector. */
+    private fun toneWindow(hz: Int, right: Boolean = true): ByteArray {
+        val data = java.nio.ByteBuffer.allocate(960 * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        repeat(960) { i ->
+            val value = (1000 * kotlin.math.sin(2.0 * Math.PI * hz * i / 48_000)).toInt().toShort()
+            data.putShort(value)
+            data.putShort(if (right) value else 0)
+        }
+        return data.array()
     }
 
     @Test

@@ -1079,9 +1079,9 @@ object SinkConnectionController {
             if (isCurrentRun(runToken) && eventArbiter.run == runToken && rtpSocket === previousSocket) {
                 stopRtp()
                 rtpSocket = opened
-                audioPlayer.start()
+                val audioInput = audioPlayer.start(trace?.pcmObserver { isCurrentMedia(opened, client, runToken) })
                 note(runToken, "RTP listening on $port")
-                startRtpReader(opened, client, trace, gen, runToken, rtcp)
+                startRtpReader(opened, client, trace, gen, runToken, rtcp, audioInput)
             } else {
                 closeQuietly(opened)
             }
@@ -1092,6 +1092,10 @@ object SinkConnectionController {
         }
     }
 
+    /** @return Whether this media socket still belongs to the active RTSP connection. */
+    private fun isCurrentMedia(socket: DatagramSocket, client: Socket, runToken: SinkRunToken): Boolean =
+        rtpSocket === socket && !socket.isClosed && activeClient.get() === client && !client.isClosed && isCurrentRun(runToken)
+
     private fun startRtpReader(
         socket: DatagramSocket,
         client: Socket,
@@ -1099,13 +1103,11 @@ object SinkConnectionController {
         gen: Int,
         runToken: SinkRunToken,
         rtcp: RtcpChannel?,
+        audioInput: LpcmAudioPlayer.Input?,
     ) {
         Thread({
             val peer = if (trace != null) client.inetAddress else null
-            val demux = MpegTsDepacketizer(trace?.avcObserver {
-                rtpSocket === socket && !socket.isClosed && activeClient.get() === client &&
-                    !client.isClosed && isCurrentRun(runToken)
-            })
+            val demux = MpegTsDepacketizer(trace?.avcObserver { isCurrentMedia(socket, client, runToken) })
             val buf = ByteArray(64 * 1024)
             var packets = 0L
             var lastRtpElapsed = 0L
@@ -1137,7 +1139,7 @@ object SinkConnectionController {
                     if (trace == null) {
                         demux.pushRtp(packet.data, packet.length)
                     } else {
-                        val epoch = trace.packetEpoch(beforeReceive, peer, packet.address)
+                        val epoch = trace.packetEpoch(beforeReceive, peer, packet)
                         demux.pushRtp(packet.data, packet.length, epoch)
                     }
                     while (true) {
@@ -1149,7 +1151,7 @@ object SinkConnectionController {
                     }
                     while (true) {
                         val pcm = demux.pollAudio() ?: break
-                        if (isCurrentRun(runToken) && rtpSocket === socket) audioPlayer.submit(pcm)
+                        if (isCurrentRun(runToken) && rtpSocket === socket) audioInput?.submit(pcm)
                     }
                 } catch (_: Exception) {
                     if (socket.isClosed) {

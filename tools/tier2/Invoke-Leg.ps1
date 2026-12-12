@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][int]$AppPid,
     [Parameter(Mandatory)][string]$SourceHost,
     [Parameter(Mandatory)][ValidateSet('Panel','Windows')][string]$EndPath,
+    [switch]$AudioProbe,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
@@ -196,6 +197,50 @@ try {
     } finally {
         if (!$job.WaitForExit(32000)) { throw 'Pattern did not retire' }
         "pattern_exit=$($job.ExitCode) captures=$i"
+    }
+    if ($AudioProbe) {
+        $script:phase = 'audio'
+        & $check
+        . "$PSScriptRoot/AudioTarget.ps1"
+        . "$PSScriptRoot/AudioStimulus.ps1"
+        function Get-CurrentAudioTarget($Step) {
+            $active = Topology $Step
+            $monitor = @($active -cmatch '^AUDIO_TARGET monitorSha256=[0-9a-f]{64}$')
+            if ($monitor.Count -ne 1 -or !($active -cmatch ('^VERDICT result=CONFIRMED .* screen=' +
+                [regex]::Escape($expectedScreen) + ' primary=false .* clone=no$'))) { return }
+            Get-MiraxAudioTarget -MonitorSha256 ($monitor[0].Split('=')[1]) -SinkName $SinkName
+        }
+        $stage = 'selection'
+        try {
+            $lines = adb -s $Serial logcat -d -T "$since.000" -s MiraxSink:I
+            if ($LASTEXITCODE -or !(Test-MiraxLpcmSelection $lines $AppPid)) { throw 'No current LPCM selection' }
+            $stage = 'target'
+            $targetBinding = Get-CurrentAudioTarget audio-before
+            if (!$targetBinding) { throw 'No attributable audio endpoint' }
+            MarkClock before-audio
+            $stage = 'playback'
+            $script:audioLinkLost = $false
+            $script:audioGuard = 'audio-activation'
+            $stimulus = Invoke-MiraxAudioStimulus -EndpointId $targetBinding.EndpointId -EndUtc $booking.End -CheckLink {
+                try { & $check } catch { $script:audioLinkLost = $true; throw }
+                $currentTarget = Get-CurrentAudioTarget $script:audioGuard
+                if (!(Test-MiraxAudioBinding $targetBinding $currentTarget)) { throw 'Audio endpoint changed' }
+                $currentTarget | Select-Object MonitorSha256,ParentSha256,EndpointSha256 |
+                    ConvertTo-Json > "$dir/$script:audioGuard.json"
+                $script:audioGuard = 'audio-after'
+            }
+            $stage = 'receipt'
+            Save-MiraxAudioReceipt $dir $stimulus $targetBinding $nonce { MarkClock after-audio }
+        } catch {
+            $detail = $_.Exception.GetBaseException().Message
+            $unreaped = $detail.EndsWith('The audio stimulus worker could not be reaped.')
+            if ($stage -ne 'playback' -or $detail -cnotmatch '\A(?:The audio stimulus worker |Audio stimulus )[ A-Za-z0-9.,():-]{1,512}\z') {
+                $detail = $_.Exception.GetType().Name
+            }
+            "utc=$(Utc) incomplete=$stage error=$detail" | Tee-Object -FilePath "$dir/audio-error.log"
+            if ($unreaped) { throw 'Audio worker retirement unconfirmed' }
+            if ($script:audioLinkLost) { throw 'Projection binding lost during audio stimulus' }
+        }
     }
     $script:phase = 'before-end'
     & $check

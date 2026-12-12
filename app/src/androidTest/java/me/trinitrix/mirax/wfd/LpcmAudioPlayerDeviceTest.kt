@@ -18,8 +18,8 @@ class LpcmAudioPlayerDeviceTest {
         val player = LpcmAudioPlayer()
         val initialPlaybackCount = audioManager.activePlaybackConfigurations.size
         try {
-            player.start()
-            repeat(20) { player.submit(ByteArray(1920)) }
+            val input = checkNotNull(player.start())
+            repeat(20) { input.submit(ByteArray(1920)) }
 
             assertThat(waitForPlayback(audioManager, initialPlaybackCount, active = true)).isTrue()
         } finally {

@@ -191,26 +191,75 @@ function Get-MiraxEnd($Dir, $Trace, [int]$AppPid) {
 # Compare only the first observed terminal to the beginning of actual dispatch, not the UI return.
 function Get-MiraxTerminalOrder($Trace, $Clock, [DateTimeOffset]$Begin) {
     if (!$Trace.complete -or $Trace.play.bootNs -le 0 -or $Trace.end.bootNs -le $Trace.play.bootNs) { return 'Unknown' }
+    $bounds = Get-MiraxClockBounds $Clock $Trace.end.bootNs $Begin $Begin @('before-confirm','before-disconnect') 'after-action'
+    if (!$bounds) { return 'Unknown' }
+    if ($bounds.Early -gt $Begin) { return 'After' }
+    if ($bounds.Late -lt $Begin) { return 'Before' }
+    return 'Unknown'
+}
+
+function Get-MiraxClockBounds($Clock, [long]$BootNs, [DateTimeOffset]$Begin, [DateTimeOffset]$End, $BeforeTags, $AfterTag) {
     $early = [DateTimeOffset]::MinValue
     $late = [DateTimeOffset]::MaxValue
     $before = $after = $false
     foreach ($c in $Clock) {
-        if ($c.Tag -notin 'before-confirm','before-disconnect','after-action') { continue }
+        if ($c.Tag -notin $BeforeTags -and $c.Tag -ne $AfterTag) { continue }
         $start = [DateTimeOffset]$c.Before
         $stop = [DateTimeOffset]$c.After
-        if ($start -gt $stop -or $c.Uptime -notmatch '^\d+\.\d{2}$') { return 'Unknown' }
-        if ($c.Tag -eq 'after-action' -and $start -ge $Begin) { $after = $true }
-        if ($c.Tag -like 'before-*' -and $stop -lt $Begin) { $before = $true }
+        if ($start -gt $stop -or $c.Uptime -notmatch '^\d+\.\d{2}$') { return }
+        if ($c.Tag -eq $AfterTag -and $start -ge $End) { $after = $true }
+        if ($c.Tag -in $BeforeTags -and $stop -lt $Begin) { $before = $true }
         # /proc/uptime truncates to 10 ms. Allow for clock drift and reject inconsistent brackets.
-        $delta = $Trace.end.bootNs / 1e9 - [double]$c.Uptime
+        $delta = $BootNs / 1e9 - [double]$c.Uptime
         $margin = 0.002 + [Math]::Abs($delta) * 0.001
         $first = $start.AddSeconds($delta - 0.010 - $margin)
         $last = $stop.AddSeconds($delta + $margin)
         if ($first -gt $early) { $early = $first }
         if ($last -lt $late) { $late = $last }
     }
-    if (!$before -or !$after -or $early -gt $late) { return 'Unknown' }
-    if ($early -gt $Begin) { return 'After' }
-    if ($late -lt $Begin) { return 'Before' }
-    return 'Unknown'
+    if ($before -and $after -and $early -le $late) { return @{Early=$early;Late=$late} }
+}
+
+# Only three attributable runs of accepted PCM can demonstrate the fixture; a gap is never silence.
+function Get-MiraxAudioSequence($Trace, $Stimulus, $Clock) {
+    $pcm = $Trace.pcm
+    if (!$Trace.complete -or $Trace.play.state -cne 'PLAYING' -or !$pcm.valid -or $pcm.truncated -ne $false -or
+        !$Stimulus.Succeeded -or !$Trace.nonce -or $Trace.nonce -cne $Stimulus.Nonce -or
+        $Stimulus.AHz -ne 750 -or $Stimulus.BHz -ne 1250 -or $Stimulus.Rate -ne 48000 -or
+        $Stimulus.ToneFrames -ne 48000 -or $Stimulus.QuietFrames -ne 48000 -or $Stimulus.RenderedFrames -ne 144000) { return }
+    foreach ($key in 'MonitorSha256','EndpointSha256','ParentSha256') {
+        if ($Stimulus.$key -cnotmatch '^[0-9a-f]{64}$') { return }
+    }
+    $audio = @($Trace.exchanges | Where-Object { $_.method -ceq 'SET_PARAMETER' -and
+        ($null -ne $_.audio.wfd2_audio_codecs -or $null -ne $_.audio.wfd_audio_codecs) })
+    if ($audio.Count -ne 1 -or !($audio[0].audio.wfd2_audio_codecs -or $audio[0].audio.wfd_audio_codecs)) { return }
+    $begin = [DateTimeOffset]$Stimulus.StartUtc
+    $end = [DateTimeOffset]$Stimulus.EndUtc
+    if (($end - $begin).TotalSeconds -lt 2.8 -or ($end - $begin).TotalSeconds -gt 5) { return }
+    $previous = $Trace.play.bootNs
+    $runs = @(foreach ($r in $pcm.runs) {
+        if ($r.firstBootNs -lt $previous -or $r.lastBootNs -lt $r.firstBootNs -or $r.lastBootNs -ge $Trace.end.bootNs -or
+            $r.windows -lt 1 -or $r.kind -cnotin 'A','B','QUIET','OTHER') { return }
+        $previous = $r.lastBootNs
+        # Permit a few mixed 20 ms windows where a tone switches to or from silence.
+        if ($r.kind -cne 'OTHER' -or $r.windows -gt 4) { $r }
+    })
+    $matched = @()
+    for ($i=1; $i -lt $runs.Count-1; $i++) {
+        $first,$quiet,$last = $runs[$i-1],$runs[$i],$runs[$i+1]
+        if ($quiet.kind -cne 'QUIET' -or $first.kind -ceq 'QUIET' -or $last.kind -ceq 'QUIET') { continue }
+        # The 120 ms playback queue cannot account for larger gaps between accepted windows.
+        if (@($first,$quiet,$last | Where-Object {
+            $_.windows -lt 35 -or $_.windows -gt 55 -or $null -eq $_.maxGapNs -or $_.maxGapNs -lt 0 -or
+            $_.maxGapNs -gt 120000000 -or
+            [Math]::Abs(($_.lastBootNs - $_.firstBootNs) - ($_.windows - 1) * 20000000L) -gt 120000000
+        }).Count -or ($quiet.firstBootNs - $first.lastBootNs) -gt 120000000 -or
+            ($last.firstBootNs - $quiet.lastBootNs) -gt 120000000) { continue }
+        $from = Get-MiraxClockBounds $Clock $first.firstBootNs $begin $end 'before-audio' 'after-audio'
+        $to = Get-MiraxClockBounds $Clock $last.lastBootNs $begin $end 'before-audio' 'after-audio'
+        if (!$from -or !$to -or $from.Early -lt $begin -or $from.Late -gt $begin.AddSeconds(1.5) -or
+            $to.Early -lt $end.AddMilliseconds(-300) -or $to.Late -gt $end.AddSeconds(1.5)) { continue }
+        $matched += ($first.kind -ceq 'A' -and $last.kind -ceq 'B')
+    }
+    if ($matched.Count -eq 1) { return $matched[0] }
 }

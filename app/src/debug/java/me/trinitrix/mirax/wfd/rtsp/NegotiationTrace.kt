@@ -6,7 +6,9 @@ import android.util.Log
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.PcmObserver
 import java.io.File
+import java.net.DatagramPacket
 import java.net.InetAddress
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -39,6 +41,8 @@ internal class NegotiationTrace private constructor(
 
     private var play: JsonObject? = null
     private var end: JsonObject? = null
+    private var setupPcm: PcmEvidence? = null
+    @Volatile private var pcm: PcmEvidence? = null
 
     /**
      * Marks this worker's first PLAY and first observed terminal condition before cleanup.
@@ -49,8 +53,10 @@ internal class NegotiationTrace private constructor(
         if (closed || end != null) return
         when (state) {
             "PLAYING" -> if (play != null) return
-            "EOF", "TEARDOWN", "ERROR", "GROUP_DOWN", "SUPERSEDED", "LOCAL_CLOSE", "EXCEPTION", "WORKER_EXIT" ->
+            "EOF", "TEARDOWN", "ERROR", "GROUP_DOWN", "SUPERSEDED", "LOCAL_CLOSE", "EXCEPTION", "WORKER_EXIT" -> {
+                pcm?.seal()
                 synchronized(samples) { streamEpoch = 0 }
+            }
             else -> return
         }
         val event = JsonObject().apply {
@@ -58,7 +64,10 @@ internal class NegotiationTrace private constructor(
             addProperty("bootNs", SystemClock.elapsedRealtimeNanos())
             addProperty("state", state)
         }
-        if (state == "PLAYING") play = event else end = event
+        if (state == "PLAYING") {
+            play = event
+            pcm = setupPcm
+        } else end = event
     }
 
     /** Exchange order, not a claim about when the source switched encoders. */
@@ -71,9 +80,18 @@ internal class NegotiationTrace private constructor(
         if (request.trimStart().startsWith("SET_PARAMETER")) synchronized(samples) { streamEpoch = 0 }
     }
 
+    /** @return A playback-only observer for this socket, independent of video selection changes. */
+    fun pcmObserver(isCurrent: () -> Boolean): PcmObserver? = pcm?.observer(isCurrent)
+
     /** @return The epoch only if the RTSP peer sent the packet within one selection. */
-    fun packetEpoch(before: Int, peer: InetAddress?, sender: InetAddress): Int =
-        if (before == streamEpoch && sender == peer) before else 0
+    fun packetEpoch(before: Int, peer: InetAddress?, packet: DatagramPacket): Int {
+        if (packet.address != peer) {
+            pcm?.invalidate()
+            return 0
+        }
+        pcm?.observeSource(packet)
+        return if (before == streamEpoch) before else 0
+    }
 
     /** @return A callback for this socket only. Never hold the receipt lock while parsing video. */
     fun avcObserver(isCurrent: () -> Boolean) = MpegTsDepacketizer.AvcObserver { epoch, bytes ->
@@ -101,6 +119,18 @@ internal class NegotiationTrace private constructor(
      */
     fun record(request: String, replies: List<String>, acceptedMode: VideoMode?) {
         if (closed || end != null) return
+        // Only a matched SETUP response generates a PLAY request after the successful flush.
+        if (replies.singleOrNull()?.startsWith("PLAY ") == true) {
+            pcm?.invalidate()
+            setupPcm = try {
+                val response = parseMessage(request)
+                if (SUCCESS_LINE.matches(response.start)) PcmEvidence.fromTransport(response.transport) else null
+            } catch (_: IllegalArgumentException) {
+                Log.w(TAG, "No attributable audio transport")
+                null
+            }
+            return
+        }
         // The sink trims the request line; keep the original message for framing and size checks.
         val methodOffset = request.indexOfFirst { !it.isWhitespace() }
         if (methodOffset < 0) return
@@ -161,6 +191,7 @@ internal class NegotiationTrace private constructor(
     /** Prevents publication after an interrupted exchange. */
     fun discard() {
         closed = true
+        pcm?.seal()
         synchronized(samples) { streamEpoch = 0 }
     }
 
@@ -178,6 +209,7 @@ internal class NegotiationTrace private constructor(
                 add("exchanges", exchanges)
                 play?.let { add("play", it) }
                 end?.let { add("end", it) }
+                pcm?.let { add("pcm", it.toJson()) }
                 add("avcSamples", JsonArray().apply { samples.forEach { add(it.toJson()) } })
                 addProperty("avcTruncated", samplesTruncated)
                 addProperty("complete", true)
@@ -274,7 +306,7 @@ private fun readNonce(directory: Path): String? {
     return String(bytes, Charsets.US_ASCII).takeIf(NONCE::matches)
 }
 
-private data class Message(val start: String, val cseq: Int, val body: String)
+private data class Message(val start: String, val cseq: Int, val body: String, val transport: String?)
 
 private fun parseMessage(raw: String): Message {
     require(raw.length <= MAX_MESSAGE_CHARS)
@@ -301,7 +333,8 @@ private fun parseMessage(raw: String): Message {
     }
     val body = raw.substring(separator + 4)
     require(body.toByteArray(Charsets.US_ASCII).size == (size ?: 0))
-    return Message(lines.first(), requireNotNull(cseq), body)
+    val transport = lines.singleOrNull { it.substringBefore(':').trim().equals("Transport", ignoreCase = true) }
+    return Message(lines.first(), requireNotNull(cseq), body, transport?.substringAfter(':')?.trim())
 }
 
 private fun validLine(line: String): Boolean = line.none { (it < ' ' && it != '\t') || it == '\u007f' }
