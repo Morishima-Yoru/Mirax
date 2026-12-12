@@ -248,12 +248,20 @@ object UibcTouchChannel {
             if (current.lastPen == pen && !pen.inRange && !pen.tip) {
                 return
             }
-            current.lastPen = pen
+            // A tip lift still in range echoes the last tip-down position: the UP
+            // sample re-quantizes the same physical point and must not drift (#140).
+            val previous = current.lastPen
+            val effective = if (!pen.tip && pen.inRange && previous != null && previous.tip && previous.inRange) {
+                pen.copy(x = previous.x, y = previous.y)
+            } else {
+                pen
+            }
+            current.lastPen = effective
             if (current.socket == null || !current.descriptorSent) {
-                current.pendingPen = pen
+                current.pendingPen = effective
                 return
             }
-            writePen(current, pen)
+            writePen(current, effective)
         }
     }
 
