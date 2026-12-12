@@ -19,7 +19,85 @@ class AvcSampleTest {
         assertEquals(120L, sample.timeScale)
         assertEquals(true, sample.fixedFrameRate)
         assertEquals(false, sample.picStructPresent)
+        assertNull(sample.picStruct)
         assertEquals(60, sample.nominalHz)
+    }
+
+    @Test
+    fun parseFramePicTiming_infersFixedRateFromSameIdr() {
+        val (sps, pps, idr) = fixtureNals()
+        val withPicStruct = sps.withNalByte(19, 0x23, 0x27)
+        // pic_timing: pic_struct=0, clock_timestamp_flag=0, then payload alignment and RBSP stop.
+        val sample = checkNotNull(AvcSample.parse(withPicStruct + pps + sei(1, 1, 0x04) + idr))
+        assertEquals(60, sample.nominalHz)
+        assertEquals(0, sample.picStruct)
+
+        // Partial clock timestamp with no seconds field, a 24-bit offset and one escape byte.
+        val clocked = sei(1, 7, 0x08, 0, 1, 0, 0, 3, 0, 0x40)
+        val thirtyHz = withPicStruct.withNalByte(18, 0x1e, 0x0f)
+        assertEquals(30, AvcSample.parse(thirtyHz + pps + clocked + idr)?.nominalHz)
+    }
+
+    @Test
+    fun parseNonFrameOrNonFixedPicTiming_keepsStructureWithoutRate() {
+        val (sps, pps, idr) = fixtureNals()
+        val withPicStruct = sps.withNalByte(19, 0x23, 0x27)
+        for ((picture, payload) in listOf(1 to 0x14, 7 to 0x72)) {
+            val sample = checkNotNull(AvcSample.parse(withPicStruct + pps + sei(1, 1, payload) + idr))
+            assertEquals(picture, sample.picStruct)
+            assertNull(sample.nominalHz)
+        }
+        val nonFixed = sps.withNalByte(19, 0x23, 0x07)
+        val sample = checkNotNull(AvcSample.parse(nonFixed + pps + sei(1, 1, 0x04) + idr))
+        assertEquals(0, sample.picStruct)
+        assertNull(sample.nominalHz)
+    }
+
+    @Test
+    fun parseUnboundOrMalformedPicTiming_keepsRateUnknown() {
+        val (sps, pps, idr) = fixtureNals()
+        val withPicStruct = sps.withNalByte(19, 0x23, 0x27)
+        val frame = sei(1, 1, 0x04)
+        val aud = byteArrayOf(0, 0, 1, 0x09, 0x10)
+        for ((reason, body) in listOf(
+            "absent" to idr,
+            "duplicate NALs" to (frame + frame + idr),
+            "duplicate messages" to (sei(1, 1, 0x04, 1, 1, 0x04) + idr),
+            "truncated payload" to (sei(1, 2, 0x04) + idr),
+            "bad alignment" to (sei(1, 1, 0x05) + idr),
+            "bad RBSP stop" to (frame.copyOf(frame.size - 1) + idr),
+            "reserved structure" to (sei(1, 1, 0x94) + idr),
+            "before next AUD" to (frame + aud + idr),
+            "after IDR" to (idr + frame),
+        )) {
+            val sample = checkNotNull(AvcSample.parse(withPicStruct + pps + body))
+            assertNull(reason, sample.picStruct)
+            assertNull(reason, sample.nominalHz)
+        }
+    }
+
+    @Test
+    fun parseHrdPicTiming_usesActiveSpsDelayWidths() {
+        val (sps, pps, idr) = fixtureNals()
+        // Replace the VUI tail at RBSP bit 144: one CPB, 1/6/5-bit delays, no time_offset.
+        val prefix = sps.copyOf(sps.nalHeaderOffset() + 19)
+        val activeHrd = prefix + byteArrayOf(0x38, 0x06, 0x01, 0x48, 0x02, 0x80.toByte())
+        val timing = sei(0, 1, 0xd0, 1, 2, 0xaa, 0xa0) // SPS 0 buffering period, then 11 delay bits + frame.
+        val sample = checkNotNull(AvcSample.parse(activeHrd + pps + timing + idr))
+        assertEquals(0, sample.picStruct)
+        assertEquals(60, sample.nominalHz)
+
+        val ambiguousHrd = prefix + byteArrayOf(0x38, 0x06, 0x01, 0x48, 0x0c, 0x03, 0, 1, 2, 0x80.toByte())
+        for ((reason, bytes) in listOf(
+            "zero initial CPB removal delay" to (activeHrd + pps + timing.withNalByte(3, 0xd0, 0x90) + idr),
+            "omits delays" to (activeHrd + pps + sei(1, 1, 0x04) + idr),
+            "buffering period selects SPS 1" to (activeHrd + pps + sei(0, 1, 0x54, 1, 2, 0xaa, 0xa0) + idr),
+            "conflicting NAL and VCL widths" to (ambiguousHrd + pps + sei(1, 2, 0xaa, 0xa0) + idr),
+        )) {
+            val invalid = checkNotNull(AvcSample.parse(bytes))
+            assertNull(reason, invalid.nominalHz)
+            assertNull(reason, invalid.picStruct)
+        }
     }
 
     @Test
@@ -141,6 +219,9 @@ class AvcSampleTest {
         }
         assertNull("debug observation requires complete declared VUI", AvcSample.parse(truncatedVui + pps + idr))
     }
+
+    private fun sei(vararg messages: Int): ByteArray =
+        byteArrayOf(0, 0, 1, 0x06) + ByteArray(messages.size) { messages[it].toByte() } + 0x80.toByte()
 
     private fun fixed60AccessUnit(): ByteArray = checkNotNull(javaClass.getResourceAsStream("/avc-fixed-60.h264")) {
         "Missing avc-fixed-60.h264 test resource"

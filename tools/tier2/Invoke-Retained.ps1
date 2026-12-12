@@ -1,0 +1,103 @@
+#requires -Version 7.5
+<#
+.SYNOPSIS
+    Run the retained-pair standard profile against one prepared, advertising debug sink.
+.DESCRIPTION
+    Use the exclusive authorized console. The operator owns installation, radio and final removal.
+    Never start the next leg without an attributable requested stop. A later PLAY establishes readiness.
+#>
+param(
+    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9]+$')][string]$Serial,
+    [Parameter(Mandatory)][string]$SinkName,
+    [Parameter(Mandatory)][int]$AppPid,
+    [Parameter(Mandatory)][string]$SourceHost,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedTree,
+    [Parameter(Mandatory)][string]$ArtifactManifest,
+    [Parameter(Mandatory)][string]$RunDir
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+if (!$IsWindows -or $SourceHost -cne [Environment]::MachineName) { throw 'Wrong Windows host' }
+. "$PSScriptRoot/Candidate.ps1"
+. "$PSScriptRoot/Retained.ps1"
+. "$PSScriptRoot/Receipt.ps1"
+. "$PSScriptRoot/Measure-Link.ps1"
+. "$PSScriptRoot/Measure-Picture.ps1"
+$root = (Resolve-Path "$PSScriptRoot/../..").Path
+$dest = (New-Item -ItemType Directory -Path $RunDir).FullName
+$manifest = "$dest/artifacts.sha256"
+Copy-Item -LiteralPath $ArtifactManifest -Destination $manifest -ErrorAction Stop
+$identity = @{Root=$root;Serial=$Serial;AppPid=$AppPid;SinkName=$SinkName;ExpectedTree=$ExpectedTree;ArtifactManifest=$manifest}
+$binding = Confirm-MiraxCandidate @identity
+$binding.host = $SourceHost
+$binding | ConvertTo-Json -Depth 6 > "$dest/candidate.json"
+$legs = [ordered]@{}
+$previous = $null
+$failure = $null
+foreach ($name in 'panel','windows','readiness') {
+    $endPath = if ($name -eq 'panel') { 'Panel' } else { 'Windows' }
+    $dir = "$dest/$name"
+    try {
+        if ($legs.Count) {
+            $current = Confirm-MiraxCandidate @identity
+            $current.host = $SourceHost
+            if (($current | ConvertTo-Json -Depth 6) -cne ($binding | ConvertTo-Json -Depth 6)) { throw 'Candidate changed' }
+        }
+        pwsh -NoProfile -NonInteractive -STA -File "$PSScriptRoot/Invoke-Leg.ps1" -Serial $Serial -SinkName $SinkName `
+            -AppPid $AppPid -SourceHost $SourceHost -EndPath $endPath -RunDir $dir > "$dest/$name.log" 2>&1
+        $rc = $LASTEXITCODE
+        $rc > "$dest/$name.exit"
+        $trace = Read-MiraxTrace $dir
+        $run = Get-MiraxMedia $trace
+        $run.dropObserved = $false
+        $run.unexpectedDrop = $false
+        $legs[$name] = @{Trace=$trace;Run=$run;Exit=$rc}
+        if ($trace.play.state -cne 'PLAYING' -or $trace.play.bootNs -le 0) { throw 'Missing playback start' }
+        if ($previous) { Confirm-MiraxNextPlay $previous $trace }
+        $end = $null
+        try {
+            if (!$trace.end) { throw 'Missing playback end' }
+            $end = Get-MiraxEnd $dir $trace $AppPid
+            $run.unexpectedDrop = $end.Order -eq 'Before'
+            $run.dropObserved = $run.unexpectedDrop -or ($rc -eq 0 -and $end.ProjectionStopped -eq $true)
+            $end | ConvertTo-Json > "$dir/retirement.json"
+        } finally {
+            if (Test-Path -LiteralPath "$dir/end-attempt.txt") {
+                $legs[$name].End = Set-MiraxEnd $run $endPath $end
+            }
+            if (Test-Path -LiteralPath "$dir/captures.jsonl") {
+                $frame = Measure-MiraxCaptures $dir $trace.nonce
+                $run.markerAdvanced = $frame.Advanced
+                $run.cornersIntact = $frame.CornersIntact
+            }
+        }
+        if ($run.unexpectedDrop) { throw 'GLOBAL FAIL: projection ended before the requested action' }
+        if ($rc -ne 0 -or !$end.ProjectionStopped) { throw 'Stop not attributable; no further dispatch' }
+        $previous = $legs[$name]
+        "$name session=$($trace.sessionId) observed-return; input retirement=$($end.InputStopped)"
+    } catch {
+        $failure = $_
+        $_ | Out-String > "$dest/hold.log"
+        break
+    }
+}
+
+# Freeze the same raw evidence for each leg, including the next PLAY before operator cleanup.
+$evidence = [ordered]@{}
+foreach ($file in Get-ChildItem -LiteralPath $dest -File -Recurse) {
+    $key = [IO.Path]::GetRelativePath($dest,$file.FullName).Replace('\','/')
+    $evidence[$key] = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+}
+foreach ($name in $legs.Keys) {
+    $leg = $legs[$name]
+    $record = "$dest/$name.v1.json"
+    $bound = $binding + [ordered]@{scenario="retained-$name";sessionId=$leg.Trace.sessionId;nonce=$leg.Trace.nonce;driverExit=$leg.Exit}
+    [ordered]@{ruleVersion=1;binding=$bound;evidence=$evidence;run=$leg.Run} | ConvertTo-Json -Depth 10 | Out-File -NoClobber $record
+    & "$root/gradlew.bat" -p $root -q :app:replayTier2 "-Ptier2Record=$record" --offline --stacktrace --console plain `
+        > "$dest/$name.verdict.json" 2> "$dest/$name.verdict.err"
+    if ($LASTEXITCODE) { throw "Verdict runner failed for $name" }
+    $result = Get-Content -LiteralPath "$dest/$name.verdict.json" -Raw | ConvertFrom-Json -DateKind String
+    "$name $($result.results | ConvertTo-Json -Compress)"
+}
+if ($failure) { throw $failure }

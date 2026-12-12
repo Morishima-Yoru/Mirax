@@ -240,7 +240,19 @@ class NegotiationTraceTest {
         val peer = InetAddress.getLoopbackAddress()
         val demux = MpegTsDepacketizer(trace.avcObserver { true })
         val idr = checkNotNull(javaClass.getResourceAsStream("/avc-fixed-60.h264")).use { it.readBytes() }
-        for (packet in SyntheticRtp().frame(idr)) {
+        val source = SyntheticRtp()
+        val timed = idr.copyOf().apply {
+            val vui = indexOf(1.toByte()) + 1 + 19
+            assertEquals(0x23, this[vui].toInt())
+            this[vui] = 0x27 // Set pic_struct_present_flag on the fixed-rate fixture.
+        }
+        val slice = (0 until timed.size - 3).first { index ->
+            timed[index] == 0.toByte() && timed[index + 1] == 0.toByte() &&
+                timed[index + 2] == 1.toByte() && timed[index + 3] == 0x65.toByte()
+        }
+        val sei = byteArrayOf(0, 0, 1, 6, 1, 1, 4, 0x80.toByte())
+        val withTiming = timed.copyOfRange(0, slice) + sei + timed.copyOfRange(slice, timed.size)
+        for (frame in listOf(idr, withTiming)) for (packet in source.frame(frame)) {
             demux.pushRtp(packet, packet.size, trace.packetEpoch(trace.streamEpoch, peer, peer))
         }
         trace.finish()
@@ -248,7 +260,12 @@ class NegotiationTraceTest {
         val json = parse(results(cache).single())
         val exchange = json.getAsJsonArray("exchanges").single().asJsonObject
         assertEquals(15, exchange.getAsJsonObject("acceptedMode")["refreshHz"].asInt)
-        val sample = json.getAsJsonArray("avcSamples").single().asJsonObject
+        val samples = json.getAsJsonArray("avcSamples")
+        assertEquals(2, samples.size())
+        val timedSample = samples[1].asJsonObject
+        assertEquals(60, timedSample["nominalHz"].asInt)
+        assertEquals(0, timedSample["picStruct"]?.asInt)
+        val sample = samples[0].asJsonObject
         assertEquals(1, sample["selectionOrder"].asInt)
         assertTrue(sample["elapsedNs"].asLong >= exchange["elapsedNs"].asLong)
         assertEquals(64, sample["width"].asInt)

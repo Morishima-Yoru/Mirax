@@ -14,6 +14,7 @@ internal data class AvcSample(
     val timeScale: Long?,
     val fixedFrameRate: Boolean?,
     val picStructPresent: Boolean?,
+    val picStruct: Int?,
     val nominalHz: Int?,
 ) {
     /** A null bottomField denotes a frame; a non-null value identifies its field parity. */
@@ -33,6 +34,15 @@ internal data class AvcSample(
         val deblockingPresent: Boolean,
     )
 
+    /** Widths for buffering_period and pic_timing in one HRD syntax block. */
+    private data class Hrd(
+        val cpbCount: Int,
+        val initialDelayBits: Int,
+        val removalDelayBits: Int,
+        val outputDelayBits: Int,
+        val timeOffsetBits: Int,
+    )
+
     companion object {
         // The supported header and alignment use at most 319 RBSP bits; leave room for escapes.
         private const val IDR_PREFIX_BYTES = 64
@@ -46,6 +56,7 @@ internal data class AvcSample(
             return try {
                 val spsById = mutableMapOf<Int, Pair<SpsSize, BitReader>?>()
                 val ppsById = mutableMapOf<Int, Pair<Int, BitReader>?>()
+                val leadingSei = mutableListOf<IntRange>()
                 var sample: AvcSample? = null
                 var activePps: SlicePps? = null
                 var idrIdentity: IdrIdentity? = null
@@ -64,6 +75,10 @@ internal data class AvcSample(
                     val type = header and 0x1f
                     if (sample != null && type in 6..11) vclEnded = true
                     when (type) {
+                        6 -> {
+                            check((header and 0x60) == 0)
+                            if (sample == null) leadingSei.add(start until end)
+                        }
                         7 -> {
                             val reader = accessUnit.rbsp(start, end)
                             val sps = SpsParser.readSpsSize(reader)
@@ -95,7 +110,7 @@ internal data class AvcSample(
                                 val pps = ppsReader.readPpsTail(sps)
                                 activePps = pps
                                 idrIdentity = reader.readIdrHeader(sps, pps, hasRbspTail = false)
-                                sample = spsReader.readSample(sps, ppsId)
+                                sample = spsReader.readSample(sps, ppsId, accessUnit, leadingSei)
                             } else {
                                 if (firstMb <= lastFirstMb || ppsId != first.ppsId) return null
                                 val sps = spsById[first.spsId]?.first ?: return null
@@ -105,7 +120,10 @@ internal data class AvcSample(
                             }
                             lastFirstMb = firstMb
                         }
-                        6, 9, 10, 11, 12 -> check((header and 0x60) == 0)
+                        in 9..12 -> {
+                            check((header and 0x60) == 0)
+                            if (type != 12) leadingSei.clear()
+                        }
                         else -> return null
                     }
                 }
@@ -186,12 +204,18 @@ internal data class AvcSample(
             return SlicePps(cabac, bottomFieldPocPresent, initialQpMinus26 + 26, deblockingPresent)
         }
 
-        /** Reads the raw VUI and derives a rate only for unambiguous fixed timing. */
-        private fun BitReader.readSample(sps: SpsSize, ppsId: Int): AvcSample {
+        /** Reads active VUI and uses only picture timing bound to the same access unit. */
+        private fun BitReader.readSample(
+            sps: SpsSize,
+            ppsId: Int,
+            accessUnit: ByteArray,
+            leadingSei: List<IntRange>,
+        ): AvcSample {
             var tick: Long? = null
             var scale: Long? = null
             var fixed: Boolean? = null
-            var picStruct: Boolean? = null
+            var picStructPresent: Boolean? = null
+            var picStruct: Int? = null
             if (flag()) {
                 if (flag()) {
                     val aspectRatio = u(8)
@@ -215,8 +239,9 @@ internal data class AvcSample(
                 }
                 val nalHrd = readHrd()
                 val vclHrd = readHrd()
-                if (nalHrd || vclHrd) u(1)
-                picStruct = flag()
+                if (nalHrd != null || vclHrd != null) u(1)
+                picStructPresent = flag()
+                if (picStructPresent) picStruct = accessUnit.readSeiPicStruct(leadingSei, sps.id, nalHrd, vclHrd)
                 if (flag()) {
                     u(1)
                     repeat(4) { ue(16) }
@@ -226,7 +251,7 @@ internal data class AvcSample(
             }
             finishRbsp()
             val period = tick?.times(2L) // A frame uses two VUI ticks in the supported progressive form.
-            val hz = if (sps.progressive && fixed == true && picStruct == false &&
+            val hz = if (sps.progressive && fixed == true && (picStructPresent == false || picStruct == 0) &&
                 period != null && period > 0 && scale != null && scale > 0 && scale % period == 0L
             ) {
                 (scale / period).toInt()
@@ -234,13 +259,113 @@ internal data class AvcSample(
                 null
             }
             return AvcSample(
-                sps.size.width, sps.size.height, sps.id, ppsId, sps.progressive, tick, scale, fixed, picStruct, hz,
+                sps.size.width, sps.size.height, sps.id, ppsId, sps.progressive, tick, scale, fixed,
+                picStructPresent, picStruct, hz,
             )
         }
 
-        /** Skips one optional HRD block to reach pic_struct_present_flag. */
-        private fun BitReader.readHrd(): Boolean {
-            if (!flag()) return false
+        /** Returns a single valid picture structure using the IDR's active SPS. */
+        private fun ByteArray.readSeiPicStruct(
+            leadingSei: List<IntRange>,
+            spsId: Int,
+            nalHrd: Hrd?,
+            vclHrd: Hrd?,
+        ): Int? {
+            if (nalHrd != null && vclHrd != null &&
+                (nalHrd.removalDelayBits != vclHrd.removalDelayBits ||
+                    nalHrd.outputDelayBits != vclHrd.outputDelayBits || nalHrd.timeOffsetBits != vclHrd.timeOffsetBits)
+            ) return null
+            return try {
+                var picStruct: Int? = null
+                var bufferingPeriodSeen = false
+                for (nal in leadingSei) {
+                    val rbsp = SpsParser.ebspToRbsp(this, nal.first, nal.last - nal.first + 1, true)
+                    check(rbsp.size >= 4 && rbsp.last() == 0x80.toByte())
+                    var offset = 1
+                    fun readExtendedByteValue(): Int {
+                        var value = 0
+                        do {
+                            check(offset < rbsp.lastIndex)
+                            val next = rbsp[offset++].toInt() and 0xff
+                            value += next
+                        } while (next == 0xff)
+                        return value
+                    }
+                    while (offset < rbsp.lastIndex) {
+                        val type = readExtendedByteValue()
+                        val size = readExtendedByteValue()
+                        check(size <= rbsp.lastIndex - offset)
+                        if (type == 0 || type == 1) {
+                            // A synthetic stop byte lets the shared reader check exact payload consumption.
+                            val payload = BitReader(rbsp.copyOfRange(offset, offset + size + 1).apply {
+                                this[size] = 0x80.toByte()
+                            })
+                            if (type == 0) {
+                                check(!bufferingPeriodSeen && picStruct == null && payload.ue(31) == spsId)
+                                for (hrd in listOfNotNull(nalHrd, vclHrd)) repeat(hrd.cpbCount) {
+                                    check(payload.u(hrd.initialDelayBits) != 0)
+                                    payload.u(hrd.initialDelayBits)
+                                }
+                                bufferingPeriodSeen = true
+                            } else {
+                                check(picStruct == null)
+                                picStruct = payload.readPicTiming(nalHrd ?: vclHrd)
+                            }
+                            if (!payload.byteAligned()) {
+                                check(payload.flag())
+                                while (!payload.byteAligned()) check(!payload.flag())
+                            }
+                            payload.finishRbsp()
+                        }
+                        offset += size
+                    }
+                }
+                picStruct
+            } catch (_: IllegalStateException) {
+                null
+            }
+        }
+
+        /** Reads picture timing fields without retaining clock or delay values. */
+        private fun BitReader.readPicTiming(hrd: Hrd?): Int {
+            if (hrd != null) {
+                u(hrd.removalDelayBits)
+                u(hrd.outputDelayBits)
+            }
+            val picture = u(4)
+            val clockCount = when (picture) {
+                in 0..2 -> 1
+                3, 4, 7 -> 2
+                5, 6, 8 -> 3
+                else -> error("reserved pic_struct")
+            }
+            repeat(clockCount) {
+                if (flag()) readClockTimestamp(hrd?.timeOffsetBits ?: 24)
+            }
+            return picture
+        }
+
+        /** Checks the optional clock timestamp syntax, including its HRD-dependent offset. */
+        private fun BitReader.readClockTimestamp(timeOffsetBits: Int) {
+            check(u(2) < 3)
+            u(1)
+            check(u(5) <= 6)
+            val fullTimestamp = flag()
+            u(2)
+            u(8)
+            if (fullTimestamp || flag()) {
+                check(u(6) < 60)
+                if (fullTimestamp || flag()) {
+                    check(u(6) < 60)
+                    if (fullTimestamp || flag()) check(u(5) < 24)
+                }
+            }
+            u(timeOffsetBits)
+        }
+
+        /** Reads one optional HRD block and retains only its delay and offset widths. */
+        private fun BitReader.readHrd(): Hrd? {
+            if (!flag()) return null
             val count = ue(31) + 1
             u(8)
             repeat(count) {
@@ -248,8 +373,7 @@ internal data class AvcSample(
                 ue(0xffff_fffeL)
                 u(1)
             }
-            u(20)
-            return true
+            return Hrd(count, u(5) + 1, u(5) + 1, u(5) + 1, u(5))
         }
     }
 }

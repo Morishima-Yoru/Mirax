@@ -1,0 +1,255 @@
+# One retained-pair leg. The caller owns the clean install, launch, radio and final cleanup.
+param(
+    [Parameter(Mandatory)][string]$Serial,
+    [Parameter(Mandatory)][string]$SinkName,
+    [Parameter(Mandatory)][int]$AppPid,
+    [Parameter(Mandatory)][string]$SourceHost,
+    [Parameter(Mandatory)][ValidateSet('Panel','Windows')][string]$EndPath,
+    [Parameter(Mandatory)][string]$RunDir
+)
+$ErrorActionPreference = 'Stop'
+$PSStyle.OutputRendering = 'PlainText'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$Pattern = "$PSScriptRoot/Show-Tier2Pattern.ps1"
+. "$PSScriptRoot/WindowsCast.ps1"
+. "$PSScriptRoot/Measure-Link.ps1"
+. "$PSScriptRoot/ConnectedCast.ps1"
+. "$PSScriptRoot/Retained.ps1"
+$dir = (New-Item -ItemType Directory -Path $RunDir -ErrorAction Stop).FullName
+$pkg = 'me.trinitrix.mirax'
+$actual = adb -s $Serial get-serialno
+if ($LASTEXITCODE -or $actual -cne $Serial -or $Serial -notmatch '^[A-Za-z0-9]+$' -or $AppPid -le 0) { throw 'Unexpected sink' }
+$start = [DateTimeOffset]::UtcNow
+$booking = @{Host=$SourceHost; Serial=$Serial; SinkName=$SinkName; Start=$start; End=$start.AddMinutes(6)}
+$castArgs = @{Reservation=$booking; ActualSerial=$actual; TargetName=$SinkName}
+$null = Copy-MiraxCastBooking $booking $actual $SinkName
+Initialize-CastShortcut
+$session = (Get-Process -Id $PID).SessionId
+if ($session -ne [MiraxCastShortcut]::WTSGetActiveConsoleSessionId() -or (Get-Process LogonUI -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)) { throw 'Console unavailable' }
+$booking | ConvertTo-Json > "$dir/binding.json"
+function Utc { [DateTimeOffset]::UtcNow.ToString('o') }
+function Sink([string]$Command) {
+    $text = adb -s $Serial shell $Command
+    if ($LASTEXITCODE) { throw "Sink query failed: $Command" }
+    return ($text -join "`n").Trim()
+}
+function Ui($Step) {
+    uv run --offline --no-project --python 3.14 --with uiautomator2==3.10.2 python "$PSScriptRoot/sink_ui.py" $Serial $AppPid $SinkName $Step | Tee-Object -FilePath "$dir/$Step.jsonl"
+    if ($LASTEXITCODE) { throw "Sink action not confirmed: $Step" }
+}
+function Topology($Step) {
+    $lines = pwsh -NoProfile -NonInteractive -File $Pattern -Inspect
+    $rc = $LASTEXITCODE
+    $lines > "$dir/$Step-topology.log"
+    if ($rc -notin 0,2 -or !($lines -match '^TOPO ') -or !($lines -match '^VERDICT ')) { throw 'Missing topology' }
+    return $lines
+}
+function DeviceState {
+    $at = Utc
+    $raw = Sink 'pidof me.trinitrix.mirax; dumpsys window displays | grep -E "Display: mDisplayId=|mCurrentFocus=| mRotation=| cur="; dumpsys wifip2p | grep -E "^mWifiP2pInfo|^mGroup null|^curState="; ip -4 -o addr show | grep -E " p2p[^ ]* +inet " || true'
+    [pscustomobject]@{Start=$at;End=(Utc);Device=$raw} | ConvertTo-Json -Compress >> "$dir/sink.jsonl"
+    if (($raw -split "`n")[0] -cne [string]$AppPid) { throw 'Application process changed' }
+    return $raw
+}
+function MarkClock($Tag) {
+    $batch = @(Measure-MiraxClock $Serial $Tag)
+    $batch | ForEach-Object { $_ | ConvertTo-Json -Compress >> "$dir/clock.jsonl" }
+}
+function Snapshot($Tag) {
+    $sample = Get-MiraxLink -Peer $peer
+    [pscustomobject]@{Step=$Tag;Sample=$sample} | ConvertTo-Json -Depth 6 -Compress >> "$dir/links.jsonl"
+    return $sample
+}
+$script:bound = $null
+$script:phase = 'preflight'
+$check = {
+    Assert-MiraxCastBookingCurrent $booking
+    $live = DeviceState
+    if ($live -notmatch 'mCurrentFocus=Window\{[^\n]+ u0 me\.trinitrix\.mirax/(me\.trinitrix\.mirax)?\.ui\.projection\.PictureActivity\}' -or
+        !$live.Contains("groupFormed: true isGroupOwner: false groupOwnerIpAddress: $origin`n") -or
+        !$live.Contains("inet $peer/") -or $live -notmatch 'curState=GroupCreatedState') { throw 'No live assigned picture' }
+    $null = Get-MiraxDisplay $live
+    $sample = Snapshot $script:phase
+    $script:bound = Confirm-ProjectionFlow $sample $origin $dispatch $script:bound
+}
+$peer = $null
+$rotated = $false
+$since = Sink 'date +%s'
+try {
+    $idle = DeviceState
+    if (!$idle.Contains('groupFormed: false') -or !$idle.Contains('mGroup null') -or !$idle.Contains('curState=InactiveState')) { throw 'No idle advertising sink' }
+    $rotation = Sink 'wm user-rotation'
+    $landscape = Get-MiraxLandscape $idle $rotation
+    $rotation > "$dir/original-rotation.txt"
+    Ui ready
+    $pre = Topology before
+    if (!($pre -match '^VERDICT result=FAIL reason=no-miracast-path ') -or ($pre -match ' tech=15 ') -or
+        @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.LocalPort -eq 7236 -and $_.State -notin 'Listen','Closed','TimeWait','DeleteTCB' }).Count) { throw 'Another projection may exist' }
+    $nonce = [Guid]::NewGuid().ToString('N')
+    $nonce > "$dir/nonce.txt"
+    Sink "run-as $pkg sh -c 'umask 077; mkdir -p cache/mirax-tier2 && test ! -L cache/mirax-tier2 && printf %s $nonce > cache/mirax-tier2/nonce && sha256sum cache/mirax-tier2/nonce'" > "$dir/marker.sha256"
+    $expected = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($nonce))).ToLowerInvariant()
+    if ((Get-Content -LiteralPath "$dir/marker.sha256") -cne "$expected  cache/mirax-tier2/nonce") { throw 'Private marker did not match' }
+    $script:phase = 'cast'
+    MarkClock before
+    $dispatch = [DateTimeOffset]::UtcNow
+    "cast_begin=$($dispatch.ToString('o')) nonce=$nonce"
+    $cast = Invoke-MiraxCastTarget @castArgs -OpenPicker {
+        Open-ConnectedPane $booking -RequireNew -Check {
+            $current = DeviceState
+            if (!$current.Contains('mGroup null') -or !$current.Contains('curState=InactiveState') -or
+                (Get-MiraxDisplay $current) -notmatch ' u0 me\.trinitrix\.mirax/(me\.trinitrix\.mirax)?\.(ui\.home\.)?MainActivity\}') { throw 'Idle sink changed before Win+K' }
+        }
+        Write-Host "picker=Win+K opened=$(Utc)"
+    }
+    "cast_end=$(Utc) result=$cast"
+    if ($cast -cne 'Dispatched') { throw 'No unique Cast dispatch' }
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(55)
+    do {
+        $live = DeviceState
+        if ($live -match 'mCurrentFocus=Window\{[^\n]+PictureActivity\}') { break }
+        if ($live -match 'groupFormed: true') { $hadGroup = $true }
+        if ($hadGroup -and $live -match 'groupFormed: false') { throw 'Group lost before picture' }
+        Start-Sleep -Milliseconds 400
+    } while ([DateTimeOffset]::UtcNow -lt $deadline)
+    if ($live -notmatch 'groupFormed: true isGroupOwner: false groupOwnerIpAddress: ([0-9.]+)') { throw 'Not a P2P client' }
+    $origin = $Matches[1]
+    $ips = [regex]::Matches($live,' inet ([0-9.]+)/')
+    if ($ips.Count -ne 1) { throw 'No unique assigned P2P IPv4' }
+    $peer = $ips[0].Groups[1].Value
+    $script:phase = 'connected'
+    & $check
+    MarkClock connected
+    $script:bound | ConvertTo-Json > "$dir/control.json"
+    $top = Topology connected
+    $settle = [DateTimeOffset]::UtcNow.AddSeconds(12)
+    $n = 0
+    while (($top -match 'reason=no-miracast-path ') -and [DateTimeOffset]::UtcNow -lt $settle) {
+        & $check
+        $top = Topology "connected-$n"
+        $n++
+    }
+    if (!($top -match '^VERDICT result=CONFIRMED ')) {
+        if (@($top -match ' tech=15 ').Count -ne 1 -or !($top -match 'reason=clone-source-duplicate')) { throw 'Extend source is not attributable' }
+        $script:phase = 'extend'
+        Open-ConnectedPane $booking $check
+        Invoke-MiraxConnectedCast @castArgs -CheckLink $check -Action Extend | ConvertTo-Json -Depth 4 | Tee-Object -FilePath "$dir/extend.json"
+        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(25)
+        $n = 0
+        do {
+            & $check
+            $top = Topology "extend-$n"
+            $n++
+        } while (!($top -match '^VERDICT result=CONFIRMED ') -and [DateTimeOffset]::UtcNow -lt $deadline)
+    }
+    $confirmed = @($top -match '^VERDICT result=CONFIRMED ')
+    if ($confirmed.Count -ne 1 -or $confirmed[0] -cnotmatch ' screen=(\\\\\.\\DISPLAY[0-9]+) primary=false .* clone=no$') { throw 'No extended Miracast screen' }
+    $expectedScreen = $Matches[1]
+    Open-ConnectedPane $booking $check
+    $inspection = Invoke-MiraxConnectedCast @castArgs -CheckLink $check -Action Inspect
+    $inspection | ConvertTo-Json > "$dir/connected-cast.json"
+    if ($inspection.SelectedMode -cne '延伸') { throw 'Expected the bound extended output' }
+    if ($rotation -cne $landscape) {
+        & $check
+        if ((Sink 'wm user-rotation') -cne $rotation) { throw 'Unexpected rotation change' }
+        $rotated = $true
+        Sink "wm user-rotation $landscape"
+    }
+    $settle = [DateTimeOffset]::UtcNow.AddSeconds(8)
+    do {
+        $turned = Get-MiraxDisplay (DeviceState)
+        $verified = $turned -match ' cur=(\d+)x(\d+)' -and [int]$Matches[1] -gt [int]$Matches[2] -and
+            (Sink 'wm user-rotation') -ceq $landscape
+        if ($verified) { break }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTimeOffset]::UtcNow -lt $settle)
+    if (!$verified) { throw 'Landscape not verified' }
+    $script:phase = 'pattern'
+    Add-Type -AssemblyName System.Windows.Forms
+    if ([MiraxCastShortcut]::PatternWindow() -ne [IntPtr]::Zero) { throw 'Competing marker window' }
+    & $check
+    $job = Start-Process pwsh -ArgumentList @('-NoProfile','-NonInteractive','-STA','-File',"`"$Pattern`"",
+        '-Show','-Seconds','28','-ExpectedScreen',$expectedScreen,'-Nonce',$nonce) -PassThru -NoNewWindow `
+        -RedirectStandardOutput "$dir/pattern.log" -RedirectStandardError "$dir/pattern.err"
+    try {
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $i = 0
+        while (!$job.HasExited -and $watch.Elapsed.TotalSeconds -lt 36) {
+            & $check
+            $job.Refresh()
+            $hwnd = [MiraxCastShortcut]::PatternWindow()
+            if ($hwnd -ne [IntPtr]::Zero -and [MiraxCastWindows]::IsWindowVisible($hwnd) -and $i -lt 5) {
+                $screen = [Windows.Forms.Screen]::FromHandle($hwnd)
+                if ([MiraxCastWindows]::OwnerId($hwnd) -ne $job.Id -or $screen.Primary -or
+                    !($top -match ('^VERDICT result=CONFIRMED .* screen=' + [regex]::Escape($screen.DeviceName) + ' primary=false '))) { throw 'Pattern window moved' }
+                $i++
+                $focus = Sink 'dumpsys window displays | grep mCurrentFocus=Window'
+                if ($focus.Contains("`n") -or $focus -notmatch ' u0 me\.trinitrix\.mirax/(me\.trinitrix\.mirax)?\.ui\.projection\.PictureActivity\}') { throw 'Picture lost foreground' }
+                $captureStart = Utc
+                adb -s $Serial exec-out screencap -p > "$dir/phone-$i.png"
+                if ($LASTEXITCODE) { throw 'Sink capture failed' }
+                [ordered]@{Index=$i;Begin=$captureStart;End=(Utc);Screen=$screen.DeviceName} | ConvertTo-Json -Compress >> "$dir/captures.jsonl"
+                if ($i -eq 2) { Sink 'dumpsys SurfaceFlinger | grep -E "PictureActivity|s_wh:.*d_xywh:"' > "$dir/surface.log" }
+            }
+            Start-Sleep -Milliseconds 450
+        }
+    } finally {
+        if (!$job.WaitForExit(32000)) { throw 'Pattern did not retire' }
+        "pattern_exit=$($job.ExitCode) captures=$i"
+    }
+    $script:phase = 'before-end'
+    & $check
+    $present = Topology before-end
+    if (!($present -match ('^VERDICT result=CONFIRMED .* screen=' + [regex]::Escape($expectedScreen) + ' primary=false '))) { throw 'Projection changed before end' }
+    if ($EndPath -eq 'Panel') {
+        Ui open
+        & $check
+        Ui request
+        & $check
+        MarkClock before-confirm
+        Utc > "$dir/end-attempt.txt"
+        Ui confirm
+    } else {
+        Open-ConnectedPane $booking $check
+        MarkClock before-disconnect
+        Utc > "$dir/end-attempt.txt"
+        Invoke-MiraxConnectedCast @castArgs -CheckLink $check -Action Disconnect | ConvertTo-Json -Depth 4 | Tee-Object -FilePath "$dir/disconnect.json"
+    }
+    $script:phase = 'after-end'
+    # Missing timing blocks the next leg but must not suppress post-action snapshots or owned cleanup.
+    try { MarkClock after-action } catch { $_ | Out-String > "$dir/clock-error.log" }
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(32)
+    do {
+        $null = Snapshot 'after-action'
+        $after = DeviceState
+        if ($after.Contains('mGroup null') -and $after.Contains('groupFormed: false') -and $after.Contains('MainActivity}')) { break }
+        Start-Sleep -Milliseconds 400
+    } while ([DateTimeOffset]::UtcNow -lt $deadline)
+    $post = Topology after-end
+    $null = Snapshot 'pre-cleanup'
+    if (!($post -match '^VERDICT result=FAIL reason=no-miracast-path ') -or !$after.Contains('mGroup null') -or !$after.Contains('MainActivity}')) { throw 'Projection retirement not confirmed' }
+    try { MarkClock after-end } catch { $_ | Out-String >> "$dir/clock-error.log" }
+    Close-MiraxIdlePicker @castArgs -Connection $inspection | ConvertTo-Json > "$dir/picker-retired.json"
+    if (Test-Path -LiteralPath "$dir/clock-error.log") { throw 'Incomplete post-action clock capture' }
+    "observed_return=$(Utc) path=$EndPath"
+} catch {
+    "error=$(Utc) step=$script:phase failure=$($_.Exception.Message)" | Tee-Object -FilePath "$dir/stop.log"
+    try { Topology failure } catch { Write-Warning $_ }
+    try { DeviceState } catch { Write-Warning $_ }
+    if ($peer) { try { $null = Snapshot 'failure' } catch { Write-Warning $_ } }
+    throw
+} finally {
+    try {
+        adb -s $Serial logcat -d -T "$since.000" -s MiraxSink:V MiraxUibc:V MiraxH264:V MiraxWfdBeacon:V MiraxAudio:V NegotiationTrace:V PictureActivity:V wpa_supplicant:I > "$dir/sink.log"
+        $logExit = $LASTEXITCODE
+        adb -s $Serial exec-out run-as $pkg tar -cf - cache/mirax-tier2 > "$dir/trace.tar"
+        "logcat_exit=$logExit trace_exit=$LASTEXITCODE"
+        if ($logExit -or $LASTEXITCODE) { throw 'Incomplete diagnostic capture' }
+    } finally {
+        if ($rotated) {
+            if ((Sink 'wm user-rotation') -cne $landscape) { throw 'Rotation changed externally; not overwriting' }
+            Sink "wm user-rotation $rotation"
+        }
+        if ($rotation -and (Sink 'wm user-rotation') -cne $rotation) { throw 'Rotation restoration not confirmed' }
+    }
+}

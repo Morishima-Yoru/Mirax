@@ -1,0 +1,237 @@
+param([string]$Fixtures = $null)
+# Tests for Measure-MiraxPicture. Self-contained by default; raw captures only via -Fixtures <dir>.
+# No ADB, UI, network, Gradle, or Git. Exit 1 on any failure.
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/Measure-Picture.ps1"
+
+if (-not (Get-Command Measure-MiraxPicture -ErrorAction SilentlyContinue)) {
+    Write-Host 'FAIL: missing entry Measure-MiraxPicture in Measure-Picture.ps1'
+    exit 1
+}
+
+$script:failures = 0
+
+function Assert-Equal {
+    param($Actual, $Expected, $Message)
+    $a = if ($null -eq $Actual) { '<null>' } else { "$Actual" }
+    $e = if ($null -eq $Expected) { '<null>' } else { "$Expected" }
+    if ($a -cne $e) {
+        Write-Host "FAIL: $Message expected <$e> got <$a>"
+        $script:failures++
+    } else {
+        Write-Host "PASS: $Message"
+    }
+}
+
+function New-TestColor($R, $G, $B) { return [System.Drawing.Color]::FromArgb($R, $G, $B) }
+
+# Direct YUV-shifted color probes (no files).
+Assert-Equal (Test-MiraxRed (New-TestColor 255 40 0)) $true 'corner red tolerates YUV shift'
+Assert-Equal (Test-MiraxRed (New-TestColor 255 165 0)) $false 'corner red rejects orange'
+Assert-Equal (Test-MiraxLime (New-TestColor 0 220 0)) $true 'corner lime tolerates YUV shift'
+Assert-Equal (Test-MiraxBlue (New-TestColor 0 29 255)) $true 'corner blue tolerates YUV shift'
+Assert-Equal (Test-MiraxYellow (New-TestColor 255 242 0)) $true 'corner yellow tolerates YUV shift'
+Assert-Equal (Get-MiraxCenterName (New-TestColor 255 255 255)) 'White' 'center white'
+Assert-Equal (Get-MiraxCenterName (New-TestColor 255 55 255)) 'Magenta' 'center magenta tolerates YUV shift'
+Assert-Equal (Get-MiraxCenterName (New-TestColor 0 234 255)) 'Cyan' 'center cyan tolerates YUV shift'
+Assert-Equal (Get-MiraxCenterName (New-TestColor 255 165 0)) 'Orange' 'center orange nominal'
+Assert-Equal (Get-MiraxCenterName (New-TestColor 255 150 30)) 'Orange' 'center orange tolerates shift'
+Assert-Equal (Get-MiraxCenterName (New-TestColor 0 0 0)) 'Black' 'center black'
+Assert-Equal (Get-MiraxCenterName (New-TestColor 255 242 0)) 'unknown' 'center rejects corner yellow'
+
+function Paint-MiraxTag($g, [byte[]]$tag) {
+    for ($r2 = 0; $r2 -lt 4; $r2++) {
+        for ($col = 0; $col -lt 16; $col++) {
+            $bi = $r2 * 16 + $col
+            $bit = ($tag[$bi -shr 3] -shr (7 - ($bi % 8))) -band 1
+            $brush = if ($bit -eq 1) { [System.Drawing.Brushes]::White } else { [System.Drawing.Brushes]::Black }
+            $x0 = [int][Math]::Round((8 + $col) / 32.0 * 1280)
+            $y0 = [int][Math]::Round(40 + (4 + $r2) / 32.0 * 720)
+            $x1 = [int][Math]::Round((8 + $col + 1) / 32.0 * 1280)
+            $y1 = [int][Math]::Round(40 + (4 + $r2 + 1) / 32.0 * 720)
+            $g.FillRectangle($brush, $x0, $y0, $x1 - $x0, $y1 - $y0)
+        }
+    }
+}
+
+function Save-MiraxBase($Path, $Center, [byte[]]$tag) {
+    $b = New-Object System.Drawing.Bitmap(1280, 800)
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($b)
+        try {
+            $g.Clear([System.Drawing.Color]::Black)
+            $g.FillRectangle([System.Drawing.Brushes]::Red, 0, 40, 213, 120)
+            $g.FillRectangle([System.Drawing.Brushes]::Lime, 1067, 40, 213, 120)
+            $g.FillRectangle([System.Drawing.Brushes]::Blue, 0, 640, 213, 120)
+            $g.FillRectangle([System.Drawing.Brushes]::Yellow, 1067, 640, 213, 120)
+            if ($Center -cne 'Black') {
+                $brush = $null
+                if ($Center -ceq 'White') { $brush = [System.Drawing.Brushes]::White }
+                elseif ($Center -ceq 'Magenta') { $brush = [System.Drawing.Brushes]::Magenta }
+                elseif ($Center -ceq 'Cyan') { $brush = [System.Drawing.Brushes]::Cyan }
+                elseif ($Center -ceq 'Orange') { $brush = [System.Drawing.Brushes]::Orange }
+                elseif ($Center -ceq 'Red') { $brush = [System.Drawing.Brushes]::Red }
+                else { throw "Unknown test center: $Center" }
+                $g.FillRectangle($brush, 427, 280, 426, 240)
+            }
+            if ($null -ne $tag) { Paint-MiraxTag $g $tag }
+        } finally { $g.Dispose() }
+        $b.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally { $b.Dispose() }
+}
+
+function Edit-MiraxCopy($Src, $Dst, [scriptblock]$Edit) {
+    $b = [System.Drawing.Bitmap]::FromFile($Src)
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($b)
+        try { & $Edit $g } finally { $g.Dispose() }
+        $b.Save($Dst, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally { $b.Dispose() }
+}
+
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("mirax-picture-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $full = $sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes('TEST:7')) }
+    finally { $sha.Dispose() }
+    $tag8 = New-Object byte[] 8
+    [Array]::Copy($full, 0, $tag8, 0, 8)
+    $expectedHex = [Convert]::ToHexString($tag8).ToLowerInvariant()
+    Assert-Equal $expectedHex 'e9976b12551a4dd4' 'known tag vector TEST:7'
+
+    $whiteTag = Join-Path $tmp 'white-tag.png'
+    Save-MiraxBase $whiteTag 'White' $tag8
+    $r = Measure-MiraxPicture -Path $whiteTag -SourceWidth 1280 -SourceHeight 720
+    Assert-Equal $r.CornersIntact $true 'base tagged corners intact'
+    Assert-Equal $r.CenterColor 'White' 'base tagged center'
+    Assert-Equal $r.MarkerHex $expectedHex 'base tagged marker'
+
+    $blackFlat = Join-Path $tmp 'black-flat.png'
+    Save-MiraxBase $blackFlat 'Black' $null
+    $blackFlat2 = Join-Path $tmp 'black-flat2.png'
+    Save-MiraxBase $blackFlat2 'Black' $null
+    $a = Measure-MiraxPicture -Path $blackFlat -SourceWidth 1280 -SourceHeight 720
+    $c = Measure-MiraxPicture -Path $blackFlat2 -SourceWidth 1280 -SourceHeight 720
+    Assert-Equal $a.CenterColor 'Black' '[stale] first black capture'
+    Assert-Equal $c.CenterColor 'Black' '[stale] second black capture'
+    Assert-Equal $a.CornersIntact $true '[stale] corners intact'
+    Assert-Equal $a.MarkerHex $null '[stale] untagged marker null'
+    Assert-Equal ($a.PSObject.Properties.Name -join ',') 'CenterColor,CornersIntact,MarkerHex' '[stale] scalars only, never progression'
+
+    foreach ($cn in @('Magenta', 'Cyan', 'Orange')) {
+        $p = Join-Path $tmp ("center-$cn.png")
+        Save-MiraxBase $p $cn $null
+        $rr = Measure-MiraxPicture -Path $p -SourceWidth 1280 -SourceHeight 720
+        Assert-Equal $rr.CenterColor $cn "synthetic center $cn"
+        Assert-Equal $rr.CornersIntact $true "synthetic center $cn corners untouched"
+        Assert-Equal $rr.MarkerHex $null "synthetic center $cn marker null"
+    }
+
+    $redCenter = Join-Path $tmp 'center-red.png'
+    Save-MiraxBase $redCenter 'Red' $null
+    $r = Measure-MiraxPicture -Path $redCenter -SourceWidth 1280 -SourceHeight 720
+    Assert-Equal $r.CenterColor 'unknown' '[unknown] corner-red center is unknown'
+    Assert-Equal $r.CornersIntact $true '[unknown] corners untouched'
+
+    # [crop-outer] genuine outer strip clipped, most color left.
+    $cropOuter = Join-Path $tmp 'crop-outer.png'
+    Edit-MiraxCopy $whiteTag $cropOuter { param($g) $g.FillRectangle([System.Drawing.Brushes]::Black, 0, 40, 40, 120) }
+    $r = Measure-MiraxPicture -Path $cropOuter -SourceWidth 1280 -SourceHeight 720
+    Assert-Equal $r.CornersIntact $false '[crop-outer] clipped outer strip fails intact'
+    Assert-Equal $r.CenterColor 'White' '[crop-outer] center stays measurable'
+
+    # [crop-inner] genuine shrunk corner, most color left.
+    $cropInner = Join-Path $tmp 'crop-inner.png'
+    Edit-MiraxCopy $whiteTag $cropInner { param($g) $g.FillRectangle([System.Drawing.Brushes]::Black, 170, 40, 43, 120) }
+    $r = Measure-MiraxPicture -Path $cropInner -SourceWidth 1280 -SourceHeight 720
+    Assert-Equal $r.CornersIntact $false '[crop-inner] shrunk corner fails intact'
+    Assert-Equal $r.CenterColor 'White' '[crop-inner] center stays measurable'
+
+    # [misorientation] 180-degree rotation swaps every corner color.
+    $whiteFlat = Join-Path $tmp 'white-flat.png'
+    Save-MiraxBase $whiteFlat 'White' $null
+    $rot = Join-Path $tmp 'rot180.png'
+    $b = [System.Drawing.Bitmap]::FromFile($whiteFlat)
+    try {
+        $b.RotateFlip([System.Drawing.RotateFlipType]::Rotate180FlipNone)
+        $b.Save($rot, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally { $b.Dispose() }
+    $r = Measure-MiraxPicture -Path $rot -SourceWidth 1280 -SourceHeight 720
+    Assert-Equal $r.CornersIntact $false '[misorientation] rotated corners fail intact'
+    Assert-Equal $r.CenterColor 'White' '[misorientation] center stays measurable'
+
+    # [tag-gray] one gray cell is unreadable, not a hex value.
+    $grayTag = Join-Path $tmp 'tag-gray.png'
+    Edit-MiraxCopy $whiteTag $grayTag {
+        param($g)
+        $gb = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(128, 128, 128))
+        try { $g.FillRectangle($gb, 320, 130, 40, 22) }
+        finally { $gb.Dispose() }
+    }
+    $r = Measure-MiraxPicture -Path $grayTag -SourceWidth 1280 -SourceHeight 720
+    Assert-Equal $r.MarkerHex $null '[tag-gray] gray cell is null'
+    Assert-Equal $r.CenterColor 'White' '[tag-gray] center independent of marker'
+    Assert-Equal $r.CornersIntact $true '[tag-gray] corners independent of marker'
+
+    # [unsupported] tiny capture cannot carry the pattern.
+    $tiny = Join-Path $tmp 'tiny.png'
+    $b = New-Object System.Drawing.Bitmap(32, 32)
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($b)
+        try { $g.Clear([System.Drawing.Color]::Black) }
+        finally { $g.Dispose() }
+        $b.Save($tiny, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally { $b.Dispose() }
+    $r = Measure-MiraxPicture -Path $tiny -SourceWidth 1280 -SourceHeight 720
+    Assert-Equal $r.CenterColor $null '[unsupported] tiny center is null'
+    Assert-Equal $r.CornersIntact $null '[unsupported] tiny corners are null'
+    Assert-Equal $r.MarkerHex $null '[unsupported] tiny marker is null'
+
+    # Missing file is a caller error, not a measurement.
+    $missing = Join-Path $tmp 'nope.png'
+    $err = try { Measure-MiraxPicture -Path $missing -SourceWidth 1280 -SourceHeight 720; 'no-throw' } catch { $_.Exception.Message }
+    Assert-Equal $err "Picture file not found: $missing" 'missing file throws'
+
+    if (-not [string]::IsNullOrEmpty($Fixtures)) {
+        if (-not (Test-Path -LiteralPath $Fixtures)) {
+            Write-Host "FAIL: missing -Fixtures directory $Fixtures"
+            $script:failures++
+        } else {
+            $expectedCenter = [ordered]@{
+                'wink-panel/phone-1.png'   = 'Black'
+                'wink-panel/phone-2.png'   = 'Black'
+                'wink-panel/phone-3.png'   = 'Black'
+                'wink-panel/phone-4.png'   = 'Black'
+                'wink-panel/phone-5.png'   = 'Black'
+                'wink-windows/phone-1.png' = 'Black'
+                'wink-windows/phone-2.png' = 'White'
+                'wink-windows/phone-3.png' = 'Black'
+                'wink-windows/phone-4.png' = 'Magenta'
+                'wink-windows/phone-5.png' = 'Black'
+                'wink-ready/phone-1.png'   = 'Black'
+                'wink-ready/phone-2.png'   = 'Black'
+                'wink-ready/phone-3.png'   = 'Cyan'
+                'wink-ready/phone-4.png'   = 'White'
+                'wink-ready/phone-5.png'   = 'Cyan'
+            }
+            foreach ($name in $expectedCenter.Keys) {
+                $rr = Measure-MiraxPicture -Path (Join-Path $Fixtures $name) -SourceWidth 1280 -SourceHeight 720
+                Assert-Equal $rr.CornersIntact $true "real $name corners intact"
+                Assert-Equal $rr.CenterColor $expectedCenter[$name] "real $name center"
+                Assert-Equal $rr.MarkerHex $null "real $name marker null (untagged)"
+            }
+        }
+    } else {
+        Write-Host 'SKIP: raw captures (pass -Fixtures <dir> to check)'
+    }
+} finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -Recurse -Force -LiteralPath $tmp }
+}
+
+if ($script:failures -gt 0) {
+    Write-Host "FAIL: $script:failures assertion(s) failed"
+    exit 1
+}
+Write-Host 'PASS: all Measure-MiraxPicture cases passed'
+exit 0

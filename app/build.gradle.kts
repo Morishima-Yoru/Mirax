@@ -87,3 +87,13 @@ dependencies {
     androidTestImplementation("com.google.truth:truth:1.4.4")
     androidTestImplementation("junit:junit:4.13.2")
 }
+
+tasks.register<JavaExec>("replayTier2") {
+    // Reuse the test inputs without depending on test execution.
+    classpath(tasks.named<Test>("testDebugUnitTest").get().classpath)
+    mainClass.set("me.trinitrix.mirax.wfd.rtsp.Tier2ReplayKt")
+    val record = providers.gradleProperty("tier2Record")
+    argumentProviders.add(org.gradle.process.CommandLineArgumentProvider {
+        listOf(record.orNull ?: throw GradleException("Pass -Ptier2Record=<absolute file>"))
+    })
+}

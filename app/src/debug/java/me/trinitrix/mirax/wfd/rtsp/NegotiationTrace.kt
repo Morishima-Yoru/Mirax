@@ -228,6 +228,7 @@ private class Observation(val order: Int, val elapsedNs: Long, val sample: AvcSa
         addProperty("timeScale", sample.timeScale)
         addProperty("fixedFrameRate", sample.fixedFrameRate)
         addProperty("picStructPresent", sample.picStructPresent)
+        sample.picStruct?.let { addProperty("picStruct", it) }
         addProperty("nominalHz", sample.nominalHz)
     }
 }
