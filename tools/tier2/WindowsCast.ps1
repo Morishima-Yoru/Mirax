@@ -66,36 +66,7 @@ function Invoke-UniqueCastTarget {
     return 'Dispatched'
 }
 
-function Invoke-MiraxCastTarget {
-    <#
-    .SYNOPSIS
-        Initiates Cast to one booked sink from an exclusive interactive Windows 11 session.
-    .DESCRIPTION
-        The caller must keep the desktop exclusive and unlocked, with Settings and Control Center closed.
-        By default Display Settings must expose the enabled, visible Connect control under Multiple displays.
-        An explicit picker opener replaces only that launch step. Neither path retries or selects by position.
-        Supply the owner-confirmed booking, the independently verified actual device serial, and the exact sink name.
-        Dispatched means the Cast row was invoked, not that the sink accepted or connected.
-        The caller controls the session, confirms the connection, and owns Cast teardown.
-    .PARAMETER Reservation
-        One trusted hashtable with nonblank Host, Serial, and SinkName strings and Start/End DateTimeOffset values.
-        The current time must be in the booking's [Start, End) interval.
-    .PARAMETER OpenPicker
-        Trusted operator code that opens only the native Cast picker, e.g. authorized Win+K.
-        It must throw on failure. Its output cannot supply a target or replace UI verification.
-    .EXAMPLE
-        Invoke-MiraxCastTarget -Reservation $trustedBooking -ActualSerial $actualSerial -TargetName $assignedSink
-    #>
-    param(
-        [Parameter(Mandatory)] [object] $Reservation,
-        [Parameter(Mandatory)] [object] $ActualSerial,
-        [Parameter(Mandatory)] [object] $TargetName,
-        [ValidateNotNull()] [scriptblock] $OpenPicker
-    )
-
-    $ErrorActionPreference = 'Stop'
-    $booking = Copy-MiraxCastBooking $Reservation $ActualSerial $TargetName
-    if (-not $IsWindows -or -not [Environment]::UserInteractive) { throw 'An interactive Windows session is required.' }
+function Initialize-MiraxCastWindows {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     if (-not ('MiraxCastWindows' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -149,6 +120,39 @@ public static class MiraxCastWindows {
 }
 '@
     }
+}
+
+function Invoke-MiraxCastTarget {
+    <#
+    .SYNOPSIS
+        Initiates Cast to one booked sink from an exclusive interactive Windows 11 session.
+    .DESCRIPTION
+        The caller must keep the desktop exclusive and unlocked, with Settings and Control Center closed.
+        By default Display Settings must expose the enabled, visible Connect control under Multiple displays.
+        An explicit picker opener replaces only that launch step. Neither path retries or selects by position.
+        Supply the owner-confirmed booking, the independently verified actual device serial, and the exact sink name.
+        Dispatched means the Cast row was invoked, not that the sink accepted or connected.
+        The caller controls the session, confirms the connection, and owns Cast teardown.
+    .PARAMETER Reservation
+        One trusted hashtable with nonblank Host, Serial, and SinkName strings and Start/End DateTimeOffset values.
+        The current time must be in the booking's [Start, End) interval.
+    .PARAMETER OpenPicker
+        Trusted operator code that opens only the native Cast picker, e.g. authorized Win+K.
+        It must throw on failure. Its output cannot supply a target or replace UI verification.
+    .EXAMPLE
+        Invoke-MiraxCastTarget -Reservation $trustedBooking -ActualSerial $actualSerial -TargetName $assignedSink
+    #>
+    param(
+        [Parameter(Mandatory)] [object] $Reservation,
+        [Parameter(Mandatory)] [object] $ActualSerial,
+        [Parameter(Mandatory)] [object] $TargetName,
+        [ValidateNotNull()] [scriptblock] $OpenPicker
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $booking = Copy-MiraxCastBooking $Reservation $ActualSerial $TargetName
+    if (-not $IsWindows -or -not [Environment]::UserInteractive) { throw 'An interactive Windows session is required.' }
+    Initialize-MiraxCastWindows
 
     $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $windows = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)

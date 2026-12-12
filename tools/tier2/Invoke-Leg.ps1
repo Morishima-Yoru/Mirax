@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][string]$SourceHost,
     [Parameter(Mandatory)][ValidateSet('Panel','Windows')][string]$EndPath,
     [switch]$AudioProbe,
+    [switch]$InspectInput,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
@@ -16,10 +17,12 @@ $Pattern = "$PSScriptRoot/Show-Tier2Pattern.ps1"
 . "$PSScriptRoot/Measure-Link.ps1"
 . "$PSScriptRoot/ConnectedCast.ps1"
 . "$PSScriptRoot/Retained.ps1"
+if ($InspectInput -and ($AudioProbe -or $EndPath -ne 'Panel')) { throw 'InspectInput requires the first leg without audio' }
 $dir = (New-Item -ItemType Directory -Path $RunDir -ErrorAction Stop).FullName
 $pkg = 'me.trinitrix.mirax'
 $actual = adb -s $Serial get-serialno
 if ($LASTEXITCODE -or $actual -cne $Serial -or $Serial -notmatch '^[A-Za-z0-9]+$' -or $AppPid -le 0) { throw 'Unexpected sink' }
+$legClock = [Diagnostics.Stopwatch]::StartNew()
 $start = [DateTimeOffset]::UtcNow
 $booking = @{Host=$SourceHost; Serial=$Serial; SinkName=$SinkName; Start=$start; End=$start.AddMinutes(6)}
 $castArgs = @{Reservation=$booking; ActualSerial=$actual; TargetName=$SinkName}
@@ -38,16 +41,24 @@ function Ui($Step) {
     uv run --offline --no-project --python 3.14 --with uiautomator2==3.10.2 python "$PSScriptRoot/sink_ui.py" $Serial $AppPid $SinkName $Step | Tee-Object -FilePath "$dir/$Step.jsonl"
     if ($LASTEXITCODE) { throw "Sink action not confirmed: $Step" }
 }
-function Topology($Step) {
-    $lines = pwsh -NoProfile -NonInteractive -File $Pattern -Inspect
-    $rc = $LASTEXITCODE
+function Topology($Step, $Budget = $null) {
+    if ($Budget) {
+        $lines = Invoke-MiraxInputRead $Budget pwsh @('-NoProfile','-NonInteractive','-File',$Pattern,'-Inspect') @(0,2)
+    } else {
+        $lines = pwsh -NoProfile -NonInteractive -File $Pattern -Inspect
+    }
     $lines > "$dir/$Step-topology.log"
-    if ($rc -notin 0,2 -or !($lines -match '^TOPO ') -or !($lines -match '^VERDICT ')) { throw 'Missing topology' }
+    if ((!$Budget -and $LASTEXITCODE -notin 0,2) -or !($lines -match '^TOPO ') -or !($lines -match '^VERDICT ')) {
+        throw [IO.IOException]::new('Missing topology')
+    }
     return $lines
 }
-function DeviceState {
+function DeviceState($Budget = $null) {
     $at = Utc
-    $raw = Sink 'pidof me.trinitrix.mirax; dumpsys window displays | grep -E "Display: mDisplayId=|mCurrentFocus=| mRotation=| cur="; dumpsys wifip2p | grep -E "^mWifiP2pInfo|^mGroup null|^curState="; ip -4 -o addr show | grep -E " p2p[^ ]* +inet " || true'
+    $query = 'pidof me.trinitrix.mirax; dumpsys window displays | grep -E "Display: mDisplayId=|mCurrentFocus=| mRotation=| cur="; dumpsys wifip2p | grep -E "^mWifiP2pInfo|^mGroup null|^curState="; ip -4 -o addr show | grep -E " p2p[^ ]* +inet " || true'
+    $raw = if ($Budget) {
+        ((Invoke-MiraxInputRead $Budget adb @('-s',$Serial,'shell',$query)) -join "`n").Trim()
+    } else { Sink $query }
     [pscustomobject]@{Start=$at;End=(Utc);Device=$raw} | ConvertTo-Json -Compress >> "$dir/sink.jsonl"
     if (($raw -split "`n")[0] -cne [string]$AppPid) { throw 'Application process changed' }
     return $raw
@@ -56,21 +67,26 @@ function MarkClock($Tag) {
     $batch = @(Measure-MiraxClock $Serial $Tag)
     $batch | ForEach-Object { $_ | ConvertTo-Json -Compress >> "$dir/clock.jsonl" }
 }
-function Snapshot($Tag) {
-    $sample = Get-MiraxLink -Peer $peer
+function Snapshot($Tag, $Budget = $null) {
+    $sample = if ($Budget) {
+        Invoke-MiraxInputRead $Budget pwsh @('-NoProfile','-NonInteractive','-CommandWithArgs',
+            '. $args[0]; Get-MiraxLink -Peer $args[1] | ConvertTo-Json -Depth 5 -Compress',
+            "$PSScriptRoot/Measure-Link.ps1",$peer) | ConvertFrom-Json -DateKind String
+    } else { Get-MiraxLink -Peer $peer }
     [pscustomobject]@{Step=$Tag;Sample=$sample} | ConvertTo-Json -Depth 6 -Compress >> "$dir/links.jsonl"
     return $sample
 }
 $script:bound = $null
 $script:phase = 'preflight'
 $check = {
+    param($Budget = $null)
     Assert-MiraxCastBookingCurrent $booking
-    $live = DeviceState
+    $live = DeviceState $Budget
     if ($live -notmatch 'mCurrentFocus=Window\{[^\n]+ u0 me\.trinitrix\.mirax/(me\.trinitrix\.mirax)?\.ui\.projection\.PictureActivity\}' -or
         !$live.Contains("groupFormed: true isGroupOwner: false groupOwnerIpAddress: $origin`n") -or
         !$live.Contains("inet $peer/") -or $live -notmatch 'curState=GroupCreatedState') { throw 'No live assigned picture' }
     $null = Get-MiraxDisplay $live
-    $sample = Snapshot $script:phase
+    $sample = Snapshot $script:phase $Budget
     $script:bound = Confirm-ProjectionFlow $sample $origin $dispatch $script:bound
 }
 $peer = $null
@@ -86,6 +102,11 @@ try {
     $pre = Topology before
     if (!($pre -match '^VERDICT result=FAIL reason=no-miracast-path ') -or ($pre -match ' tech=15 ') -or
         @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.LocalPort -eq 7236 -and $_.State -notin 'Listen','Closed','TimeWait','DeleteTCB' }).Count) { throw 'Another projection may exist' }
+    if ($InspectInput) {
+        . "$PSScriptRoot/PointerRoute.ps1"
+        $beforeRoutes = @(Get-MiraxPointerRoutes)
+        [ordered]@{Utc=(Utc);Routes=$beforeRoutes} | ConvertTo-Json -Depth 5 > "$dir/input-disconnected.json"
+    }
     $nonce = [Guid]::NewGuid().ToString('N')
     $nonce > "$dir/nonce.txt"
     Sink "run-as $pkg sh -c 'umask 077; mkdir -p cache/mirax-tier2 && test ! -L cache/mirax-tier2 && printf %s $nonce > cache/mirax-tier2/nonce && sha256sum cache/mirax-tier2/nonce'" > "$dir/marker.sha256"
@@ -165,6 +186,53 @@ try {
         Start-Sleep -Milliseconds 200
     } while ([DateTimeOffset]::UtcNow -lt $settle)
     if (!$verified) { throw 'Landscape not verified' }
+    if ($InspectInput) {
+        $script:phase = 'input-route'
+        $guard = @{Count=0;Attempted=$false;Restored=$false;Lost=$false;Restoring=$false;Failure=$null;
+            EndUtc=$booking.End;Clock=$legClock;BudgetMs=($booking.End - $start).TotalMilliseconds}
+        $inputCheck = {
+            Invoke-MiraxInputCheck $guard {
+                Assert-MiraxCastBookingCurrent $booking
+                $guard.Count++
+                $current = Topology "input-$($guard.Count)" $guard
+                $null = Get-MiraxInputScreen $current $expectedScreen $screenBinding
+                & $check $guard
+            }
+        }
+        try {
+            $screenBinding = Get-MiraxInputScreen $top $expectedScreen
+            Invoke-MiraxInputProbe $inspection $booking.End -SetConsent {
+                param($operation,$mark)
+                $guard.Restoring = $operation -ceq 'InputOff'
+                $receipt = Invoke-MiraxConnectedCast @castArgs -Connection $inspection -Action $operation `
+                    -InputBudget $guard -CheckLink $inputCheck -OnDispatch {
+                        if (!(Get-MiraxInputWait $guard)) { throw 'Input: outside consent budget' }
+                        & $mark
+                        if ($operation -ceq 'InputOn') { $guard.Attempted = $true }
+                    }
+                $receipt | ConvertTo-Json -Depth 4 | Out-File -NoClobber "$dir/$operation.json"
+                if ($receipt.Status -cnotin 'Verified','AlreadySet' -or $receipt.ObservedUibcState -cne $operation.Substring(5)) {
+                    throw 'Input: unconfirmed Windows permission'
+                }
+                if ($operation -ceq 'InputOff') { $guard.Restored = $true }
+            } -Observe {
+                param($step)
+                & $inputCheck
+                $devices = @(Invoke-MiraxInputRead $guard pwsh @('-NoProfile','-NonInteractive','-CommandWithArgs',
+                    '. $args[0]; ConvertTo-Json -InputObject @(Get-MiraxPointerRoutes) -Compress',
+                    "$PSScriptRoot/PointerRoute.ps1") | ConvertFrom-Json)
+                $at = Utc
+                $mapped = Test-MiraxPointerMapping -Routes $devices -Screen $screenBinding.Screen `
+                    -Left $screenBinding.Left -Top $screenBinding.Top -Width $screenBinding.Width -Height $screenBinding.Height
+                [ordered]@{Utc=$at;Nonce=$nonce;Target=$screenBinding;Routes=$devices;Mapped=$mapped} |
+                    ConvertTo-Json -Depth 5 | Out-File -NoClobber "$dir/input-$step.json"
+            }
+        } catch {
+            "utc=$(Utc) check=$($guard.Failure) error=$($_.Exception.Message)" | Out-File -NoClobber "$dir/input-error.log"
+            if ($guard.Lost -or ($guard.Attempted -and !$guard.Restored)) { throw }
+            & $check
+        }
+    }
     $script:phase = 'pattern'
     Add-Type -AssemblyName System.Windows.Forms
     if ([MiraxCastShortcut]::PatternWindow() -ne [IntPtr]::Zero) { throw 'Competing marker window' }

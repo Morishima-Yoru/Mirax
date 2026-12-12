@@ -1,5 +1,7 @@
 using namespace System.Windows.Automation
 
+$script:miraxConnectedCastInspections = [Runtime.CompilerServices.ConditionalWeakTable[System.Management.Automation.PSPropertyInfo, object]]::new()
+
 function Resolve-MiraxConnectedCastAction {
     param([string] $Action, [string] $TargetName, [string] $ConnectedLabel, [string[]] $Selection,
         [object[]] $Modes, [object[]] $DisconnectButtons)
@@ -58,6 +60,141 @@ function Assert-MiraxIdlePickerBinding($Booking, $Connection, [int] $SessionId, 
         -not [string]::Equals($Owner.Path, $Connection.OwnerPath, [StringComparison]::OrdinalIgnoreCase) -or
         $Owner.StartUtc -ne $Connection.OwnerStartUtc)) {
         throw 'The foreground Cast pane does not match the earlier inspection.'
+    }
+}
+
+function Register-MiraxConnectedCastInspection($Booking, $Summary) {
+    # A note property survives pipeline wrapping but is not shared with copies or serialization.
+    $script:miraxConnectedCastInspections.Add($Summary.PSObject.Properties['UibcToggleState'], @{
+        Start = $Booking.Start; End = $Booking.End; Summary = $Summary.PSObject.Copy()
+    })
+}
+
+function Get-MiraxOriginalCastInspection($Booking, $Connection, [int] $SessionId) {
+    $key = if ($null -ne $Connection) { $Connection.PSObject.Properties['UibcToggleState'] }
+    $record = $null
+    if ($null -eq $key -or -not $script:miraxConnectedCastInspections.TryGetValue($key, [ref] $record) -or
+        $record.Start -ne $Booking.Start -or $record.End -ne $Booking.End) {
+        throw 'Cast consent requires the original in-process Inspect for this booking.'
+    }
+    Assert-MiraxIdlePickerBinding $Booking $record.Summary $SessionId
+    return $record.Summary
+}
+
+function Assert-MiraxConnectedConsentBinding($Inspection, $Summary) {
+    if (-not [string]::Equals($Inspection.SelectedMode, '延伸', [StringComparison]::Ordinal) -or
+        -not [string]::Equals($Summary.SelectedMode, $Inspection.SelectedMode, [StringComparison]::Ordinal)) {
+        throw 'Cast consent requires the original extended mode.'
+    }
+    foreach ($field in 'Host', 'Serial', 'TargetName', 'SessionId', 'ControlCenterHandle', 'InputSiteHandle', 'OwnerId',
+        'OwnerPath', 'OwnerStartUtc', 'PageRuntimeId', 'ConnectedDeviceName', 'ConnectedRuntimeId', 'ModeListRuntimeId',
+        'SelectedModeRuntimeId', 'UibcRuntimeId') {
+        if (-not [object]::Equals($Inspection.$field, $Summary.$field)) {
+            throw "The original Cast consent binding changed ($field)."
+        }
+    }
+}
+
+function Get-MiraxConnectedConsentReadback($InputBudget, $Booking) {
+    # The worker receives only booking data and returns an observation, never an inspection credential.
+    $program = @'
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+. "$($args[0])/WindowsCast.ps1"
+. "$($args[0])/ConnectedCast.ps1"
+. "$($args[0])/Retained.ps1"
+$culture = [Globalization.CultureInfo]::InvariantCulture
+$reservation = @{
+    Host = $args[1]; Serial = $args[2]; SinkName = $args[3]
+    Start = [DateTimeOffset]::ParseExact($args[4], 'o', $culture)
+    End = [DateTimeOffset]::ParseExact($args[5], 'o', $culture)
+}
+$booking = Copy-MiraxCastBooking $reservation $reservation.Serial $reservation.SinkName
+Initialize-MiraxCastWindows
+Assert-MiraxConnectedCastReady
+Initialize-CastShortcut
+$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+Assert-MiraxConnectedCastConsole $booking $session
+[System.Management.Automation.PSSerializer]::Serialize((Get-MiraxConnectedState $booking $session Inspect -Consent).Summary)
+'@
+    $lines = Invoke-MiraxInputRead $InputBudget pwsh @('-NoProfile', '-NonInteractive', '-STA', '-CommandWithArgs', $program,
+        $PSScriptRoot, $Booking.Host, $Booking.Serial, $Booking.SinkName, $Booking.Start.ToString('o'), $Booking.End.ToString('o'))
+    try { return [System.Management.Automation.PSSerializer]::Deserialize(($lines -join "`n")) }
+    catch { throw [IO.IOException]::new('Input: invalid Cast consent observation') }
+}
+
+function Invoke-MiraxConnectedCastConsent([string] $Action, $Booking, $Inspection, $InputBudget, [scriptblock] $ReadState,
+    [scriptblock] $CheckLink, [scriptblock] $OnDispatch) {
+    if ($null -eq $InputBudget) { throw 'Cast consent requires an input observation budget.' }
+    if ($InputBudget.Lost -or ($InputBudget.Failure -and -not $InputBudget.Restoring)) { throw 'Input: projection not verified' }
+    $initial = (& $ReadState).Summary
+    Assert-MiraxConnectedConsentBinding $Inspection $initial
+    if ($Inspection.UibcToggleState -cnotin 'On', 'Off' -or $initial.UibcToggleState -cnotin 'On', 'Off') {
+        throw 'Cast consent state is not On or Off.'
+    }
+    if ($Action -eq 'InputOn' -and $Inspection.UibcToggleState -ceq 'Off' -and $initial.UibcToggleState -cne 'Off') {
+        throw 'Cast consent changed since the original inspection.'
+    }
+
+    Assert-MiraxCastBookingCurrent $Booking
+    $null = & $CheckLink
+    $current = & $ReadState
+    $summary = $current.Summary
+    Assert-MiraxConnectedConsentBinding $Inspection $summary
+    if ($summary.UibcToggleState -cne $initial.UibcToggleState) { throw 'Cast consent state changed before dispatch.' }
+    $summary | Add-Member -NotePropertyName ObservedUibcState -NotePropertyValue $null
+    $summary.Action = $Action
+    $desired = if ($Action -eq 'InputOn') { 'On' } else { 'Off' }
+    Assert-MiraxCastBookingCurrent $Booking
+    if ($summary.UibcToggleState -ceq $desired) {
+        $summary.ObservedUibcState = $summary.UibcToggleState
+        $summary.Status = 'AlreadySet'
+        return $summary
+    }
+
+    if ($Action -eq 'InputOn' -and ($InputBudget.Restoring -or -not (Get-MiraxInputWait $InputBudget))) {
+        throw [TimeoutException]::new('Input: no consent readback time')
+    }
+    $summary.Status = 'DispatchUnconfirmed'
+    try {
+        try {
+            $summary.DispatchBeginUtc = [DateTimeOffset]::UtcNow
+            if ($null -ne $OnDispatch) { & $OnDispatch *> $null }
+            $current.Toggle.Toggle()
+        } finally {
+            $summary.DispatchReturnUtc = [DateTimeOffset]::UtcNow
+        }
+        Assert-MiraxCastBookingCurrent $Booking
+        $null = & $CheckLink
+        $observed = if ($Action -eq 'InputOn') {
+            Invoke-MiraxInputCheck $InputBudget {
+                $sample = Get-MiraxConnectedConsentReadback $InputBudget $Booking
+                Assert-MiraxIdlePickerBinding $Booking $sample $Inspection.SessionId
+                Assert-MiraxConnectedConsentBinding $Inspection $sample
+                $sample
+            }
+        } else {
+            $sample = (& $ReadState).Summary
+            Assert-MiraxConnectedConsentBinding $Inspection $sample
+            $sample
+        }
+        $summary.ObservedUibcState = $observed.UibcToggleState
+        if ($summary.ObservedUibcState -cne $desired) { throw 'Cast consent readback did not match.' }
+    } catch {
+        $diagnostic = $summary | Select-Object Action, Status, SelectedMode, UibcToggleState, ObservedUibcState,
+            DispatchBeginUtc, DispatchReturnUtc
+        Write-Host ('MiraxConnectedCastDispatch ' + ($diagnostic | ConvertTo-Json -Compress))
+        throw 'Cast consent dispatch is unconfirmed; reconcile the original connection.'
+    }
+    $summary.Status = 'Verified'
+    return $summary
+}
+
+function Assert-MiraxConnectedCastConsole($Booking, [int] $SessionId) {
+    Assert-MiraxCastBookingCurrent $Booking
+    if ([MiraxCastShortcut]::WTSGetActiveConsoleSessionId() -ne $SessionId -or
+        (Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -ieq 'LogonUI' -and $_.SessionId -eq $SessionId })) {
+        throw 'The inspected Cast picker is not on the active unlocked console.'
     }
 }
 
@@ -168,6 +305,93 @@ function Get-MiraxCastPage($Booking, $Native, [switch] $RequireUnique) {
     return $page
 }
 
+function Get-MiraxConnectedRuntimeId($Booking, $Element) {
+    Assert-MiraxCastBookingCurrent $Booking
+    $key = $Element.GetRuntimeId() -join ':'
+    if (-not $key) { throw 'A Cast control has no runtime identity.' }
+    return $key
+}
+
+function Get-MiraxConnectedSelection($Booking, $List) {
+    Assert-MiraxCastBookingCurrent $Booking
+    foreach ($element in $List.GetCurrentPattern([SelectionPattern]::Pattern).Current.GetSelection()) {
+        Get-MiraxConnectedRuntimeId $Booking $element
+    }
+}
+
+function Get-MiraxConnectedState($Booking, [int] $SessionId, [string] $Action, [switch] $Consent) {
+    function Get-MiraxConnectedRow($Element) {
+        [pscustomobject] @{
+            Element = $Element
+            RuntimeId = Get-MiraxConnectedRuntimeId $Booking $Element
+            Name = Get-MiraxConnectedProperty $Booking $Element ([AutomationElement]::NameProperty)
+            Enabled = Get-MiraxConnectedProperty $Booking $Element ([AutomationElement]::IsEnabledProperty)
+        }
+    }
+
+    $native = Get-MiraxConnectedNative $Booking
+    $ownerId = $native.OwnerId
+    $owner = Get-MiraxCastSurfaceOwner $Booking $native $SessionId
+    $page = Get-MiraxCastPage $Booking $native -RequireUnique:$Consent
+    $label = Get-MiraxConnectedControl $Booking $page 'TextConnectedDeviceName' ([ControlType]::Text) $ownerId -RequireUnique:$Consent
+    $connectedName = Get-MiraxConnectedProperty $Booking $label ([AutomationElement]::NameProperty)
+    $list = Get-MiraxConnectedControl $Booking $page 'ListViewDisplaySwitch' ([ControlType]::List) $ownerId -RequireUnique:$Consent
+    $modeCondition = [PropertyCondition]::new([AutomationElement]::ControlTypeProperty, [ControlType]::ListItem)
+    $modes = @(Find-MiraxConnectedVisible $Booking $list $modeCondition $ownerId | ForEach-Object { Get-MiraxConnectedRow $_ })
+    $buttons = @()
+    if ($Action -eq 'Disconnect') {
+        $buttonCondition = [AndCondition]::new([Condition[]] @(
+            [PropertyCondition]::new([AutomationElement]::ControlTypeProperty, [ControlType]::Button),
+            [PropertyCondition]::new([AutomationElement]::NameProperty, '中斷連線')
+        ))
+        $buttons = @(Find-MiraxConnectedVisible $Booking $page $buttonCondition $ownerId | ForEach-Object { Get-MiraxConnectedRow $_ })
+    }
+    $plan = Resolve-MiraxConnectedCastAction -Action $Action -TargetName $Booking.SinkName -ConnectedLabel $connectedName `
+        -Selection @(Get-MiraxConnectedSelection $Booking $list) -Modes $modes -DisconnectButtons $buttons
+    $uibc = Get-MiraxConnectedControl $Booking $page 'UIBCEnabledCheckBox' ([ControlType]::CheckBox) $ownerId -RequireUnique:$Consent
+    Assert-MiraxCastBookingCurrent $Booking
+    $toggle = $uibc.GetCurrentPattern([TogglePattern]::Pattern)
+    if ($Consent) {
+        $enabled = Get-MiraxConnectedProperty $Booking $uibc ([AutomationElement]::IsEnabledProperty)
+        $bounds = Get-MiraxConnectedProperty $Booking $uibc ([AutomationElement]::BoundingRectangleProperty)
+        if ($toggle -isnot [TogglePattern] -or $enabled -isnot [bool] -or -not $enabled -or
+            $bounds.IsEmpty -or -not ($bounds.Width -gt 0 -and $bounds.Height -gt 0)) {
+            throw 'The Cast consent checkbox is not enabled, visible and toggleable.'
+        }
+    }
+    Assert-MiraxCastBookingCurrent $Booking
+    $toggleState = $toggle.Current.ToggleState
+    $uibcRuntimeId = Get-MiraxConnectedRuntimeId $Booking $uibc
+    $state = @{
+        Page = $page; List = $list; Plan = $plan; Toggle = $toggle
+        Summary = [pscustomobject] @{
+            Host = $Booking.Host; Serial = $Booking.Serial; TargetName = $Booking.SinkName; SessionId = $SessionId
+            ControlCenterHandle = $native.Handle.ToInt64(); InputSiteHandle = $native.Site.ToInt64()
+            OwnerId = $ownerId; OwnerPath = $owner.Path; OwnerStartUtc = $owner.StartUtc
+            PageRuntimeId = Get-MiraxConnectedRuntimeId $Booking $page
+            ConnectedDeviceName = $connectedName; ConnectedRuntimeId = Get-MiraxConnectedRuntimeId $Booking $label
+            ModeListRuntimeId = Get-MiraxConnectedRuntimeId $Booking $list
+            SelectedMode = $plan.Mode.Name; SelectedModeRuntimeId = $plan.Mode.RuntimeId
+            UibcToggleState = $toggleState.ToString(); UibcRuntimeId = $uibcRuntimeId
+            Action = $Action; Status = $plan.Status
+            ControlName = if ($Consent) { 'UIBCEnabledCheckBox' } elseif ($null -ne $plan.Control) { $plan.Control.Name }
+            ControlRuntimeId = if ($Consent) { $uibcRuntimeId } elseif ($null -ne $plan.Control) { $plan.Control.RuntimeId }
+            DispatchBeginUtc = $null; DispatchReturnUtc = $null
+        }
+    }
+    if ($Consent) {
+        Assert-MiraxConnectedCastConsole $Booking $SessionId
+        $freshNative = Get-MiraxConnectedNative $Booking
+        $freshOwner = Get-MiraxCastSurfaceOwner $Booking $freshNative $SessionId
+        Assert-MiraxIdlePickerBinding $Booking $state.Summary $SessionId $freshNative $freshOwner
+        if ($freshNative.Handle -ne [MiraxCastWindows]::GetForegroundWindow()) {
+            throw 'The Cast surface lost its foreground binding.'
+        }
+        Assert-MiraxCastBookingCurrent $Booking
+    }
+    return $state
+}
+
 function Invoke-MiraxConnectedCast {
     <#
     .SYNOPSIS
@@ -175,91 +399,45 @@ function Invoke-MiraxConnectedCast {
     .DESCRIPTION
         Run after Invoke-MiraxCastTarget in the same exclusive interactive PowerShell process.
         CheckLink must throw if the independently verified link identity is no longer current.
+        For InputOn and InputOff, load Retained.ps1. CheckLink must also verify the original extended output.
         Dispatched describes InvokePattern only, not the resulting topology or link state.
+    .PARAMETER Connection
+        Required for InputOn and InputOff: pass the original in-process Inspect result for this link.
+    .PARAMETER OnDispatch
+        Optional local no-I/O callback, called immediately before a consent Toggle attempt, never on a no-op.
+    .PARAMETER InputBudget
+        Required consent guard from Retained.ps1. Only the readback after InputOn uses a worker.
     #>
     param(
         [Parameter(Mandatory)] [object] $Reservation,
         [Parameter(Mandatory)] [string] $ActualSerial,
         [Parameter(Mandatory)] [string] $TargetName,
-        [Parameter(Mandatory)] [ValidateSet('Inspect', 'Extend', 'Disconnect')] [string] $Action,
-        [Parameter(Mandatory)] [scriptblock] $CheckLink
+        [Parameter(Mandatory)] [ValidateSet('Inspect', 'Extend', 'Disconnect', 'InputOn', 'InputOff')] [string] $Action,
+        [Parameter(Mandatory)] [scriptblock] $CheckLink,
+        [object] $Connection,
+        [scriptblock] $OnDispatch,
+        [object] $InputBudget
     )
 
     $ErrorActionPreference = 'Stop'
     $booking = Copy-MiraxCastBooking $Reservation $ActualSerial $TargetName
     Assert-MiraxConnectedCastReady
     $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
-
-    function Get-MiraxConnectedRuntimeId($Element) {
-        Assert-MiraxCastBookingCurrent $booking
-        $key = $Element.GetRuntimeId() -join ':'
-        if (-not $key) { throw 'A Cast control has no runtime identity.' }
-        return $key
+    if ($Action -in 'InputOn', 'InputOff') {
+        if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') { throw 'Cast consent requires the original interactive STA.' }
+        $originalInspection = Get-MiraxOriginalCastInspection $booking $Connection $sessionId
+        Initialize-CastShortcut
+        Assert-MiraxConnectedCastConsole $booking $sessionId
+        return Invoke-MiraxConnectedCastConsent -Action $Action -Booking $booking -Inspection $originalInspection -InputBudget $InputBudget -ReadState {
+            Get-MiraxConnectedState $booking $sessionId Inspect -Consent
+        } -CheckLink $CheckLink -OnDispatch $OnDispatch
     }
 
-    function Get-MiraxConnectedSelection($List) {
-        Assert-MiraxCastBookingCurrent $booking
-        foreach ($element in $List.GetCurrentPattern([SelectionPattern]::Pattern).Current.GetSelection()) {
-            Get-MiraxConnectedRuntimeId $element
-        }
-    }
-
-    function Get-MiraxConnectedRow($Element) {
-        [pscustomobject] @{
-            Element = $Element
-            RuntimeId = Get-MiraxConnectedRuntimeId $Element
-            Name = Get-MiraxConnectedProperty $booking $Element ([AutomationElement]::NameProperty)
-            Enabled = Get-MiraxConnectedProperty $booking $Element ([AutomationElement]::IsEnabledProperty)
-        }
-    }
-
-    function Get-MiraxConnectedState {
-        $native = Get-MiraxConnectedNative $booking
-        $ownerId = $native.OwnerId
-        $owner = Get-MiraxCastSurfaceOwner $booking $native $sessionId
-        $page = Get-MiraxCastPage $booking $native
-        $label = Get-MiraxConnectedControl $booking $page 'TextConnectedDeviceName' ([ControlType]::Text) $ownerId
-        $connectedName = Get-MiraxConnectedProperty $booking $label ([AutomationElement]::NameProperty)
-        $list = Get-MiraxConnectedControl $booking $page 'ListViewDisplaySwitch' ([ControlType]::List) $ownerId
-        $modeCondition = [PropertyCondition]::new([AutomationElement]::ControlTypeProperty, [ControlType]::ListItem)
-        $modes = @(Find-MiraxConnectedVisible $booking $list $modeCondition $ownerId | ForEach-Object { Get-MiraxConnectedRow $_ })
-        $buttons = @()
-        if ($Action -eq 'Disconnect') {
-            $buttonCondition = [AndCondition]::new([Condition[]] @(
-                [PropertyCondition]::new([AutomationElement]::ControlTypeProperty, [ControlType]::Button),
-                [PropertyCondition]::new([AutomationElement]::NameProperty, '中斷連線')
-            ))
-            $buttons = @(Find-MiraxConnectedVisible $booking $page $buttonCondition $ownerId | ForEach-Object { Get-MiraxConnectedRow $_ })
-        }
-        $plan = Resolve-MiraxConnectedCastAction -Action $Action -TargetName $booking.SinkName -ConnectedLabel $connectedName `
-            -Selection @(Get-MiraxConnectedSelection $list) -Modes $modes -DisconnectButtons $buttons
-        $uibc = Get-MiraxConnectedControl $booking $page 'UIBCEnabledCheckBox' ([ControlType]::CheckBox) $ownerId
-        Assert-MiraxCastBookingCurrent $booking
-        $toggleState = $uibc.GetCurrentPattern([TogglePattern]::Pattern).Current.ToggleState
-        return @{
-            Page = $page; List = $list; Plan = $plan
-            Summary = [pscustomobject] @{
-                Host = $booking.Host; Serial = $booking.Serial; TargetName = $booking.SinkName; SessionId = $sessionId
-                ControlCenterHandle = $native.Handle.ToInt64(); InputSiteHandle = $native.Site.ToInt64()
-                OwnerId = $ownerId; OwnerPath = $owner.Path; OwnerStartUtc = $owner.StartUtc
-                PageRuntimeId = Get-MiraxConnectedRuntimeId $page
-                ConnectedDeviceName = $connectedName; ConnectedRuntimeId = Get-MiraxConnectedRuntimeId $label
-                ModeListRuntimeId = Get-MiraxConnectedRuntimeId $list
-                SelectedMode = $plan.Mode.Name; SelectedModeRuntimeId = $plan.Mode.RuntimeId
-                UibcToggleState = $toggleState.ToString(); UibcRuntimeId = Get-MiraxConnectedRuntimeId $uibc
-                Action = $Action; Status = $plan.Status
-                ControlName = if ($null -ne $plan.Control) { $plan.Control.Name }
-                ControlRuntimeId = if ($null -ne $plan.Control) { $plan.Control.RuntimeId }
-                DispatchBeginUtc = $null; DispatchReturnUtc = $null
-            }
-        }
-    }
-
-    $initial = Get-MiraxConnectedState
+    $initial = Get-MiraxConnectedState $booking $sessionId $Action
     Assert-MiraxCastBookingCurrent $booking
     # Check the independent link just before the final UI binding, with no intervening input.
     $null = & $CheckLink
-    $current = Get-MiraxConnectedState
+    $current = Get-MiraxConnectedState $booking $sessionId $Action
     $summary = $current.Summary
     foreach ($field in $summary.PSObject.Properties.Name) {
         if (-not [object]::Equals($initial.Summary.$field, $summary.$field)) {
@@ -277,7 +455,7 @@ function Invoke-MiraxConnectedCast {
             -not [string]::Equals((Get-MiraxConnectedProperty $booking $control ([AutomationElement]::NameProperty)), $summary.ControlName, [StringComparison]::Ordinal)) {
             throw 'The bound Cast control is no longer enabled, visible and invokable.'
         }
-        $selected = @(Get-MiraxConnectedSelection $current.List)
+        $selected = @(Get-MiraxConnectedSelection $booking $current.List)
         $modeName = Get-MiraxConnectedProperty $booking $current.Plan.Mode.Element ([AutomationElement]::NameProperty)
         if ($selected.Count -ne 1 -or $selected[0] -cne $summary.SelectedModeRuntimeId -or
             -not [string]::Equals($modeName, $summary.SelectedMode, [StringComparison]::Ordinal)) {
@@ -285,7 +463,7 @@ function Invoke-MiraxConnectedCast {
         }
     }
     $label = Get-MiraxConnectedControl $booking $current.Page 'TextConnectedDeviceName' ([ControlType]::Text) $summary.OwnerId
-    if ((Get-MiraxConnectedRuntimeId $label) -cne $summary.ConnectedRuntimeId -or
+    if ((Get-MiraxConnectedRuntimeId $booking $label) -cne $summary.ConnectedRuntimeId -or
         -not [string]::Equals((Get-MiraxConnectedProperty $booking $label ([AutomationElement]::NameProperty)), $summary.ConnectedDeviceName, [StringComparison]::Ordinal)) {
         throw 'The bound Cast target changed before dispatch.'
     }
@@ -295,7 +473,10 @@ function Invoke-MiraxConnectedCast {
         throw 'The Cast surface lost its foreground binding.'
     }
     Assert-MiraxCastBookingCurrent $booking
-    if ($null -eq $invoke) { return $summary }
+    if ($null -eq $invoke) {
+        if ($Action -eq 'Inspect') { Register-MiraxConnectedCastInspection $booking $summary }
+        return $summary
+    }
 
     $summary.Status = 'DispatchUnconfirmed'
     try {
@@ -348,13 +529,6 @@ function Close-MiraxIdlePicker {
     }
 
     Initialize-CastShortcut
-    function Assert-MiraxIdlePickerConsole {
-        Assert-MiraxCastBookingCurrent $booking
-        if ([MiraxCastShortcut]::WTSGetActiveConsoleSessionId() -ne $sessionId -or
-            (Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -ieq 'LogonUI' -and $_.SessionId -eq $sessionId })) {
-            throw 'The inspected Cast picker is not on the active unlocked console.'
-        }
-    }
     function Assert-MiraxIdlePickerPage($Native) {
         $owner = Get-MiraxCastSurfaceOwner $booking $Native $sessionId
         Assert-MiraxIdlePickerBinding $booking $Connection $sessionId $Native $owner
@@ -367,7 +541,7 @@ function Close-MiraxIdlePicker {
         $null = Get-MiraxConnectedControl $booking $page 'ListViewDevices' ([ControlType]::List) $Native.OwnerId -RequireUnique
     }
 
-    Assert-MiraxIdlePickerConsole
+    Assert-MiraxConnectedCastConsole $booking $sessionId
     Assert-MiraxIdlePickerPage $native
     # 7236 is the Wi-Fi Display RTSP source port; reject pending and half-closed connections too.
     if (@(Get-NetTCPConnection -ErrorAction Stop | Where-Object {
@@ -376,7 +550,7 @@ function Close-MiraxIdlePicker {
 
     $native = Get-MiraxConnectedNative $booking
     Assert-MiraxIdlePickerPage $native
-    Assert-MiraxIdlePickerConsole
+    Assert-MiraxConnectedCastConsole $booking $sessionId
     $final = Get-MiraxConnectedNative $booking
     $owner = Get-MiraxCastSurfaceOwner $booking $final $sessionId
     Assert-MiraxIdlePickerBinding $booking $Connection $sessionId $final $owner

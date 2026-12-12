@@ -60,6 +60,122 @@ function Save-MiraxAudioReceipt($Dir, $Stimulus, $Target, $Nonce, [scriptblock]$
     & $AfterAudio
 }
 
+# Preserve the signed desktop origin. A matching resolution alone is not a display binding.
+function Get-MiraxInputScreen([string[]]$Topology, [string]$Screen, $Previous = $null) {
+    $verdict = @($Topology -cmatch '^VERDICT ')
+    $monitor = @($Topology -cmatch '^AUDIO_TARGET monitorSha256=[0-9a-f]{64}$')
+    $screens = @($Topology -cmatch '^SCREEN ')
+    if ($verdict.Count -ne 1 -or $monitor.Count -gt 1 -or $screens.Count -lt 2 -or
+        $verdict[0] -cnotmatch '^VERDICT result=CONFIRMED reason=ok miracastIdx=\d+ gdi=(\S+) screen=(\S+) primary=false count=(\d+) clone=no$' -or
+        $Matches[1] -cne $Screen -or $Matches[2] -cne $Screen -or [int]$Matches[3] -ne $screens.Count) {
+        throw 'Input: no unique extended monitor'
+    }
+    $rects = @{}
+    foreach ($line in $screens) {
+        if ($line -cnotmatch '^SCREEN name=(\S+) primary=(true|false) bounds=(-?\d+),(-?\d+),([1-9]\d*),([1-9]\d*) ' -or
+            $rects.ContainsKey($Matches[1]) -or ($Matches[1] -ceq $Screen -and $Matches[2] -ne 'false')) {
+            throw 'Input: ambiguous screen bounds'
+        }
+        $rects[$Matches[1]] = [Drawing.Rectangle]::new($Matches[3],$Matches[4],$Matches[5],$Matches[6])
+    }
+    $rect = $rects[$Screen]
+    if (!$rect) { throw 'Input: screen missing' }
+    foreach ($key in $rects.Keys) {
+        if ($key -cne $Screen -and $rect.IntersectsWith($rects[$key])) { throw 'Input: overlapping screen' }
+    }
+    $target = [ordered]@{Screen=$Screen;Left=$rect.Left;Top=$rect.Top;Width=$rect.Width;Height=$rect.Height}
+    if ($monitor.Count) { $target.MonitorSha256 = $monitor[0].Split('=')[1] }
+    if ($Previous) {
+        foreach ($key in $target.Keys) {
+            if ($target[$key] -cne $Previous[$key]) { throw 'Input: extended output changed' }
+        }
+    }
+    if (!$monitor.Count) { throw [IO.IOException]::new('Input: monitor identity unavailable') }
+    return $target
+}
+
+# Only the original Off repair may spend the last 45 seconds of the leg.
+function Get-MiraxInputWait($Guard) {
+    $wall = ($Guard.EndUtc - [DateTimeOffset]::UtcNow).TotalMilliseconds
+    $remaining = [Math]::Min($wall, [double]($Guard.BudgetMs - $Guard.Clock.ElapsedMilliseconds))
+    if (!$Guard.Restoring) { $remaining -= 45000 }
+    return [int][Math]::Floor([Math]::Clamp($remaining, 0.0, 8000.0))
+}
+
+function Start-MiraxInputRead([ValidateSet('pwsh','adb')]$Tool, [string[]]$Arguments) {
+    $exe = if ($Tool -eq 'pwsh') { "$PSHOME/pwsh.exe" } else { (Get-Command adb.exe -CommandType Application -TotalCount 1).Source }
+    $info = [Diagnostics.ProcessStartInfo]::new($exe)
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    foreach ($arg in $Arguments) { $info.ArgumentList.Add($arg) }
+    [Diagnostics.Process]::Start($info)
+}
+
+# Only run read-only sensor queries here, never the picker, a toggle or the shared ADB server.
+function Invoke-MiraxInputRead($Guard, [string]$Tool, [string[]]$Arguments, [int[]]$Accepted = @(0)) {
+    # Charge startup, both waits and worker retirement to one observation window.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $limit = Get-MiraxInputWait $Guard
+    function Remaining([int]$Reserve = 2000) {
+        $left = [Math]::Min([long](Get-MiraxInputWait $Guard), $limit - $watch.ElapsedMilliseconds)
+        return [int][Math]::Max(0L, $left - $Reserve)
+    }
+    if (!(Remaining)) { throw [TimeoutException]::new('Input: no observation time') }
+    $worker = Start-MiraxInputRead $Tool $Arguments
+    try {
+        $output = $worker.StandardOutput.ReadToEndAsync()
+        $errors = $worker.StandardError.ReadToEndAsync()
+        if (!$worker.WaitForExit((Remaining)) -or
+            ![Threading.Tasks.Task]::WaitAll(@($output,$errors), (Remaining)) -or
+            !(Remaining)) { throw [TimeoutException]::new("Input: $Tool observation timed out") }
+        if ($worker.ExitCode -notin $Accepted -or $errors.Result -or !$output.Result.Trim()) {
+            throw [IO.IOException]::new("Input: $Tool observation unavailable (exit $($worker.ExitCode))")
+        }
+        return $output.Result.TrimEnd() -split '\r?\n'
+    } finally {
+        try {
+            if (!$worker.HasExited) {
+                try { $worker.Kill() } catch { if (!$worker.HasExited) { throw } }
+                if (!$worker.WaitForExit([Math]::Min(2000, (Remaining 0)))) { throw 'Input: observation did not retire' }
+            }
+        } finally { $worker.Dispose() }
+    }
+}
+
+# A missing sample allows one fresh check for restoration. A contradictory sample never does.
+function Invoke-MiraxInputCheck($Guard, [scriptblock]$Validate) {
+    if ($Guard.Lost -or ($Guard.Failure -and !$Guard.Restoring)) { throw 'Input: projection not verified' }
+    try { & $Validate }
+    catch {
+        if (!$Guard.Failure) { $Guard.Failure = $_.Exception.Message }
+        if ($_.Exception -isnot [IO.IOException] -and $_.Exception -isnot [TimeoutException]) { $Guard.Lost = $true }
+        throw
+    }
+}
+
+# Observe the consent change on the same pane; only reverse an action we actually attempted.
+function Invoke-MiraxInputProbe($Connection, [DateTimeOffset]$EndUtc, [scriptblock]$SetConsent, [scriptblock]$Observe) {
+    $original = $Connection.UibcToggleState
+    if ($original -cnotin 'On','Off' -or $Connection.SelectedMode -cne '延伸' -or
+        $EndUtc -lt [DateTimeOffset]::UtcNow.AddSeconds(45)) { throw 'Input: no extended consent window' }
+    & $Observe initial
+    $owned = @{Changed=$false}
+    try {
+        if ($original -ceq 'Off') {
+            & $SetConsent InputOn {
+                if ($EndUtc -lt [DateTimeOffset]::UtcNow.AddSeconds(45)) { throw 'Input: insufficient restoration time' }
+                $owned.Changed = $true
+            }
+            if (!$owned.Changed) { throw 'Input: no attributable dispatch' }
+        }
+        & $Observe enabled
+    } finally {
+        if ($owned.Changed) { & $SetConsent InputOff {} }
+    }
+    if ($owned.Changed) { & $Observe restored }
+}
+
 # Access only the assigned live projection; do not reconnect on loss.
 function Confirm-ProjectionFlow($Sample, $Origin, [DateTimeOffset]$Start, $Bound = $null) {
     $rtsp = @($Sample.Connections | Where-Object { $_.LocalPort -eq 7236 -and $_.State -eq 'Established' })

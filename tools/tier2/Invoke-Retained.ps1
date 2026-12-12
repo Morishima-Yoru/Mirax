@@ -7,6 +7,7 @@
     Never start the next leg without an attributable requested stop. A later PLAY establishes readiness.
     Use standard.xml by default, or custom.xml with -CustomMode for 1536x960@30 plus a 720p fallback.
     -AudioProbe opts the first leg into a short two-tone fixture on its verified Wi-Fi Direct endpoint.
+    -InspectInput checks Windows consent and digitizer mappings on the standard first leg, without sending contacts.
 #>
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9]+$')][string]$Serial,
@@ -17,12 +18,14 @@ param(
     [Parameter(Mandatory)][string]$ArtifactManifest,
     [switch]$AudioProbe,
     [switch]$CustomMode,
+    [switch]$InspectInput,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 if (!$IsWindows -or $SourceHost -cne [Environment]::MachineName) { throw 'Wrong Windows host' }
+if ($InspectInput -and ($CustomMode -or $AudioProbe)) { throw 'InspectInput requires the standard profile without audio' }
 . "$PSScriptRoot/Candidate.ps1"
 . "$PSScriptRoot/Retained.ps1"
 . "$PSScriptRoot/Receipt.ps1"
@@ -38,6 +41,7 @@ function Get-ProfileBinding {
     $result = Confirm-MiraxCandidate @identity
     $result.host = $SourceHost
     $result.profile = if ($CustomMode) { 'custom' } else { 'standard' }
+    if ($InspectInput) { $result.inspectInput = $true }
     return $result
 }
 $binding = Get-ProfileBinding
@@ -53,7 +57,10 @@ foreach ($name in 'panel','windows','readiness') {
             $current = Get-ProfileBinding
             if (($current | ConvertTo-Json -Depth 6) -cne ($binding | ConvertTo-Json -Depth 6)) { throw 'Candidate changed' }
         }
-        $options = @(if ($AudioProbe -and $name -eq 'panel') { '-AudioProbe' })
+        $options = @(if ($name -eq 'panel') {
+            if ($AudioProbe) { '-AudioProbe' }
+            if ($InspectInput) { '-InspectInput' }
+        })
         pwsh -NoProfile -NonInteractive -STA -File "$PSScriptRoot/Invoke-Leg.ps1" -Serial $Serial -SinkName $SinkName `
             -AppPid $AppPid -SourceHost $SourceHost -EndPath $endPath -RunDir $dir @options > "$dest/$name.log" 2>&1
         $rc = $LASTEXITCODE
@@ -81,7 +88,7 @@ foreach ($name in 'panel','windows','readiness') {
                 $run.markerAdvanced = $frame.Advanced
                 $run.cornersIntact = $frame.CornersIntact
             }
-            if ($options.Count -and (Test-Path -LiteralPath "$dir/audio.json")) {
+            if ('-AudioProbe' -cin $options -and (Test-Path -LiteralPath "$dir/audio.json")) {
                 try {
                     $stimulus = Get-Content -LiteralPath "$dir/audio.json" -Raw | ConvertFrom-Json -DateKind String
                     $run.audioSequence = Get-MiraxAudioSequence $trace $stimulus @(Read-MiraxRows "$dir/clock.jsonl")

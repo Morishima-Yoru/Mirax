@@ -49,3 +49,118 @@ $fold = "Display: mDisplayId=1 (organized)`n init=904x2316 420dpi cur=904x2316`n
 if ((Get-MiraxLandscape $fold 'lock 0') -ne 'lock 1') { throw 'Do not bind the inactive cover display' }
 Assert-Rejected { Get-MiraxLandscape ($fold.Replace('mCurrentFocus=null','mCurrentFocus=Window{other}')) 'lock 0' } Rotation
 '2/2 foldable display controls'
+
+# Permission belongs to the original connection; never flip it on cleanup without a dispatch.
+$events = [Collections.Generic.List[string]]::new()
+$inspection = [pscustomobject]@{UibcToggleState='Off';SelectedMode='延伸'}
+$probe = @{
+    Connection=$inspection; EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3)
+    SetConsent={ param($action,$dispatch) $events.Add($action); & $dispatch }
+    Observe={ param($step) $events.Add($step) }
+}
+Invoke-MiraxInputProbe @probe
+if (($events -join ',') -cne 'initial,InputOn,enabled,InputOff,restored') { throw 'Consent was not restored' }
+$events.Clear()
+$inspection.UibcToggleState='On'
+Invoke-MiraxInputProbe @probe
+if (($events -join ',') -cne 'initial,enabled') { throw 'Existing permission was changed' }
+$events.Clear()
+$inspection.UibcToggleState='Indeterminate'
+Assert-Rejected { Invoke-MiraxInputProbe @probe } Input
+$inspection.UibcToggleState='Off'
+$probe.EndUtc=[DateTimeOffset]::UtcNow.AddSeconds(1)
+Assert-Rejected { Invoke-MiraxInputProbe @probe } Input
+if ($events.Count) { throw 'No time for restoration' }
+$probe.EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3)
+$probe.Observe={ param($step) $events.Add($step); if ($step -eq 'enabled') { throw 'Input: measurement failed' } }
+Assert-Rejected { Invoke-MiraxInputProbe @probe } Input
+if (($events -join ',') -cne 'initial,InputOn,enabled,InputOff') { throw 'Measurement failure skipped restoration' }
+$events.Clear()
+$probe.SetConsent={ param($action,$dispatch) $events.Add($action); throw 'Input: pre-dispatch refusal' }
+Assert-Rejected { Invoke-MiraxInputProbe @probe } Input
+if (($events -join ',') -cne 'initial,InputOn') { throw 'Refusal must not change consent' }
+$events.Clear()
+$probe.SetConsent={ param($action,$dispatch) $events.Add($action); & $dispatch; if ($action -eq 'InputOn') { throw 'Input: readback failed' } }
+Assert-Rejected { Invoke-MiraxInputProbe @probe } Input
+if (($events -join ',') -cne 'initial,InputOn,InputOff') { throw 'Lost dispatch after failed readback' }
+'7/7 consent ownership controls'
+
+$gdi = '\\.\DISPLAY4'
+$top = @(
+    'SCREEN name=\\.\DISPLAY1 primary=true bounds=0,0,1920,1080 work=0,0,1920,1040 bits=32',
+    'SCREEN name=\\.\DISPLAY4 primary=false bounds=-1280,-20,1280,720 work=-1280,-20,1280,680 bits=32',
+    ('AUDIO_TARGET monitorSha256=' + ('a' * 64)),
+    'VERDICT result=CONFIRMED reason=ok miracastIdx=1 gdi=\\.\DISPLAY4 screen=\\.\DISPLAY4 primary=false count=2 clone=no'
+)
+$target = Get-MiraxInputScreen $top $gdi
+if ($target.Screen -cne $gdi -or $target.Left -ne -1280 -or $target.Top -ne -20 -or
+    $target.Width -ne 1280 -or $target.Height -ne 720 -or $target.MonitorSha256 -cne ('a' * 64)) { throw 'Lost output identity' }
+Assert-Rejected { Get-MiraxInputScreen ($top -replace '-1280,-20','-1279,-20') $gdi } Input
+Assert-Rejected { Get-MiraxInputScreen ($top + $top[1]) $gdi } Input
+Assert-Rejected { Get-MiraxInputScreen ($top -notmatch '^AUDIO_TARGET') $gdi } Input
+Assert-Rejected { Get-MiraxInputScreen ($top -replace 'primary=false','primary=true') $gdi } Input
+Assert-Rejected { Get-MiraxInputScreen ($top -replace 'clone=no','clone=yes') $gdi } Input
+Assert-Rejected { Get-MiraxInputScreen ($top -replace 'a{64}',('b' * 64)) $gdi $target } Input
+Assert-Rejected { Get-MiraxInputScreen ($top -replace '-1280,-20','-1280,0') $gdi $target } Input
+'8/8 input screen controls'
+
+# Recovery is a fresh check for the original binding, not a retry of the measurement.
+function Test-Recovery([string]$Fault) {
+    $guard = @{Lost=$false;Restoring=$false;Failure=$null;Clock=@{ElapsedMilliseconds=0};
+        EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3);BudgetMs=48000}
+    $events.Clear()
+    $restore = {
+        param($action,$mark)
+        $guard.Restoring = $action -ceq 'InputOff'
+        Invoke-MiraxInputCheck $guard {
+            $events.Add("check-$action")
+            $null = Get-MiraxInputScreen $top $gdi $target
+            if ($guard.Restoring -and $Fault -ceq 'replace') { throw 'RTSP: replaced' }
+        }
+        & $mark
+        $events.Add($action)
+    }
+    $measure = {
+        param($step)
+        if ($step -cne 'enabled') { return }
+        Invoke-MiraxInputCheck $guard {
+            if ($Fault -ceq 'timeout') { Invoke-MiraxInputRead $guard pwsh @('fixture'); return }
+            $sample = $top -cnotmatch '^AUDIO_TARGET'
+            if ($Fault -ceq 'changed') { $sample = $sample -replace '-1280,-20','-1280,0' }
+            if ($Fault -ceq 'different') { $sample = $top -replace 'a{64}',('b' * 64) }
+            $null = Get-MiraxInputScreen $sample $gdi $target
+        }
+    }
+    try { Invoke-MiraxInputProbe $inspection $guard.EndUtc $restore $measure; throw 'Unexpected success' }
+    catch { if (!$guard.Failure) { throw } }
+    $events -join ','
+}
+if ((Test-Recovery 'missing') -cne 'check-InputOn,InputOn,check-InputOff,InputOff') { throw 'Missing topology prevented a fresh restore' }
+if ((Test-Recovery 'changed') -cne 'check-InputOn,InputOn') { throw 'A known replacement was trusted' }
+if ((Test-Recovery 'replace') -cne 'check-InputOn,InputOn,check-InputOff') { throw 'Restored without original flow' }
+if ((Test-Recovery 'different') -cne 'check-InputOn,InputOn') { throw 'A different monitor was trusted' }
+'4/4 revalidation controls'
+
+# A stalled read after On must return control to the same consent owner for Off.
+& {
+    $reader = [pscustomobject]@{Waits=[Collections.Generic.List[int]]::new();HasExited=$false;Disposed=$false;
+        StandardOutput=[IO.StringReader]::new('');StandardError=[IO.StringReader]::new('')}
+    $reader | Add-Member ScriptMethod WaitForExit { param($ms) $this.Waits.Add($ms); $this.HasExited }
+    $reader | Add-Member ScriptMethod Kill { $this.HasExited=$true }
+    $reader | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+    function Start-MiraxInputRead { $reader }
+    if ((Test-Recovery 'timeout') -cne 'check-InputOn,InputOn,check-InputOff,InputOff' -or
+        !$reader.Disposed -or !$reader.HasExited -or $reader.Waits.Count -ne 2 -or
+        $reader.Waits[0] -notin 1..1000 -or $reader.Waits[1] -notin 1..2000 -or
+        $reader.Waits[0] + $reader.Waits[1] -gt 3000) { throw 'Read plus reap consumed the 45s restoration reserve' }
+    $budget = @{Restoring=$false;EndUtc=[DateTimeOffset]::UtcNow.AddSeconds(90);Clock=@{ElapsedMilliseconds=0};BudgetMs=45500}
+    function Start-MiraxInputRead { throw 'Started a reader without enough retirement time' }
+    Assert-Rejected { Invoke-MiraxInputRead $budget pwsh @('fixture') } Input
+    $budget = @{Restoring=$false;EndUtc=[DateTimeOffset]::UtcNow.AddSeconds(44);Clock=@{ElapsedMilliseconds=0};BudgetMs=180000}
+    if ((Get-MiraxInputWait $budget) -ne 0) { throw 'Wall clock reserve lost' }
+    $budget.Restoring = $true
+    if ((Get-MiraxInputWait $budget) -le 0) { throw 'Recovery could not use the reserve' }
+    $budget.Clock.ElapsedMilliseconds = 180001
+    if ((Get-MiraxInputWait $budget) -ne 0) { throw 'Monotonic guard lost' }
+}
+'5/5 bounded observation controls'
