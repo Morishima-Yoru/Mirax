@@ -3,6 +3,7 @@ package me.trinitrix.mirax
 import android.content.Context
 import android.util.Log
 import androidx.annotation.VisibleForTesting
+import me.trinitrix.mirax.broadcast.AutoStopDefaults
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.LanguagePreference
 import me.trinitrix.mirax.session.PictureScale
@@ -104,7 +105,10 @@ object SessionPreferences {
                 true
             },
             cameraCutoutAffectsLayout = prefs.getBoolean(KEY_CAMERA_CUTOUT_AFFECTS_LAYOUT, false),
-            broadcastAutoStopMinutes = prefs.getInt(KEY_BROADCAST_AUTO_STOP_MINUTES, 5),
+            broadcastAutoStopMinutes = prefs.getInt(
+                KEY_BROADCAST_AUTO_STOP_MINUTES,
+                AutoStopDefaults.DEFAULT_MINUTES,
+            ),
             controlPanelEnabled = prefs.getBoolean(KEY_CONTROL_PANEL_ENABLED, true),
             controlPanelEntry = when (prefs.getString(KEY_CONTROL_PANEL_ENTRY, null)) {
                 ControlPanelEntry.VOLUME_KEYS.name -> ControlPanelEntry.VOLUME_KEYS
