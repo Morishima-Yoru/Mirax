@@ -1,0 +1,374 @@
+package me.trinitrix.mirax.wfd.rtsp
+
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.replyAndFlush
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeNoException
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.nio.file.Files
+
+/** Verifies the persisted debug observation at the successful-flush boundary without sockets. */
+class NegotiationTraceTest {
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    @Test
+    fun m3_retainsLateKnownKeysAndCompleteWireFormatsWithoutPrivateData() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val modes = (List(52) { VideoMode(800 + 2 * it, 1280, 30) } + listOf(
+            VideoMode(800, 1280, 60), VideoMode(1280, 720, 30), VideoMode(1920, 1280, 30),
+        )).toSet()
+        val session = RtspSinkSession(WfdCapabilityTable(modes, modes.first(), FRIENDLY_NAME, touchEnabled = true))
+        val knownQuery = listOf(
+            "wfd_video_formats", "wfd_audio_codecs", "wfd_uibc_capability", "wfd2_video_formats",
+            "wfd2_audio_codecs", "wfdx_video_formats", "microsoft_video_formats", "microsoft_audio_mute",
+            "wfd_uibc_setting",
+        )
+        val unrelated = listOf("wfd_client_rtp_ports", "wfd_display_edid", "intel_friendly_name", "secret_key") +
+            List(24) { "unrelated_extension_parameter_$it" }
+        val body = (knownQuery.take(2) + unrelated + knownQuery.drop(2)).joinToString("\r\n", postfix = "\r\n")
+        val request = request("GET_PARAMETER", 2, body)
+        val replies = session.handle(request)
+        val reply = replies.single()
+        assertTrue(request.indexOf("microsoft_video_formats") > 700)
+        assertTrue(reply.indexOf("microsoft_custom_video_formats:") > 700)
+
+        trace.record(request, replies, null)
+        assertTrue(results(cache).isEmpty())
+        trace.finish()
+
+        val file = results(cache).single()
+        val json = parse(file)
+        assertEquals(7L, json["sequence"].asLong)
+        assertEquals(NONCE, json["nonce"].asString)
+        assertEquals("negotiation-7-${json["sessionId"].asString}.json", file.name)
+        assertTrue(json["complete"].asBoolean)
+        val m3 = json.getAsJsonArray("exchanges").single().asJsonObject
+        assertEquals("GET_PARAMETER", m3["method"].asString)
+        assertEquals(2, m3["cseq"].asInt)
+        assertEquals(1, m3["order"].asInt)
+        assertTrue(m3["elapsedNs"].asLong >= 0L)
+        assertEquals(knownQuery, m3.getAsJsonArray("query").map { it.asString })
+        val video = m3.getAsJsonObject("videoFormats")
+        assertEquals(setOf(
+            "wfd_video_formats", "wfd2_video_formats", "wfdx_video_formats", "microsoft_video_formats",
+            "microsoft_custom_video_formats",
+        ), video.keySet())
+        for (key in video.keySet()) {
+            val wireValue = reply.lineSequence().single { it.startsWith("$key: ") }.substringAfter(": ")
+            assertEquals(wireValue, video[key].asString)
+        }
+        assertTrue(video["microsoft_custom_video_formats"].asString.length > 700)
+        val audio = m3.getAsJsonObject("audio")
+        assertTrue(audio["wfd_audio_codecs"].asBoolean)
+        assertTrue(audio["wfd2_audio_codecs"].asBoolean)
+        assertTrue(audio.has("microsoft_audio_mute"))
+        val uibc = m3.getAsJsonObject("uibc")
+        val hidc = uibc.getAsJsonObject("wfd_uibc_capability")
+        assertTrue(hidc["hidc"].asBoolean)
+        assertTrue(hidc["multiTouch"].asBoolean)
+        assertFalse(hidc["portPresent"].asBoolean)
+        assertEquals("none", uibc["wfd_uibc_setting"].asString)
+        val text = file.readText()
+        for (secret in listOf(
+            PRIVATE_URL, "X-Private", "pair-secret", FRIENDLY_NAME, "intel_friendly_name", "secret_key",
+            "unrelated_extension", "wfd_display_edid", "00FFFFFFFFFFFF00", "wfd_client_rtp_ports", "LPCM", "port=",
+        )) assertFalse(secret, text.contains(secret))
+    }
+
+    @Test
+    fun m4_retainsRepeatedSelectionsAndDoesNotCopyStickyModeIntoUibcOnlySet() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val mode = VideoMode(320, 240, 15)
+        val session = RtspSinkSession(WfdCapabilityTable(setOf(mode), mode, FRIENDLY_NAME))
+        val body = "wfd_presentation_URL: $PRIVATE_URL none\r\n" +
+            "microsoft_custom_video_formats: 0140 00F0 000F\r\n" +
+            "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 19000 0 mode=play\r\n" +
+            "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=SingleTouch/USB; port=54321\r\n"
+        for (cseq in 3..4) {
+            val request = request("SET_PARAMETER", cseq, body)
+            val replies = session.handle(request)
+            assertEquals(mode, session.selectedMode)
+            trace.record(request, replies, mode)
+        }
+        val uibcOnly = request("SET_PARAMETER", 5, "wfd_uibc_setting: enable\r\n")
+        trace.record(uibcOnly, session.handle(uibcOnly), null)
+        val bitmap = request("SET_PARAMETER", 6, "wfd2_video_formats: $WINDOWS_M4_BITMAP\r\n")
+        trace.record(bitmap, session.handle(bitmap), session.selectedMode)
+        trace.finish()
+
+        val file = results(cache).single()
+        val sets = parse(file).getAsJsonArray("exchanges").map { it.asJsonObject }
+        assertEquals(listOf(3, 4, 5, 6), sets.map { it["cseq"].asInt })
+        assertEquals(listOf(1, 2, 3, 4), sets.map { it["order"].asInt })
+        val timestamps = sets.map { it["elapsedNs"].asLong }
+        assertEquals(timestamps.sorted(), timestamps)
+        assertEquals(listOf(320, 320, null, 1600), sets.map { it.getAsJsonObject("acceptedMode")?.get("width")?.asInt })
+        assertEquals(listOf(240, 240, null, 1200), sets.map { it.getAsJsonObject("acceptedMode")?.get("height")?.asInt })
+        assertEquals(listOf(15, 15, null, 60), sets.map { it.getAsJsonObject("acceptedMode")?.get("refreshHz")?.asInt })
+        assertEquals(WINDOWS_M4_BITMAP, sets[3].getAsJsonObject("videoFormats")["wfd2_video_formats"].asString)
+        assertEquals("enable", sets[2].getAsJsonObject("uibc")["wfd_uibc_setting"].asString)
+        val uibc = sets[0].getAsJsonObject("uibc").getAsJsonObject("wfd_uibc_capability")
+        assertTrue(uibc["singleTouch"].asBoolean)
+        assertTrue(uibc["portPresent"].asBoolean)
+        assertEquals(setOf("hidc", "singleTouch", "multiTouch", "portPresent"), uibc.keySet())
+        assertFalse(file.readText().contains(PRIVATE_URL))
+    }
+
+    @Test
+    fun m4_retainsReselectionWithLeadingRequestWhitespace() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val firstMode = VideoMode(320, 240, 15)
+        val session = RtspSinkSession(WfdCapabilityTable(setOf(firstMode), firstMode, FRIENDLY_NAME))
+        val first = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
+        trace.record(first, session.handle(first), session.messageSelection)
+        assertEquals(firstMode, session.messageSelection)
+
+        val second = " \t" + request("SET_PARAMETER", 4, "wfd2_video_formats: $WINDOWS_M4_BITMAP\r\n")
+        val replies = session.handle(second)
+        assertEquals(listOf("RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n"), replies)
+        assertEquals(VideoMode(1600, 1200, 60), session.messageSelection)
+        trace.record(second, replies, session.messageSelection)
+        trace.finish()
+
+        val json = parse(results(cache).single())
+        assertTrue(json["complete"].asBoolean)
+        val exchanges = json.getAsJsonArray("exchanges").map { it.asJsonObject }
+        assertEquals(listOf(3, 4), exchanges.map { it["cseq"].asInt })
+        assertEquals(listOf(320, 1600), exchanges.map { it.getAsJsonObject("acceptedMode")["width"].asInt })
+    }
+
+    @Test
+    fun m4_bareCarriageReturnPrefixInvalidatesEarlierSelection() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val firstMode = VideoMode(320, 240, 15)
+        val session = RtspSinkSession(WfdCapabilityTable(setOf(firstMode), firstMode, FRIENDLY_NAME))
+        val first = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
+        trace.record(first, session.handle(first), session.messageSelection)
+        assertEquals(firstMode, session.messageSelection)
+
+        val second = "\r" + request("SET_PARAMETER", 4, "wfd2_video_formats: $WINDOWS_M4_BITMAP\r\n")
+        val replies = session.handle(second)
+        assertEquals(listOf("RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n"), replies)
+        assertEquals(VideoMode(1600, 1200, 60), session.messageSelection)
+        trace.record(second, replies, session.messageSelection)
+        trace.finish()
+
+        assertEquals("Malformed framing must invalidate the whole receipt", 0, results(cache).size)
+    }
+
+    @Test
+    fun secondReplyWriteFailure_discardsEarlierSelection() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val failure = IOException("SETUP write failed")
+        val output = object : ByteArrayOutputStream() {
+            override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                if (size() > 0) {
+                    assertTrue(String(bytes, offset, length, Charsets.US_ASCII).startsWith("SETUP "))
+                    throw failure
+                }
+                super.write(bytes, offset, length)
+            }
+        }
+
+        val thrown = assertThrows(IOException::class.java) { replyToSetupReselection(trace, output) }
+        assertSame(failure, thrown)
+        assertEquals(RESELECTION_ACK, output.toString(Charsets.US_ASCII.name()))
+        assertEquals("Interrupted SET must not publish the old selection", 0, results(cache).size)
+    }
+
+    @Test
+    fun flushFailureAfterSetupReplies_discardsEarlierSelection() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val failure = IOException("SETUP flush failed")
+        val output = object : ByteArrayOutputStream() {
+            override fun flush() = throw failure
+        }
+
+        val thrown = assertThrows(IOException::class.java) { replyToSetupReselection(trace, output) }
+        assertSame(failure, thrown)
+        assertTrue(output.toString(Charsets.US_ASCII.name()).startsWith("${RESELECTION_ACK}SETUP "))
+        assertEquals("Interrupted SET must not publish the old selection", 0, results(cache).size)
+    }
+
+    @Test
+    fun successfulSetupReselection_persistsBothSelections() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val output = ByteArrayOutputStream()
+        replyToSetupReselection(trace, output)
+
+        assertTrue(output.toString(Charsets.US_ASCII.name()).startsWith("${RESELECTION_ACK}SETUP "))
+        val json = parse(results(cache).single())
+        assertTrue(json["complete"].asBoolean)
+        val exchanges = json.getAsJsonArray("exchanges").map { it.asJsonObject }
+        assertEquals(listOf(3, 4), exchanges.map { it["cseq"].asInt })
+        assertEquals(listOf(320, 1600), exchanges.map { it.getAsJsonObject("acceptedMode")["width"].asInt })
+    }
+
+    @Test
+    fun absentOrInvalidMarker_neverCreatesOptIn() {
+        val cache = temp.newFolder()
+        val dir = File(cache, "mirax-tier2")
+        assertNull(NegotiationTrace.open(cache, 7))
+        assertFalse(dir.exists())
+        assertTrue(dir.mkdir())
+        val marker = File(dir, "nonce")
+        assertNull(NegotiationTrace.open(cache, 7))
+        assertFalse(marker.exists())
+        for (value in listOf("", NONCE.dropLast(1), NONCE.uppercase(), "$NONCE\n", "x".repeat(4096))) {
+            marker.writeText(value)
+            assertNull(NegotiationTrace.open(cache, 7))
+        }
+        assertTrue(results(cache).isEmpty())
+    }
+
+    @Test
+    fun symbolicOptInPaths_areRejected() {
+        val realDirectory = File(optedInCache(), "mirax-tier2").toPath()
+        val linkedDirectory = temp.newFolder()
+        val linkedMarker = temp.newFolder()
+        val markerDirectory = File(linkedMarker, "mirax-tier2")
+        assertTrue(markerDirectory.mkdir())
+        try {
+            Files.createSymbolicLink(File(linkedDirectory, "mirax-tier2").toPath(), realDirectory)
+            Files.createSymbolicLink(File(markerDirectory, "nonce").toPath(), realDirectory.resolve("nonce"))
+        } catch (error: IOException) {
+            assumeNoException(error)
+        } catch (error: UnsupportedOperationException) {
+            assumeNoException(error)
+        }
+        assertNull(NegotiationTrace.open(linkedDirectory, 7))
+        assertNull(NegotiationTrace.open(linkedMarker, 7))
+    }
+
+    @Test
+    fun finish_isOneShotRechecksNonceAndUsesDistinctSessionIds() {
+        val cache = optedInCache()
+        val first = checkNotNull(NegotiationTrace.open(cache, 7))
+        val second = checkNotNull(NegotiationTrace.open(cache, 7))
+        first.record(M3, listOf(M3_REPLY), null)
+        second.record(M3, listOf(M3_REPLY), null)
+        first.finish()
+        val original = results(cache).single()
+        original.appendText("\n")
+        val originalContents = original.readText()
+        first.finish()
+        second.finish()
+        val next = results(cache).single { it != original }
+        assertNotEquals(parse(original)["sessionId"], parse(next)["sessionId"])
+        assertEquals(originalContents, original.readText())
+
+        val stale = checkNotNull(NegotiationTrace.open(cache, 7))
+        stale.record(M3, listOf(M3_REPLY), null)
+        File(cache, "mirax-tier2/nonce").writeText("1".repeat(32))
+        stale.finish()
+        assertEquals(2, results(cache).size)
+    }
+
+    @Test
+    fun malformedOrUnpairedRecord_invalidatesEarlierEvidence() {
+        val badReplies = listOf(
+            emptyList(),
+            listOf(response(3, "wfd_audio_codecs: LPCM 00000002 00\r\n")),
+            listOf(M3_REPLY.replace("200 OK", "400 Bad Request")),
+            listOf(M3_REPLY, M3_REPLY),
+            listOf(M3_REPLY.replace("CSeq: 2", "CSeq: 2\r\nCSeq: 2")),
+            listOf(M3_REPLY.dropLast(1)),
+            listOf(response(2, "wfd_video_formats: $PRIVATE_URL\r\n")),
+            listOf(response(2, "wfd2_video_formats: $WINDOWS_M4_BITMAP\r\n")),
+            listOf(response(2, "wfd_audio_codecs: LPCM 00000002 00\r\nwfd_audio_codecs: none\r\n")),
+            listOf(response(2, "microsoft_custom_video_formats: ${"0140 00F0 000F, ".repeat(200)}0140 00F0 000F\r\n")),
+            listOf(response(2, "secret_key: ${"A".repeat(32_768)}\r\n")),
+        )
+        for (replies in badReplies) {
+            val cache = optedInCache()
+            val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+            trace.record(M3, listOf(M3_REPLY), null)
+            trace.record(M3, replies, null)
+            trace.finish()
+            assertTrue(results(cache).isEmpty())
+        }
+    }
+
+    @Test
+    fun tooManyExchanges_doNotPublishTruncatedEvidence() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        repeat(256) { index ->
+            val cseq = index + 2
+            trace.record(request("GET_PARAMETER", cseq, "wfd_audio_codecs\r\n"),
+                listOf(response(cseq, "wfd_audio_codecs: LPCM 00000002 00\r\n")), null)
+        }
+        trace.finish()
+        assertTrue(results(cache).isEmpty())
+    }
+
+    private fun replyToSetupReselection(trace: NegotiationTrace, output: OutputStream) {
+        val firstMode = VideoMode(320, 240, 15)
+        val session = RtspSinkSession(WfdCapabilityTable(setOf(firstMode), firstMode, FRIENDLY_NAME))
+        try {
+            val first = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
+            session.replyAndFlush(first, ByteArrayOutputStream(), trace) {}
+            assertEquals(firstMode, session.messageSelection)
+
+            val second = request(
+                "SET_PARAMETER", 4,
+                "wfd2_video_formats: $WINDOWS_M4_BITMAP\r\nwfd_trigger_method: SETUP\r\n",
+            )
+            session.replyAndFlush(second, output, trace) {}
+        } finally {
+            trace.finish()
+        }
+    }
+
+    private fun optedInCache(): File = temp.newFolder().also { cache ->
+        val dir = File(cache, "mirax-tier2")
+        assertTrue(dir.mkdir())
+        File(dir, "nonce").writeText(NONCE)
+    }
+
+    private fun results(cache: File): List<File> =
+        File(cache, "mirax-tier2").listFiles().orEmpty().filter { it.name != "nonce" }
+
+    private fun parse(file: File): JsonObject = JsonParser.parseString(file.readText()).asJsonObject
+
+    private companion object {
+        const val NONCE = "0123456789abcdef0123456789abcdef"
+        const val PRIVATE_URL = "rtsp://192.0.2.7/wfd1.0/private-stream"
+        const val FRIENDLY_NAME = "Private Friendly Name"
+        const val WINDOWS_M4_BITMAP = "00 01 04 0040 000000000000 000000800000 000000000000 00 0000 0000 00 00"
+        const val RESELECTION_ACK = "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n"
+        val M3 = request("GET_PARAMETER", 2, "wfd_audio_codecs\r\n")
+        val M3_REPLY = response(2, "wfd_audio_codecs: LPCM 00000002 00\r\n")
+
+        fun request(method: String, cseq: Int, body: String): String =
+            message("$method $PRIVATE_URL RTSP/1.0", cseq, body)
+
+        fun response(cseq: Int, body: String): String = message("RTSP/1.0 200 OK", cseq, body)
+
+        fun message(start: String, cseq: Int, body: String): String =
+            "$start\r\nCSeq: $cseq\r\nX-Private: pair-secret\r\n" +
+                "Content-Type: text/parameters\r\nContent-Length: ${body.length}\r\n\r\n$body"
+    }
+}

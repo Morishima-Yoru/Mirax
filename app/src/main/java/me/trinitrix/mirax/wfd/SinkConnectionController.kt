@@ -12,10 +12,12 @@ import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.session.WfdAdvertiseCommand
 import me.trinitrix.mirax.wfd.rtsp.MpegTsDepacketizer
+import me.trinitrix.mirax.wfd.rtsp.NegotiationTrace
 import me.trinitrix.mirax.wfd.rtsp.RtcpChannel
 import me.trinitrix.mirax.wfd.rtsp.RtspMessageBuffer
 import me.trinitrix.mirax.wfd.rtsp.RtspFailure
 import me.trinitrix.mirax.wfd.rtsp.RtspSinkSession
+import me.trinitrix.mirax.wfd.rtsp.openNegotiationTrace
 import me.trinitrix.mirax.wfd.rtsp.terminalFailureToForward
 import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
 import java.io.OutputStream
@@ -32,6 +34,35 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import me.trinitrix.mirax.session.SinkAttemptSource
+
+/**
+ * Writes one source exchange in wire order. A failed write or flush must not publish an offer.
+ *
+ * @param message Complete inbound control message.
+ * @param output Current connection's control stream.
+ * @param trace Optional observation for this socket's complete exchanges.
+ * @param noteReply Existing diagnostics for each attempted reply.
+ */
+internal inline fun RtspSinkSession.replyAndFlush(
+    message: String,
+    output: OutputStream,
+    trace: NegotiationTrace?,
+    crossinline noteReply: (String) -> Unit,
+) {
+    try {
+        val replies = handle(message)
+        for (reply in replies) {
+            noteReply(reply)
+            output.write(reply.toByteArray(StandardCharsets.US_ASCII))
+        }
+        output.flush()
+        trace?.record(message, replies, messageSelection)
+    } catch (failure: Throwable) {
+        // A SET may already have been acknowledged before a follow-up SETUP fails.
+        trace?.discard()
+        throw failure
+    }
+}
 
 /**
  * App-process Miracast receive path.
@@ -799,6 +830,7 @@ object SinkConnectionController {
                 advertiseBitrate,
             ),
         )
+        val trace = openNegotiationTrace(appContext, runToken.sequence)
         val demux = MpegTsDepacketizer()
         val buffer = RtspMessageBuffer()
         val chunk = ByteArray(8192)
@@ -880,11 +912,9 @@ object SinkConnectionController {
                     if (!isCurrentRun(runToken) || groupChanged()) break@loop
                     val message = buffer.next() ?: break
                     noteExchange(runToken, incoming = true, message, offer.preferred)
-                    for (reply in session.handle(message)) {
+                    session.replyAndFlush(message, output, trace) { reply ->
                         noteExchange(runToken, incoming = false, reply, offer.preferred)
-                        output.write(reply.toByteArray(StandardCharsets.US_ASCII))
                     }
-                    output.flush()
                     if (!isCurrentRun(runToken)) break@loop
                     val selected = session.selectedMode
                     if (selected != null && selected != lastSelected) {
@@ -972,6 +1002,7 @@ object SinkConnectionController {
                 if (activeClient.compareAndSet(socket, null)) resetPlayback()
             }
             closeQuietly(socket)
+            trace?.finish()
         }
         return ServeResult(reachedPlay, lastSelected, offer.touchEnabled, terminalFailureToForward(session, reachedPlay))
     }

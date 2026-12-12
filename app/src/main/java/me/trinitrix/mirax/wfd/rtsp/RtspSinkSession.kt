@@ -84,8 +84,14 @@ class RtspSinkSession(
         private set
     var state: String = "INIT"
         private set
-    var selectedMode: VideoMode? = null
+    /** Format accepted by the latest handle call, even if unchanged from a previous selection. */
+    internal var messageSelection: VideoMode? = null
         private set
+    var selectedMode: VideoMode? = null
+        private set(value) {
+            field = value
+            messageSelection = value
+        }
     var formatChosen: Boolean = false
         private set
     /** TCP port the source asked this sink to dial for UIBC, or -1. */
@@ -126,7 +132,8 @@ var uibcPort: Int = -1
     fun sessionId(): String = sessionId
 
     /** Messages to write, in order, after receiving one complete RTSP message. */
-fun handle(message: String?): List<String> {
+    fun handle(message: String?): List<String> {
+        messageSelection = null
         val out = ArrayList<String>()
         if (message == null) {
             return out
