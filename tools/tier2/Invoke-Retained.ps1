@@ -1,10 +1,11 @@
 #requires -Version 7.5
 <#
 .SYNOPSIS
-    Run the retained-pair standard profile against one prepared, advertising debug sink.
+    Run a retained-pair projection against one prepared, advertising debug sink.
 .DESCRIPTION
     Use the exclusive authorized console. The operator owns installation, radio and final removal.
     Never start the next leg without an attributable requested stop. A later PLAY establishes readiness.
+    Use standard.xml by default, or custom.xml with -CustomMode for 1536x960@30 plus a 720p fallback.
     -AudioProbe opts the first leg into a short two-tone fixture on its verified Wi-Fi Direct endpoint.
 #>
 param(
@@ -15,6 +16,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedTree,
     [Parameter(Mandatory)][string]$ArtifactManifest,
     [switch]$AudioProbe,
+    [switch]$CustomMode,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
@@ -31,8 +33,14 @@ $dest = (New-Item -ItemType Directory -Path $RunDir).FullName
 $manifest = "$dest/artifacts.sha256"
 Copy-Item -LiteralPath $ArtifactManifest -Destination $manifest -ErrorAction Stop
 $identity = @{Root=$root;Serial=$Serial;AppPid=$AppPid;SinkName=$SinkName;ExpectedTree=$ExpectedTree;ArtifactManifest=$manifest}
-$binding = Confirm-MiraxCandidate @identity
-$binding.host = $SourceHost
+$identity.CustomMode = $CustomMode
+function Get-ProfileBinding {
+    $result = Confirm-MiraxCandidate @identity
+    $result.host = $SourceHost
+    $result.profile = if ($CustomMode) { 'custom' } else { 'standard' }
+    return $result
+}
+$binding = Get-ProfileBinding
 $binding | ConvertTo-Json -Depth 6 > "$dest/candidate.json"
 $legs = [ordered]@{}
 $previous = $null
@@ -42,8 +50,7 @@ foreach ($name in 'panel','windows','readiness') {
     $dir = "$dest/$name"
     try {
         if ($legs.Count) {
-            $current = Confirm-MiraxCandidate @identity
-            $current.host = $SourceHost
+            $current = Get-ProfileBinding
             if (($current | ConvertTo-Json -Depth 6) -cne ($binding | ConvertTo-Json -Depth 6)) { throw 'Candidate changed' }
         }
         $options = @(if ($AudioProbe -and $name -eq 'panel') { '-AudioProbe' })
@@ -52,7 +59,7 @@ foreach ($name in 'panel','windows','readiness') {
         $rc = $LASTEXITCODE
         $rc > "$dest/$name.exit"
         $trace = Read-MiraxTrace $dir
-        $run = Get-MiraxMedia $trace
+        $run = Get-MiraxMedia $trace -CustomMode:$CustomMode
         $run.dropObserved = $false
         $run.unexpectedDrop = $false
         $legs[$name] = @{Trace=$trace;Run=$run;Exit=$rc}

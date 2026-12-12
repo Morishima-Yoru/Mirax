@@ -233,5 +233,59 @@ Test-Fixture 'mismatched, extra, duplicated, or malformed preferences reject' {
     Assert-Rejected 'Invalid mirax_session.xml'
 }
 
+$customXml = [IO.File]::ReadAllText("$PSScriptRoot/custom.xml")
+Test-Fixture 'opt-in binds the custom fixture with the same identity and rereads active prefs' {
+    $standard = Confirm-MiraxCandidate @inputs
+    $inputs = $inputs.Clone()
+    $inputs.CustomMode = $true
+    $adbRows = $adbRows.Clone()
+    $adbRows[$prefsQuery] = $customXml -split '\r?\n'
+    $output = @(Confirm-MiraxCandidate @inputs)
+    Assert-Fact ($output.Count -eq 1 -and $output[0] -is [Collections.Specialized.OrderedDictionary]) 'Wrong custom output shape.'
+    Assert-Fact (($output[0] | ConvertTo-Json -Depth 4 -Compress) -ceq ($standard | ConvertTo-Json -Depth 4 -Compress)) 'Custom mode changed the identity.'
+    $adbRows[$prefsQuery] = $xml -split "`n"
+    Assert-Rejected 'preference: preferred_mode'
+}
+
+Test-Fixture 'standard binding rejects active custom prefs without opt-in' {
+    $adbRows = $adbRows.Clone()
+    $adbRows[$prefsQuery] = $customXml -split '\r?\n'
+    Assert-Rejected 'preference: preferred_mode'
+}
+
+Test-Fixture 'custom binding requires exactly one explicit entry for each profile key' {
+    $inputs = $inputs.Clone()
+    $inputs.CustomMode = $true
+    $adbRows = $adbRows.Clone()
+    $lines = $customXml -split '\r?\n'
+    foreach ($key in 'preferred_mode', 'checked_standard_modes', 'custom_modes', 'auto_wm_size_on_connect', 'touch_enabled', 'picture_scale') {
+        $entry = $lines -cmatch "name=`"$key`""
+        $adbRows[$prefsQuery] = $lines -cnotmatch "name=`"$key`""
+        Assert-Rejected "preference: $key"
+        $adbRows[$prefsQuery] = $lines -creplace '</map>', "$entry</map>"
+        Assert-Rejected "preference: $key"
+    }
+}
+
+Test-Fixture 'custom binding rejects altered, extra, or ignored profile values' {
+    $inputs = $inputs.Clone()
+    $inputs.CustomMode = $true
+    $adbRows = $adbRows.Clone()
+    foreach ($bad in @(
+        @{Old='name="preferred_mode">1536x960@30'; New='name="preferred_mode">1536x960@60'; Key='preferred_mode'},
+        @{Old='<string>1280x720@30</string>'; New='<string>1536x960@30</string>'; Key='checked_standard_modes'},
+        @{Old='</set>'; New='<string>ignored</string></set>'; Key='checked_standard_modes'},
+        @{Old='name="custom_modes">1536x960@30'; New='name="custom_modes">1536x960@30,1536x960@30'; Key='custom_modes'},
+        @{Old='name="custom_modes">1536x960@30'; New='name="custom_modes">1536x960@30,ignored'; Key='custom_modes'},
+        @{Old='name="custom_modes">1536x960@30'; New='name="custom_modes">1536x960@30<!-- comment --> '; Key='custom_modes'},
+        @{Old='name="auto_wm_size_on_connect" value="false"'; New='name="auto_wm_size_on_connect" value="true"'; Key='auto_wm_size_on_connect'},
+        @{Old='name="touch_enabled" value="true"'; New='name="touch_enabled" value="false"'; Key='touch_enabled'},
+        @{Old='name="picture_scale">PROPORTIONAL'; New='name="picture_scale">ignored'; Key='picture_scale'}
+    )) {
+        $adbRows[$prefsQuery] = $customXml.Replace($bad.Old, $bad.New) -split '\r?\n'
+        Assert-Rejected "preference: $($bad.Key)"
+    }
+}
+
 if ($script:failures) { exit 1 }
 exit 0

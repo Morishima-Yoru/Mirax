@@ -21,22 +21,69 @@ function Read-MiraxTrace($Dir) {
     return $found
 }
 
-# This profile advertises one standard CEA mode. Never substitute that request for a wire sample.
-function Get-MiraxMedia($Trace) {
+# The custom profile retains one standard CEA fallback. Neither request is a wire sample.
+function Get-MiraxMedia($Trace, [switch]$CustomMode) {
     $mode = [ordered]@{width=1280;height=720;refreshHz=30}
     $run = [ordered]@{preferredMode=$mode;offer=@();streamMode=$null;m3Query=$null;m4Selection=$null}
+    if ($CustomMode) {
+        $run.customRequested = [ordered]@{width=1536;height=960;refreshHz=30}
+        $run.customOffered = $null
+    }
     if (!$Trace.complete -or $Trace.play.state -cne 'PLAYING' -or $Trace.end.bootNs -le $Trace.play.bootNs) { return $run }
     $sets = @($Trace.exchanges | Where-Object { $_.method -ceq 'SET_PARAMETER' })
     $run.lpcmNegotiated = @($sets | Where-Object { $_.audio.wfd2_audio_codecs -or $_.audio.wfd_audio_codecs }).Count -gt 0
     $m3 = $Trace.exchanges[0]
     if ($m3.method -cne 'GET_PARAMETER' -or 'wfd2_video_formats' -cnotin $m3.query) { return $run }
     $run.m3Query = $m3.query
-    if ($m3.videoFormats.wfd2_video_formats -cne '0000 01 0003 0040 0000000020 0000000000 00000000 00 0000 0000 11 0500 02D0') { return $run }
+    $size = if ($CustomMode) { '0600 03C0' } else { '0500 02D0' }
+    if ($m3.videoFormats.wfd2_video_formats -cne "0000 01 0003 0040 0000000020 0000000000 00000000 00 0000 0000 11 $size") { return $run }
     $run.offer = @($mode)
     $selections = @($sets | Where-Object { $_.acceptedMode })
     if ($selections.Count -ne 1) { return $run }
     $m4 = $selections[0]
     $run.m4Selection = $m4.acceptedMode
+    if ($CustomMode) {
+        if ($m3.videoFormats.microsoft_custom_video_formats -cne '0600 03C0 001E' -or
+            $m3.videoFormats.wfd_video_formats -cne '00 01 03 40 00000020 00000000 00000000 00 0000 0000 11 0600 03C0' -or
+            'wfd_video_formats' -cnotin $m3.query -or $m3.order -ne 1 -or $m3.elapsedNs -le 0 -or
+            $m4.order -le $m3.order -or $m4.elapsedNs -le $m3.elapsedNs -or $m4.elapsedNs -gt $Trace.play.elapsedNs) { return $run }
+        $run.offer += $run.customRequested
+        # Exclude a second capability exchange or an unparsed video selection, not UIBC settings.
+        $video = @($Trace.exchanges | Where-Object {
+            $_.videoFormats.wfd_video_formats -or $_.videoFormats.wfd2_video_formats -or $_.videoFormats.wfdx_video_formats -or
+            $_.videoFormats.microsoft_video_formats -or $_.videoFormats.microsoft_custom_video_formats -or
+            'microsoft_custom_video_formats' -cin $_.query
+        })
+        if ($video.Count -ne 2 -or $video[1].order -ne $m4.order) { return $run }
+        # The receiver can collapse multiple M4 fields, bits or literals to one accepted mode.
+        $wire = $m4.videoFormats
+        $selected = $m4.acceptedMode
+        $queried = 'microsoft_custom_video_formats' -cin $m3.query
+        $bitmaps = @($wire.wfd_video_formats,$wire.wfd2_video_formats,$wire.wfdx_video_formats | Where-Object { $_ })
+        if ($wire.microsoft_video_formats) { return $run }
+        if ($wire.microsoft_custom_video_formats) {
+            $literal = '{0:X4} {1:X4} {2:X4}' -f $selected.width,$selected.height,$selected.refreshHz
+            if (!$queried -or $bitmaps.Count -or $wire.microsoft_custom_video_formats -ne $literal) { return $run }
+        } else {
+            if ($bitmaps.Count -ne 1 -or $bitmaps[0].Contains(',')) { return $run }
+            $fields = $bitmaps[0] -split '\s+'
+            if ($fields.Count -notin 12,13) { return $run }
+            $bits = 0
+            foreach ($mask in $fields[4..6]) {
+                if ($mask -cnotmatch '^[0-9A-Fa-f]{8}(?:[0-9A-Fa-f]{2}){0,2}$') { return $run }
+                $bits += [Numerics.BitOperations]::PopCount([Convert]::ToUInt64($mask,16))
+            }
+            if ($bits -ne 1) { return $run }
+            # A wrong single selection is still evidence. Only the exact fallback can authorize a waiver.
+            if (!$queried -and $wire.wfd2_video_formats -and $fields[4] -ceq '000000000020' -and
+                $selected.width -eq $mode.width -and $selected.height -eq $mode.height -and
+                $selected.refreshHz -eq $mode.refreshHz) { $run.customOffered = $false }
+        }
+        if ($queried) {
+            $run.customOffered = $true
+            $run.preferredMode = $run.customRequested
+        }
+    }
     if ($Trace.avcTruncated -ne $false -or $Trace.avcSamples.Count -ne 1 -or $m4.elapsedNs -gt $Trace.play.elapsedNs) { return $run }
     $sample = $Trace.avcSamples[0]
     if ($sample.selectionOrder -ne $m4.order -or $sample.elapsedNs -lt $Trace.play.elapsedNs -or

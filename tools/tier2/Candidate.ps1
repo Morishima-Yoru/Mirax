@@ -7,7 +7,8 @@ function Confirm-MiraxCandidate {
         [Parameter(Mandatory)][string]$ExpectedTree,
         [Parameter(Mandatory)][string]$Root,
         [Parameter(Mandatory)][string]$SinkName,
-        [Parameter(Mandatory)][string]$ArtifactManifest
+        [Parameter(Mandatory)][string]$ArtifactManifest,
+        [switch]$CustomMode
     )
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $false
@@ -110,22 +111,25 @@ function Confirm-MiraxCandidate {
     $xmlText = (Invoke-CandidateQuery adb @adbArgs shell run-as $appPackage cat shared_prefs/mirax_session.xml) -join "`n"
     $reader = [Xml.XmlReader]::Create([IO.StringReader]::new($xmlText))
     $prefs = [Xml.XmlDocument]::new()
+    if ($CustomMode) { $prefs.PreserveWhitespace = $true }
     try { $prefs.Load($reader) }
     catch { throw [IO.InvalidDataException]::new('Invalid mirax_session.xml.', $_.Exception) }
     finally { $reader.Dispose() }
-    $mode = '1280x720@30'
+    $standardMode = '1280x720@30'
+    $preferredMode = if ($CustomMode) { '1536x960@30' } else { $standardMode }
+    $preferredCheck = "self::string[not(*) and .='$preferredMode']"
     $checks = [ordered]@{
-        preferred_mode = "self::string[not(*) and .='$mode']"
-        checked_standard_modes = "self::set[count(*)=1 and not(text()[normalize-space()]) and string[not(*) and .='$mode']]"
+        preferred_mode = $preferredCheck
+        checked_standard_modes = "self::set[count(*)=1 and not(text()[normalize-space()]) and string[not(*) and .='$standardMode']]"
         auto_wm_size_on_connect = "self::boolean[@value='false' and not(*) and not(text()[normalize-space()])]"
         touch_enabled = "self::boolean[@value='true' and not(*) and not(text()[normalize-space()])]"
         picture_scale = "self::string[not(*) and .='PROPORTIONAL']"
-        custom_modes = "self::string[not(*) and (.='' or .='$mode')]"
+        custom_modes = if ($CustomMode) { $preferredCheck } else { "self::string[not(*) and (.='' or .='$standardMode')]" }
     }
     foreach ($key in $checks.Keys) {
         $nodes = $prefs.SelectNodes("/map/*[@name='$key']")
-        # The app defaults touch on and scale proportional, and can persist the preferred mode as a custom mode.
-        if (!$nodes.Count -and $key -in 'touch_enabled', 'picture_scale', 'custom_modes') { continue }
+        # Only the standard profile permits app defaults for these preferences.
+        if (!$CustomMode -and !$nodes.Count -and $key -in 'touch_enabled', 'picture_scale', 'custom_modes') { continue }
         if ($nodes.Count -ne 1 -or $null -eq $nodes[0].SelectSingleNode($checks[$key])) {
             throw "Unexpected mirax_session.xml preference: $key."
         }

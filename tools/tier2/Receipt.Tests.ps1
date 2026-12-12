@@ -31,6 +31,75 @@ $trace.exchanges[0].query = @()
 if ($null -ne (Get-MiraxMedia $trace).streamMode) { throw 'No complete host query' }
 '6/6 negotiation observation controls'
 
+# A complete host query and subsequent standard choice, not our appended literal, establish the fallback.
+$sample.width = 1280
+$m3,$m4 = $trace.exchanges
+$m3.elapsedNs = 50
+$m3.query = @('wfd_video_formats','wfd2_video_formats','microsoft_video_formats')
+$m3.videoFormats.wfd2_video_formats = '0000 01 0003 0040 0000000020 0000000000 00000000 00 0000 0000 11 0600 03C0'
+$m3.videoFormats.wfd_video_formats = '00 01 03 40 00000020 00000000 00000000 00 0000 0000 11 0600 03C0'
+$m3.videoFormats.microsoft_custom_video_formats = '0600 03C0 001E'
+$m4.videoFormats = @{wfd2_video_formats='00 01 04 0040 000000000020 000000000000 000000000000 00 0000 0000 00 00'}
+$custom = Get-MiraxMedia $trace -CustomMode
+if ($custom.customRequested.width -ne 1536 -or $custom.customRequested.height -ne 960 -or
+    $custom.customRequested.refreshHz -ne 30 -or $custom.customOffered -ne $false -or $custom.offer.Count -ne 2 -or
+    $custom.preferredMode.width -ne 1280 -or $custom.m4Selection.width -ne 1280 -or $custom.streamMode.width -ne 1280 -or
+    'microsoft_custom_video_formats' -in $custom.m3Query) { throw 'Sink literal was mistaken for host support or lost the fallback' }
+$m3.query += 'microsoft_custom_video_formats'
+$declined = Get-MiraxMedia $trace -CustomMode
+if (!$declined.customOffered -or $declined.preferredMode.width -ne 1536 -or $declined.m4Selection.width -ne 1280) {
+    throw 'Host requested the extension but chose the fallback'
+}
+$fallback = $m4.acceptedMode
+$m4.videoFormats = @{microsoft_custom_video_formats='0600 03C0 001E'}
+$m4.acceptedMode = @{width=1536;height=960;refreshHz=30}
+$chosen = Get-MiraxMedia $trace -CustomMode
+if (!$chosen.customOffered -or $chosen.m4Selection.width -ne 1536 -or $chosen.streamMode.width -ne 1280) {
+    throw 'Actual AVC contradiction hidden by requested dimensions'
+}
+$sample.width=1536; $sample.height=960
+$chosen = Get-MiraxMedia $trace -CustomMode
+if ($chosen.streamMode.width -ne 1536 -or $chosen.streamMode.height -ne 960) { throw 'Custom AVC sample missing' }
+$m3.query = $m3.query[0..2]
+if ($null -ne (Get-MiraxMedia $trace -CustomMode).customOffered) { throw 'Contradictory M4 cannot authorize a waiver' }
+$m4.acceptedMode = $fallback
+$m4.videoFormats = @{}
+if ($null -ne (Get-MiraxMedia $trace -CustomMode).customOffered) { throw 'Missing M4 wire evidence' }
+$m4.videoFormats = @{wfd2_video_formats='00 01 04 0040 000000000020 000000000000 000000000000 00 0000 0000 00 00'}
+$trace.exchanges += @{method='GET_PARAMETER';query=@('microsoft_custom_video_formats')}
+if ($null -ne (Get-MiraxMedia $trace -CustomMode).customOffered) { throw 'Later host query hidden' }
+$trace.exchanges = @($m3,$m4)
+$m4.videoFormats.microsoft_video_formats = '000000000001'
+if ($null -ne (Get-MiraxMedia $trace -CustomMode).customOffered) { throw 'Conflicting fixed-format selection got a waiver' }
+$m4.videoFormats.Remove('microsoft_video_formats')
+$bitmap = $m4.videoFormats.wfd2_video_formats
+$m4.videoFormats.wfd2_video_formats = $bitmap.Replace('000000000020','000000000021')
+if ($null -ne (Get-MiraxMedia $trace -CustomMode).customOffered) { throw 'Multiple bitmap choices got a waiver' }
+$sample.width=1280; $sample.height=720
+$m4.videoFormats.wfd2_video_formats = $bitmap.Replace('000000000020','000000000040')
+$m4.acceptedMode = @{width=1280;height=720;refreshHz=60}
+$wrong = Get-MiraxMedia $trace -CustomMode
+if ($null -ne $wrong.customOffered -or $wrong.m4Selection.refreshHz -ne 60 -or $wrong.streamMode.refreshHz -ne 30) {
+    throw 'Unadvertised single mode lost the actual stream or got a waiver'
+}
+$m3.query += 'microsoft_custom_video_formats'
+$wrong = Get-MiraxMedia $trace -CustomMode
+if (!$wrong.customOffered -or $wrong.preferredMode.width -ne 1536 -or $wrong.m4Selection.refreshHz -ne 60 -or
+    $wrong.streamMode.refreshHz -ne 30) { throw 'Single bit 6 choice must preserve the AVC contradiction' }
+$m4.videoFormats = @{microsoft_custom_video_formats='0600 03C0 001E, 0500 02D0 001E'}
+$m4.acceptedMode = $chosen.m4Selection
+if ($null -ne (Get-MiraxMedia $trace -CustomMode).customOffered) { throw 'Two literal selections got credit' }
+$m4.videoFormats = @{wfd2_video_formats=$bitmap}
+$m4.acceptedMode = $fallback
+$m3.query = $m3.query[0..2]
+$m3.videoFormats.microsoft_custom_video_formats='none'
+if ($null -ne (Get-MiraxMedia $trace -CustomMode).customOffered) { throw 'Missing custom offer' }
+$m3.videoFormats.microsoft_custom_video_formats='0600 03C0 001E'
+$m3.query = @()
+$missing = Get-MiraxMedia $trace -CustomMode
+if ($null -ne $missing.customOffered -or !$missing.customRequested) { throw 'No complete custom query' }
+'14/14 custom observation controls'
+
 $clock = @(
     @{Tag='before-confirm';Before='2026-12-12T14:00:00.001Z';After='2026-12-12T14:00:00.005Z';Uptime='2.00'},
     @{Tag='after-action';Before='2026-12-12T14:00:01.000Z';After='2026-12-12T14:00:01.008Z';Uptime='3.00'}
