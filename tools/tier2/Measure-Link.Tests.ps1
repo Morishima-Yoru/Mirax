@@ -5,9 +5,12 @@ $script:queryRows = @()
 $script:queryFails = $false
 $script:failures = 0
 
-function Get-NetTCPConnection {
+function Get-NetTCPConnection { throw 'Global TCP inventory is not a bounded peer observation' }
+function Get-CimInstance {
     [CmdletBinding()]
-    param()
+    param($Namespace,$ClassName,$Filter,$OperationTimeoutSec)
+    if ($Namespace -cne 'root/StandardCimv2' -or $ClassName -cne 'MSFT_NetTCPConnection' -or
+        $Filter -cne "RemoteAddress = '$peer'" -or $OperationTimeoutSec -ne 3) { throw 'Unscoped TCP read' }
     $script:queryCalls++
     if ($PSBoundParameters['ErrorAction'] -ne 'Stop') { throw 'Expected an explicit -ErrorAction Stop.' }
     $script:queryRows
@@ -64,10 +67,10 @@ function Compare-Fixture([object[]]$Rows = @(), $Baseline = $before) {
 Test-Fixture 'one all-states inventory, exact peer scope, array shape and UTC creation time' {
     $matched = [pscustomobject]@{
         LocalAddress = '192.0.2.1'; LocalPort = 7236; RemoteAddress = $peer; RemotePort = 59931
-        State = 'FinWait2'; CreationTime = [datetimeoffset]'2026-12-12T20:59:30+08:00'; OwningProcess = 1600
+        State = [byte]7; CreationTime = [datetimeoffset]'2026-12-12T20:59:30+08:00'; OwningProcess = 1600
     }
     $terminal = $matched.PSObject.Copy()
-    $terminal.State = 'TimeWait'
+    $terminal.State = [byte]11
     $terminal.CreationTime = $null
     $unrelated = $matched.PSObject.Copy()
     $unrelated.RemoteAddress = '192.0.2.3'

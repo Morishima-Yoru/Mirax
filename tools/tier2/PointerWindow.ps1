@@ -1,0 +1,254 @@
+function Import-MiraxPointerWindowTypes {
+    param([byte[]] $ProbeBytes = [IO.File]::ReadAllBytes("$PSScriptRoot/../pointer-probe/MultiTouchProbe.cs"))
+
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($ProbeBytes)) -cne
+        '1FBE529B6C2288E0B1F105E8063DACDBF641B1F86C9FD6DE78D25111D00DA5F5') {
+        throw 'Pinned MultiTouchProbe SHA-256 mismatch.'
+    }
+    # Check the bytes even on a cache hit and compile from those bytes, not a second file read.
+    Add-Type -ErrorAction Stop -TypeDefinition ([Text.UTF8Encoding]::new($false, $true).GetString($ProbeBytes))
+    if ('MiraxPointerWindowNative' -as [type]) { return }
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class MiraxPointerWindowNative {
+    static readonly IntPtr PerMonitorV2 = new IntPtr(-4);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Point { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect {
+        public int Left, Top, Right, Bottom;
+        public bool Matches(int left, int top, int right, int bottom) =>
+            Left == left && Top == top && Right == right && Bottom == bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MonitorInfo { public uint Size; public Rect Bounds, Work; public uint Flags; }
+
+    public sealed class Observation {
+        public uint OwnerId;
+        public IntPtr Root, Foreground;
+        public Rect Client, Monitor;
+        public bool Primary;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] static extern IntPtr GetWindowDpiAwarenessContext(IntPtr window);
+    [DllImport("user32.dll")] static extern bool AreDpiAwarenessContextsEqual(IntPtr first, IntPtr second);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+    [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint threadId);
+    [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    static extern bool GetUserObjectInformationW(IntPtr desktop, int index, StringBuilder info, uint length, out uint needed);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint ownerId);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect bounds);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref Point point);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+    [DllImport("user32.dll", ExactSpelling = true)] static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr window, Point client, uint flags);
+
+    static bool IsDpiContext(IntPtr actual, IntPtr expected) =>
+        actual != IntPtr.Zero && AreDpiAwarenessContextsEqual(actual, expected);
+
+    public static IntPtr EnterDpiContext() {
+        IntPtr previous = SetThreadDpiAwarenessContext(PerMonitorV2);
+        if (previous == IntPtr.Zero)
+            throw new InvalidOperationException("Setting thread PMv2 failed (Win32 error " + Marshal.GetLastWin32Error() + ").");
+        if (IsDpiContext(GetThreadDpiAwarenessContext(), PerMonitorV2)) return previous;
+        RestoreDpiContext(previous);
+        throw new InvalidOperationException("Thread PMv2 context not confirmed.");
+    }
+
+    public static void RestoreDpiContext(IntPtr previous) {
+        if (previous == IntPtr.Zero || SetThreadDpiAwarenessContext(previous) == IntPtr.Zero ||
+            !IsDpiContext(GetThreadDpiAwarenessContext(), previous))
+            throw new InvalidOperationException("Thread DPI context restoration not confirmed.");
+    }
+
+    static bool IsDefaultDesktop(IntPtr desktop) {
+        var name = new StringBuilder(64);
+        return desktop != IntPtr.Zero &&
+            GetUserObjectInformationW(desktop, 2, name, (uint)(name.Capacity * sizeof(char)), out _) && // UOI_NAME
+            String.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool IsUnlockedConsole(uint thread) {
+        uint console = WTSGetActiveConsoleSessionId();
+        if (console == 0 || console == uint.MaxValue || !Environment.UserInteractive ||
+            !ProcessIdToSessionId((uint)Environment.ProcessId, out uint session) || session != console ||
+            !IsDefaultDesktop(GetThreadDesktop(thread))) return false;
+        // A secure or switched input desktop must not be treated as the worker's console.
+        IntPtr input = OpenInputDesktop(0, false, 1); // DESKTOP_READOBJECTS
+        if (input == IntPtr.Zero) return false;
+        bool unlocked, closed;
+        try { unlocked = IsDefaultDesktop(input); }
+        finally { closed = CloseDesktop(input); }
+        return unlocked && closed;
+    }
+
+    [ThreadStatic] public static string ReadStage;
+
+    public static Observation Read(IntPtr window) {
+        uint thread = GetCurrentThreadId();
+        ReadStage = "owner";
+        if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out uint owner) != thread ||
+            !IsWindowVisible(window) || !IsWindowEnabled(window) || IsIconic(window)) return null;
+        ReadStage = "dpi";
+        if (!IsDpiContext(GetThreadDpiAwarenessContext(), PerMonitorV2) ||
+            !IsDpiContext(GetWindowDpiAwarenessContext(window), PerMonitorV2)) return null;
+        ReadStage = "desktop";
+        if (!IsUnlockedConsole(thread)) return null;
+        ReadStage = "geometry";
+        if (!GetClientRect(window, out Rect client)) return null;
+        var first = new Point { X = client.Left, Y = client.Top };
+        var last = new Point { X = client.Right, Y = client.Bottom };
+        IntPtr monitor = MonitorFromWindow(window, 0); // MONITOR_DEFAULTTONULL
+        var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
+        if (monitor == IntPtr.Zero || !GetMonitorInfoW(monitor, ref info) ||
+            !ClientToScreen(window, ref first) || !ClientToScreen(window, ref last)) return null;
+        ReadStage = "ok";
+        return new Observation {
+            OwnerId = owner, Root = GetAncestor(window, 2), Foreground = GetForegroundWindow(), // GA_ROOT
+            Client = new Rect { Left = first.X, Top = first.Y, Right = last.X, Bottom = last.Y },
+            Monitor = info.Bounds, Primary = (info.Flags & 1) != 0 // MONITORINFOF_PRIMARY
+        };
+    }
+
+    public static IntPtr Hit(IntPtr window, int x, int y, int clientX, int clientY) {
+        IntPtr hit = WindowFromPoint(new Point { X = x, Y = y });
+        if (hit != window) return hit;
+        // WindowFromPoint can skip static or disabled children; reject visible children too.
+        return ChildWindowFromPointEx(window, new Point { X = clientX, Y = clientY }, 1); // CWP_SKIPINVISIBLE
+    }
+}
+'@
+}
+
+function Import-MiraxPreviewForm {
+    Add-Type -ReferencedAssemblies @(
+        "$PSHOME/System.Windows.Forms.dll", "$PSHOME/System.Windows.Forms.Primitives.dll",
+        "$PSHOME/ref/System.Runtime.dll", "$PSHOME/ref/System.ComponentModel.Primitives.dll",
+        "$PSHOME/ref/System.Drawing.Primitives.dll", "$PSHOME/ref/System.ComponentModel.TypeConverter.dll"
+    ) -TypeDefinition @'
+using System.Windows.Forms;
+public sealed class MiraxPreviewForm : Form {
+    protected override bool ShowWithoutActivation => true;
+    protected override CreateParams CreateParams {
+        get {
+            var parameters = base.CreateParams;
+            parameters.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE until the checked explicit request.
+            return parameters;
+        }
+    }
+}
+'@
+}
+
+function Initialize-MiraxPointerWindow {
+    if (-not $IsWindows -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        throw 'Pointer window readiness requires a Windows STA thread.'
+    }
+    Import-MiraxPointerWindowTypes
+    return [MiraxPointerWindowNative]::EnterDpiContext()
+}
+
+function Restore-MiraxPointerWindow([IntPtr] $Previous) {
+    [MiraxPointerWindowNative]::RestoreDpiContext($Previous)
+}
+
+function Read-MiraxPointerWindow([IntPtr] $Handle) {
+    return [MiraxPointerWindowNative]::Read($Handle)
+}
+
+function Get-MiraxPointerWindowHit([IntPtr] $Handle, [int] $X, [int] $Y, [int] $ClientX, [int] $ClientY) {
+    return [MiraxPointerWindowNative]::Hit($Handle, $X, $Y, $ClientX, $ClientY)
+}
+
+function Test-MiraxPointerWindowObservation($Window, [IntPtr] $Handle, [int] $Left, [int] $Top, [int] $Right, [int] $Bottom) {
+    return ($null -ne $Window -and $Window.OwnerId -eq $PID -and $Window.Root -eq $Handle -and
+        -not $Window.Primary -and
+        $Window.Client.Matches($Left, $Top, $Right, $Bottom) -and $Window.Monitor.Matches($Left, $Top, $Right, $Bottom))
+}
+
+function Test-MiraxPointerWindow {
+    param([IntPtr] $Handle, [int] $Left, [int] $Top, [int] $Width, [int] $Height,
+        [hashtable] $Facts = @{}, [switch] $First, [switch] $Readback, [IntPtr] $Pane = [IntPtr]::Zero,
+        [scriptblock] $CheckPane, [scriptblock] $CheckOutput, [scriptblock] $Activate)
+
+    $Facts.Reason = 'placement'
+    $right = [long] $Left + $Width
+    $bottom = [long] $Top + $Height
+    if ($Handle -eq [IntPtr]::Zero -or $Width -le 0 -or $Height -le 0 -or
+        $right -gt [int]::MaxValue -or $bottom -gt [int]::MaxValue) { return $false }
+    try {
+        $window = Read-MiraxPointerWindow $Handle
+        if (!$window) { $Facts.Reason = 'native'; return $false }
+        if (!(Test-MiraxPointerWindowObservation $window $Handle $Left $Top $right $bottom)) { return $false }
+        $foreground = $window.Foreground
+        if ($foreground -ne $Handle) {
+            $Facts.Reason = 'foreground'
+            if ($Readback -or !$First -or $Pane -eq [IntPtr]::Zero -or $foreground -ne $Pane -or !$CheckPane -or !$Activate) { return $false }
+            $Facts.Reason = 'pane'
+            & $CheckPane | Out-Null
+        }
+        if ($First -or $Readback) {
+            $Facts.Reason = 'topology'
+            if (!$CheckOutput) { return $false }
+            & $CheckOutput | Out-Null
+        }
+        $Facts.Reason = 'hit'
+        $hits = [Collections.Generic.List[IntPtr]]::new(18)
+        # shortcut: 3-by-3 samples per region are not continuous coverage; recheck at dispatch.
+        foreach ($px in 22, 25, 28, 72, 75, 78) {
+            $x = $Width * $px / 100.0
+            $clientX = if ($px -in 28, 78) { [int] [Math]::Ceiling($x) } else { [int] [Math]::Floor($x) }
+            foreach ($py in 47, 50, 53) {
+                $y = $Height * $py / 100.0
+                $clientY = if ($py -eq 53) { [int] [Math]::Ceiling($y) } else { [int] [Math]::Floor($y) }
+                if ($clientX -ge $Width -or $clientY -ge $Height) { return $false }
+                $hits.Add((Get-MiraxPointerWindowHit $Handle ($Left + $clientX) ($Top + $clientY) $clientX $clientY))
+            }
+        }
+        $Facts.Reason = 'changed-native'
+        $window = Read-MiraxPointerWindow $Handle
+        if (!$window) { return $false }
+        $Facts.Reason = 'changed-placement'
+        if (!(Test-MiraxPointerWindowObservation $window $Handle $Left $Top $right $bottom)) { return $false }
+        if ($window.Foreground -ne $foreground) {
+            $Facts.Reason = 'changed-foreground'
+            $Facts.NowOwn = $window.Foreground -eq $Handle
+            return $false
+        }
+        $Facts.Reason = 'hit'
+        if ($foreground -ne $Handle) {
+            if (@($hits | Where-Object { $_ -ne $Handle }).Count) { return $false }
+            $Facts.Reason = 'activation'
+            $Facts.Requested = $true
+            $accepted = & $Activate
+            # Let the STA pump messages before reading back. No request result permits a tick.
+            $Facts.Reason = if ($accepted -is [bool] -and $accepted) { 'pending' } else { 'denied' }
+            return $false
+        }
+        if (![MultiTouchProbe]::IsInputWindowReady($Handle, $window.Foreground, $hits.ToArray())) { return $false }
+        $Facts.Reason = 'ready'
+        return $true
+    } catch {
+        $Facts.ErrorType = $_.Exception.GetType().Name
+        return $false
+    }
+}

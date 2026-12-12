@@ -43,7 +43,7 @@ function Ui($Step) {
 }
 function Topology($Step, $Budget = $null) {
     if ($Budget) {
-        $lines = Invoke-MiraxInputRead $Budget pwsh @('-NoProfile','-NonInteractive','-File',$Pattern,'-Inspect') @(0,2)
+        $lines = Invoke-MiraxInputObservation $Budget Topology
     } else {
         $lines = pwsh -NoProfile -NonInteractive -File $Pattern -Inspect
     }
@@ -69,9 +69,7 @@ function MarkClock($Tag) {
 }
 function Snapshot($Tag, $Budget = $null) {
     $sample = if ($Budget) {
-        Invoke-MiraxInputRead $Budget pwsh @('-NoProfile','-NonInteractive','-CommandWithArgs',
-            '. $args[0]; Get-MiraxLink -Peer $args[1] | ConvertTo-Json -Depth 5 -Compress',
-            "$PSScriptRoot/Measure-Link.ps1",$peer) | ConvertFrom-Json -DateKind String
+        Invoke-MiraxInputObservation $Budget Link | ConvertFrom-Json -DateKind String
     } else { Get-MiraxLink -Peer $peer }
     [pscustomobject]@{Step=$Tag;Sample=$sample} | ConvertTo-Json -Depth 6 -Compress >> "$dir/links.jsonl"
     return $sample
@@ -88,6 +86,10 @@ $check = {
     $null = Get-MiraxDisplay $live
     $sample = Snapshot $script:phase $Budget
     $script:bound = Confirm-ProjectionFlow $sample $origin $dispatch $script:bound
+    if ($Budget) {
+        if (!$Budget.First) { $Budget.First = $sample }
+        else { Assert-MiraxInputFlows $Budget.First $sample $Budget.Port $dispatch }
+    }
 }
 $peer = $null
 $rotated = $false
@@ -104,6 +106,8 @@ try {
         @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.LocalPort -eq 7236 -and $_.State -notin 'Listen','Closed','TimeWait','DeleteTCB' }).Count) { throw 'Another projection may exist' }
     if ($InspectInput) {
         . "$PSScriptRoot/PointerRoute.ps1"
+        . "$PSScriptRoot/PointerSession.ps1"
+        . "$PSScriptRoot/InputObserver.ps1"
         $beforeRoutes = @(Get-MiraxPointerRoutes)
         [ordered]@{Utc=(Utc);Routes=$beforeRoutes} | ConvertTo-Json -Depth 5 > "$dir/input-disconnected.json"
     }
@@ -189,7 +193,8 @@ try {
     if ($InspectInput) {
         $script:phase = 'input-route'
         $guard = @{Count=0;Attempted=$false;Restored=$false;Lost=$false;Restoring=$false;Failure=$null;
-            EndUtc=$booking.End;Clock=$legClock;BudgetMs=($booking.End - $start).TotalMilliseconds}
+            EndUtc=$booking.End;Clock=$legClock;BudgetMs=($booking.End - $start).TotalMilliseconds;
+            Connection=$inspection;First=$null;Peer=$peer;Observer=$null;WindowStarted=$false;WindowRetired=$false}
         $inputCheck = {
             Invoke-MiraxInputCheck $guard {
                 Assert-MiraxCastBookingCurrent $booking
@@ -201,10 +206,40 @@ try {
         }
         try {
             $screenBinding = Get-MiraxInputScreen $top $expectedScreen
+            $portLines = Invoke-MiraxInputRead $guard adb @('-s',$Serial,'logcat','-d','-T',"$since.000",'-s','MiraxSink:I')
+            $ports = @(foreach ($line in $portLines) {
+                if ($line -cmatch "\s$AppPid\s+\d+\s+I MiraxSink:\s+UIBC port (\d+) type 2$") { [int]$Matches[1] }
+            })
+            if ($ports.Count -ne 1) { throw 'Input: no unique HIDC port' }
+            $guard.Port = $ports[0]
+            # Bind both sockets before the first monitor sample and before any change to consent.
+            Invoke-MiraxInputCheck $guard { & $check $guard }
             Invoke-MiraxInputProbe $inspection $booking.End -SetConsent {
                 param($operation,$mark)
                 $guard.Restoring = $operation -ceq 'InputOff'
-                $receipt = Invoke-MiraxConnectedCast @castArgs -Connection $inspection -Action $operation `
+                if ($guard.Restoring -and $guard.WindowStarted) {
+                    if (!$guard.WindowRetired -or [MiraxCastShortcut]::PatternWindow() -ne [IntPtr]::Zero) {
+                        throw 'Input: unconfirmed pattern retirement'
+                    }
+                    & $inputCheck
+                    $reopen = [MiraxCastWindows]::VisibleWindows([IntPtr]::Zero,'ControlCenterWindow').Length -eq 0
+                    if ($reopen) {
+                        if ([MiraxCastWindows]::IsWindowVisible([IntPtr]$inspection.ControlCenterHandle)) { throw 'Input: hidden pane mismatch' }
+                        Open-ConnectedPane $booking -RequireNew -Check {
+                            & $inputCheck
+                            Assert-MiraxRestoreOwner $booking $session $inspection
+                            if ([MiraxCastWindows]::IsWindowVisible([IntPtr]$inspection.ControlCenterHandle) -or
+                                [MiraxCastShortcut]::PatternWindow() -ne [IntPtr]::Zero -or !(Get-MiraxInputWait $guard)) {
+                                throw 'Input: no safe Cast reopen'
+                            }
+                        }
+                    }
+                    $fresh = Invoke-MiraxConnectedCast @castArgs -Action Inspect -CheckLink $inputCheck
+                    Assert-MiraxRestorePane $booking $session $inspection $fresh -Reopened:$reopen
+                    $guard.Connection = $fresh
+                    $guard.Reopened = $reopen
+                }
+                $receipt = Invoke-MiraxConnectedCast @castArgs -Connection $guard.Connection -Action $operation `
                     -InputBudget $guard -CheckLink $inputCheck -OnDispatch {
                         if (!(Get-MiraxInputWait $guard)) { throw 'Input: outside consent budget' }
                         & $mark
@@ -214,24 +249,41 @@ try {
                 if ($receipt.Status -cnotin 'Verified','AlreadySet' -or $receipt.ObservedUibcState -cne $operation.Substring(5)) {
                     throw 'Input: unconfirmed Windows permission'
                 }
-                if ($operation -ceq 'InputOff') { $guard.Restored = $true }
+                if ($operation -ceq 'InputOff') {
+                    $guard.Restored = $true
+                    if ($guard.WindowStarted) {
+                        [ordered]@{Reopened=$guard.Reopened;Inspection=$guard.Connection} |
+                            ConvertTo-Json -Depth 4 | Out-File -NoClobber "$dir/input-reinspection.json"
+                    }
+                }
             } -Observe {
                 param($step)
                 & $inputCheck
-                $devices = @(Invoke-MiraxInputRead $guard pwsh @('-NoProfile','-NonInteractive','-CommandWithArgs',
-                    '. $args[0]; ConvertTo-Json -InputObject @(Get-MiraxPointerRoutes) -Compress',
-                    "$PSScriptRoot/PointerRoute.ps1") | ConvertFrom-Json)
+                $devices = @(Invoke-MiraxInputCheck $guard {
+                    Invoke-MiraxInputObservation $guard Routes | ConvertFrom-Json
+                })
                 $at = Utc
                 $mapped = Test-MiraxPointerMapping -Routes $devices -Screen $screenBinding.Screen `
                     -Left $screenBinding.Left -Top $screenBinding.Top -Width $screenBinding.Width -Height $screenBinding.Height
                 [ordered]@{Utc=$at;Nonce=$nonce;Target=$screenBinding;Routes=$devices;Mapped=$mapped} |
                     ConvertTo-Json -Depth 5 | Out-File -NoClobber "$dir/input-$step.json"
+                if ($step -ceq 'initial') { $guard.InitialRoutes = $devices }
+                if ($step -ceq 'enabled' -and $guard.Attempted) {
+                    Assert-MiraxInputRoutes $screenBinding $beforeRoutes $guard.InitialRoutes $devices
+                    Invoke-MiraxPointerPreview $guard $screenBinding $dir {
+                        & $inputCheck
+                        if ([MiraxCastShortcut]::PatternWindow() -ne [IntPtr]::Zero) { throw 'Input: competing window' }
+                    }
+                }
             }
         } catch {
             "utc=$(Utc) check=$($guard.Failure) error=$($_.Exception.Message)" | Out-File -NoClobber "$dir/input-error.log"
             if ($guard.Lost -or ($guard.Attempted -and !$guard.Restored)) { throw }
             & $check
+        } finally {
+            Stop-MiraxInputObserver $guard
         }
+        $inspection = $guard.Connection
     }
     $script:phase = 'pattern'
     Add-Type -AssemblyName System.Windows.Forms

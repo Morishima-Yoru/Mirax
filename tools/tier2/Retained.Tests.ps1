@@ -164,3 +164,16 @@ if ((Test-Recovery 'different') -cne 'check-InputOn,InputOn') { throw 'A differe
     if ((Get-MiraxInputWait $budget) -ne 0) { throw 'Monotonic guard lost' }
 }
 '5/5 bounded observation controls'
+
+# A nested check must still call the link observer, not a same-named parameter in the caller.
+& {
+    if (('MiraxCastWindows' -as [type]) -or ('MiraxCastShortcut' -as [type])) { throw 'Run fixtures in a clean process' }
+    function Initialize-CastShortcut {}
+    Add-Type 'public static class MiraxCastWindows { public static System.IntPtr[] VisibleWindows(System.IntPtr parent, string name) { return new System.IntPtr[0]; } }'
+    $events.Clear()
+    $check = { $events.Add('tcp'); throw 'Input: stop before shortcut' }
+    $inputCheck = { if ($events.Count) { throw 'Recursive picker check' }; $events.Add('screen'); & $check }
+    Assert-Rejected { Open-ConnectedPane -Booking @{} -RequireNew -Check { & $inputCheck } } Input
+    if (($events -join ',') -cne 'screen,tcp') { throw 'Skipped link guard' }
+}
+'1/1 nested reopen control'

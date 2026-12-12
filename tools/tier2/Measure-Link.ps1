@@ -11,7 +11,9 @@ function Get-MiraxLink {
 
     if (-not (Test-MiraxLinkIpv4 $Peer)) { throw 'Peer must be a canonical IPv4 address.' }
     $started = [datetime]::UtcNow
-    $rows = @(Get-NetTCPConnection -ErrorAction Stop)
+    # Filter at the provider so a short-lived worker need not materialize the entire TCP table.
+    $rows = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection `
+        -Filter "RemoteAddress = '$Peer'" -OperationTimeoutSec 3 -ErrorAction Stop)
     $finished = [datetime]::UtcNow
     [pscustomobject]@{
         Peer = $Peer
@@ -24,7 +26,7 @@ function Get-MiraxLink {
                 LocalPort = $row.LocalPort
                 RemoteAddress = $row.RemoteAddress
                 RemotePort = $row.RemotePort
-                State = [string]$row.State
+                State = ([Net.NetworkInformation.TcpState]$row.State).ToString()
                 CreationTimeUtc = if ($null -ne $row.CreationTime) {
                     ([datetimeoffset]$row.CreationTime).UtcDateTime.ToString('o')
                 }

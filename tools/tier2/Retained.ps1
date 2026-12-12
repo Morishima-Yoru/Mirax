@@ -244,6 +244,8 @@ public static class MiraxCastShortcut {
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
     [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint n, Input[] data, int size);
     [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint pid);
+    public static bool AllowPreview(int pid) => pid > 0 && AllowSetForegroundWindow((uint)pid);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string name);
     public static IntPtr PatternWindow() { return FindWindow(null, "Tier2Pattern"); }
     static Input Key(ushort vk, bool up) {
@@ -266,7 +268,7 @@ public static class MiraxCastShortcut {
 '@
 }
 
-function Open-ConnectedPane($Booking, [scriptblock]$Check, [switch]$RequireNew) {
+function Open-ConnectedPane($Booking, [Alias('Check')][scriptblock]$BeforeOpen, [switch]$RequireNew) {
     Initialize-CastShortcut
     $session = (Get-Process -Id $PID).SessionId
     $pane = [MiraxCastWindows]::VisibleWindows([IntPtr]::Zero,'ControlCenterWindow')
@@ -274,7 +276,7 @@ function Open-ConnectedPane($Booking, [scriptblock]$Check, [switch]$RequireNew) 
         if ($RequireNew) { throw 'Competing Control Center' }
         return
     }
-    & $Check | Out-Null
+    & $BeforeOpen | Out-Null
     if (!$IsWindows -or ![Environment]::UserInteractive -or [MiraxCastShortcut]::WTSGetActiveConsoleSessionId() -ne $session -or
         (Get-Process LogonUI -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session) -or
         [MiraxCastWindows]::GetForegroundWindow() -eq [IntPtr]::Zero -or

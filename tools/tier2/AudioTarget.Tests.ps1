@@ -22,6 +22,21 @@ Assert-Fixture ([Runtime.InteropServices.Marshal]::SizeOf([type] [QdcTargetName]
 Assert-Fixture ([Runtime.InteropServices.Marshal]::OffsetOf([QdcTargetName], 'monitorDevicePath').ToInt32() -eq 164) 'Invalid QDC monitor path offset.'
 Write-Host 'PASS: Show-Tier2Pattern parses and QDC target packet compiles with the expected layout; no native calls'
 
+# A reused reader must reject cached WinForms bounds after a source move or replacement.
+Assert-Fixture ($ast.ParamBlock.Parameters.Name.VariablePath.UserPath -ccontains 'ReadTopology') 'No reusable topology query.'
+Assert-Fixture ([Runtime.InteropServices.Marshal]::SizeOf([type][QdcModeBuf]) -eq 64) 'Invalid QDC mode stride.'
+Assert-Fixture ([Runtime.InteropServices.Marshal]::OffsetOf([QdcModeBuf], 'x').ToInt32() -eq 28) 'Invalid QDC source position.'
+$source = [QdcSourceInfo]@{id=9;adapterId=[QdcLuid]@{LowPart=80;HighPart=1}}
+$mode = [QdcModeBuf]@{type=1;id=9;adapterId=$source.adapterId;width=1280;height=720;x=-1280;y=-30}
+Assert-Fixture ($mode.Matches($source,-1280,-30,1280,720)) 'Signed source bounds were lost.'
+Assert-Fixture (!$mode.Matches($source,-1280,0,1280,720)) 'Stale geometry accepted.'
+$source.id = 10
+Assert-Fixture (!$mode.Matches($source,-1280,-30,1280,720)) 'Changed source accepted.'
+$source.id = 9
+$mode.type = 2
+Assert-Fixture (!$mode.Matches($source,-1280,-30,1280,720)) 'Target mode accepted as source.'
+Write-Host 'PASS: fresh QDC source identity and signed geometry controls'
+
 function Get-PnpDevice {
     [CmdletBinding()]
     param([string] $Class, [switch] $PresentOnly, [string] $Status)

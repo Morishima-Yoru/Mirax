@@ -8,9 +8,14 @@ Usage:
 [CmdletBinding(DefaultParameterSetName = 'Inspect')]
 param(
     [Parameter(ParameterSetName = 'Inspect')][switch]$Inspect,
+    [Parameter(ParameterSetName = 'Inspect')][switch]$ReadTopology,
     [Parameter(ParameterSetName = 'Show', Mandatory)][switch]$Show,
     [Parameter(ParameterSetName = 'Show', Mandatory)][ValidatePattern('^[a-f0-9]{32}$')][string]$Nonce,
     [Parameter(ParameterSetName = 'Show', Mandatory)][string]$ExpectedScreen,
+    [Parameter(ParameterSetName = 'Show')][ValidatePattern('^[a-f0-9]{64}$')][string]$InputMonitorSha256,
+    [Parameter(ParameterSetName = 'Show')][string]$InputPane,
+    [Parameter(ParameterSetName = 'Show')][DateTimeOffset]$InputUntil,
+    [Parameter(ParameterSetName = 'Show')][ValidatePattern('^px:-?\d+,-?\d+,[1-9]\d*,[1-9]\d*$')][string]$InputBounds,
     [Parameter(ParameterSetName = 'Show')][ValidateRange(1, 60)][int]$Seconds = 30
 )
 $ErrorActionPreference = 'Stop'
@@ -36,7 +41,16 @@ public struct QdcTargetInfo {
 [StructLayout(LayoutKind.Sequential)]
 public struct QdcPathInfo { public QdcSourceInfo sourceInfo; public QdcTargetInfo targetInfo; public uint flags; }
 [StructLayout(LayoutKind.Sequential, Size = 64)]
-public struct QdcModeBuf { }
+public struct QdcModeBuf {
+    // DISPLAYCONFIG_MODE_INFO: interpret the union only for a source mode.
+    public uint type, id;
+    public QdcLuid adapterId;
+    public uint width, height, pixelFormat;
+    public int x, y;
+    public bool Matches(QdcSourceInfo source, int left, int top, int w, int h) =>
+        type == 1 && id == source.id && adapterId.LowPart == source.adapterId.LowPart &&
+        adapterId.HighPart == source.adapterId.HighPart && x == left && y == top && width == w && height == h;
+}
 [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
 public struct QdcSourceName {
     public uint type; public uint size; public QdcLuid adapterId; public uint id;
@@ -60,7 +74,8 @@ public static class QdcApi {
     public static extern int DisplayConfigGetDeviceInfo(ref QdcSourceName req);
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern int DisplayConfigGetDeviceInfo(ref QdcTargetName req);
-    public static int GetActivePaths(out QdcPathInfo[] paths, out uint rawPc, out uint rawMc) {
+    public static int GetActivePaths(out QdcPathInfo[] paths, out QdcModeBuf[] modes, out uint rawPc, out uint rawMc) {
+        modes = Array.Empty<QdcModeBuf>();
         rawPc = 0; rawMc = 0;
         uint pc = 0; uint mc = 0;
         int err = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out pc, out mc);
@@ -84,6 +99,9 @@ public static class QdcApi {
                     IntPtr cur = new IntPtr(pPaths.ToInt64() + (long)(i * pathSize));
                     outArr[i] = (QdcPathInfo)Marshal.PtrToStructure(cur, typeof(QdcPathInfo));
                 }
+                modes = new QdcModeBuf[mc2];
+                for (int i = 0; i < modes.Length; i++)
+                    modes[i] = Marshal.PtrToStructure<QdcModeBuf>(IntPtr.Add(pModes, i * modeSize));
                 paths = outArr;
                 return 0;
             } finally {
@@ -120,8 +138,40 @@ public static class QdcApi {
 if (-not ([System.Management.Automation.PSTypeName]'QdcApi').Type) {
     Add-Type -TypeDefinition $csharp -Language CSharp
 }
+if ($InputMonitorSha256) {
+    if (![Console]::IsInputRedirected) { throw 'Preview requires an owned pipe' }
+    . "$PSScriptRoot/WindowsCast.ps1"
+    Initialize-MiraxCastWindows
+    # First UIA use changes the process DPI default. Capture the thread baseline only afterward.
+    $null = [System.Windows.Automation.AutomationElement]::RootElement.Current.ProcessId
+}
+if ($ReadTopology -or $InputMonitorSha256) {
+    . "$PSScriptRoot/PointerWindow.ps1"
+    $previousDpi = Initialize-MiraxPointerWindow
+}
+try {
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+if ($InputMonitorSha256) {
+    . "$PSScriptRoot/PointerSession.ps1"
+    . "$PSScriptRoot/ConnectedCast.ps1"
+    . "$PSScriptRoot/Retained.ps1"
+    Initialize-CastShortcut
+    Import-MiraxPreviewForm
+    $script:pane = ConvertFrom-MiraxPreviewPane $InputPane
+    $script:consoleId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $script:scope = Copy-MiraxCastBooking @{
+        Host=$pane.Host; Serial=$pane.Serial; SinkName=$pane.TargetName; Start=[DateTimeOffset]::UtcNow; End=$InputUntil
+    } $pane.Serial $pane.TargetName
+    Assert-MiraxIdlePickerBinding $scope $pane $consoleId
+    [Console]::WriteLine('READY')
+    [Console]::Out.Flush()
+    $pipe = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::ASCII)
+    try {
+        $arm = $pipe.ReadLineAsync()
+        if (!$arm.Wait(8000) -or $arm.Result -cne 'SHOW') { throw 'Preview not armed' }
+    } finally { $pipe.Dispose() }
+}
 
 function Get-TechName([uint32]$t) {
     switch ($t) {
@@ -143,11 +193,13 @@ function Get-CloneFlag($arr) {
 $paths = $null
 $rawPc = [uint32]0
 $rawMc = [uint32]0
-$qdcErr = [QdcApi]::GetActivePaths([ref]$paths, [ref]$rawPc, [ref]$rawMc)
+$modes = $null
+$qdcErr = [QdcApi]::GetActivePaths([ref]$paths, [ref]$modes, [ref]$rawPc, [ref]$rawMc)
 $utc0 = [DateTime]::UtcNow.ToString('o')
 if ($qdcErr -ne 0 -or $null -eq $paths) {
     Write-Output "TOPO utc=$utc0 qdc=QDC_ONLY_ACTIVE_PATHS count=0 rawPc=$rawPc rawMc=$rawMc clone=no-miracast error=$qdcErr"
     Write-Output 'VERDICT result=FAIL reason=qdc-error miracastIdx=none gdi=none screen=none primary=none count=0 clone=no-miracast'
+    if ($ReadTopology) { throw [IO.IOException]::new('Input: QDC query failed') }
     exit 1
 }
 $count = $paths.Length
@@ -211,7 +263,21 @@ else {
         else { $screenName = $matches[0].DeviceName; $screenPrimary = 'false'; $result = 'CONFIRMED'; $reason = 'ok' }
     }
 }
-if ($Inspect -and $result -eq 'CONFIRMED') {
+if ($ReadTopology -and $cloneFinal -eq 'no') {
+    # WinForms may cache screens across reads. Check each against the modes from this QDC call.
+    for ($i = 0; $i -lt $count; $i++) {
+        $source = $paths[$i].sourceInfo
+        $index = $source.modeInfoIdx
+        $screen = @($screens | Where-Object DeviceName -ceq $gdiByIdx[$i])
+        $b = if ($screen.Count -eq 1) { $screen[0].Bounds }
+        if ($screens.Length -ne $count -or !$b -or $index -ge $modes.Length -or
+            !$modes[$index].Matches($source,$b.Left,$b.Top,$b.Width,$b.Height) -or
+            $screen[0].Primary -ne ($b.Left -eq 0 -and $b.Top -eq 0)) {
+            $result = 'FAIL'; $reason = 'source-layout-changed'; break
+        }
+    }
+}
+if (($Inspect -or $InputMonitorSha256) -and $result -eq 'CONFIRMED') {
     try {
         $monitorDevicePath = $null
         $targetInfo = $paths[$mi].targetInfo
@@ -225,12 +291,14 @@ if ($Inspect -and $result -eq 'CONFIRMED') {
     }
 }
 Write-Output "VERDICT result=$result reason=$reason miracastIdx=$miIdx gdi=$gdiConfirmed screen=$screenName primary=$screenPrimary count=$count clone=$cloneFinal"
+if ($ReadTopology) { return }
 if ($Inspect) {
     if ($result -eq 'CONFIRMED') { exit 0 } else { exit 2 }
 }
 
 # Show path: fail closed unless confirmed extended Miracast from this run.
-if ($result -ne 'CONFIRMED' -or $ExpectedScreen -cne $gdiConfirmed) { exit 2 }
+if ($result -ne 'CONFIRMED' -or $ExpectedScreen -cne $gdiConfirmed -or
+    ($InputMonitorSha256 -and $InputMonitorSha256 -cne $monitorSha256)) { exit 2 }
 . "$PSScriptRoot/Retained.ps1"
 $sta = [System.Threading.Thread]::CurrentThread.GetApartmentState()
 if ($sta -ne 'STA') {
@@ -245,7 +313,7 @@ if ($null -eq $target -or $target.Primary) {
 $bounds = $target.Bounds
 Write-Output "SHOW result=START gdi=$($target.DeviceName) bounds=$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height) seconds=$Seconds utc=$([DateTime]::UtcNow.ToString('o'))"
 
-$form = New-Object System.Windows.Forms.Form
+$form = if ($InputMonitorSha256) { [MiraxPreviewForm]::new() } else { [Windows.Forms.Form]::new() }
 $form.Text = 'Tier2Pattern'
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
@@ -312,6 +380,29 @@ $script:form = $form
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 500
 $timer.Add_Tick({
+    if ($script:InputMonitorSha256) {
+        $b = $script:bounds
+        $facts = @{Requested=$false;Reason='hwnd'}
+        $first = !$script:state.sampled
+        $script:state.sampled = $true
+        $readback = [bool]$script:state.pending
+        $ready = $script:form.Handle -eq $script:previewHandle -and (Test-MiraxPointerWindow `
+            $script:previewHandle $b.X $b.Y $b.Width $b.Height -Facts $facts -First:$first -Readback:$readback `
+            -Pane ([IntPtr]$script:pane.ControlCenterHandle) -CheckPane {
+                Assert-MiraxPreviewPane $script:scope $script:pane $script:consoleId
+            } -CheckOutput {
+                $live = & "$PSScriptRoot/Show-Tier2Pattern.ps1" -ReadTopology
+                $null = Get-MiraxInputScreen $live $script:gdi $script:previewTarget
+            } -Activate {
+                Assert-MiraxCastBookingCurrent $script:scope
+                if ($script:form.Handle -ne $script:previewHandle) { throw 'Preview HWND changed' }
+                [MiraxPointerWindowNative]::SetForegroundWindow($script:previewHandle)
+            })
+        [Console]::WriteLine("WINDOW utc=$([DateTime]::UtcNow.ToString('o')) pid=$PID hwnd=$($script:form.Handle.ToInt64()) ready=$ready reason=$($facts.Reason) requested=$($facts.Requested) stage=$([MiraxPointerWindowNative]::ReadStage) nowOwn=$($facts.NowOwn) error=$($facts.ErrorType)")
+        $script:state.pending = $first -and $facts.Reason -ceq 'pending'
+        if ($script:state.pending) { return }
+        if (!$ready) { $script:form.Close(); return }
+    }
     $script:state.half++
     if (($script:state.half % 2) -eq 1) {
         $script:state.tick++
@@ -334,12 +425,26 @@ $timer.Add_Tick({
 })
 $form.Add_FormClosed({ $timer.Stop(); $timer.Dispose() })
 try {
+    if ($InputMonitorSha256) {
+        $script:previewHandle = $form.Handle
+        $script:previewTarget = @{Screen=$ExpectedScreen;MonitorSha256=$InputMonitorSha256;
+            Left=$bounds.Left;Top=$bounds.Top;Width=$bounds.Width;Height=$bounds.Height}
+        $hiddenScreen = [Windows.Forms.Screen]::FromHandle($script:previewHandle)
+        $client = $form.RectangleToScreen($form.ClientRectangle)
+        Assert-MiraxPreviewPlacement $ExpectedScreen $InputBounds $hiddenScreen $client
+        Write-Output "PLACEMENT hwnd=$($form.Handle.ToInt64()) screen=$ExpectedScreen bounds=$InputBounds"
+    }
     $timer.Start()
-    [void]$form.ShowDialog()
+    if ($InputMonitorSha256) { [Windows.Forms.Application]::Run($form) }
+    else { [void]$form.ShowDialog() }
 } finally {
     $timer.Stop()
     $timer.Dispose()
     $form.Dispose()
 }
 Write-Output "SHOW result=END ticks=$($script:state.tick) utc=$([DateTime]::UtcNow.ToString('o'))"
+if ($InputMonitorSha256 -and $script:state.tick -ne $Seconds) { exit 3 }
+} finally {
+    if ($ReadTopology -or $InputMonitorSha256) { Restore-MiraxPointerWindow $previousDpi }
+}
 exit 0

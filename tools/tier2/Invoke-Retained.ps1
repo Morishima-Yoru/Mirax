@@ -41,7 +41,13 @@ function Get-ProfileBinding {
     $result = Confirm-MiraxCandidate @identity
     $result.host = $SourceHost
     $result.profile = if ($CustomMode) { 'custom' } else { 'standard' }
-    if ($InspectInput) { $result.inspectInput = $true }
+    if ($InspectInput) {
+        $result.inspectInput = $true
+        $probe = 'tools/pointer-probe/MultiTouchProbe.cs'
+        $hash = (Get-FileHash -LiteralPath "$root/$probe").Hash.ToLowerInvariant()
+        if ($hash -cne '1fbe529b6c2288e0b1f105e8063dacdbf641b1f86c9fd6de78d25111d00da5f5') { throw 'Unexpected pointer observer' }
+        $result.observerSha256[$probe] = $hash
+    }
     return $result
 }
 $binding = Get-ProfileBinding
