@@ -1,11 +1,14 @@
 package me.trinitrix.mirax.wfd.rtsp
 
 import com.google.gson.Gson
+import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
+import com.google.gson.JsonParseException
 import com.google.gson.JsonPrimitive
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
+import java.io.IOException
 import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -60,12 +63,17 @@ internal fun replayTier2(recordPath: Path): String {
     val files = inputs.map { (relative, hash) ->
         val source = runDir.resolve(relative).toRealPath()
         require(source.startsWith(runDir) && Files.isRegularFile(source)) { "Invalid evidence file: $relative" }
-        source to hash
+        Triple(relative, source, hash)
     }
     val sha256 = MessageDigest.getInstance("SHA-256")
-    for ((source, expected) in files) {
-        val digest = sha256.digest(Files.readAllBytes(source)).toHexString()
-        require(digest == expected) { "Evidence changed: ${runDir.relativize(source)}" }
+    var group: ByteArray? = null
+    for ((relative, source, expected) in files) {
+        val bytes = Files.readAllBytes(source)
+        require(sha256.digest(bytes).toHexString() == expected) { "Evidence changed: ${runDir.relativize(source)}" }
+        if (relative == Paths.get("panel/group.json")) {
+            require(group == null) { "Duplicate group observation" }
+            group = bytes
+        }
     }
     val run = Tier2Verdict.decodeRun(text).getOrThrow()
     require(run.streamMode == null || (!run.m3Query.isNullOrEmpty() && run.offer.isNotEmpty()))
@@ -76,8 +84,99 @@ internal fun replayTier2(recordPath: Path): String {
         add("binding", binding)
         addProperty("ruleVersion", Tier2Verdict.RULE_VERSION)
         add("evidence", evidence)
-        add("results", gson.toJsonTree(results))
+        val output = gson.toJsonTree(results).asJsonObject
+        if (binding["observeGroup"] == JsonPrimitive(true)) {
+            val observed = group != null && run.panelEnd?.projectionStopped == true &&
+                results["dropWatch"] == Tier2Outcome.PASS && results["pictureProgress"] == Tier2Outcome.PASS &&
+                matchesSavedGroup(group, binding, evidence["panel/trace.tar"])
+            output.addProperty("savedGroupWithEmptyHistory", if (observed) "PASS" else "UNKNOWN")
+        }
+        add("results", output)
     })
+}
+
+/** Reject duplicate decoded names before Gson can overwrite earlier evidence in a JSON object. */
+private class GroupObservationReader(text: String) : JsonReader(StringReader(text)) {
+    private val names = ArrayDeque<MutableSet<String>>()
+
+    override fun beginObject() {
+        super.beginObject()
+        names.addLast(mutableSetOf())
+    }
+
+    override fun nextName(): String {
+        val name = super.nextName()
+        if (!names.last().add(name)) throw JsonParseException("Duplicate group field")
+        return name
+    }
+
+    override fun endObject() {
+        super.endObject()
+        names.removeLast()
+    }
+}
+
+/** Check the same saved row around one PLAY, not the mechanism used to pair. */
+private fun matchesSavedGroup(bytes: ByteArray, binding: JsonObject, traceHash: JsonElement?): Boolean {
+    val appPid = binding["appPid"]?.toString()?.toIntOrNull() ?: return false
+    if (binding["scenario"].asString != "retained-panel" || binding["driverExit"]?.toString() != "0" ||
+        appPid <= 0 || traceHash == null
+    ) return false
+    val data = try {
+        GroupObservationReader(bytes.decodeToString(throwOnInvalidSequence = true)).use { reader ->
+            val value = Gson().getAdapter(JsonElement::class.java).read(reader)
+            if (reader.peek() != JsonToken.END_DOCUMENT) return false
+            value as? JsonObject ?: return false
+        }
+    } catch (error: IOException) {
+        System.err.println("Unreadable group observation: ${error.javaClass.simpleName}")
+        return false
+    } catch (error: JsonParseException) {
+        System.err.println("Invalid group observation: ${error.javaClass.simpleName}")
+        return false
+    }
+    if (data["sessionId"] != binding["sessionId"] || data["traceSha256"] != traceHash) return false
+    val play = data["playBootNs"]?.toString()?.toLongOrNull() ?: return false
+    val end = data["endBootNs"]?.toString()?.toLongOrNull() ?: return false
+    if (play <= 0 || end <= play) return false
+    val active = (data["during"] as? JsonObject)?.get("active") as? JsonObject ?: return false
+    if (!active.hasDigests()) return false
+    for (step in listOf("Before", "During", "After")) {
+        val sample = data[step.lowercase()] as? JsonObject ?: return false
+        if (sample["step"] != JsonPrimitive(step) || sample["serial"] != binding["serial"] ||
+            sample["sourceHost"] != binding["host"] || sample["nonce"] != binding["nonce"] ||
+            sample["appPid"]?.toString() != appPid.toString()
+        ) return false
+        if (step != "During" && sample["active"]?.isJsonNull != true) return false
+        val history = sample["history"]
+        if (history != JsonPrimitive("absent") && (step == "Before" || history != JsonPrimitive("present"))) return false
+        val start = sample["startUptime"].uptimeNs() ?: return false
+        val stop = sample["endUptime"].uptimeNs() ?: return false
+        // /proc/uptime truncates to centiseconds. The entire observation must fit its phase.
+        val inPhase = when (step) {
+            "Before" -> stop + CENTISECOND_NS < play
+            "During" -> start > play && stop + CENTISECOND_NS < end
+            else -> start > end
+        }
+        if (stop < start || !inPhase) return false
+        val rows = sample["saved"] as? JsonArray ?: return false
+        if (rows.any { it !is JsonObject || !it.hasDigests() }) return false
+        if (rows.singleOrNull { it.asJsonObject["group"] == active["group"] } != active) return false
+    }
+    return true
+}
+
+private fun JsonObject.hasDigests(): Boolean = listOf("group", "row").all { key ->
+    val value = get(key)
+    value is JsonPrimitive && value.isString && SHA256.matches(value.asString)
+}
+
+private const val CENTISECOND_NS = 10_000_000L
+private val UPTIME = Regex("""[0-9]{1,9}\.[0-9]{2}""")
+
+private fun JsonElement?.uptimeNs(): Long? {
+    if (this !is JsonPrimitive || !isString || !UPTIME.matches(asString)) return null
+    return asString.replace(".", "").toLong() * CENTISECOND_NS
 }
 
 private fun JsonElement?.requireString(key: String, pattern: Regex? = null): String {

@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('Panel','Windows')][string]$EndPath,
     [switch]$AudioProbe,
     [switch]$InspectInput,
+    [switch]$ObserveGroup,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,12 @@ $Pattern = "$PSScriptRoot/Show-Tier2Pattern.ps1"
 . "$PSScriptRoot/ConnectedCast.ps1"
 . "$PSScriptRoot/Retained.ps1"
 if ($InspectInput -and ($AudioProbe -or $EndPath -ne 'Panel')) { throw 'InspectInput requires the first leg without audio' }
+if ($ObserveGroup) {
+    if ($InspectInput -or $EndPath -ne 'Panel') { throw 'ObserveGroup requires the first leg without input inspection' }
+    . "$PSScriptRoot/GroupSnapshot.ps1"
+    . "$PSScriptRoot/Receipt.ps1"
+    $groupSamples = [ordered]@{}
+}
 $dir = (New-Item -ItemType Directory -Path $RunDir -ErrorAction Stop).FullName
 $pkg = 'me.trinitrix.mirax'
 $actual = adb -s $Serial get-serialno
@@ -62,6 +69,16 @@ function DeviceState($Budget = $null) {
     [pscustomobject]@{Start=$at;End=(Utc);Device=$raw} | ConvertTo-Json -Compress >> "$dir/sink.jsonl"
     if (($raw -split "`n")[0] -cne [string]$AppPid) { throw 'Application process changed' }
     return $raw
+}
+function Measure-LegGroup($Step, $OwnerIp = $null) {
+    Assert-MiraxCastBookingCurrent $booking
+    $budget = @{EndUtc=$booking.End;Clock=$legClock;BudgetMs=($booking.End - $start).TotalMilliseconds;Restoring=$false}
+    try {
+        $groupSamples[$Step.ToLowerInvariant()] = Get-MiraxGroupSnapshot -Guard $budget -Step $Step `
+            -Serial $Serial -AppPid $AppPid -Nonce $nonce -SourceHost $SourceHost -Origin $OwnerIp
+    } catch {
+        "utc=$(Utc) step=$Step type=$($_.Exception.GetType().Name)" >> "$dir/group-error.log"
+    }
 }
 function MarkClock($Tag) {
     $batch = @(Measure-MiraxClock $Serial $Tag)
@@ -116,6 +133,7 @@ try {
     Sink "run-as $pkg sh -c 'umask 077; mkdir -p cache/mirax-tier2 && test ! -L cache/mirax-tier2 && printf %s $nonce > cache/mirax-tier2/nonce && sha256sum cache/mirax-tier2/nonce'" > "$dir/marker.sha256"
     $expected = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($nonce))).ToLowerInvariant()
     if ((Get-Content -LiteralPath "$dir/marker.sha256") -cne "$expected  cache/mirax-tier2/nonce") { throw 'Private marker did not match' }
+    if ($ObserveGroup) { Measure-LegGroup Before }
     $script:phase = 'cast'
     MarkClock before
     $dispatch = [DateTimeOffset]::UtcNow
@@ -147,6 +165,10 @@ try {
     & $check
     MarkClock connected
     $script:bound | ConvertTo-Json > "$dir/control.json"
+    if ($ObserveGroup) {
+        Measure-LegGroup During $origin
+        & $check
+    }
     $top = Topology connected
     $settle = [DateTimeOffset]::UtcNow.AddSeconds(12)
     $n = 0
@@ -394,6 +416,7 @@ try {
     $null = Snapshot 'pre-cleanup'
     if (!($post -match '^VERDICT result=FAIL reason=no-miracast-path ') -or !$after.Contains('mGroup null') -or !$after.Contains('MainActivity}')) { throw 'Projection retirement not confirmed' }
     try { MarkClock after-end } catch { $_ | Out-String >> "$dir/clock-error.log" }
+    if ($ObserveGroup) { Measure-LegGroup After }
     Close-MiraxIdlePicker @castArgs -Connection $inspection | ConvertTo-Json > "$dir/picker-retired.json"
     if (Test-Path -LiteralPath "$dir/clock-error.log") { throw 'Incomplete post-action clock capture' }
     "observed_return=$(Utc) path=$EndPath"
@@ -408,8 +431,23 @@ try {
         adb -s $Serial logcat -d -T "$since.000" -s MiraxSink:V MiraxUibc:V MiraxH264:V MiraxWfdBeacon:V MiraxAudio:V NegotiationTrace:V PictureActivity:V wpa_supplicant:I > "$dir/sink.log"
         $logExit = $LASTEXITCODE
         adb -s $Serial exec-out run-as $pkg tar -cf - cache/mirax-tier2 > "$dir/trace.tar"
-        "logcat_exit=$logExit trace_exit=$LASTEXITCODE"
-        if ($logExit -or $LASTEXITCODE) { throw 'Incomplete diagnostic capture' }
+        $traceExit = $LASTEXITCODE
+        "logcat_exit=$logExit trace_exit=$traceExit"
+        if ($ObserveGroup) {
+            try {
+                $trace = Read-MiraxTrace $dir
+                if ($trace.play.state -ceq 'PLAYING' -and $trace.nonce -ceq $nonce) {
+                    $groupSamples.sessionId = $trace.sessionId
+                    $groupSamples.traceSha256 = (Get-FileHash -LiteralPath "$dir/trace.tar").Hash.ToLowerInvariant()
+                    $groupSamples.playBootNs = $trace.play.bootNs
+                    $groupSamples.endBootNs = $trace.end.bootNs
+                }
+            } catch {
+                "utc=$(Utc) step=Trace type=$($_.Exception.GetType().Name)" >> "$dir/group-error.log"
+            }
+            $groupSamples | ConvertTo-Json -Depth 6 | Out-File -NoClobber "$dir/group.json"
+        }
+        if ($logExit -or $traceExit) { throw 'Incomplete diagnostic capture' }
     } finally {
         if ($rotated) {
             if ((Sink 'wm user-rotation') -cne $landscape) { throw 'Rotation changed externally; not overwriting' }

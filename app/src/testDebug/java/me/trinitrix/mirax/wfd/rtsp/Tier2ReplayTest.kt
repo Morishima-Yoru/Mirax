@@ -169,6 +169,84 @@ class Tier2ReplayTest {
         assertRejected(record)
     }
 
+    @Test
+    fun replay_savedGroup_needsSameRowInAllThreeSamplesAroundThisPlay() {
+        val record = record()
+        val binding = record.getAsJsonObject("binding").apply {
+            addProperty("scenario", "retained-panel")
+            addProperty("appPid", 37)
+            addProperty("driverExit", 0)
+            addProperty("observeGroup", true)
+        }
+        record.getAsJsonObject("run").apply {
+            addProperty("dropObserved", true)
+            add("panelEnd", Gson().toJsonTree(DisconnectPath(true, true, null)))
+        }
+        val evidence = record.getAsJsonObject("evidence")
+        Files.createDirectories(runDir.resolve("panel"))
+        Files.write(runDir.resolve("panel/trace.tar"), "abc".toByteArray())
+        evidence.addProperty("panel/trace.tar", EVIDENCE_SHA256)
+        val group = "d".repeat(64)
+        val row = "e".repeat(64)
+        val sample = """{"group":"$group","row":"$row"}"""
+        val owner = """"serial":"test-serial","appPid":37,"nonce":"${"a".repeat(32)}","sourceHost":"test-host""""
+        val raw = """{
+            "sessionId":"${binding["sessionId"].asString}","traceSha256":"$EVIDENCE_SHA256",
+            "playBootNs":2000000000,"endBootNs":4000000000,
+            "before":{$owner,"step":"Before","startUptime":"1.00","endUptime":"1.02","history":"absent","active":null,"saved":[$sample]},
+            "during":{$owner,"step":"During","startUptime":"3.00","endUptime":"3.02","history":"present","active":$sample,"saved":[$sample]},
+            "after":{$owner,"step":"After","startUptime":"5.00","endUptime":"5.03","history":"present","active":null,"saved":[$sample]}
+        }"""
+        fun replaySample(bytes: ByteArray): String? {
+            Files.write(runDir.resolve("panel/group.json"), bytes)
+            evidence.addProperty("panel/group.json", java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString())
+            val output = JsonParser.parseString(replayTier2(save(record))).asJsonObject
+            val results = output.getAsJsonObject("results")
+            assertEquals("PASS", results["pictureProgress"].asString)
+            return results["savedGroupWithEmptyHistory"]?.asString
+        }
+        fun outcome(text: String): String? = replaySample(text.toByteArray())
+
+        assertEquals("PASS", outcome(raw))
+        Files.write(runDir.resolve("panel/group.json"), "{".toByteArray())
+        assertRejected(record)
+        assertEquals("UNKNOWN", replaySample(byteArrayOf(0xc3.toByte(), 0x28)))
+        for (invalid in listOf(
+            "{",
+            "[]",
+            "$raw {}",
+            "{}",
+            raw.replace("playBootNs", "missing"),
+            raw.replace("endBootNs", "missing"),
+            raw.replaceFirst("appPid", "missing"),
+            raw.replace("absent", "present"),
+            raw.replaceFirst("\"history\":", "\"history\":\"present\",\"history\":"),
+            raw.replaceFirst("\"before\":", "\"before\":null,\"before\":"),
+            raw.replaceFirst("\"row\":", "\"r\\u006fw\":null,\"row\":"),
+            raw.replaceFirst(row, "f".repeat(64)),
+            raw.replaceFirst("[$sample]", "[$sample,$sample]"),
+            raw.replaceFirst("[$sample]", "[]"),
+            raw.replace("3.00", "2.00"),
+            raw.replace("3.02", "3.99"),
+            raw.replace("5.00", "3.99"),
+            raw.replaceFirst("37,", "38,"),
+            raw.replace("test-host", "other-host"),
+            raw.replace("test-serial", "other-serial"),
+            raw.replace("a".repeat(32), "c".repeat(32)),
+            raw.replace("01234567-", "01234568-"),
+            raw.replace(EVIDENCE_SHA256, "b".repeat(64)),
+        )) {
+            assertEquals("UNKNOWN", outcome(invalid))
+        }
+        evidence.remove("panel/group.json")
+        val noSample = JsonParser.parseString(replayTier2(save(record))).asJsonObject
+        assertEquals("UNKNOWN", noSample.getAsJsonObject("results")["savedGroupWithEmptyHistory"].asString)
+        binding.addProperty("scenario", "retained-windows")
+        assertEquals("UNKNOWN", outcome(raw))
+        binding.remove("observeGroup")
+        assertEquals(null, outcome(raw))
+    }
+
     private fun record(): JsonObject {
         val raw = runDir.resolve(EVIDENCE_PATH)
         Files.createDirectories(raw.parent)

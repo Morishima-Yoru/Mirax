@@ -8,6 +8,7 @@
     Use standard.xml by default, or custom.xml with -CustomMode for 1536x960@30 plus a 720p fallback.
     -AudioProbe opts the first leg into a short two-tone fixture on its verified Wi-Fi Direct endpoint.
     -InspectInput checks Windows consent and digitizer mappings on the standard first leg, without sending contacts.
+    -ObserveGroup compares the first PLAY with saved client groups on an initially empty app history.
 #>
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9]+$')][string]$Serial,
@@ -19,6 +20,7 @@ param(
     [switch]$AudioProbe,
     [switch]$CustomMode,
     [switch]$InspectInput,
+    [switch]$ObserveGroup,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
@@ -26,6 +28,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 if (!$IsWindows -or $SourceHost -cne [Environment]::MachineName) { throw 'Wrong Windows host' }
 if ($InspectInput -and ($CustomMode -or $AudioProbe)) { throw 'InspectInput requires the standard profile without audio' }
+if ($ObserveGroup -and $InspectInput) { throw 'ObserveGroup cannot be combined with InspectInput' }
 . "$PSScriptRoot/Candidate.ps1"
 . "$PSScriptRoot/Retained.ps1"
 . "$PSScriptRoot/Receipt.ps1"
@@ -66,6 +69,7 @@ foreach ($name in 'panel','windows','readiness') {
         $options = @(if ($name -eq 'panel') {
             if ($AudioProbe) { '-AudioProbe' }
             if ($InspectInput) { '-InspectInput' }
+            if ($ObserveGroup) { '-ObserveGroup' }
         })
         pwsh -NoProfile -NonInteractive -STA -File "$PSScriptRoot/Invoke-Leg.ps1" -Serial $Serial -SinkName $SinkName `
             -AppPid $AppPid -SourceHost $SourceHost -EndPath $endPath -RunDir $dir @options > "$dest/$name.log" 2>&1
@@ -125,6 +129,7 @@ foreach ($name in $legs.Keys) {
     $leg = $legs[$name]
     $record = "$dest/$name.v1.json"
     $bound = $binding + [ordered]@{scenario="retained-$name";sessionId=$leg.Trace.sessionId;nonce=$leg.Trace.nonce;driverExit=$leg.Exit}
+    if ($ObserveGroup -and $name -ceq 'panel') { $bound.observeGroup = $true }
     [ordered]@{ruleVersion=1;binding=$bound;evidence=$evidence;run=$leg.Run} | ConvertTo-Json -Depth 10 | Out-File -NoClobber $record
     & "$root/gradlew.bat" -p $root -q :app:replayTier2 "-Ptier2Record=$record" --offline --stacktrace --console plain `
         > "$dest/$name.verdict.json" 2> "$dest/$name.verdict.err"
