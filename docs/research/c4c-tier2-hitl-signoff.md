@@ -1,10 +1,10 @@
-# C4c Tier 2：Windows 11 互通人工驗收
+# C4c 歷史紀錄：Windows 11 互通觀測項目與 Tier 1 收據
 
-**驗收負責人：`Morishima-Yoru`。狀態：UNKNOWN（尚未實測或簽核）。** 本清單屬 [#128](https://github.com/Morishima-Yoru/Mirax/issues/128)。沿用 [#73](https://github.com/Morishima-Yoru/Mirax/issues/73) 的真實 Miracast 與原始證據原則；#73 已關閉，不重開，也不以本次 smoke 取代其完整驗收。
+**Tier 2：UNKNOWN，C4c 沒有執行真實 Windows 投放。** 以下保留 [#128](https://github.com/Morishima-Yoru/Mirax/issues/128) 當時提出的步驟與 [#73](https://github.com/Morishima-Yoru/Mirax/issues/73) 原始證據參考，供追溯；它們不是現行執行指示，也不要求維護者按清單操作或簽核。現行定義見[端到端測試與 PR 前試玩](../CONTEXT.md#e2e-測試與驗證)。
 
 **Probe：** [`tools/pointer-probe/MultiTouchProbe.cs`](../../tools/pointer-probe/MultiTouchProbe.cs)，SHA-256 `1FBE529B6C2288E0B1F105E8063DACDBF641B1F86C9FD6DE78D25111D00DA5F5`。用於收集 Win32 原生指筆證據，不是投放所需的 Windows 服務或驅動。
 
-## 操作清單
+## 當時提出的清單（未執行；非現行規格）
 
 1. **綁定版本。** 使用 `HA1CSQTM` 與 Win11 原生 Miracast。記錄 Windows build、Android build、裝置名稱、Git commit、APK 與 probe 的 SHA-256。共享裝置先卸載 `me.trinitrix.mirax`、`me.trinitrix.mirax.test`，再安裝核准的 APK；用 `adb -s HA1CSQTM shell pm path` 與裝置端 SHA-256 核對 `base.apk`。核對 probe 原始碼雜湊，在本機用既有 C# 編譯器編譯至本次證據目錄，記錄編譯結果、EXE SHA-256 與 `MultiTouchProbe.exe --selfcheck` 結果。不裝新投放驅動，不自動點擊 Windows UI，不下 Helper IPC 指令。
 2. **實際連線。** 在 Mirax 啟動廣播，在 Win11 按 `Win+K`，手動選擇名稱完全相符的 sink。無法辨認時停止，不點其他裝置。確認 Wi-Fi Direct 群組、RTSP PLAY、手機上持續更新的桌面畫面；用 `Win+P` 選「延伸」，移動視窗至投放畫面。記錄實際顯示模式、解析度、更新率與連線時間。不是同機 loopback，也不使用 `adb reverse`。
@@ -14,7 +14,7 @@
 4. **遮罩與疊層。** 開啟 Mirax Debug Overlay；以整機截圖確認影片與疊層同時可見、數值持續更新、控制把手可觸及，不以 View bounds 或 logcat 代替像素。若本輪啟用「防止系統手勢退出」，依 [ADR 0007](../adr/0007-prevent-gesture-exit.md) 取 `adb -s HA1CSQTM shell dumpsys statusbar`：Mirax 本輪 `Active` 的 `mDisabled1/mDisabled2` 預期 `0x3b70000/0x17`；面板展開或對話框顯示、PGE 關閉／已釋放時預期 `0x0/0x0`。面板開啟時舊接觸結束，收合等重新 `Active` 後預期恢復 `0x3b70000/0x17`、首筆新接觸正常。確認沒有狀態列、導覽列或返回提示閃現；手勢保護未啟用時，不宣稱已驗 `Active`。本步是人工 smoke，不跑 PGE 17/17。
 5. **結束與簽核。** 由手機面板確認結束連線，核對 Win+K 斷線、投放與輸入停止、Mirax 遮罩已釋放。停止 probe 與廣播，依共享裝置規範卸載兩個目標套件、查套件及 PID。以 `adb -s HA1CSQTM logcat -d` 保留原始日誌，勿清除。`Morishima-Yoru` 在 `SUMMARY.md` 記下 UTC、逐項 PASS／FAIL／UNKNOWN、例外與證據檔。若另宣稱 #73 類型的直播效能，須有 10 分鐘連續記錄、A1–B1–B2–A2 對照（取顯示與讀值差值的較大者）、PLY-004／PLY-005 重觀察；未取證不冒充該關卡通過。
 
-## 每次人工執行的產物
+## 歷史清單預期的產物（不是實測收據）
 
 將原始資料置於 `C:/Users/User/AppData/Local/Temp/opencode/mirax/c4c-tier2-<UTC>/`，不寫入工作樹：
 

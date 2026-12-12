@@ -1,6 +1,6 @@
 # E2E Testing & Verification Guide
 
-> **Two-Tier E2E (`#95`):** C4a retired the legacy Win+K `scripts/*.ps1` helpers. C4b added the **Tier 1 Synthetic Miracast Source** harness in the `debug`, `test`, and `androidTest` source sets for deterministic Android-side checks. **Tier 2 Real Win11 HITL smoke** uses manual Win+K and the Windows Win32 touch/pen probe at `tools/pointer-probe/MultiTouchProbe.cs` to verify real Windows interoperability. C4c completed Tier 1 under `#128` and published the [Tier 2 signoff checklist](../docs/research/c4c-tier2-hitl-signoff.md). Tier 2 remains **UNKNOWN** pending manual execution and signoff.
+> **Two-tier E2E:** Tier 1 checks the Android receiver with a synthetic source. Tier 2 requires a reusable automated harness driving real Windows 11 projection. The [C4c record](../docs/research/c4c-tier2-hitl-signoff.md) documents Tier 1 and observation points, not a completed Tier 2 harness or run. Tier 2 remains **UNKNOWN** without attributable automated evidence. **HITL** means giving the owner the tested candidate as an APK for exploratory use after unit and E2E tests finish, before opening a PR to `main`. See the [domain definitions](../docs/CONTEXT.md#e2e-測試與驗證).
 
 This guide covers Android-side `adb` and `UiAutomator` procedures for both tiers.
 
@@ -33,18 +33,39 @@ To perform device-side App UI testing, we recommend setting up one of the follow
 
 ### Step A: Tier-Specific Setup
 - **Tier 1:** Start `SyntheticProjectionDeviceTest` with Mirax cold and idle. Do not launch Mirax first: `MainActivity` must not be showing, `PictureActivity` must not exist, advertising and projection must be off, and there must be no active WFD owner. The test starts the synthetic source and opens `PictureActivity` after PLAY.
-- **Tier 2:** Open Mirax and enable broadcasting. The operator opens Win+K and selects the intended sink.
+- **Tier 2:** On an authorized host and sink, the harness must initiate native Windows projection to that sink. A manually connected display does not verify initiation. If the harness is unavailable or the target is ambiguous, do not interact with another display or ask the owner to run the case; record it as not run.
+- **Discovery:** Find the designated advertising sink in Windows Cast. A remembered entry is sufficient when it connects to that sink in this run. With sink advertising and Windows discovery confirmed, absence of the target throughout the observation window is a discovery FAIL; negotiation remains NOT RUN. If same-name entries cannot be distinguished, record ambiguous identity and do not select one.
+- **Extended output:** Capture negotiation from the start. Before displaying any pattern, resolve the current Mirax display output and ensure Windows is in Extend mode. Set Extend only if needed and leave it set afterward. The display number may change between sessions. If the output cannot be confirmed, do not show patterns; dependent cases remain NOT RUN.
 
 ### Step A1: Shizuku authorization dialog (standing pre-authorization)
 The user has granted standing pre-authorization for future Mirax device tests: when a Shizuku authorization dialog appears, handle it via adb without waiting for the user. Use `adb -s <serial>` with the user-specified serial; confirm via UiAutomator dump that the foreground dialog is Shizuku's `Allow <AppLabel> to access Shizuku?` prompt (app label only, no package name in the dialog); attribute the requester to the Mirax package under test via launch context, foreground app, or activity task/caller info, never from dialog text alone. If the requester cannot be confirmed as the current Mirax test package, stop and ask. Tap `Allow` at its actual reported bounds, never hardcoded coordinates; then verify the dialog is gone, the Mirax test app is foreground again, and record the handling. Other devices, apps, permissions, WFD prompts, or data changes are out of scope: stop and wait.
 
 ### Step B: Assert Outcomes and Collect Diagnostics
-Tier 1 passes on deterministic assertions: the session reaches the expected state, the decoder produces frames, and the projection UI is visible (including the Debug Overlay when enabled). For Tier 2, record the real Win11 connection, rendered picture, and native touch/pen evidence.
+Tier 1 passes on deterministic assertions: the session reaches the expected state, the decoder produces frames, and the projection UI is visible (including the Debug Overlay when enabled).
+
+- **Negotiation:** Compare the host's M3 query, the sink's offer, the host's M4 selection and the actual stream. A standard preferred mode must match width, height and negotiated refresh rate. For a requested `microsoft_custom_video_formats` mode, waive that mode case only if the host negotiation shows no support; do not infer support from a Windows build or the sink's own response. If the host supports the extension and the sink correctly offered the target, choosing another mode fails the specified-mode case. An actual stream that contradicts an explicit selection fails. Missing evidence is UNKNOWN, not a waiver.
+- **Picture:** Show every pattern on the target extended output. Patterns can share a session while pairing, negotiation and target are unchanged. On the phone, check this run's advancing marker separately from completeness and orientation: in proportional mode, all four distinct corner marks belong in their expected positions; letterboxing is valid.
+- **Audio:** In a real projection session that negotiates LPCM, Windows plays a known sound, silence, then sound sequence. Check for that sequence in the PCM samples accepted by Mirax's Android `AudioTrack` in the same session. Record audio separately from picture. Run on the final PR candidate, or earlier after changes to audio playback, the RTP reader or the shared demultiplexer.
+- **Touch:** All test touch input is simulated via ADB on the receiving device, for both finger and stylus. The short test targets a relative region of the pattern. Record the Windows native event; change the marker only if its tool type and region match the stimulus. Check event delivery and the matching marker returning to the phone separately. Keep the timestamps bound to the stimulus and its echo for functional replay.
+- **Initial touch-off regression (required behavior):** Start with Mirax Touch off. Its M3 UIBC capability answer must still advertise HIDC. With Windows allow-input on and a negotiated UIBC port, verify that the phone forwards no new contacts while off. Turn Mirax Touch on during playback and repeat the ADB stimulus: require the correct Windows event and matching marker on the phone in the same projection session, without reconnecting. Turning it off again must end active contacts and block new ones while playback continues. Windows consent remains independent.
+- **Milestone scope:** [#138](https://github.com/Morishima-Yoru/Mirax/issues/138) delivers the 0.1.0 functional harness and offline verdict replay after the [debug Mock Device](https://github.com/Morishima-Yoru/Mirax/issues/137). Preserve raw observations needed for each functional verdict. The dedicated projection performance and quality evaluation harness is [#139 (0.1.1)](https://github.com/Morishima-Yoru/Mirax/issues/139), outside the 0.1.0 gate. The older experiment is reference material only.
 
 Use logcat for diagnosis and supporting evidence only; log messages do not determine pass or fail.
 ```pwsh
 adb logcat -d -t 60 -s MiraxWfdBeacon:V MiraxSession:V MiraxSink:V MiraxH264:V PictureActivity:V
 ```
+
+### Step C: Disconnect verdict
+
+Test two intentional endings separately: Windows stops projection, or ADB drives the Mirax panel's end-and-confirm action. Record the action actually issued and verify projection and input have stopped and the sink can accept a new projection, before harness cleanup. A drop before the requested action is not evidence that the action worked.
+
+An unexpected projection disconnect is **GLOBAL FAIL** for the entire run. Stop dispatching cases, leave unstarted cases NOT RUN and preserve prior results. Before cleanup, capture the active case/step and timestamps, Windows display topology, last RTSP exchange, last observed pattern/input marker, device state and `adb -s <serial> logcat -d` from the assigned sink. Then clean up owned resources. Reconnecting or retrying cannot turn the failed run green.
+
+### Step D: Independent cases and offline verdicts
+
+If an assertion fails but projection remains connected, preserve the FAIL. Leave cases that require the failed condition NOT RUN; continue independent cases only while their own preconditions still hold. For example, a 60 Hz preference negotiated at 30 Hz fails the specified-mode case, but does not by itself invalidate a correctly targeted input echo. The run cannot pass after a required case fails.
+
+Use the same verdict rules live and offline. Bind each result to the original run, candidate, rule version and raw observations so it can be recomputed without another connection. Missing evidence stays UNKNOWN. Offline replay is not another execution and cannot credit a different APK.
 
 ---
 
@@ -76,3 +97,18 @@ assert d.app_current()['package'] == "<mirax.package.name>"
 | `PictureActivity` does not open | Session state and `BringProjectionToFront` effect | `MiraxSession.enterPlay()` and `SessionHost` effect handling |
 | Overlay not updating | `showDebugOverlay` and `showPicture` while projection is active | `ProjectionDebugOverlayController.startUpdates()` and decoder stats |
 | Overlay node missing from dump | Overlay disabled or not exposed in the hierarchy | Check `DebugOverlayView` visibility and bounds in-process; use a screenshot for drawn content |
+
+## 6. Proposed 0.1.0 E2E cadence
+
+Tier identifies the source; cadence identifies when to run a case. Both sink-side fresh pairing and ordinary reconnect are required behaviors. Windows keeps its record of the phone in both cases. A debug control sets a precondition; it does not prove which pairing path actually ran.
+
+| When | Case and required observation | What triggers the run |
+| --- | --- | --- |
+| Development loop | Cold Tier 1 `SyntheticProjectionDeviceTest#loopbackPlayback_touch_panelDisconnect`: PLAY, fresh decode, input, panel and confirmed teardown. A repeated synthetic frame cannot prove a changing Windows desktop. | Default quick check for receiver behavior changes. If the full cycle exceeds the quick budget, require it for changes to RTSP/transport, decoder, input, or projection/session lifecycle. |
+| Essential real-host case | With the pair retained and the session disconnected, Windows initiates projection to the assigned sink. Compare M3 offer, M4 selection and actual stream; read this run's advancing pattern at the sink; disconnect cleanly. | Promote to the development loop when affordable. Until then: changes to advertising/owner selection, `P2pNetworkBinder.bind`, RTSP offer/selection, RTP/decode/render, session teardown, or the Windows casting/topology driver. |
+| Pairing cases | With no app-side host history, verify projection while the system pairing remains usable. Separately, with the sink unable to reuse the test peer's pairing, require evidence of fresh pairing and successful projection. The first result is not proof of the second. Never clear all peers to set up the latter. | App-state case: changes to `ConnectionHistory` storage/restore or source identity. Fresh-pair case: changes to `PrimarySinkBeacon` persistent-group discovery, peer admission/WPS, `SavedP2pGroups`, or the debug APK/Helper control for this condition. Pairing-path changes also trigger the retained-pair control. |
+| Native input | Run the short positive with Windows allow-input and Mirax Touch both on. For each negative, turn off just one of the two and repeat the same ADB input. In both negatives the picture keeps advancing, with no matching Windows contact or new input marker. A both-off case adds no independent check. | Changes to `UibcTouchChannel`/HIDC reports, `ProjectionInputRouter`, `PictureTouchMap`/placement, pointer capture, or the shared P2P socket binding. |
+| Functional media | Inspect the current run's advancing picture and, when negotiated, its known LPCM sequence at the software playback output. | Changes to `MpegTsDepacketizer` or the RTP reader trigger both video and audio checks; changes limited to `H264SurfaceDecoder` or `LpcmAudioPlayer` trigger the affected leg. |
+| Pre-PR routine | On the final candidate, run the agreed secondary combinations once: e.g. alternate panel entry and return, non-default scale/geometry and display-mode combinations on the assigned devices. Use Android UI tests where a real Windows source adds no evidence. | Not per edit. Run on the final PR candidate; repeat only invalidated evidence. The release APK/Helper debug-control isolation audit also belongs here (an artifact check, not an E2E case); run it earlier if build types, manifests, source sets or Helper packaging change. |
+
+**Cost and reuse:** Proposed quick budget: two minutes from ready artifacts through clean install, identity checks, assertions, evidence capture and restored device state, unattended and without a retry to get green. Track build time and host/device queue time separately; a case that routinely needs a booked Windows host is change-triggered even if its assertions are fast. Measure actual wall time and first-attempt failures before promoting a case. A known failure is not a stable pre-PR-only case. Changes to a case's fixture, observer, host/driver or device baseline invalidate that case's evidence. An untriggered case is not a new PASS; #96 and the frozen-candidate acceptance requirements still apply. The owner's APK playtest follows the automated checks.

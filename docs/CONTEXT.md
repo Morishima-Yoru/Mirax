@@ -41,7 +41,7 @@ _Avoid_: 暫停, 追溯
 _Avoid_: 只顯示
 
 **觸控開關**:
-使用者是否允許把一般觸控送往 Windows 的持久偏好；可在投放控制面板的二級選單中調整，不等同本次連線的 UIBC 通道是否可用。
+使用者是否允許手機把手指與觸控筆輸入送往 Windows 的持久偏好，可在投放中切換。接收端宣告支援輸入，不代表手機開關已開啟，也不取代 Windows 的輸入許可。
 _Avoid_: UIBC 通道狀態, 可觸控
 
 **防止手勢退出**:
@@ -55,8 +55,8 @@ _Avoid_: 鎖定手勢, 系統鎖定, Kiosk模式
 _Avoid_: 斷線, 黑屏, 可觸控
 
 **觸控筆**:
-裝置的筆。與一般觸控是兩種輸入。
-_Avoid_: S Pen, stylus
+與手指分開識別的筆輸入。專案中文一律稱「觸控筆」，英文敘述用 stylus；平台與協定識別碼保留原名。
+_Avoid_: 品牌筆名
 
 **背景取景**:
 自訂待機背景媒體（圖片、影片或 GIF）在面板上呈現的可見區域、位置平移與放大倍率。僅決定背景媒體當下顯示的視窗範圍，不同於影片時間軸的起訖剪輯（Trimming），亦不屬於投放畫面的縮放。
@@ -119,7 +119,7 @@ _Avoid_: 歷史記錄, LogBuffer
 ## E2E 測試與驗證
 
 **端到端測試 (E2E Test)**:
-Mirax 的兩層驗證：Tier 1 以合成來源對工作階段、解碼與 UI 做可重現的斷言；Tier 2 以真實 Windows 11 來源驗證 Wi-Fi Direct／Win+K 互通及原生輸入。Logcat 僅為診斷佐證。C4a 已退役舊 Win+K PowerShell 腳本；C4b 已將 Tier 1 測試工具接入 `debug`、`test`、`androidTest` 原始碼集；C4c（#128）已完成 Tier 1 並發布 [Tier 2 人工驗收清單](research/c4c-tier2-hitl-signoff.md)。Tier 2 尚未實測或簽核，狀態為 UNKNOWN。
+Mirax 的自動化測試分兩層：Tier 1 以可控制的合成來源驗證接收端，Tier 2 以真實 Windows 11 來源驗證跨裝置投放。某一層通過，不能推定另一層通過。
 _Avoid_: 單元測試, 局部測試
 
 **UI 階層傾印 (UiAutomator Dump)**:
@@ -127,12 +127,24 @@ _Avoid_: 單元測試, 局部測試
 _Avoid_: 純日誌推定, 盲測
 
 **合成投射源 (Tier 1 Synthetic Miracast Source)**:
-由 C4b 接入 `debug`、`test`、`androidTest` 原始碼集的測試來源，提供可重現的協商及串流輸入，以驗證 Android 端工作階段、解碼與投射 UI，不驗證真實 Windows 或 Wi-Fi Direct 互通。
+提供可重現的協商與串流輸入，驗證 Android 端的工作階段、解碼與投射畫面；不驗證真實 Windows 或 Wi-Fi Direct 互通。
 _Avoid_: 真實 Win+K 投射, 桌面點擊自動化
 
-**真實 Win11 HITL 冒煙 (Tier 2 Real Win11 HITL Smoke)**:
-操作員在 Windows 11 用 Win+K 手動連線至 Mirax，核對實機投射與顯示，並使用 [`tools/pointer-probe/MultiTouchProbe.cs`](../tools/pointer-probe/MultiTouchProbe.cs) 驗證 Win32 觸控與手寫筆事件。
-_Avoid_: CI 自動化, 合成來源
+**真實來源端到端測試 (Tier 2)**:
+由測試設施從真實 Windows 11 來源裝置向指定的 Mirax 發起投放，核對 Miracast 協商與手機上實際呈現的延伸桌面圖樣，並保留可離線重判功能結果的原始觀測。
+_Avoid_: 合成來源, 人工操作清單
+
+**投放觸控測試**:
+由 ADB 在接收端模擬手指或觸控筆輸入。真實來源案例分別核對 Windows 收到的原生事件，以及手機上與該事件對應的圖樣回應。
+_Avoid_: 直接在 Windows 端產生受測輸入
+
+**接收端除錯配置 (Debug Test Configuration)**:
+測試設施可透過 debug APK 或 Helper 重現指定條件，例如 Windows 仍記得這台手機，但接收端在本次連線不能沿用該來源裝置的配對紀錄。release 不開放這些測試控制；啟用配置本身不能證明配對、重連或投放成功。
+_Avoid_: 使用者偏好, 清除 Windows 配對
+
+**PR 前 APK 試玩 (HITL)**:
+單元測試與自動端到端測試結束後、向 `main` 開 PR 前，從同一候選版本編出 APK 交由維護者按日常情境自由使用，找出既有案例沒涵蓋的使用問題。試玩不代跑或簽核自動測項。
+_Avoid_: Tier 2, 人工逐項驗收
 
 **除錯疊層 (Debug Overlay)**:
 位於 `PictureActivity` 右上角半透明疊層（`DebugOverlayView`），經由節點可見性與非空 bounds 驗證。由 500ms 週期性 Handler 定時觸發 `updateDebugOverlay()`，繪製串流數據（Decoder/Input/Output/Frames/Bitrate）與即時折線圖（FPS, Latency, Bandwidth）。

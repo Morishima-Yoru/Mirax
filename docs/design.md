@@ -7,9 +7,9 @@
 ## 特權機制
 
 - `WifiP2pManager.setWfdInfo()` 需要 `CONFIGURE_WIFI_DISPLAY`。
-- Android 14 起 AOSP 將此權限定義為 `signature|knownSigner`（`knownCerts="@array/wifi_known_signers"`，AOSP 預設為空，僅 OEM opt-in），並經由平台 `privapp-permissions-platform.xml` CTS allowlist（`ConcurrencyTest#testP2pSetWfdInfo`）授予 `com.android.shell`（UID 2000）。
+- Android 14 的 AOSP 將此權限定義為 `signature|knownSigner`；額外受信憑證清單預設為空。`com.android.shell` 宣告此權限且使用平台憑證簽署，因此 shell UID 2000 可使用。平台 XML 為 CTS Wi-Fi 測試列出這項權限，但該列不是簽章權限的授予條件。見[權限原始碼](research/daemon-privilege.md)。
 - 一般 Play 或 sideload 安裝的 APK 無法直接呼叫；提權路徑經 shell UID 2000 或 UID 0，無 GMS 需求、無 `UiAutomation` 參與。
-- 支援順序：Shizuku（shell UID 2000）→ root 下以 `su` 啟動的 helper（UID 0）→ 手動 ADB helper。shell 與 sideload APK 皆未獲授予且未 root 的 stock OEM 不在範圍內。
+- 產品優先使用已授權的 Shizuku（依啟動方式為 UID 2000 或 UID 0），其次為 root helper（UID 0），最後是手動 ADB helper（UID 2000）。未 root 裝置的偵錯路徑需要韌體授予 shell 此權限；Mirax 不以側載 APK 自己的 UID 廣播。
 
 ## 已定
 
@@ -41,7 +41,7 @@
   - [`gesture/internal/`](../app/src/main/java/me/trinitrix/mirax/gesture/internal/)：`PictureGestureProtectionGate` 判定准入、輸入世代與退場證明；`ProtectionCloseRequest` 管理同世代的控制項釋放請求；`GestureProtectionController` 協調啟用，由 `GestureStandby` 持有雙槽待機預暖，`GestureActivationState` 持有世代與同一個觀測源，`GestureLeaseRecovery` 負責 H 端租約、建窗與獨立清理派發。具名行程入口保持原位。
   - 傳輸層只有一份 `Bindings`：`AndroidGestureActivationBindings` 獨有 H 身分、preflight、排程與 root looper；Shizuku 缺席時它只向 `HelperGestureConnections` 取單一世代的 `Connection`（W 端 nonce/spawn/kill）。G 端共用單一 `ManagedSessionBinding`，但每個 Connection 仍各自持有 `ServiceConnection` 與 `Events`，unbind 精確對應。
 - `wfd-helper/`：特權 WFD beacon / helper 入口（Shizuku user-service、root `app_process`、手動 ADB 三路共用）。
-- `tools/pointer-probe/`：Tier 2 HITL Windows Win32 觸控／手寫筆探針；舊 `scripts/*.ps1` 已於 C4a 退役。
+- `tools/pointer-probe/`：觀測 Windows 收到的 Win32 觸控與觸控筆事件，不負責發起投放。舊 `scripts/*.ps1` 已於 C4a 退役。
 - `docs/spec/`：現行協定與行為規格；`docs/research/`：現行研究；`docs/archive/`：歷史紀錄。
 
 > 套件層級對照表的精確更新由 `#93`（C2）在各步內同步擁有。
