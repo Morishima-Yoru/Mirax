@@ -3,6 +3,7 @@ package me.trinitrix.mirax.wfd.rtsp
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.synthetic.SyntheticRtp
 import me.trinitrix.mirax.wfd.replyAndFlush
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +20,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.net.InetAddress
 import java.nio.file.Files
 
 /** Verifies the persisted debug observation at the successful-flush boundary without sockets. */
@@ -224,6 +226,148 @@ class NegotiationTraceTest {
         val exchanges = json.getAsJsonArray("exchanges").map { it.asJsonObject }
         assertEquals(listOf(3, 4), exchanges.map { it["cseq"].asInt })
         assertEquals(listOf(320, 1600), exchanges.map { it.getAsJsonObject("acceptedMode")["width"].asInt })
+    }
+
+    /** The wire sample contradicts both the selected mode and the synthetic packet cadence. */
+    @Test
+    fun stream_keepsActualAvcTimingSeparateFromTheAcceptedMode() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val mode = VideoMode(320, 240, 15)
+        val session = RtspSinkSession(WfdCapabilityTable(setOf(mode), mode, FRIENDLY_NAME))
+        val select = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
+        session.replyAndFlush(select, ByteArrayOutputStream(), trace) {}
+        val peer = InetAddress.getLoopbackAddress()
+        val demux = MpegTsDepacketizer(trace.avcObserver { true })
+        val idr = checkNotNull(javaClass.getResourceAsStream("/avc-fixed-60.h264")).use { it.readBytes() }
+        for (packet in SyntheticRtp().frame(idr)) {
+            demux.pushRtp(packet, packet.size, trace.packetEpoch(trace.streamEpoch, peer, peer))
+        }
+        trace.finish()
+
+        val json = parse(results(cache).single())
+        val exchange = json.getAsJsonArray("exchanges").single().asJsonObject
+        assertEquals(15, exchange.getAsJsonObject("acceptedMode")["refreshHz"].asInt)
+        val sample = json.getAsJsonArray("avcSamples").single().asJsonObject
+        assertEquals(1, sample["selectionOrder"].asInt)
+        assertTrue(sample["elapsedNs"].asLong >= exchange["elapsedNs"].asLong)
+        assertEquals(64, sample["width"].asInt)
+        assertEquals(46, sample["height"].asInt)
+        assertEquals(60, sample["nominalHz"].asInt)
+        assertEquals(1L, sample["numUnitsInTick"].asLong)
+        assertEquals(120L, sample["timeScale"].asLong)
+        assertEquals(setOf(
+            "selectionOrder", "elapsedNs", "width", "height", "spsId", "ppsId", "progressive",
+            "numUnitsInTick", "timeScale", "fixedFrameRate", "picStructPresent", "nominalHz",
+        ), sample.keySet())
+    }
+
+    /** An identical reselection still splits observations; only the current peer and run count. */
+    @Test
+    fun stream_rejectsForeignLateAndInFlightPacketsWithoutChangingPlayback() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val mode = VideoMode(320, 240, 15)
+        val session = RtspSinkSession(WfdCapabilityTable(setOf(mode), mode, FRIENDLY_NAME))
+        val peer = InetAddress.getLoopbackAddress()
+        val other = InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 7))
+        val source = SyntheticRtp()
+        val idr = checkNotNull(javaClass.getResourceAsStream("/avc-fixed-60.h264")).use { it.readBytes() }
+        var active = true
+        val demux = MpegTsDepacketizer(trace.avcObserver { active })
+        fun frame(epoch: Int = trace.streamEpoch, sender: InetAddress = peer) {
+            for (packet in source.frame(idr)) {
+                demux.pushRtp(packet, packet.size, trace.packetEpoch(epoch, peer, sender))
+            }
+            assertTrue(idr.contentEquals(demux.poll()))
+        }
+        val body = "microsoft_custom_video_formats: 0140 00F0 000F\r\n"
+        frame()
+        session.replyAndFlush(request("SET_PARAMETER", 3, body), ByteArrayOutputStream(), trace) {}
+        val previous = trace.streamEpoch
+        frame()
+        val output = object : ByteArrayOutputStream() {
+            override fun flush() {
+                assertEquals(0, trace.streamEpoch)
+                frame(previous)
+            }
+        }
+        session.replyAndFlush(" \t" + request("SET_PARAMETER", 4, body), output, trace) {}
+        frame(previous)
+        frame(sender = other)
+        active = false
+        frame()
+        active = true
+        session.replyAndFlush(request("SET_PARAMETER", 5, "wfd_uibc_setting: enable\r\n"), output, trace) {}
+        frame()
+        session.replyAndFlush(request("SET_PARAMETER", 6, "microsoft_custom_video_formats: none\r\n"), output, trace) {}
+        assertNull(session.messageSelection)
+        frame()
+        trace.finish()
+        assertEquals(0, trace.streamEpoch)
+        frame()
+
+        val json = parse(results(cache).single())
+        val samples = json.getAsJsonArray("avcSamples").map { it.asJsonObject }
+        assertEquals(listOf(1, 2), samples.map { it["selectionOrder"].asInt })
+        assertTrue(samples.none { it.has("lastElapsedNs") })
+        assertFalse(json["avcTruncated"].asBoolean)
+    }
+
+    /** The repeated loopback IDR must not overflow the receipt or hide a later change. */
+    @Test
+    fun stream_groupsRepeatedSamplesButPreservesBothSelectionOrders() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val mode = VideoMode(320, 240, 15)
+        val session = RtspSinkSession(WfdCapabilityTable(setOf(mode), mode, FRIENDLY_NAME))
+        val idr = checkNotNull(javaClass.getResourceAsStream("/avc-fixed-60.h264")).use { it.readBytes() }
+        val observer = trace.avcObserver { true }
+        for (cseq in 3..4) {
+            val request = request("SET_PARAMETER", cseq, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
+            session.replyAndFlush(request, ByteArrayOutputStream(), trace) {}
+            repeat(160) { observer.onCompleteAvc(trace.streamEpoch, idr) }
+        }
+        trace.finish()
+
+        val json = parse(results(cache).single())
+        val samples = json.getAsJsonArray("avcSamples").map { it.asJsonObject }
+        assertEquals(listOf(1, 2), samples.map { it["selectionOrder"].asInt })
+        assertTrue(samples.all { it["lastElapsedNs"].asLong > it["elapsedNs"].asLong })
+        assertFalse(json["avcTruncated"].asBoolean)
+    }
+
+    /** Record the first terminal event, not a cleanup event or a guessed stop owner. */
+    @Test
+    fun lifecycle_keepsFirstPlayAndEndAndSealsMediaBeforeCleanup() {
+        val cache = optedInCache()
+        val trace = checkNotNull(NegotiationTrace.open(cache, 7))
+        val mode = VideoMode(320, 240, 15)
+        val session = RtspSinkSession(WfdCapabilityTable(setOf(mode), mode, FRIENDLY_NAME))
+        val select = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
+        session.replyAndFlush(select, ByteArrayOutputStream(), trace) {}
+        trace.observeState("PLAYING")
+        val epoch = trace.streamEpoch
+        trace.observeState(PRIVATE_URL)
+        val observer = trace.avcObserver { true }
+        val idr = checkNotNull(javaClass.getResourceAsStream("/avc-fixed-60.h264")).use { it.readBytes() }
+        observer.onCompleteAvc(epoch, idr)
+        trace.observeState("PLAYING")
+        trace.observeState("EOF")
+        observer.onCompleteAvc(epoch, idr)
+        trace.observeState("LOCAL_CLOSE")
+        trace.finish()
+
+        val json = parse(results(cache).single())
+        val sample = json.getAsJsonArray("avcSamples").single().asJsonObject
+        assertFalse(sample.has("lastElapsedNs"))
+        val play = json.getAsJsonObject("play")
+        val end = json.getAsJsonObject("end")
+        assertTrue(play["elapsedNs"].asLong <= sample["elapsedNs"].asLong)
+        assertTrue(end["elapsedNs"].asLong >= sample["elapsedNs"].asLong)
+        assertTrue(end["bootNs"].asLong >= play["bootNs"].asLong)
+        assertEquals("EOF", end["state"].asString)
+        assertFalse(json.toString().contains(PRIVATE_URL))
     }
 
     @Test

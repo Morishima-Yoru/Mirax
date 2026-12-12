@@ -1,11 +1,25 @@
 package me.trinitrix.mirax.wfd.rtsp;
 
+import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.BitSet;
 
 /** Pulls H.264 access units and LPCM audio out of Wi-Fi Display RTP (MP2T, payload type 33). */
 public final class MpegTsDepacketizer {
+    /** Observes a complete AVC access unit attributed to an accepted selection. */
+    @FunctionalInterface
+    public interface AvcObserver {
+        /**
+         * Called synchronously on the RTP reader, before polling.
+         *
+         * @param epoch positive accepted-selection epoch of the access unit
+         * @param accessUnit complete AVC PES payload; read-only, shared with the video queue
+         */
+        void onCompleteAvc(int epoch, byte[] accessUnit);
+    }
+
     private int videoPid = -1;
     private int audioPid = -1;
     private int pmtPid = -1;
@@ -18,38 +32,74 @@ public final class MpegTsDepacketizer {
     private boolean audioPesOpen = false;
     private int audioContinuity = -1;
     private final ArrayDeque<byte[]> audioUnits = new ArrayDeque<byte[]>();
+    private AvcObservation avc;
+
+    /** Creates a depacketizer without an AVC observer. */
+    public MpegTsDepacketizer() {
+        this(null);
+    }
+
+    /**
+     * Creates a depacketizer with an optional AVC observer.
+     *
+     * @param observer observer for complete, attributed AVC, or null
+     */
+    public MpegTsDepacketizer(AvcObserver observer) {
+        avc = observer == null ? null : new AvcObservation(observer);
+    }
 
     public void pushRtp(byte[] packet, int length) {
-        if (packet == null || length < 12) {
-            return;
+        pushRtp(packet, length, 0);
+    }
+
+    /**
+     * Accepts an RTP packet with its caller-validated attribution.
+     *
+     * @param packet RTP datagram buffer
+     * @param length number of datagram bytes in the buffer
+     * @param epoch accepted-selection epoch, or a nonpositive value if unattributable
+     */
+    public void pushRtp(byte[] packet, int length, int epoch) {
+        if (avc != null && epoch <= 0) {
+            avc.rejectPacket();
+            // Unattributable packets cannot supply the next sequence or program mapping.
+            avc.allowSequenceRestart = true;
         }
-        int version = (packet[0] >> 6) & 0x3;
-        if (version != 2) {
+        if (packet == null || length < 12 || (avc != null && length > packet.length)
+                || (packet[0] & 0xC0) != 0x80 || (packet[1] & 0x7F) != 33) {
+            rejectObservedPacket();
             return;
         }
         boolean padding = ((packet[0] >> 5) & 1) != 0;
         boolean extension = ((packet[0] >> 4) & 1) != 0;
         int csrc = packet[0] & 0x0F;
-        int payloadType = packet[1] & 0x7F;
-        if (payloadType != 33) {
-            return;
-        }
         int offset = 12 + csrc * 4;
         if (extension) {
             if (offset + 4 > length) {
+                rejectObservedPacket();
                 return;
             }
-            int extLen = ((packet[offset + 2] & 0xFF) << 8) | (packet[offset + 3] & 0xFF);
-            offset += 4 + extLen * 4;
+            offset += 4 + readUnsignedShort(packet, offset + 2) * 4;
         }
-        int end = length;
-        if (padding) {
-            int pad = packet[length - 1] & 0xFF;
-            end -= pad;
+        int pad = padding ? packet[length - 1] & 0xFF : 0;
+        int end = length - pad;
+        if (avc != null && epoch > 0) {
+            int size = end - offset;
+            if ((padding && pad == 0) || size < 188 || size % 188 != 0) {
+                avc.rejectPacket();
+            } else {
+                avc.acceptRtp(packet, epoch);
+            }
         }
         while (offset + 188 <= end) {
             pushTs(packet, offset);
             offset += 188;
+        }
+    }
+
+    private void rejectObservedPacket() {
+        if (avc != null) {
+            avc.rejectPacket();
         }
     }
 
@@ -64,6 +114,7 @@ public final class MpegTsDepacketizer {
 
     private void pushTs(byte[] packet, int offset) {
         if ((packet[offset] & 0xFF) != 0x47) {
+            rejectObservedPacket();
             return;
         }
         int pid = ((packet[offset + 1] & 0x1F) << 8) | (packet[offset + 2] & 0xFF);
@@ -71,22 +122,33 @@ public final class MpegTsDepacketizer {
         int adapt = (packet[offset + 3] >> 4) & 0x3;
         int payload = offset + 4;
         int packetEnd = offset + 188;
+        int adaptLen = 0;
         if (adapt == 2 || adapt == 3) {
-            if (payload >= packetEnd) {
-                return;
-            }
-            int adaptLen = packet[payload] & 0xFF;
+            adaptLen = packet[payload] & 0xFF;
             payload += 1 + adaptLen;
+        }
+        AvcObservation observation = avc;
+        boolean attributable = observation != null && observation.packetAccepted;
+        if (attributable) {
+            if ((packet[offset + 1] & 0x80) != 0 || (packet[offset + 3] & 0xC0) != 0
+                    || adapt == 0 || (adapt == 2 ? pusi || payload != packetEnd : payload >= packetEnd)
+                    || (adaptLen > 0 && !intactAdaptation(packet, offset + 5, payload))
+                    || (adapt != 2 && !pusi && (pid == 0 || pid == pmtPid))) {
+                observation.rejectPacket();
+                attributable = false;
+            } else if (pid == observation.avcPid) {
+                attributable = observation.acceptVideoCounter(packet[offset + 3] & 0x0F, adapt != 2);
+            }
         }
         if (adapt == 2 || payload >= packetEnd) {
             return;
         }
         if (pid == 0 && pusi) {
-            parsePsi(packet, payload, packetEnd, true);
+            parsePsi(packet, payload, packetEnd, true, attributable);
             return;
         }
         if (pid == pmtPid && pusi) {
-            parsePsi(packet, payload, packetEnd, false);
+            parsePsi(packet, payload, packetEnd, false, attributable);
             return;
         }
         if (pid == audioPid && audioPid >= 0) {
@@ -114,7 +176,7 @@ public final class MpegTsDepacketizer {
                     || (packet[payload + 2] & 0xFF) != 1) {
                 return;
             }
-            int pesLen = ((packet[payload + 4] & 0xFF) << 8) | (packet[payload + 5] & 0xFF);
+            int pesLen = readUnsignedShort(packet, payload + 4);
             int headerStart = payload + 6;
             if (headerStart + 3 > packetEnd) {
                 return;
@@ -126,6 +188,10 @@ public final class MpegTsDepacketizer {
             pesNeed = pesLen == 0 ? 0 : pesLen - 3 - headerLen;
             if (pesNeed < 0) {
                 pesNeed = 0;
+            }
+            if (attributable && pid == observation.avcPid && pesNeed > 0 && data <= packetEnd
+                    && intactVideoPesHeader(packet, headerStart, data)) {
+                observation.pesEpoch = observation.epoch;
             }
             appendPes(packet, data, packetEnd);
             return;
@@ -150,6 +216,10 @@ public final class MpegTsDepacketizer {
                 return;
             }
             if (take > remain) {
+                // The TS adaptation field, not the PES payload, must carry transport stuffing.
+                if (avc != null) {
+                    avc.pesEpoch = 0;
+                }
                 take = remain;
             }
         }
@@ -165,10 +235,23 @@ public final class MpegTsDepacketizer {
         }
         pesOpen = false;
         byte[] au = pes.toByteArray();
+        int expected = pesNeed;
         pes.reset();
         pesNeed = -1;
         if (au.length > 0) {
             units.add(au);
+        }
+        if (avc != null) {
+            int epoch = avc.pesEpoch;
+            avc.pesEpoch = 0;
+            if (epoch > 0 && au.length == expected) {
+                try {
+                    avc.observer.onCompleteAvc(epoch, au);
+                } catch (Exception ignored) {
+                    Log.w("MiraxDemux", "Disabling AVC observer after callback failure");
+                    avc = null;
+                }
+            }
         }
     }
 
@@ -224,18 +307,24 @@ public final class MpegTsDepacketizer {
         }
     }
 
-    private void parsePsi(byte[] packet, int payload, int packetEnd, boolean pat) {
-        if (payload >= packetEnd) {
-            return;
-        }
+    private void parsePsi(byte[] packet, int payload, int packetEnd, boolean pat, boolean attributable) {
         int pointer = packet[payload] & 0xFF;
         int start = payload + 1 + pointer;
         if (start + 3 >= packetEnd) {
+            if (attributable) {
+                avc.rejectMap(pat);
+            }
             return;
         }
         int tableId = packet[start] & 0xFF;
         int sectionLen = ((packet[start + 1] & 0x0F) << 8) | (packet[start + 2] & 0xFF);
         int sectionEnd = start + 3 + sectionLen;
+        boolean intact = attributable && tableId == (pat ? 0x00 : 0x02)
+                && isStuffing(packet, payload + 1, start)
+                && (pat || pmtPid == avc.pmtPid) && intactPsi(packet, start, sectionEnd, packetEnd, pat);
+        if (attributable && !intact) {
+            avc.rejectMap(pat);
+        }
         if (sectionEnd > packetEnd) {
             sectionEnd = packetEnd;
         }
@@ -244,35 +333,235 @@ public final class MpegTsDepacketizer {
                 return;
             }
             int pos = start + 8;
-            if (pos + 4 <= sectionEnd - 4 || pos + 4 <= sectionEnd) {
-                if (pos + 4 <= start + 3 + sectionLen && pos + 4 <= packetEnd) {
-                    int program = ((packet[pos] & 0xFF) << 8) | (packet[pos + 1] & 0xFF);
-                    int pid = ((packet[pos + 2] & 0x1F) << 8) | (packet[pos + 3] & 0xFF);
-                    if (program != 0) {
-                        pmtPid = pid;
+            if (pos + 4 <= sectionEnd) {
+                int program = readUnsignedShort(packet, pos);
+                int pid = ((packet[pos + 2] & 0x1F) << 8) | (packet[pos + 3] & 0xFF);
+                if (program != 0) {
+                    pmtPid = pid;
+                }
+                if (intact) {
+                    if (program != 0 && validProgramPid(pid) && (packet[pos + 2] & 0xE0) == 0xE0) {
+                        avc.acceptPat(program, pid, readInt(packet, sectionEnd - 4));
+                    } else {
+                        avc.rejectMap(true);
                     }
                 }
             }
             return;
         }
-        if (tableId != 0x02) {
-            return;
-        }
-        if (start + 12 >= packetEnd) {
+        if (tableId != 0x02 || start + 12 >= packetEnd) {
             return;
         }
         int infoLen = ((packet[start + 10] & 0x0F) << 8) | (packet[start + 11] & 0xFF);
         int pos = start + 12 + infoLen;
-        while (pos + 5 <= sectionEnd - 4 && pos + 5 <= packetEnd) {
+        int bodyEnd = sectionEnd - 4;
+        intact = intact && readUnsignedShort(packet, start + 3) == avc.program
+                && (packet[start + 8] & 0xE0) == 0xE0 && (packet[start + 10] & 0xF0) == 0xF0
+                && pos <= bodyEnd && intactDescriptors(packet, start + 12, pos);
+        if (intact) {
+            avc.seenEsPids.clear();
+        }
+        int videoType = -1;
+        while (pos + 5 <= bodyEnd && pos + 5 <= packetEnd) {
             int streamType = packet[pos] & 0xFF;
             int pid = ((packet[pos + 1] & 0x1F) << 8) | (packet[pos + 2] & 0xFF);
             int esLen = ((packet[pos + 3] & 0x0F) << 8) | (packet[pos + 4] & 0xFF);
+            int next = pos + 5 + esLen;
+            if (intact) {
+                intact = validProgramPid(pid) && pid != pmtPid && !avc.seenEsPids.get(pid)
+                        && (packet[pos + 1] & 0xE0) == 0xE0 && (packet[pos + 3] & 0xF0) == 0xF0
+                        && next <= bodyEnd && intactDescriptors(packet, pos + 5, next);
+                avc.seenEsPids.set(pid);
+            }
             if (streamType == 0x1B || streamType == 0x24) {
                 videoPid = pid;
+                if (intact) {
+                    intact = videoType == -1;
+                    videoType = streamType;
+                }
             } else if (streamType == 0x83) {
                 audioPid = pid;
             }
-            pos += 5 + esLen;
+            pos = next;
+        }
+        if (attributable) {
+            if (intact && pos == bodyEnd && videoType == 0x1B) {
+                avc.acceptPmt(videoPid, readInt(packet, bodyEnd));
+            } else {
+                avc.rejectMap(false);
+            }
+        }
+    }
+
+    private static boolean intactAdaptation(byte[] packet, int start, int end) {
+        int flags = packet[start] & 0xFF;
+        // shortcut: Skip adaptation extensions; extend if a source needs their nested fields.
+        if ((flags & 0x81) != 0) {
+            return false;
+        }
+        int pos = start + 1 + 6 * Integer.bitCount(flags & 0x18) + ((flags & 0x04) != 0 ? 1 : 0);
+        if ((flags & 0x02) != 0) {
+            if (pos >= end) {
+                return false;
+            }
+            pos += 1 + (packet[pos] & 0xFF);
+        }
+        return pos <= end && isStuffing(packet, pos, end);
+    }
+
+    private static boolean intactVideoPesHeader(byte[] packet, int header, int data) {
+        int flags = packet[header + 1] & 0xFF;
+        int ptsDts = flags >> 6;
+        int timestamps = header + 3;
+        int timestampBytes = ptsDts == 3 ? 10 : (ptsDts == 2 ? 5 : 0);
+        // shortcut: Only PTS/DTS optional fields are attributed; extend if a source needs others.
+        if ((packet[header - 3] & 0xF0) != 0xE0 || (packet[header] & 0xF0) != 0x80
+                || (flags & 0x3F) != 0 || ptsDts == 1 || timestamps + timestampBytes > data) {
+            return false;
+        }
+        return (ptsDts == 0 || intactTimestamp(packet, timestamps, ptsDts))
+                && (ptsDts != 3 || intactTimestamp(packet, timestamps + 5, 1))
+                && isStuffing(packet, timestamps + timestampBytes, data);
+    }
+
+    private static boolean intactTimestamp(byte[] packet, int start, int prefix) {
+        return (packet[start] & 0xF1) == ((prefix << 4) | 1)
+                && (packet[start + 2] & packet[start + 4] & 1) != 0;
+    }
+
+    private static boolean intactPsi(byte[] packet, int start, int end, int packetEnd, boolean pat) {
+        // shortcut: Only complete single-program, single-section PSI is attributed; extend with PSI reassembly.
+        if (end > packetEnd || end - start < 16 || (pat && end - start != 16)
+                || (packet[start + 1] & 0xF0) != 0xB0 || (packet[start + 5] & 0xC1) != 0xC1
+                || packet[start + 6] != 0 || packet[start + 7] != 0 || !isStuffing(packet, end, packetEnd)) {
+            return false;
+        }
+        int crc = -1;
+        for (int i = start; i < end; i++) {
+            crc ^= (packet[i] & 0xFF) << 24;
+            for (int bit = 0; bit < 8; bit++) {
+                crc = (crc << 1) ^ (crc < 0 ? 0x04C11DB7 : 0);
+            }
+        }
+        return crc == 0;
+    }
+
+    private static boolean intactDescriptors(byte[] packet, int start, int end) {
+        while (start + 2 <= end) {
+            start += 2 + (packet[start + 1] & 0xFF);
+        }
+        return start == end;
+    }
+
+    private static boolean isStuffing(byte[] packet, int start, int end) {
+        for (int i = start; i < end; i++) {
+            if (packet[i] != (byte) 0xFF) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean validProgramPid(int pid) {
+        return pid >= 0x10 && pid < 0x1FFF;
+    }
+
+    private static int readUnsignedShort(byte[] packet, int offset) {
+        return ((packet[offset] & 0xFF) << 8) | (packet[offset + 1] & 0xFF);
+    }
+
+    private static int readInt(byte[] packet, int offset) {
+        return (readUnsignedShort(packet, offset) << 16) | readUnsignedShort(packet, offset + 2);
+    }
+
+    /** Tracks attribution only; media bytes and delivery remain owned by the demux. */
+    private static final class AvcObservation {
+        final AvcObserver observer;
+        final BitSet seenEsPids = new BitSet(0x2000);
+        int epoch;
+        int ssrc;
+        int sequence = -1;
+        boolean allowSequenceRestart;
+        boolean packetAccepted;
+        int program;
+        int pmtPid = -1;
+        int patCrc;
+        int avcPid = -1;
+        int pmtCrc;
+        int videoCounter = -1;
+        int pesEpoch;
+
+        AvcObservation(AvcObserver observer) {
+            this.observer = observer;
+        }
+
+        void acceptRtp(byte[] packet, int epoch) {
+            int packetSsrc = readInt(packet, 8);
+            if (this.epoch != epoch) {
+                rejectPacket();
+                this.epoch = epoch;
+                ssrc = packetSsrc;
+                sequence = -1;
+            }
+            if (ssrc != packetSsrc) {
+                rejectPacket();
+                return;
+            }
+            int next = readUnsignedShort(packet, 2);
+            int advance = (next - sequence) & 0xFFFF;
+            // Late or duplicate datagrams must not move the anchor backward.
+            if (sequence >= 0 && (advance == 0 || advance >= 0x8000)) {
+                rejectPacket();
+                return;
+            }
+            boolean gap = sequence >= 0 && advance != 1 && !allowSequenceRestart;
+            sequence = next;
+            allowSequenceRestart = false;
+            if (gap) {
+                rejectPacket();
+            } else {
+                packetAccepted = true;
+            }
+        }
+
+        void rejectPacket() {
+            packetAccepted = false;
+            rejectMap(true);
+        }
+
+        void rejectMap(boolean pat) {
+            if (pat) {
+                pmtPid = -1;
+            }
+            avcPid = -1;
+            videoCounter = -1;
+            pesEpoch = 0;
+        }
+
+        void acceptPat(int program, int pid, int crc) {
+            if (this.program != program || pmtPid != pid || patCrc != crc) {
+                rejectMap(false);
+                this.program = program;
+                pmtPid = pid;
+                patCrc = crc;
+            }
+        }
+
+        void acceptPmt(int pid, int crc) {
+            if (avcPid != pid || pmtCrc != crc) {
+                rejectMap(false);
+                avcPid = pid;
+                pmtCrc = crc;
+            }
+        }
+
+        boolean acceptVideoCounter(int counter, boolean payload) {
+            boolean contiguous = videoCounter < 0 || ((videoCounter + (payload ? 1 : 0)) & 0x0F) == counter;
+            videoCounter = counter;
+            if (!contiguous) {
+                pesEpoch = 0;
+            }
+            return contiguous;
         }
     }
 

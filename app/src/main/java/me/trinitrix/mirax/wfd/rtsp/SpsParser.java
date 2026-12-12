@@ -67,85 +67,112 @@ public final class SpsParser {
 
     public static Size parseNal(byte[] nal, int off, int len) {
         try {
-            byte[] rbsp = ebspToRbsp(nal, off, len);
-            if (rbsp.length < 4) {
-                return null;
-            }
-            BitReader br = new BitReader(rbsp);
-            int nalHeader = br.u(8);
-            if ((nalHeader & 0x1F) != 7) {
-                return null;
-            }
-            int profile = br.u(8);
-            br.u(8);
-            br.u(8);
-            br.ue();
-            int chroma = 1;
-            if (isHighProfile(profile)) {
-                chroma = br.ue();
-                if (chroma == 3) {
-                    br.u(1);
-                }
-                br.ue();
-                br.ue();
-                br.u(1);
-                if (br.u(1) == 1) {
-                    int count = chroma != 3 ? 8 : 12;
-                    for (int i = 0; i < count; i++) {
-                        if (br.u(1) == 1) {
-                            skipScalingList(br, i < 6 ? 16 : 64);
-                        }
-                    }
-                }
-            }
-            br.ue();
-            int pocType = br.ue();
-            if (pocType == 0) {
-                br.ue();
-            } else if (pocType == 1) {
-                br.u(1);
-                br.se();
-                br.se();
-                int cycles = br.ue();
-                for (int i = 0; i < cycles; i++) {
-                    br.se();
-                }
-            }
-            br.ue();
-            br.u(1);
-            int widthMbs = br.ue() + 1;
-            int heightMaps = br.ue() + 1;
-            int frameMbsOnly = br.u(1);
-            if (frameMbsOnly == 0) {
-                br.u(1);
-            }
-            br.u(1);
-            int width = widthMbs * 16;
-            int height = heightMaps * 16 * (frameMbsOnly == 1 ? 1 : 2);
-            if (br.u(1) == 1) {
-                int left = br.ue();
-                int right = br.ue();
-                int top = br.ue();
-                int bottom = br.ue();
-                int cropX = 1;
-                int cropY = 1;
-                if (chroma == 1) {
-                    cropX = 2;
-                    cropY = 2;
-                } else if (chroma == 2) {
-                    cropX = 2;
-                    cropY = 1;
-                }
-                width -= (left + right) * cropX;
-                height -= (top + bottom) * cropY * (frameMbsOnly == 1 ? 1 : 2);
-            }
-            if (width <= 0 || height <= 0) {
-                return null;
-            }
-            return new Size(width, height);
+            return readSpsSize(new BitReader(ebspToRbsp(nal, off, len, false))).size;
         } catch (RuntimeException ex) {
             return null;
         }
+    }
+
+    /** SPS fields shared by size lookup and slice attribution. */
+    static final class SpsSize {
+        final Size size;
+        final int id;
+        final boolean progressive;
+        final int frameNumBits;
+        final boolean separateColourPlane;
+        final int qpBdOffsetY;
+        final int pocLsbBits;
+        final boolean pocDeltaPresent;
+
+        SpsSize(Size size, int id, boolean progressive, int frameNumBits, boolean separateColourPlane,
+                int qpBdOffsetY, int pocLsbBits, boolean pocDeltaPresent) {
+            this.size = size;
+            this.id = id;
+            this.progressive = progressive;
+            this.frameNumBits = frameNumBits;
+            this.separateColourPlane = separateColourPlane;
+            this.qpBdOffsetY = qpBdOffsetY;
+            this.pocLsbBits = pocLsbBits;
+            this.pocDeltaPresent = pocDeltaPresent;
+        }
+    }
+
+    /** Reads through cropping and leaves the reader at vui_parameters_present_flag. */
+    static SpsSize readSpsSize(BitReader br) {
+        int nalHeader = br.u(8);
+        if ((nalHeader & 0x9F) != 7 || (nalHeader & 0x60) == 0) {
+            throw new IllegalStateException("SPS NAL header");
+        }
+        int profile = br.u(8);
+        if ((br.u(8) & 3) != 0) {
+            throw new IllegalStateException("SPS reserved bits");
+        }
+        br.u(8);
+        int id = br.ue(31);
+        int chroma = 1;
+        boolean separateColourPlane = false;
+        int qpBdOffsetY = 0;
+        if (isHighProfile(profile)) {
+            chroma = br.ue(3);
+            separateColourPlane = chroma == 3 && br.u(1) == 1;
+            qpBdOffsetY = 6 * br.ue(6);
+            br.ue(6);
+            br.u(1);
+            if (br.u(1) == 1) {
+                int count = chroma != 3 ? 8 : 12;
+                for (int i = 0; i < count; i++) {
+                    if (br.u(1) == 1) {
+                        skipScalingList(br, i < 6 ? 16 : 64);
+                    }
+                }
+            }
+        } else if (profile != 66 && profile != 77 && profile != 88) {
+            throw new IllegalStateException("SPS profile");
+        }
+        int frameNumBits = br.ue(12) + 4;
+        int pocType = br.ue(2);
+        int pocLsbBits = 0;
+        boolean pocDeltaPresent = false;
+        if (pocType == 0) {
+            pocLsbBits = br.ue(12) + 4;
+        } else if (pocType == 1) {
+            pocDeltaPresent = br.u(1) == 0;
+            br.se();
+            br.se();
+            int cycles = br.ue(255);
+            for (int i = 0; i < cycles; i++) {
+                br.se();
+            }
+        }
+        br.ue(16);
+        br.u(1);
+        long width = (br.ue() + 1L) * 16;
+        long heightMaps = br.ue() + 1L;
+        boolean progressive = br.u(1) == 1;
+        if (!progressive) {
+            br.u(1);
+        }
+        int frameFactor = progressive ? 1 : 2;
+        long height = heightMaps * 16 * frameFactor;
+        if (width > Integer.MAX_VALUE || height > Integer.MAX_VALUE) {
+            throw new IllegalStateException("SPS coded dimensions");
+        }
+        br.u(1);
+        if (br.u(1) == 1) {
+            long left = br.ue();
+            long right = br.ue();
+            long top = br.ue();
+            long bottom = br.ue();
+            int cropX = chroma == 1 || chroma == 2 ? 2 : 1;
+            int cropY = chroma == 1 ? 2 : 1;
+            width -= (left + right) * cropX;
+            height -= (top + bottom) * cropY * frameFactor;
+        }
+        if (width <= 0 || height <= 0) {
+            throw new IllegalStateException("SPS cropped dimensions");
+        }
+        return new SpsSize(new Size((int) width, (int) height), id, progressive, frameNumBits, separateColourPlane,
+                qpBdOffsetY, pocLsbBits, pocDeltaPresent);
     }
 
     private static boolean isHighProfile(int profile) {
@@ -175,24 +202,41 @@ public final class SpsParser {
         for (int j = 0; j < size; j++) {
             if (next != 0) {
                 int delta = br.se();
+                if (delta < -128 || delta > 127) {
+                    throw new IllegalStateException("scaling list delta");
+                }
                 next = (last + delta + 256) % 256;
             }
             last = next == 0 ? last : next;
         }
     }
 
-    static byte[] ebspToRbsp(byte[] nal, int off, int len) {
+    static byte[] ebspToRbsp(byte[] nal, int off, int len, boolean strictEscapes) {
+        if (off < 0 || len < 0 || len > nal.length - off) {
+            throw new IllegalStateException("NAL bounds");
+        }
         byte[] out = new byte[len];
         int n = 0;
         int zeros = 0;
         for (int i = 0; i < len; i++) {
             int b = nal[off + i] & 0xFF;
-            if (zeros >= 2 && b == 0x03) {
-                zeros = 0;
-                continue;
+            if (zeros >= 2) {
+                if (b == 3) {
+                    if (strictEscapes && i + 1 < len && (nal[off + i + 1] & 0xFF) > 3) {
+                        throw new IllegalStateException("invalid emulation prevention byte");
+                    }
+                    zeros = 0;
+                    continue;
+                }
+                if (strictEscapes && b < 3) {
+                    throw new IllegalStateException("unescaped NAL bytes");
+                }
             }
             out[n++] = (byte) b;
             zeros = b == 0 ? zeros + 1 : 0;
+        }
+        if (n == len) {
+            return out;
         }
         byte[] trimmed = new byte[n];
         System.arraycopy(out, 0, trimmed, 0, n);
@@ -221,24 +265,59 @@ public final class SpsParser {
             return v;
         }
 
-        int ue() {
+        private long expGolomb() {
             int zeros = 0;
             while (u(1) == 0) {
-                zeros++;
-                if (zeros > 31) {
+                if (++zeros > 32) {
                     throw new IllegalStateException("exp-golomb");
                 }
             }
-            if (zeros == 0) {
-                return 0;
+            return (1L << zeros) - 1 + (u(zeros) & 0xFFFF_FFFFL);
+        }
+
+        int ue() {
+            return ue(Integer.MAX_VALUE);
+        }
+
+        int ue(int max) {
+            return (int) ue((long) max);
+        }
+
+        long ue(long max) {
+            long value = expGolomb();
+            if (value > max) {
+                throw new IllegalStateException("unsigned exp-golomb range");
             }
-            return ((1 << zeros) | u(zeros)) - 1;
+            return value;
         }
 
         int se() {
-            int code = ue();
-            int value = (code + 1) >> 1;
-            return (code & 1) == 0 ? -value : value;
+            long code = expGolomb();
+            long magnitude = (code + 1) / 2;
+            long value = (code & 1) == 0 ? -magnitude : magnitude;
+            if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
+                throw new IllegalStateException("signed exp-golomb range");
+            }
+            return (int) value;
+        }
+
+        boolean byteAligned() {
+            return (bit & 7) == 0;
+        }
+
+        /** Detects data before the stop bit, excluding possible CABAC zero words. */
+        boolean moreRbspData() {
+            int last = data.length - 1;
+            while (last >= 0 && data[last] == 0) {
+                last--;
+            }
+            return last >= 0 && bit < last * 8L + 7 - Integer.numberOfTrailingZeros(data[last] & 0xFF);
+        }
+
+        void finishRbsp() {
+            if (u(1) != 1 || u((8 - (bit & 7)) & 7) != 0 || (bit >> 3) != data.length) {
+                throw new IllegalStateException("RBSP trailing bits");
+            }
         }
     }
 }

@@ -1,11 +1,13 @@
 package me.trinitrix.mirax.wfd.rtsp
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import me.trinitrix.mirax.session.VideoMode
 import java.io.File
+import java.net.InetAddress
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -21,7 +23,7 @@ internal fun openNegotiationTrace(context: Context?, sequence: Long): Negotiatio
     null
 }
 
-/** Redacted RTSP observations confined to one worker and one socket lifetime. */
+/** One RTSP worker owns the receipt. Its RTP reader may add samples up to the seal. */
 internal class NegotiationTrace private constructor(
     private val directory: Path,
     private val sequence: Long,
@@ -31,6 +33,64 @@ internal class NegotiationTrace private constructor(
     private val startedAtNs = System.nanoTime()
     private val exchanges = JsonArray()
     private var closed = false
+    private var selectionOrder = 0
+    private val samples = mutableListOf<Observation>()
+    private var samplesTruncated = false
+
+    private var play: JsonObject? = null
+    private var end: JsonObject? = null
+
+    /**
+     * Marks this worker's first PLAY and first observed terminal condition before cleanup.
+     *
+     * @param state Local observation, not an inference about who caused a disconnect.
+     */
+    fun observeState(state: String) {
+        if (closed || end != null) return
+        when (state) {
+            "PLAYING" -> if (play != null) return
+            "EOF", "TEARDOWN", "ERROR", "GROUP_DOWN", "SUPERSEDED", "LOCAL_CLOSE", "EXCEPTION", "WORKER_EXIT" ->
+                synchronized(samples) { streamEpoch = 0 }
+            else -> return
+        }
+        val event = JsonObject().apply {
+            addProperty("elapsedNs", System.nanoTime() - startedAtNs)
+            addProperty("bootNs", SystemClock.elapsedRealtimeNanos())
+            addProperty("state", state)
+        }
+        if (state == "PLAYING") play = event else end = event
+    }
+
+    /** Exchange order, not a claim about when the source switched encoders. */
+    @Volatile
+    var streamEpoch: Int = 0
+        private set
+
+    /** Exclude video while a possible reselection is being handled, including the reply flush. */
+    fun beginExchange(request: String) {
+        if (request.trimStart().startsWith("SET_PARAMETER")) synchronized(samples) { streamEpoch = 0 }
+    }
+
+    /** @return The epoch only if the RTSP peer sent the packet within one selection. */
+    fun packetEpoch(before: Int, peer: InetAddress?, sender: InetAddress): Int =
+        if (before == streamEpoch && sender == peer) before else 0
+
+    /** @return A callback for this socket only. Never hold the receipt lock while parsing video. */
+    fun avcObserver(isCurrent: () -> Boolean) = MpegTsDepacketizer.AvcObserver { epoch, bytes ->
+        if (epoch <= 0 || epoch != streamEpoch || !isCurrent()) return@AvcObserver
+        val elapsedNs = System.nanoTime() - startedAtNs
+        val sample = AvcSample.parse(bytes) ?: return@AvcObserver
+        if (!isCurrent()) return@AvcObserver
+        synchronized(samples) {
+            if (epoch != streamEpoch || samplesTruncated) return@AvcObserver
+            val last = samples.lastOrNull()
+            when {
+                last != null && last.order == epoch && last.sample == sample -> last.lastNs = elapsedNs
+                samples.size == MAX_SAMPLE_GROUPS -> samplesTruncated = true
+                else -> samples.add(Observation(epoch, elapsedNs, sample))
+            }
+        }
+    }
 
     /**
      * Captures only source GET/SET parameters, discarding the trace if any capture is incomplete.
@@ -40,7 +100,7 @@ internal class NegotiationTrace private constructor(
      * @param acceptedMode Selection from [request] alone, if any.
      */
     fun record(request: String, replies: List<String>, acceptedMode: VideoMode?) {
-        if (closed) return
+        if (closed || end != null) return
         // The sink trims the request line; keep the original message for framing and size checks.
         val methodOffset = request.indexOfFirst { !it.isWhitespace() }
         if (methodOffset < 0) return
@@ -87,21 +147,27 @@ internal class NegotiationTrace private constructor(
                 add("uibc", uibc)
                 if (acceptedMode != null) add("acceptedMode", modeJson(acceptedMode))
             })
+            if (!get && fields.keys.any { it in VIDEO_KEYS }) {
+                selectionOrder = if (acceptedMode != null) exchanges.size() else 0
+            }
         } catch (_: Exception) {
-            closed = true
+            discard()
             Log.w(TAG, "Discarding incomplete negotiation trace")
+        } finally {
+            if (!closed && method == "SET_PARAMETER") streamEpoch = selectionOrder
         }
     }
 
     /** Prevents publication after an interrupted exchange. */
     fun discard() {
         closed = true
+        synchronized(samples) { streamEpoch = 0 }
     }
 
     /** Writes at most one result, after the caller closes the RTSP socket. */
     fun finish() {
         if (closed) return
-        closed = true
+        discard()
         if (exchanges.isEmpty) return
         var opened: Path? = null
         try {
@@ -110,6 +176,10 @@ internal class NegotiationTrace private constructor(
                 addProperty("sequence", sequence)
                 addProperty("sessionId", sessionId)
                 add("exchanges", exchanges)
+                play?.let { add("play", it) }
+                end?.let { add("end", it) }
+                add("avcSamples", JsonArray().apply { samples.forEach { add(it.toJson()) } })
+                addProperty("avcTruncated", samplesTruncated)
                 addProperty("complete", true)
             }.toString().toByteArray(Charsets.UTF_8)
             if (bytes.size > MAX_RESULT_BYTES || readNonce(directory) != nonce) return
@@ -140,7 +210,30 @@ internal class NegotiationTrace private constructor(
     }
 }
 
+/** First and last observations of identical consecutive metadata, not continuous coverage. */
+private class Observation(val order: Int, val elapsedNs: Long, val sample: AvcSample) {
+    var lastNs = elapsedNs
+
+    /** @return Only scalar evidence, never the PES bytes or network identifiers. */
+    fun toJson() = JsonObject().apply {
+        addProperty("selectionOrder", order)
+        addProperty("elapsedNs", elapsedNs)
+        if (lastNs != elapsedNs) addProperty("lastElapsedNs", lastNs)
+        addProperty("width", sample.width)
+        addProperty("height", sample.height)
+        addProperty("spsId", sample.spsId)
+        addProperty("ppsId", sample.ppsId)
+        addProperty("progressive", sample.progressive)
+        addProperty("numUnitsInTick", sample.numUnitsInTick)
+        addProperty("timeScale", sample.timeScale)
+        addProperty("fixedFrameRate", sample.fixedFrameRate)
+        addProperty("picStructPresent", sample.picStructPresent)
+        addProperty("nominalHz", sample.nominalHz)
+    }
+}
+
 private const val TAG = "NegotiationTrace"
+private const val MAX_SAMPLE_GROUPS = 96
 private const val MAX_EXCHANGES = 64
 private const val MAX_MESSAGE_CHARS = 16_384
 private const val MAX_LINES = 128

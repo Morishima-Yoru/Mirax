@@ -50,6 +50,7 @@ internal inline fun RtspSinkSession.replyAndFlush(
     crossinline noteReply: (String) -> Unit,
 ) {
     try {
+        trace?.beginExchange(message)
         val replies = handle(message)
         for (reply in replies) {
             noteReply(reply)
@@ -57,6 +58,7 @@ internal inline fun RtspSinkSession.replyAndFlush(
         }
         output.flush()
         trace?.record(message, replies, messageSelection)
+        trace?.observeState(state)
     } catch (failure: Throwable) {
         // A SET may already have been acknowledged before a follow-up SETUP fails.
         trace?.discard()
@@ -135,6 +137,7 @@ object SinkConnectionController {
         val deadline: Long,
         var timeoutReported: Boolean = false,
     )
+    @Volatile
     private var rtpSocket: DatagramSocket? = null
     private val audioPlayer = LpcmAudioPlayer()
     private var rtcpChannel: RtcpChannel? = null
@@ -831,7 +834,6 @@ object SinkConnectionController {
             ),
         )
         val trace = openNegotiationTrace(appContext, runToken.sequence)
-        val demux = MpegTsDepacketizer()
         val buffer = RtspMessageBuffer()
         val chunk = ByteArray(8192)
         val connectedAt = SystemClock.elapsedRealtime()
@@ -848,10 +850,12 @@ object SinkConnectionController {
             } ?: SinkGroupRelation.UNKNOWN
             return when (relation) {
                 SinkGroupRelation.DOWN -> {
+                    trace?.observeState("GROUP_DOWN")
                     onGroupDown()
                     true
                 }
                 SinkGroupRelation.SUPERSEDED -> {
+                    trace?.observeState("SUPERSEDED")
                     onSuperseded()
                     true
                 }
@@ -882,6 +886,7 @@ object SinkConnectionController {
                     }
                     if (!isCurrentRun(runToken)) break@loop
                     if (session.state == "ERROR" || session.checkExchangeTimeout()) {
+                        trace?.observeState("ERROR")
                         note(runToken, "RTSP session ERROR")
                         break@loop
                     }
@@ -901,6 +906,7 @@ object SinkConnectionController {
                     }
                     continue@loop
                 }
+                if (n < 0) trace?.observeState("EOF")
                 if (!isCurrentRun(runToken)) break@loop
                 if (n < 0) {
                     note(runToken, "RTSP closed by source")
@@ -977,7 +983,7 @@ object SinkConnectionController {
                             if (isCurrentRun(runToken)) {
                                 val rtcp = startRtcp(rtcpPort, remoteRtcpPort, runToken)
                                 if (isCurrentRun(runToken)) {
-                                    startRtp(rtpPort, demux, gen, runToken, rtcp)
+                                    startRtp(rtpPort, socket, trace, gen, runToken, rtcp)
                                     if (isCurrentRun(runToken)) startHardwareCursor(runToken)
                                 }
                             }
@@ -994,10 +1000,12 @@ object SinkConnectionController {
                 writeIdrIfNeeded(currentState)
             }
         } catch (err: Exception) {
+            trace?.observeState(if (socket.isClosed) "LOCAL_CLOSE" else "EXCEPTION")
             if (alive(gen)) {
                 noteWarn(runToken, "RTSP session ended", err)
             }
         } finally {
+            trace?.observeState(if (socket.isClosed) "LOCAL_CLOSE" else "WORKER_EXIT")
             mainHandler.post {
                 if (activeClient.compareAndSet(socket, null)) resetPlayback()
             }
@@ -1052,7 +1060,8 @@ object SinkConnectionController {
 
     private fun startRtp(
         port: Int,
-        demux: MpegTsDepacketizer,
+        client: Socket,
+        trace: NegotiationTrace?,
         gen: Int,
         runToken: SinkRunToken,
         rtcp: RtcpChannel?,
@@ -1072,7 +1081,7 @@ object SinkConnectionController {
                 rtpSocket = opened
                 audioPlayer.start()
                 note(runToken, "RTP listening on $port")
-                startRtpReader(opened, demux, gen, runToken, rtcp)
+                startRtpReader(opened, client, trace, gen, runToken, rtcp)
             } else {
                 closeQuietly(opened)
             }
@@ -1085,12 +1094,18 @@ object SinkConnectionController {
 
     private fun startRtpReader(
         socket: DatagramSocket,
-        demux: MpegTsDepacketizer,
+        client: Socket,
+        trace: NegotiationTrace?,
         gen: Int,
         runToken: SinkRunToken,
         rtcp: RtcpChannel?,
     ) {
         Thread({
+            val peer = if (trace != null) client.inetAddress else null
+            val demux = MpegTsDepacketizer(trace?.avcObserver {
+                rtpSocket === socket && !socket.isClosed && activeClient.get() === client &&
+                    !client.isClosed && isCurrentRun(runToken)
+            })
             val buf = ByteArray(64 * 1024)
             var packets = 0L
             var lastRtpElapsed = 0L
@@ -1099,6 +1114,7 @@ object SinkConnectionController {
             while (alive(gen) && isCurrentRun(runToken) && !socket.isClosed) {
                 try {
                     val packet = DatagramPacket(buf, buf.size)
+                    val beforeReceive = trace?.streamEpoch ?: 0
                     socket.receive(packet)
                     if (!isCurrentRun(runToken)) break
                     val now = SystemClock.elapsedRealtime()
@@ -1118,7 +1134,12 @@ object SinkConnectionController {
                     }
                     lastRtpElapsed = now
                     rtcp?.onRtp(packet.data, packet.length, packet.address)
-                    demux.pushRtp(packet.data, packet.length)
+                    if (trace == null) {
+                        demux.pushRtp(packet.data, packet.length)
+                    } else {
+                        val epoch = trace.packetEpoch(beforeReceive, peer, packet.address)
+                        demux.pushRtp(packet.data, packet.length, epoch)
+                    }
                     while (true) {
                         val au = demux.poll() ?: break
                         auSinceGap++
