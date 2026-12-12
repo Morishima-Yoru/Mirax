@@ -20,6 +20,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.UiDevice
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.session.ControlPanelEntry
@@ -41,6 +42,36 @@ class PictureRotationLayoutTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app = ApplicationProvider.getApplicationContext<MiraxApp>()
     private val device = UiDevice.getInstance(instrumentation)
+
+    /** Switching from clone to Extend must resize the existing picture without a rotation or panel action. */
+    @Test
+    fun proportional_sourceReselectsMode_repositionsVisiblePicture() {
+        val clone = VideoMode(1600, 1200, 60)
+        val extend = VideoMode(1920, 1200, 60)
+        MockProjectionRule(MockProjection.Scenario(mode = clone, panelExpanded = false)).launch { active ->
+            val before = scene(active)
+            assertThat(before.scale).isEqualTo(PictureScale.PROPORTIONAL)
+            assertThat(before.mode).isEqualTo(clone)
+            assertThat(before.picture).isEqualTo(before.expectedPicture(clone))
+
+            active.onActivity { SessionHost.dispatchConnectionEvent(it, SessionAction.SourceSelectedMode(extend)) }
+            val after = scene(active)
+            assertThat(after.mode).isEqualTo(extend)
+            assertThat(after.panel).isEqualTo(before.panel)
+            assertThat(after.picture).isEqualTo(after.expectedPicture(extend))
+
+            // A late selection must not render into the retiring host before onDestroy.
+            active.onActivity { activity ->
+                val surface = pictureSurface(activity)
+                activity.finish()
+                assertThat(activity.isFinishing).isTrue()
+                val latest = SessionHost.dispatchConnectionEvent(activity, SessionAction.SourceSelectedMode(clone))
+                assertThat(latest.selectedMode).isEqualTo(clone)
+                assertThat(surface.layoutParams.width).isEqualTo(after.requestedWidth)
+                assertThat(surface.layoutParams.height).isEqualTo(after.requestedHeight)
+            }
+        }
+    }
 
     /** A round trip must converge without changing scale or submitting replacement picture frames. */
     @Test
@@ -165,11 +196,14 @@ class PictureRotationLayoutTest {
         val scale: PictureScale,
         val ready: Boolean,
     ) {
-        /** @return the independently calculated centered 16:9 rectangle in screen coordinates */
-        fun expectedPicture(): Rect {
-            val factor = min(panel.width() / 1920.0, panel.height() / 1080.0)
-            val width = (1920 * factor).roundToInt()
-            val height = (1080 * factor).roundToInt()
+        /**
+         * @param source The expected negotiated mode, independent of the observed session.
+         * @return The centered proportional rectangle in screen coordinates.
+         */
+        fun expectedPicture(source: VideoMode = VideoMode(1920, 1080, 60)): Rect {
+            val factor = min(panel.width().toDouble() / source.width, panel.height().toDouble() / source.height)
+            val width = (source.width * factor).roundToInt()
+            val height = (source.height * factor).roundToInt()
             val left = panel.left + (panel.width() - width) / 2
             val top = panel.top + (panel.height() - height) / 2
             return Rect(left, top, left + width, top + height)

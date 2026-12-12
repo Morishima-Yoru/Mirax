@@ -10,6 +10,7 @@ import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.widget.Toast
+import androidx.lifecycle.Lifecycle
 import java.util.concurrent.atomic.AtomicInteger
 import me.trinitrix.mirax.broadcast.BroadcastAutoStop
 import me.trinitrix.mirax.broadcast.EndConnectionConfirm
@@ -341,6 +342,13 @@ object SessionHost {
         val session = MiraxApp.instance.session
         session.handle(action)
         val snapshot = commit(context)
+        // Extend can change the negotiated picture without another PLAY or Activity launch.
+        if (action is SessionAction.SourceSelectedMode && snapshot.showPicture && snapshot.selectedMode == action.mode) {
+            val host = PictureActivity.current()
+            if (host != null && !host.isFinishing && host.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                PictureActivity.refreshIfShowing()
+            }
+        }
         // Genuine RTSP terminal evidence opens FAILED; unproven paths stay silent.
         // PrePlayGroupDropped / user drops carry no RtspFailure and never fake FAILED.
         MainActivity.refreshIfShowing()
