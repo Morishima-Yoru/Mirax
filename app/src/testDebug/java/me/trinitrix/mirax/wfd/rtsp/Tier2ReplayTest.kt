@@ -343,11 +343,8 @@ class Tier2ReplayTest {
 
     @Test
     fun replay_savedGroup_needsSameRowInAllThreeSamplesAroundThisPlay() {
-        val record = record()
+        val record = retainedRecord(run, "retained-panel", withProfile = false)
         val binding = record.getAsJsonObject("binding").apply {
-            addProperty("scenario", "retained-panel")
-            addProperty("appPid", 37)
-            addProperty("driverExit", 0)
             addProperty("observeGroup", true)
         }
         record.getAsJsonObject("run").apply {
@@ -414,9 +411,91 @@ class Tier2ReplayTest {
         val noSample = JsonParser.parseString(replayTier2(save(record))).asJsonObject
         assertEquals("UNKNOWN", noSample.getAsJsonObject("results")["savedGroupWithEmptyHistory"].asString)
         binding.addProperty("scenario", "retained-windows")
+        storeRetainedCandidate(record)
         assertEquals("UNKNOWN", outcome(raw))
         binding.remove("observeGroup")
         assertEquals(null, outcome(raw))
+    }
+
+    @Test
+    fun replay_retained_requiresDigestBoundWholeCandidate() {
+        for (scenario in listOf("retained-panel", "retained-windows", "retained-readiness")) {
+            val valid = retainedRecord(readinessRun, scenario)
+            val output = JsonParser.parseString(replayTier2(save(valid))).asJsonObject
+            assertEquals(scenario, valid["binding"], output["binding"])
+            assertEquals(scenario, valid["evidence"], output["evidence"])
+            assertEquals(scenario, Gson().toJsonTree(Tier2Verdict.all(readinessRun)), output.getAsJsonObject("results"))
+        }
+        val legacy = retainedRecord(readinessRun, "retained-panel", withProfile = false)
+        val legacyOutput = JsonParser.parseString(replayTier2(save(legacy))).asJsonObject
+        assertEquals(legacy["binding"], legacyOutput["binding"])
+        assertEquals(legacy["evidence"], legacyOutput["evidence"])
+        assertEquals(Gson().toJsonTree(Tier2Verdict.all(readinessRun)), legacyOutput.getAsJsonObject("results"))
+        val positive = retainedRecord(readinessRun, "retained-panel")
+        positive.getAsJsonObject("binding").addProperty("inspectInput", true)
+        storeRetainedCandidate(positive)
+        val inspectOutput = JsonParser.parseString(replayTier2(save(positive))).asJsonObject
+        assertEquals(positive["binding"], inspectOutput["binding"])
+        assertEquals(positive["evidence"], inspectOutput["evidence"])
+        assertEquals(Gson().toJsonTree(Tier2Verdict.all(readinessRun)), inspectOutput.getAsJsonObject("results"))
+        val excluded = setOf("scenario", "sessionId", "nonce", "driverExit", "observeGroup", "observeOverlay")
+        for (key in positive.getAsJsonObject("binding").keySet().filterNot { it in excluded }) {
+            val changed = positive.deepCopy()
+            val binding = changed.getAsJsonObject("binding")
+            val target = binding.get(key)
+            when {
+                key == "observerSha256" -> (target as JsonObject).addProperty("tools/tier2/extra.py", "0".repeat(64))
+                key == "appPid" -> binding.addProperty(key, 38)
+                key == "inspectInput" -> binding.addProperty(key, false)
+                target is JsonPrimitive && target.isString ->
+                    binding.addProperty(key, "0".repeat(target.asString.length))
+                else -> binding.addProperty(key, "tampered")
+            }
+            try {
+                assertRejected(changed)
+            } catch (error: AssertionError) {
+                throw AssertionError("binding field $key accepted without candidate match", error)
+            }
+        }
+        val template = positive.getAsJsonObject("binding").deepCopy().apply {
+            for (key in excluded) remove(key)
+        }
+        val file = runDir.resolve("candidate.json")
+        val raw = Files.readAllBytes(file).decodeToString()
+        val payloads = mapOf(
+            "undecodable" to byteArrayOf(0xc3.toByte(), 0x28),
+            "truncated" to "{".toByteArray(),
+            "duplicate" to raw.replaceFirst("\"serial\":", "\"ser\\u0069al\":null,\"serial\":").toByteArray(),
+            "missing field" to template.deepCopy().apply { remove("appSha256") }.toString().toByteArray(),
+            "missing observer" to template.deepCopy().apply {
+                getAsJsonObject("observerSha256").remove("tools/tier2/sink_ui.py")
+            }.toString().toByteArray(),
+        )
+        for ((reason, bytes) in payloads) {
+            val changed = positive.deepCopy()
+            storeEvidence(changed, "candidate.json", bytes)
+            try {
+                assertRejected(changed)
+            } catch (error: AssertionError) {
+                throw AssertionError("candidate payload $reason accepted", error)
+            }
+        }
+        val missingCandidate = positive.deepCopy()
+        missingCandidate.getAsJsonObject("evidence").remove("candidate.json")
+        assertRejected(missingCandidate)
+        val missingObserver = positive.deepCopy()
+        missingObserver.getAsJsonObject("binding").getAsJsonObject("observerSha256")
+            .remove("tools/tier2/sink_ui.py")
+        storeRetainedCandidate(missingObserver)
+        assertRejected(missingObserver)
+        val invalidPid = positive.deepCopy()
+        invalidPid.getAsJsonObject("binding").addProperty("appPid", "abc")
+        storeRetainedCandidate(invalidPid)
+        assertRejected(invalidPid)
+        val malformedHash = positive.deepCopy()
+        malformedHash.getAsJsonObject("binding").addProperty("appSha256", "g".repeat(64))
+        storeRetainedCandidate(malformedHash)
+        assertRejected(malformedHash)
     }
 
     @Test
@@ -435,6 +514,7 @@ class Tier2ReplayTest {
         )) {
             val changed = record.deepCopy()
             changed.getAsJsonObject("binding").add(key, value)
+            storeRetainedCandidate(changed)
             assertEquals(key, "UNKNOWN", replayResults(changed)["overlayPixels"]?.asString)
         }
     }
@@ -564,12 +644,8 @@ class Tier2ReplayTest {
     )
 
     private fun overlayRecord(): JsonObject {
-        val record = record(readinessRun)
+        val record = retainedRecord(readinessRun, "retained-readiness")
         val binding = record.getAsJsonObject("binding").apply {
-            addProperty("scenario", "retained-readiness")
-            addProperty("profile", "standard")
-            addProperty("driverExit", 0)
-            addProperty("appPid", 37)
             addProperty("observeOverlay", true)
         }
         val overlay = JsonObject().apply {
@@ -599,6 +675,37 @@ class Tier2ReplayTest {
             })
         }
         storeEvidence(record, OVERLAY_PATH, overlay.toString().toByteArray())
+        return record
+    }
+
+    private fun storeRetainedCandidate(record: JsonObject) {
+        val candidate = record.getAsJsonObject("binding").deepCopy().apply {
+            for (key in listOf("scenario", "sessionId", "nonce", "driverExit", "observeGroup", "observeOverlay")) {
+                remove(key)
+            }
+            val pid = get("appPid")
+            if (pid is JsonPrimitive && pid.isString) {
+                pid.asString.toIntOrNull()?.let { addProperty("appPid", it) }
+            }
+        }
+        storeEvidence(record, "candidate.json", candidate.toString().toByteArray())
+    }
+
+    private fun retainedRecord(observed: Tier2Run, scenario: String, withProfile: Boolean = true): JsonObject {
+        val record = record(observed)
+        record.getAsJsonObject("binding").apply {
+            addProperty("scenario", scenario)
+            addProperty("sinkName", "Test receiver")
+            addProperty("appPid", 37)
+            addProperty("driverExit", 0)
+            if (withProfile) addProperty("profile", "standard")
+            add("observerSha256", JsonObject().apply {
+                for (file in listOf("WindowsCast.ps1", "Invoke-Retained.ps1", "Invoke-Leg.ps1", "sink_ui.py")) {
+                    addProperty("tools/tier2/$file", "d".repeat(64))
+                }
+            })
+        }
+        storeRetainedCandidate(record)
         return record
     }
 

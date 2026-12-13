@@ -47,8 +47,10 @@ internal fun replayTier2(recordPath: Path): String {
         "Unsupported Tier2 rule version"
     }
     val binding = requireNotNull(record.getAsJsonObject("binding")) { "Missing binding" }
-    for (key in listOf("host", "serial", "scenario")) binding[key].requireString(key)
-    val discoveryLeg = DISCOVERY_SCENARIO.matchEntire(binding["scenario"].asString)?.groupValues?.get(1)
+    for (key in listOf("host", "serial")) binding[key].requireString(key)
+    val scenario = binding["scenario"].requireString("scenario")
+    val discoveryLeg = DISCOVERY_SCENARIO.matchEntire(scenario)?.groupValues?.get(1)
+    val retained = scenario in setOf("retained-panel", "retained-windows", "retained-readiness")
     if (discoveryLeg == null) {
         binding["sessionId"].requireString("sessionId", SESSION_ID)
     } else {
@@ -82,19 +84,20 @@ internal fun replayTier2(recordPath: Path): String {
     val sha256 = MessageDigest.getInstance("SHA-256")
     var group: ByteArray? = null
     var overlay: ByteArray? = null
-    val discovery = mutableMapOf<String, ByteArray>()
+    val observations = mutableMapOf<String, ByteArray>()
     for ((relative, source, expected) in files) {
         val bytes = Files.readAllBytes(source)
         require(sha256.digest(bytes).toHexString() == expected) { "Evidence changed: ${runDir.relativize(source)}" }
-        if (discoveryLeg != null) {
+        if (discoveryLeg != null || retained) {
             val name = relative.fileName.toString()
             val key = when {
                 relative == Paths.get("candidate.json") -> "candidate.json"
+                discoveryLeg == null -> null
                 relative == Paths.get("$discoveryLeg.exit") -> "driverExit"
                 relative.parent == Paths.get(discoveryLeg) && name in DISCOVERY_FILES -> name
                 else -> continue
             }
-            require(discovery.put(key, bytes) == null) { "Duplicate discovery observation: $key" }
+            if (key != null) require(observations.put(key, bytes) == null) { "Duplicate observation: $key" }
         }
         if (relative == Paths.get("panel/group.json")) {
             require(group == null) { "Duplicate group observation" }
@@ -111,9 +114,10 @@ internal fun replayTier2(recordPath: Path): String {
         add("evidence", evidence)
     }
     if (discoveryLeg != null) {
-        verdict.add("results", gson.toJsonTree(discoveryResults(binding, discovery)))
+        verdict.add("results", gson.toJsonTree(discoveryResults(binding, observations)))
         return gson.toJson(verdict)
     }
+    if (retained) verifyRetainedCandidate(binding, observations["candidate.json"])
     val run = Tier2Verdict.decodeRun(text).getOrThrow()
     require(run.streamMode == null || (!run.m3Query.isNullOrEmpty() && run.offer.isNotEmpty()))
     val results = Tier2Verdict.all(run)
@@ -177,6 +181,28 @@ private fun readObservation(bytes: ByteArray, kind: String): JsonObject? = try {
     null
 }
 
+/** Compare the hashed pre-dispatch identity, excluding only fields added per leg by Invoke-Retained. */
+private fun verifyRetainedCandidate(binding: JsonObject, bytes: ByteArray?) {
+    val saved = requireNotNull(bytes?.let { readObservation(it, "candidate") }) { "Missing or invalid candidate.json" }
+    binding["sinkName"].requireString("sinkName")
+    val pid = requireNotNull(binding["appPid"].positiveInt(allowString = true)) { "Invalid retained PID" }
+    val expected = binding.deepCopy().apply {
+        for (key in listOf("scenario", "sessionId", "nonce", "driverExit", "observeGroup", "observeOverlay")) remove(key)
+        addProperty("appPid", pid)
+    }
+    require(saved["appPid"].positiveInt() == pid && saved == expected && saved.hasCoreObservers()) {
+        "Retained binding does not match candidate.json"
+    }
+}
+
+/** Require the collectors shared by discovery and connected legs, including older profiles. */
+private fun JsonObject.hasCoreObservers(): Boolean {
+    val hashes = get("observerSha256") as? JsonObject ?: return false
+    return listOf("WindowsCast.ps1", "Invoke-Retained.ps1", "Invoke-Leg.ps1", "sink_ui.py").all {
+        hashes["tools/tier2/$it"].isSha256()
+    }
+}
+
 private val DISCOVERY_SCENARIO = Regex("discovery-(panel|windows|readiness)")
 private val HOME_WINDOW = Regex(
     """mCurrentFocus=Window\{[0-9a-f]+ u0 me\.trinitrix\.mirax/(?:me\.trinitrix\.mirax)?\.(?:ui\.home\.)?MainActivity\}""",
@@ -200,10 +226,7 @@ private fun discoveryResults(binding: JsonObject, files: Map<String, ByteArray>)
     if (sample("candidate.json") != candidate || line("driverExit") != binding["driverExit"].asString ||
         line("nonce.txt") != nonce || line("marker.sha256") != "$marker  cache/mirax-tier2/nonce"
     ) return results
-    val observers = candidate["observerSha256"] as? JsonObject ?: return results
-    for (file in listOf("WindowsCast.ps1", "Invoke-Retained.ps1", "Invoke-Leg.ps1", "sink_ui.py")) {
-        if (!observers["tools/tier2/$file"].isSha256()) return results
-    }
+    if (!candidate.hasCoreObservers()) return results
     val booking = sample("binding.json") ?: return results
     if (booking["Host"] != binding["host"] || booking["Serial"] != binding["serial"] ||
         booking["SinkName"] != binding["sinkName"]
