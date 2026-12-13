@@ -121,13 +121,22 @@ class StandbyRenderProbeTest {
             val evidenceBitmap = checkNotNull(decoded)
             try {
                 assertTrue("Window evidence bitmap has no size.", evidenceBitmap.width > 0 && evidenceBitmap.height > 0)
+                lateinit var textBlock: Rect
+                scenario.onActivity { activity ->
+                    val view = activity.contentRoot.getChildAt(0) as StandbyRenderProbeView
+                    val location = IntArray(2)
+                    view.getLocationInWindow(location)
+                    textBlock = view.textBlockAt(location, view.currentSnapshot())
+                }
+                val capture = Rect(0, 0, evidenceBitmap.width, evidenceBitmap.height)
+                assertTrue("Text block outside capture.", !textBlock.isEmpty && capture.contains(textBlock))
+                // The probe paints fixed 20px text, so a display-scaled grid can skip entire strokes.
+                val stepPx = 4
                 var brightPixels = 0
-                val stepX = (evidenceBitmap.width / 120).coerceAtLeast(4)
-                val stepY = (evidenceBitmap.height / 120).coerceAtLeast(4)
-                var y = 0
-                while (y < evidenceBitmap.height && brightPixels < PROBE_BRIGHT_PIXEL_MIN) {
-                    var x = 0
-                    while (x < evidenceBitmap.width && brightPixels < PROBE_BRIGHT_PIXEL_MIN) {
+                var y = textBlock.top
+                while (y < textBlock.bottom && brightPixels < PROBE_BRIGHT_PIXEL_MIN) {
+                    var x = textBlock.left
+                    while (x < textBlock.right && brightPixels < PROBE_BRIGHT_PIXEL_MIN) {
                         val pixel = evidenceBitmap.getPixel(x, y)
                         val r = (pixel shr 16) and 0xFF
                         val g = (pixel shr 8) and 0xFF
@@ -137,9 +146,9 @@ class StandbyRenderProbeTest {
                         ) {
                             brightPixels++
                         }
-                        x += stepX
+                        x += stepPx
                     }
-                    y += stepY
+                    y += stepPx
                 }
                 Log.i(
                     "MiraxStandbyProbe",
@@ -186,6 +195,20 @@ class StandbyRenderProbeTest {
         }
     }
 
+    /**
+     * Reproduce the two stacked layout bounds used by onDraw, not tight glyph bounds.
+     * @param location view origin in window or screen coordinates.
+     * @param snapshot observed layout and applied insets.
+     * @return text block in the same coordinates as the origin.
+     */
+    private fun StandbyRenderProbeView.textBlockAt(location: IntArray, snapshot: ProbeSnapshot): Rect {
+        val layout = checkNotNull(snapshot.layout)
+        val left = location[0] + (snapshot.systemBars?.left ?: paddingLeft)
+        val top = location[1] + (snapshot.systemBars?.top ?: paddingTop)
+        val width = maxOf(layout.referenceWidthPx, layout.widthPx)
+        return Rect(left, top, left + width, top + layout.referenceHeightPx + layout.heightPx)
+    }
+
     /** Actual window bounds from real insets; tight glyph rect stays explicit unknown. */
     @Test
     fun attachedDraw_reportsActualVisibleBounds() {
@@ -224,16 +247,7 @@ class StandbyRenderProbeTest {
                 val layout = checkNotNull(snapshot.layout)
                 assertTrue(layout.referenceHeightPx > 0)
                 assertTrue(layout.heightPx > 0)
-                // Offsets match onDraw: snapshot.systemBars?.top ?: paddingTop, same for left.
-                val offsetX = snapshot.systemBars?.left ?: view.paddingLeft
-                val offsetY = snapshot.systemBars?.top ?: view.paddingTop
-                // Layout block (conservative outer bound) from public snapshot only:
-                // ref block on top, receiver block below, same origin offsets as onDraw.
-                val blockLeft = location[0] + offsetX
-                val blockTop = location[1] + offsetY
-                val blockWidth = maxOf(layout.referenceWidthPx, layout.widthPx)
-                val blockHeight = layout.referenceHeightPx + layout.heightPx
-                val textBlock = Rect(blockLeft, blockTop, blockLeft + blockWidth, blockTop + blockHeight)
+                val textBlock = view.textBlockAt(location, snapshot)
                 // Layout block inside view-proven bounds implies glyphs inside too;
                 // tight glyph rect (private textBounds) stays explicit unknown.
                 assertTrue("Layout text block empty.", !textBlock.isEmpty)
