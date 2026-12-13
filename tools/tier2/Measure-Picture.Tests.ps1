@@ -246,6 +246,33 @@ try {
     Assert-Equal $r.CornersIntact $false '[misorientation] rotated corners fail intact'
     Assert-Equal $r.CenterColor 'White' '[misorientation] center stays measurable'
 
+    # Repaint over the previous tag without clearing the padded source image.
+    . "$PSScriptRoot/PointerMarker.ps1"
+    $ticks = @(3, 10)
+    $tickTags = @(foreach ($tick in $ticks) { Get-MiraxMarker $nonce $tick })
+    $eventTag = Get-MiraxInputMarker $nonce '9f2a4bd3e701482982650fbc6ca50f18' @()
+    foreach ($compactTag in $false, $true) {
+        $layout = if ($compactTag) { 'compact' } else { 'normal' }
+        $picture = $whiteFlat
+        $captures = @(foreach ($tagHex in $tickTags[0], $eventTag, $tickTags[1]) {
+            $previous = $picture
+            $picture = Join-Path $tmp "paint-$layout-$tagHex.png"
+            Edit-MiraxCopy $previous $picture {
+                param($g)
+                $g.TranslateTransform(0, 40)
+                Draw-MiraxMarker $g 1280 720 ([Convert]::FromHexString($tagHex)) -OverlaySafe:$compactTag
+            }
+            Measure-MiraxPicture $picture 1280 720 -OverlaySafe:$compactTag
+        })
+        Assert-Equal $captures[0].MarkerHex $tickTags[0] "[$layout repaint] ordinary tag before event"
+        Assert-Equal $captures[1].MarkerHex '21138537ff33099b' "[$layout repaint] event replaces prior white cells"
+        Assert-Equal $captures[1].CornersIntact $true "[$layout repaint] event leaves corners intact"
+        Assert-Equal $captures[1].CenterColor 'White' "[$layout repaint] event leaves the center intact"
+        Assert-Equal (Test-MiraxProgress $nonce $ticks @($captures[0].MarkerHex, $captures[1].MarkerHex)) $null "[$layout repaint] event does not advance ordinary ticks"
+        Assert-Equal $captures[2].MarkerHex $tickTags[1] "[$layout repaint] ordinary tag replaces event"
+        Assert-Equal (Test-MiraxProgress $nonce $ticks $captures.MarkerHex) $true "[$layout repaint] ordinary ticks advance across the event"
+    }
+
     # [tag-gray] one gray cell is unreadable, not a hex value.
     $grayTag = Join-Path $tmp 'tag-gray.png'
     Edit-MiraxCopy $whiteTag $grayTag {

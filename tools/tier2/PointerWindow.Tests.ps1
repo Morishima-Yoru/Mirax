@@ -5,6 +5,9 @@ Set-StrictMode -Version Latest
 
 Import-MiraxPointerWindowTypes
 Import-MiraxPointerWindowTypes
+if (!('MiraxPointerContact' -as [type]) -or [MultiTouchProbe].Assembly -ne [MiraxPointerContact].Assembly) {
+    throw 'Expected the verified preview and contact observer to share one probe assembly.'
+}
 try {
     Import-MiraxPointerWindowTypes -ProbeBytes ([byte[]] @(1, 2, 3))
     throw 'The already-loaded probe accepted different source bytes.'
@@ -12,6 +15,12 @@ try {
     if ($_.Exception.Message -notlike 'Pinned MultiTouchProbe SHA-256 mismatch*') { throw }
 }
 Write-Host 'PASS: pinned probe and native declarations compile; changed bytes rejected after load'
+
+# The public attachment boundary must reject a raw HWND, including ordinary top-level forms.
+$constructors = [MiraxPointerContact].GetConstructors()
+if ($constructors.Count -ne 1 -or $constructors[0].GetParameters()[0].ParameterType.Name -cne 'MiraxPreviewForm') {
+    throw 'Contacts are not restricted to the owned preview form.'
+}
 
 $script:own = [IntPtr] 101
 $script:other = [IntPtr] 202

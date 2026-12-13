@@ -1,17 +1,15 @@
+. "$PSScriptRoot/PointerContact.ps1"
+
 function Import-MiraxPointerWindowTypes {
     param([byte[]] $ProbeBytes = [IO.File]::ReadAllBytes("$PSScriptRoot/../pointer-probe/MultiTouchProbe.cs"))
 
-    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($ProbeBytes)) -cne
+    # Verify the pin even on a cache hit. Compile the probe and its consumers together.
+    if ($null -eq $ProbeBytes -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($ProbeBytes)) -cne
         '1FBE529B6C2288E0B1F105E8063DACDBF641B1F86C9FD6DE78D25111D00DA5F5') {
         throw 'Pinned MultiTouchProbe SHA-256 mismatch.'
     }
-    # Check the bytes even on a cache hit and compile from those bytes, not a second file read.
-    Add-Type -ErrorAction Stop -TypeDefinition ([Text.UTF8Encoding]::new($false, $true).GetString($ProbeBytes))
-    if ('MiraxPointerWindowNative' -as [type]) { return }
-    Add-Type -ErrorAction Stop -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
+    $probe = [Text.UTF8Encoding]::new($false, $true).GetString($ProbeBytes)
+    $native = @'
 
 public static class MiraxPointerWindowNative {
     static readonly IntPtr PerMonitorV2 = new IntPtr(-4);
@@ -34,6 +32,23 @@ public static class MiraxPointerWindowNative {
         public IntPtr Root, Foreground;
         public Rect Client, Monitor;
         public bool Primary;
+
+        public bool Matches(IntPtr window, System.Drawing.Rectangle bounds) =>
+            OwnerId == Environment.ProcessId && Root == window && !Primary &&
+            Client.Matches(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom) &&
+            Monitor.Matches(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+    }
+
+    // shortcut: 3-by-3 samples per region are not continuous coverage; recheck at dispatch.
+    public static IEnumerable<System.Drawing.Point> Samples(int width, int height) {
+        foreach (int px in new[] { 22, 25, 28, 72, 75, 78 }) {
+            int x = (int)(((long)width * px + (px == 28 || px == 78 ? 99 : 0)) / 100);
+            foreach (int py in new[] { 47, 50, 53 }) {
+                int y = (int)(((long)height * py + (py == 53 ? 99 : 0)) / 100);
+                if (x >= width || y >= height) throw new ArgumentException("Pointer sample outside client.");
+                yield return new System.Drawing.Point(x, y);
+            }
+        }
     }
 
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -136,19 +151,10 @@ public static class MiraxPointerWindowNative {
         return ChildWindowFromPointEx(window, new Point { X = clientX, Y = clientY }, 1); // CWP_SKIPINVISIBLE
     }
 }
-'@
-}
 
-function Import-MiraxPreviewForm {
-    Add-Type -ReferencedAssemblies @(
-        "$PSHOME/System.Windows.Forms.dll", "$PSHOME/System.Windows.Forms.Primitives.dll",
-        "$PSHOME/ref/System.Runtime.dll", "$PSHOME/ref/System.ComponentModel.Primitives.dll",
-        "$PSHOME/ref/System.Drawing.Primitives.dll", "$PSHOME/ref/System.ComponentModel.TypeConverter.dll"
-    ) -TypeDefinition @'
-using System.Windows.Forms;
-public sealed class MiraxPreviewForm : Form {
+public sealed class MiraxPreviewForm : System.Windows.Forms.Form {
     protected override bool ShowWithoutActivation => true;
-    protected override CreateParams CreateParams {
+    protected override System.Windows.Forms.CreateParams CreateParams {
         get {
             var parameters = base.CreateParams;
             parameters.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE until the checked explicit request.
@@ -157,6 +163,12 @@ public sealed class MiraxPreviewForm : Form {
     }
 }
 '@
+    $references = @("$PSHOME/System.Windows.Forms.dll", "$PSHOME/System.Windows.Forms.Primitives.dll")
+    $references += foreach ($name in 'Runtime','Collections','Console','IO','Runtime.InteropServices',
+        'Threading','Threading.Thread','Threading.Timer','Diagnostics.Tools','Drawing.Primitives',
+        'ComponentModel.Primitives','ComponentModel.TypeConverter','Security.Cryptography') { "$PSHOME/ref/System.$name.dll" }
+    Add-Type -ErrorAction Stop -ReferencedAssemblies $references -TypeDefinition (
+        "using System.Text;`n" + $probe + "`n" + $native + "`n" + (Get-MiraxPointerContactSource))
 }
 
 function Initialize-MiraxPointerWindow {
@@ -179,12 +191,6 @@ function Get-MiraxPointerWindowHit([IntPtr] $Handle, [int] $X, [int] $Y, [int] $
     return [MiraxPointerWindowNative]::Hit($Handle, $X, $Y, $ClientX, $ClientY)
 }
 
-function Test-MiraxPointerWindowObservation($Window, [IntPtr] $Handle, [int] $Left, [int] $Top, [int] $Right, [int] $Bottom) {
-    return ($null -ne $Window -and $Window.OwnerId -eq $PID -and $Window.Root -eq $Handle -and
-        -not $Window.Primary -and
-        $Window.Client.Matches($Left, $Top, $Right, $Bottom) -and $Window.Monitor.Matches($Left, $Top, $Right, $Bottom))
-}
-
 function Test-MiraxPointerWindow {
     param([IntPtr] $Handle, [int] $Left, [int] $Top, [int] $Width, [int] $Height,
         [hashtable] $Facts = @{}, [switch] $First, [switch] $Readback, [IntPtr] $Pane = [IntPtr]::Zero,
@@ -195,10 +201,11 @@ function Test-MiraxPointerWindow {
     $bottom = [long] $Top + $Height
     if ($Handle -eq [IntPtr]::Zero -or $Width -le 0 -or $Height -le 0 -or
         $right -gt [int]::MaxValue -or $bottom -gt [int]::MaxValue) { return $false }
+    $bounds = [Drawing.Rectangle]::new($Left, $Top, $Width, $Height)
     try {
         $window = Read-MiraxPointerWindow $Handle
         if (!$window) { $Facts.Reason = 'native'; return $false }
-        if (!(Test-MiraxPointerWindowObservation $window $Handle $Left $Top $right $bottom)) { return $false }
+        if (!$window.Matches($Handle, $bounds)) { return $false }
         $foreground = $window.Foreground
         if ($foreground -ne $Handle) {
             $Facts.Reason = 'foreground'
@@ -213,22 +220,14 @@ function Test-MiraxPointerWindow {
         }
         $Facts.Reason = 'hit'
         $hits = [Collections.Generic.List[IntPtr]]::new(18)
-        # shortcut: 3-by-3 samples per region are not continuous coverage; recheck at dispatch.
-        foreach ($px in 22, 25, 28, 72, 75, 78) {
-            $x = $Width * $px / 100.0
-            $clientX = if ($px -in 28, 78) { [int] [Math]::Ceiling($x) } else { [int] [Math]::Floor($x) }
-            foreach ($py in 47, 50, 53) {
-                $y = $Height * $py / 100.0
-                $clientY = if ($py -eq 53) { [int] [Math]::Ceiling($y) } else { [int] [Math]::Floor($y) }
-                if ($clientX -ge $Width -or $clientY -ge $Height) { return $false }
-                $hits.Add((Get-MiraxPointerWindowHit $Handle ($Left + $clientX) ($Top + $clientY) $clientX $clientY))
-            }
+        foreach ($point in [MiraxPointerWindowNative]::Samples($Width, $Height)) {
+            $hits.Add((Get-MiraxPointerWindowHit $Handle ($Left + $point.X) ($Top + $point.Y) $point.X $point.Y))
         }
         $Facts.Reason = 'changed-native'
         $window = Read-MiraxPointerWindow $Handle
         if (!$window) { return $false }
         $Facts.Reason = 'changed-placement'
-        if (!(Test-MiraxPointerWindowObservation $window $Handle $Left $Top $right $bottom)) { return $false }
+        if (!$window.Matches($Handle, $bounds)) { return $false }
         if ($window.Foreground -ne $foreground) {
             $Facts.Reason = 'changed-foreground'
             $Facts.NowOwn = $window.Foreground -eq $Handle

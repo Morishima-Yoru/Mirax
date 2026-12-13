@@ -158,7 +158,6 @@ if ($InputMonitorSha256) {
     . "$PSScriptRoot/ConnectedCast.ps1"
     . "$PSScriptRoot/Retained.ps1"
     Initialize-CastShortcut
-    Import-MiraxPreviewForm
     $script:pane = ConvertFrom-MiraxPreviewPane $InputPane
     $script:consoleId = [Diagnostics.Process]::GetCurrentProcess().SessionId
     $script:scope = Copy-MiraxCastBooking @{
@@ -301,6 +300,7 @@ if ($Inspect) {
 if ($result -ne 'CONFIRMED' -or $ExpectedScreen -cne $gdiConfirmed -or
     ($InputMonitorSha256 -and $InputMonitorSha256 -cne $monitorSha256)) { exit 2 }
 . "$PSScriptRoot/Retained.ps1"
+. "$PSScriptRoot/PointerMarker.ps1"
 $sta = [System.Threading.Thread]::CurrentThread.GetApartmentState()
 if ($sta -ne 'STA') {
     Write-Output "SHOW result=FAIL reason=not-sta need=STA current=$sta"
@@ -358,21 +358,10 @@ $script:label.Text = 'TICK 0'
 $script:marker.Controls.Add($script:label)
 [void]$form.Controls.Add($script:marker)
 
-# A 16x4 tag above the label survives the dark blink half. Read MSB first.
 $script:bits = $null
-# The phone overlay can obscure the two rightmost columns of the ordinary tag.
-$script:tagColumns = if ($OverlaySafe) { 40.0 } else { 32.0 }
 $form.Add_Paint({
     param($sender, $eventArgs)
-    if ($null -eq $script:bits) { return }
-    $w = $sender.ClientSize.Width / $script:tagColumns
-    $h = $sender.ClientSize.Height / 32.0
-    for ($i = 0; $i -lt 64; $i++) {
-        if ($script:bits[$i -shr 3] -band (128 -shr ($i % 8))) {
-            $eventArgs.Graphics.FillRectangle([Drawing.Brushes]::White,
-                [float]((8 + $i % 16) * $w), [float]((4 + ($i -shr 4)) * $h), [float]$w, [float]$h)
-        }
-    }
+    Draw-MiraxMarker $eventArgs.Graphics $sender.ClientSize.Width $sender.ClientSize.Height $script:bits -OverlaySafe:$script:OverlaySafe
 })
 $script:cycle = @('White', 'Magenta', 'Cyan', 'Orange')
 $script:state = @{ tick = 0; half = 0 }
