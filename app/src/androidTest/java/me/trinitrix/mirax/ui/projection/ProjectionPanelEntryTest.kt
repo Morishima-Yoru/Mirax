@@ -7,9 +7,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.media.AudioManager
+import android.os.Process
 import android.os.SystemClock
-import android.view.KeyEvent
+import android.view.Display
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceView
 import android.view.ViewConfiguration
@@ -178,7 +180,14 @@ class ProjectionPanelEntryTest {
         val viewport = Rect()
         val handle = Rect()
         val downTime = SystemClock.uptimeMillis()
+        var dragging = false
         fun inject(action: Int, x: Float, y: Float) {
+            scenario.onActivity { activity ->
+                val decor = activity.window.decorView
+                check(PictureActivity.current() === activity && !activity.isFinishing &&
+                    activity.hasWindowFocus() && decor.isShown && decor.display?.displayId == Display.DEFAULT_DISPLAY
+                ) { "Projection must own the focused default-display window during drag" }
+            }
             val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0).apply {
                 source = InputDevice.SOURCE_TOUCHSCREEN
             }
@@ -211,9 +220,15 @@ class ProjectionPanelEntryTest {
             val startX = (handle.right - inset).toFloat()
             val startY = handle.centerY().toFloat()
             inject(MotionEvent.ACTION_DOWN, startX, startY)
+            dragging = true
             val points = listOf(0.8f to 0.25f, 0.6f to 0.45f, 0.4f to 0.65f, 0.2f to 0.45f,
                 0.005f to 0.45f)
             val pictureComponent = Regex.escape("${app.packageName}/${PictureActivity::class.java.name}")
+            // Some compositors append the window owner's PID before the layer number.
+            val pidSuffix = Regex.escape("\$_${Process.myPid()}")
+            val pictureLayer = Regex(
+                """(?ms)^[ \t]*- Output Layer[^\n(]*\($pictureComponent(?:$pidSuffix)?#\d+\)[ \t]*$.*?(?=\n\s*- Output Layer|\z)""",
+            )
             for ((index, point) in points.withIndex()) {
                 inject(MotionEvent.ACTION_MOVE, viewport.width() * point.first, viewport.height() * point.second)
                 instrumentation.waitForIdleSync()
@@ -223,9 +238,9 @@ class ProjectionPanelEntryTest {
                 }
                 val dump = device.executeShellCommand("dumpsys SurfaceFlinger")
                 File(artifacts, "layers-$index.txt").writeText(dump)
-                val windowLayer = checkNotNull(Regex(
-                    "(?s)- Output Layer[^\\n]*\\($pictureComponent#\\d+\\)(.*?)(?=\\n\\s*- Output Layer|\\z)",
-                ).find(dump)) { "Projection window output layer missing from SurfaceFlinger" }.value
+                val windowLayer = checkNotNull(pictureLayer.findAll(dump).singleOrNull()) {
+                    "Expected one projection window output layer in SurfaceFlinger"
+                }.value
                 // displayFrame uses physical panel coordinates; this region follows the logical display rotation.
                 val region = checkNotNull(Regex(
                     "Region visibleNonTransparentRegion[^\\n]*\\n\\s*\\[\\s*(-?\\d+),\\s*(-?\\d+),\\s*(-?\\d+),\\s*(-?\\d+)\\]",
@@ -250,11 +265,14 @@ class ProjectionPanelEntryTest {
                 }
             }
         } finally {
-            inject(MotionEvent.ACTION_CANCEL, viewport.centerX().toFloat(), viewport.centerY().toFloat())
-            scenario.onActivity { activity ->
-                SessionHost.setPictureScale(activity, original.pictureScale)
-                app.session.handle(SessionAction.SetShowDebugOverlay(original.showDebugOverlay))
-                PictureActivity.refreshIfShowing()
+            try {
+                if (dragging) inject(MotionEvent.ACTION_CANCEL, viewport.centerX().toFloat(), viewport.centerY().toFloat())
+            } finally {
+                scenario.onActivity { activity ->
+                    SessionHost.setPictureScale(activity, original.pictureScale)
+                    app.session.handle(SessionAction.SetShowDebugOverlay(original.showDebugOverlay))
+                    PictureActivity.refreshIfShowing()
+                }
             }
         }
     }
