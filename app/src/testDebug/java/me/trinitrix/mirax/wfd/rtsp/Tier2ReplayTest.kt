@@ -3,6 +3,7 @@ package me.trinitrix.mirax.wfd.rtsp
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.google.gson.JsonParseException
 import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
 import me.trinitrix.mirax.session.VideoMode
@@ -47,6 +48,24 @@ class Tier2ReplayTest {
         assertEquals(record["binding"], output["binding"])
         assertEquals(record["evidence"], output["evidence"])
         assertEquals(Gson().toJsonTree(Tier2Verdict.all(run)), output["results"])
+    }
+
+    @Test
+    fun replay_duplicateDecodedFields_cannotHideADropOrReplaceTheBinding() {
+        val record = record(readinessRun)
+        val path = save(record)
+        val raw = record.toString()
+        for ((key, conflict) in listOf(
+            "unexpectedDrop" to "\"unexpectedDr\\u006fp\":true",
+            "serial" to "\"serial\":\"another-sink\"",
+            EVIDENCE_PATH to "\"$EVIDENCE_PATH\":null",
+            "ruleVersion" to "\"ruleVersion\":0",
+        )) {
+            val field = "\"$key\":"
+            val duplicate = raw.replaceFirst(field, "$conflict,$field")
+            Files.write(path, duplicate.toByteArray())
+            assertThrows(key, JsonParseException::class.java) { replayTier2(path) }
+        }
     }
 
     @Test

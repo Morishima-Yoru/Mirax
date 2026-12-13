@@ -35,7 +35,7 @@ internal fun replayTier2(recordPath: Path): String {
     require(Files.isRegularFile(path)) { "Expected a saved run file" }
     val text = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(Files.readAllBytes(path))).toString()
     val gson = Gson()
-    val record = JsonReader(StringReader(text)).use { reader ->
+    val record = ObservationReader(text).use { reader ->
         val value = gson.getAdapter(JsonObject::class.java).read(reader)
         require(reader.peek() == JsonToken.END_DOCUMENT) { "Unexpected trailing JSON" }
         value
