@@ -255,7 +255,7 @@ internal class StandbyHomeHost(private val activity: MainActivity) {
         }
         if (activity.isCurrentInstance()) {
             SessionHost.onStandbyForegroundVisible(visible)
-            refreshPrePlayFailureViews()
+            refreshPrePlayFailureViews(snapshot)
         }
         updateStandbyAwake(standbyRuntime.shouldHoldKeepAwake())
         syncMediaVisibility(snapshot)
