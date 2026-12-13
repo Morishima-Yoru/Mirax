@@ -35,6 +35,8 @@ For `-ObserveOverlay`, inspect `readiness/panel-open.png`, `overlay-{1,2}.png`, 
 
 The three connections are `panel`, `windows` and `readiness`. Each resolves its own extended output, observes the offer, selection, actual AVC mode and returning pattern, then requests an end. The next PLAY, not merely a closed socket, proves the previous sink was ready. The last connection's own readiness normally remains UNKNOWN. Inspect `input-error.log` and `audio-error.log` when present: a successful process exit does not make every requested observation successful.
 
+If the verified Cast list never offers a unique target, the driver stops. A `discovery-<leg>` record uses the attempt nonce, **not** an RTSP session ID. Inspect `discovery.json`, the redacted inventory counts and `ready.jsonl` / `ready-after.jsonl`. Discovery fails only after a full 22-second search, no exact matches, no sampling gap over one second and the same named English Matter home visibly waiting on both sides. A checked switch alone can mean startup. Duplicate names, incomplete sampling or missing listening evidence stay UNKNOWN. Negotiation is NOT_RUN for a verified pre-dispatch stop. An opener failure before the picker was identified is not evidence of an absent sink. Do not retry the leg or dismiss an unverified pane.
+
 ## Verify and retire
 
 For a saved `panel.v1.json` (or the other two records), set `$record` to its absolute path. The following does not connect to the phone or desktop. Compare its JSON output with the corresponding `.verdict.json`. Keep the original evidence tree intact; changing a referenced file, losing the session binding or using a different APK cannot earn credit.

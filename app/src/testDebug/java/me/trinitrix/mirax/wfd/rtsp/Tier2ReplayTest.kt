@@ -192,6 +192,156 @@ class Tier2ReplayTest {
     }
 
     @Test
+    fun replay_missingTargetInAnOwnedDiscoveryWindow_failsBeforeNegotiation() {
+        val record = discoveryRecord()
+        val path = save(record)
+        val output = JsonParser.parseString(replayTier2(path)).asJsonObject
+        assertEquals(record["binding"], output["binding"])
+        assertEquals(record["evidence"], output["evidence"])
+        val results = output.getAsJsonObject("results")
+        assertEquals("FAIL", results["discovery"].asString)
+        assertEquals("NOT_RUN", results["negotiation"].asString)
+        assertEquals(false, output.getAsJsonObject("binding").has("sessionId"))
+    }
+
+    @Test
+    fun replay_discovery_needsCompleteInventoriesAndBoundListeningOnBothSides() {
+        val record = discoveryRecord()
+        val path = "panel/discovery.json"
+        val raw = Files.readAllBytes(runDir.resolve(path)).decodeToString()
+        for ((label, changed) in mapOf(
+            "ambiguity" to raw.replace("WindowEnded", "Ambiguous"),
+            "lost picker" to raw.replace("WindowEnded", "Incomplete"),
+            "short booking" to raw.replace("45000", "21999"),
+            "short observation" to raw.replace("22005", "21999"),
+            "gap" to raw.replace("1500,", "1600,"),
+            "missing last sample" to raw.replace("21500,", "20500,"),
+            "invalid inventory" to raw.replaceFirst("\"total\":2", "\"total\":129"),
+            "exact match" to raw.replaceFirst("\"exact\":0", "\"exact\":1"),
+            "escaped duplicate" to raw.replaceFirst("\"exact\":0", "\"ex\\u0061ct\":1,\"exact\":0"),
+            "wrong host" to raw.replace("test-host", "different-host"),
+            "wrong nonce" to raw.replace("a".repeat(32), "b".repeat(32)),
+            "not idle" to raw.replace("true", "false"),
+            "late start" to raw.replace("00:03Z", "00:15Z"),
+        )) {
+            storeEvidence(record, path, changed.toByteArray())
+            assertEquals(label, "UNKNOWN", replayResults(record)["discovery"].asString)
+        }
+        storeEvidence(record, path, raw.toByteArray())
+        for (file in listOf("panel/ready.jsonl", "panel/ready-after.jsonl")) {
+            val ready = Files.readAllBytes(runDir.resolve(file)).decodeToString()
+            for (changed in listOf(
+                ready.replace("test-serial", "wrong-sink"), ready.replace("Test receiver", "other"),
+                ready.replace("37", "38"), ready.replace("f1 u0", "f2 u0"),
+                ready.replace("\"checked\":true", "\"checked\":false"),
+                ready.replace("\"listening\":true", "\"listening\":false"),
+                ready.replace(Regex("05:00:[0-9]{2}"), "05:00:10"),
+                ready.replace("12-13", if (file.endsWith("after.jsonl")) "12-14" else "12-12"),
+            )) {
+                storeEvidence(record, file, changed.toByteArray())
+                assertEquals(file, "UNKNOWN", replayResults(record)["discovery"].asString)
+            }
+            storeEvidence(record, file, ready.toByteArray())
+        }
+        for (file in listOf("panel/ready.jsonl", "panel/ready-after.jsonl")) {
+            val foreign = Files.readAllBytes(runDir.resolve(file)).decodeToString().replace(".MainActivity", ".OtherActivity")
+            storeEvidence(record, file, foreign.toByteArray())
+        }
+        assertEquals("foreign activity", "UNKNOWN", replayResults(record)["discovery"].asString)
+        Files.write(runDir.resolve(path), "{}".toByteArray())
+        assertRejected(record)
+    }
+
+    @Test
+    fun replay_discovery_neverCreditsASessionOrAnUnboundAttempt() {
+        val record = discoveryRecord()
+        for (key in listOf("candidate.json", "panel/nonce.txt", "panel/ready-after.jsonl", "panel/discovery.json")) {
+            val missing = record.deepCopy()
+            missing.getAsJsonObject("evidence").remove(key)
+            assertEquals(key, "UNKNOWN", replayResults(missing)["discovery"].asString)
+        }
+        val binding = record.getAsJsonObject("binding")
+        binding.addProperty("tree", "f".repeat(40))
+        assertEquals("UNKNOWN", replayResults(record)["discovery"].asString)
+        binding.addProperty("tree", "a".repeat(40))
+        binding.addProperty("driverExit", 0)
+        assertRejected(record)
+        binding.addProperty("driverExit", 1)
+        binding.addProperty("sessionId", "01234567-89ab-4cde-8f01-23456789abcd")
+        assertRejected(record)
+        binding.remove("sessionId")
+        binding.addProperty("scenario", "retained-panel")
+        assertRejected(record)
+        binding.addProperty("scenario", "discovery-panel")
+        record.add("run", Gson().toJsonTree(run))
+        assertRejected(record)
+    }
+
+    @Test
+    fun replay_discovery_requiresPrivateMarkerBookingAndCollectorsForThisAttempt() {
+        val record = discoveryRecord()
+        for ((file, value) in mapOf(
+            "panel/marker.sha256" to "${"e".repeat(64)}  cache/mirax-tier2/nonce",
+            "panel/binding.json" to """{"Host":"test-host","Serial":"test-serial","SinkName":"Test receiver",
+                "Start":"2026-12-13T05:00:00Z","End":"2026-12-13T05:00:15Z"}""",
+            "panel.exit" to "0",
+        )) {
+            val original = Files.readAllBytes(runDir.resolve(file))
+            storeEvidence(record, file, value.toByteArray())
+            assertEquals(file, "UNKNOWN", replayResults(record)["discovery"].asString)
+            storeEvidence(record, file, original)
+        }
+        val binding = record.getAsJsonObject("binding")
+        val data = Files.readAllBytes(runDir.resolve("candidate.json")).decodeToString()
+        val candidate = JsonParser.parseString(data).asJsonObject
+        for (identity in listOf(binding, candidate)) {
+            identity.getAsJsonObject("observerSha256").remove("tools/tier2/WindowsCast.ps1")
+        }
+        storeEvidence(record, "candidate.json", candidate.toString().toByteArray())
+        assertEquals("UNKNOWN", replayResults(record)["discovery"].asString)
+    }
+
+    private fun discoveryRecord(): JsonObject {
+        val record = record().apply { remove("run") }
+        val binding = record.getAsJsonObject("binding").apply {
+            remove("sessionId")
+            addProperty("scenario", "discovery-panel")
+            addProperty("sinkName", "Test receiver")
+            addProperty("appPid", 37)
+            add("observerSha256", JsonObject().apply {
+                for (file in listOf("WindowsCast.ps1", "Invoke-Retained.ps1", "Invoke-Leg.ps1", "sink_ui.py")) {
+                    addProperty("tools/tier2/$file", "d".repeat(64))
+                }
+            })
+        }
+        val candidate = binding.deepCopy().apply {
+            for (key in listOf("scenario", "nonce", "driverExit")) remove(key)
+        }
+        storeEvidence(record, "candidate.json", candidate.toString().toByteArray())
+        val nonce = binding["nonce"].asString
+        storeEvidence(record, "panel/nonce.txt", "$nonce\r\n".toByteArray())
+        val marker = MessageDigest.getInstance("SHA-256").digest(nonce.toByteArray()).toHexString()
+        storeEvidence(record, "panel/marker.sha256", "$marker  cache/mirax-tier2/nonce\r\n".toByteArray())
+        val booking = """{"Host":"test-host","Serial":"test-serial","SinkName":"Test receiver",
+            "Start":"2026-12-13T05:00:00Z","End":"2026-12-13T05:06:00Z"}"""
+        storeEvidence(record, "panel/binding.json", booking.toByteArray())
+        storeEvidence(record, "panel.exit", "1\r\n".toByteArray())
+        val ready = """{"utc":"2026-12-13T05:00:01+00:00","window":"mCurrentFocus=Window{f1 u0 me.trinitrix.mirax/.MainActivity}",
+            "pid":37,"step":"ready","serial":"test-serial","sinkName":"Test receiver","listening":true,
+            "node":{"checked":true,"packageName":"me.trinitrix.mirax","className":"android.widget.Switch"}}"""
+        storeEvidence(record, "panel/ready.jsonl", ready.toByteArray())
+        storeEvidence(record, "panel/ready-after.jsonl", ready.replace("00:01+", "00:30+").toByteArray())
+        val samples = (0..21).joinToString(",") { """{"ms":${it * 1000 + 500},"total":2,"exact":0}""" }
+        val observation = """{
+            "host":"test-host","serial":"test-serial","sinkName":"Test receiver","appPid":37,"nonce":"$nonce",
+            "begin":"2026-12-13T05:00:03Z","end":"2026-12-13T05:00:26Z","idleAfter":true,
+            "picker":{"state":"WindowEnded","availableMs":45000,"elapsedMs":22005,"samples":[$samples]}
+        }"""
+        storeEvidence(record, "panel/discovery.json", observation.toByteArray())
+        return record
+    }
+
+    @Test
     fun replay_savedGroup_needsSameRowInAllThreeSamplesAroundThisPlay() {
         val record = record()
         val binding = record.getAsJsonObject("binding").apply {

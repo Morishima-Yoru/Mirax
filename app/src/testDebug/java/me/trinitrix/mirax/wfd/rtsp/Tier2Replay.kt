@@ -16,6 +16,9 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.security.MessageDigest
+import java.time.Duration
+import java.time.Instant
+import java.time.format.DateTimeParseException
 
 /** Write one JSON verdict per saved record in argument order. */
 fun main(args: Array<String>) {
@@ -45,7 +48,16 @@ internal fun replayTier2(recordPath: Path): String {
     }
     val binding = requireNotNull(record.getAsJsonObject("binding")) { "Missing binding" }
     for (key in listOf("host", "serial", "scenario")) binding[key].requireString(key)
-    binding["sessionId"].requireString("sessionId", SESSION_ID)
+    val discoveryLeg = DISCOVERY_SCENARIO.matchEntire(binding["scenario"].asString)?.groupValues?.get(1)
+    if (discoveryLeg == null) {
+        binding["sessionId"].requireString("sessionId", SESSION_ID)
+    } else {
+        require(!binding.has("sessionId") && !record.has("run") && binding["driverExit"].positiveInt() != null) {
+            "Pre-dispatch discovery cannot contain an RTSP session or a successful driver exit"
+        }
+        binding["sinkName"].requireString("sinkName")
+        require(binding["appPid"].positiveInt() != null) { "Missing discovery PID" }
+    }
     binding["nonce"].requireString("nonce", NONCE)
     binding["tree"].requireString("tree", GIT_TREE)
     if (binding.has("androidTree")) binding["androidTree"].requireString("androidTree", GIT_TREE)
@@ -70,9 +82,20 @@ internal fun replayTier2(recordPath: Path): String {
     val sha256 = MessageDigest.getInstance("SHA-256")
     var group: ByteArray? = null
     var overlay: ByteArray? = null
+    val discovery = mutableMapOf<String, ByteArray>()
     for ((relative, source, expected) in files) {
         val bytes = Files.readAllBytes(source)
         require(sha256.digest(bytes).toHexString() == expected) { "Evidence changed: ${runDir.relativize(source)}" }
+        if (discoveryLeg != null) {
+            val name = relative.fileName.toString()
+            val key = when {
+                relative == Paths.get("candidate.json") -> "candidate.json"
+                relative == Paths.get("$discoveryLeg.exit") -> "driverExit"
+                relative.parent == Paths.get(discoveryLeg) && name in DISCOVERY_FILES -> name
+                else -> continue
+            }
+            require(discovery.put(key, bytes) == null) { "Duplicate discovery observation: $key" }
+        }
         if (relative == Paths.get("panel/group.json")) {
             require(group == null) { "Duplicate group observation" }
             group = bytes
@@ -82,15 +105,21 @@ internal fun replayTier2(recordPath: Path): String {
             overlay = bytes
         }
     }
+    val verdict = JsonObject().apply {
+        add("binding", binding)
+        addProperty("ruleVersion", Tier2Verdict.RULE_VERSION)
+        add("evidence", evidence)
+    }
+    if (discoveryLeg != null) {
+        verdict.add("results", gson.toJsonTree(discoveryResults(binding, discovery)))
+        return gson.toJson(verdict)
+    }
     val run = Tier2Verdict.decodeRun(text).getOrThrow()
     require(run.streamMode == null || (!run.m3Query.isNullOrEmpty() && run.offer.isNotEmpty()))
     val results = Tier2Verdict.all(run)
     val saved = Tier2Verdict.decodeRun(Tier2Verdict.encodeRun(run)).getOrThrow()
     check(saved == run && Tier2Verdict.all(saved) == results)
-    return gson.toJson(JsonObject().apply {
-        add("binding", binding)
-        addProperty("ruleVersion", Tier2Verdict.RULE_VERSION)
-        add("evidence", evidence)
+    return gson.toJson(verdict.apply {
         val output = gson.toJsonTree(results).asJsonObject
         if (binding["observeGroup"] == JsonPrimitive(true)) {
             val observed = group != null && run.panelEnd?.projectionStopped == true &&
@@ -146,6 +175,96 @@ private fun readObservation(bytes: ByteArray, kind: String): JsonObject? = try {
 } catch (error: JsonParseException) {
     System.err.println("Invalid $kind observation: ${error.javaClass.simpleName}")
     null
+}
+
+private val DISCOVERY_SCENARIO = Regex("discovery-(panel|windows|readiness)")
+private val HOME_WINDOW = Regex(
+    """mCurrentFocus=Window\{[0-9a-f]+ u0 me\.trinitrix\.mirax/(?:me\.trinitrix\.mirax)?\.(?:ui\.home\.)?MainActivity\}""",
+)
+private val DISCOVERY_FILES = setOf(
+    "binding.json", "discovery.json", "ready.jsonl", "ready-after.jsonl", "nonce.txt", "marker.sha256",
+)
+private const val DISCOVERY_WINDOW_MS = 22_000
+private const val MAX_INVENTORY_GAP_MS = 1_000
+
+/** Judge a stopped picker search without inventing a socket or inferring absence from a timeout. */
+private fun discoveryResults(binding: JsonObject, files: Map<String, ByteArray>): Map<String, Tier2Outcome> {
+    val results = linkedMapOf("discovery" to Tier2Outcome.UNKNOWN, "negotiation" to Tier2Outcome.UNKNOWN)
+    fun sample(name: String) = files[name]?.let { readObservation(it, name) }
+    val candidate = binding.deepCopy().apply {
+        for (key in listOf("scenario", "nonce", "driverExit")) remove(key)
+    }
+    fun line(name: String) = files[name]?.decodeToString()?.trimEnd('\r', '\n')
+    val nonce = binding["nonce"].asString
+    val marker = MessageDigest.getInstance("SHA-256").digest(nonce.toByteArray()).toHexString()
+    if (sample("candidate.json") != candidate || line("driverExit") != binding["driverExit"].asString ||
+        line("nonce.txt") != nonce || line("marker.sha256") != "$marker  cache/mirax-tier2/nonce"
+    ) return results
+    val observers = candidate["observerSha256"] as? JsonObject ?: return results
+    for (file in listOf("WindowsCast.ps1", "Invoke-Retained.ps1", "Invoke-Leg.ps1", "sink_ui.py")) {
+        if (!observers["tools/tier2/$file"].isSha256()) return results
+    }
+    val booking = sample("binding.json") ?: return results
+    if (booking["Host"] != binding["host"] || booking["Serial"] != binding["serial"] ||
+        booking["SinkName"] != binding["sinkName"]
+    ) return results
+    val data = sample("discovery.json") ?: return results
+    for (key in listOf("host", "serial", "sinkName", "nonce")) if (data[key] != binding[key]) return results
+    if (data["appPid"].positiveInt() != binding["appPid"].positiveInt()) return results
+    val picker = data["picker"] as? JsonObject ?: return results
+    val state = picker["state"] as? JsonPrimitive ?: return results
+    if (!state.isString || state.asString !in setOf("WindowEnded", "Ambiguous", "Incomplete")) return results
+    results["negotiation"] = Tier2Outcome.NOT_RUN
+    if (state.asString != "WindowEnded" || data["idleAfter"] != JsonPrimitive(true)) return results
+    val before = sample("ready.jsonl") ?: return results
+    val after = sample("ready-after.jsonl") ?: return results
+    if (before["window"] != after["window"] || !before.listening(binding) || !after.listening(binding)) return results
+    val start = data["begin"].instant() ?: return results
+    val end = data["end"].instant() ?: return results
+    val first = before["utc"].instant() ?: return results
+    val last = after["utc"].instant() ?: return results
+    val opened = booking["Start"].instant() ?: return results
+    val closed = booking["End"].instant() ?: return results
+    if (opened > first || first > start || last < end || last >= closed ||
+        Duration.between(opened, closed) > Duration.ofMinutes(6) || !picker.observedAbsence(Duration.between(start, end))
+    ) return results
+    results["discovery"] = Tier2Outcome.FAIL
+    return results
+}
+
+/** A checked switch alone can also mean the receiver is still starting. */
+private fun JsonObject.listening(binding: JsonObject): Boolean {
+    val node = get("node") as? JsonObject ?: return false
+    val window = get("window") as? JsonPrimitive ?: return false
+    return window.isString && HOME_WINDOW.matches(window.asString) && get("step") == JsonPrimitive("ready") &&
+        get("pid").positiveInt() == binding["appPid"].positiveInt() && get("serial") == binding["serial"] &&
+        get("sinkName") == binding["sinkName"] && get("listening") == JsonPrimitive(true) &&
+        node["checked"] == JsonPrimitive(true) && node["packageName"] == JsonPrimitive("me.trinitrix.mirax") &&
+        node["className"] == JsonPrimitive("android.widget.Switch")
+}
+
+private fun JsonElement?.instant(): Instant? = try {
+    if (this is JsonPrimitive && isString) Instant.parse(asString) else null
+} catch (error: DateTimeParseException) {
+    System.err.println("Invalid discovery timestamp: ${error.javaClass.simpleName}")
+    null
+}
+
+/** Require complete inventories from both ends of the monotonic search and no prolonged gaps. */
+private fun JsonObject.observedAbsence(castInterval: Duration): Boolean {
+    val available = get("availableMs").positiveInt() ?: return false
+    val elapsed = get("elapsedMs").positiveInt() ?: return false
+    if (elapsed !in DISCOVERY_WINDOW_MS..available || Duration.ofMillis(elapsed.toLong()) > castInterval) return false
+    val samples = get("samples") as? JsonArray ?: return false
+    var previous = 0
+    for (row in samples) {
+        if (row !is JsonObject || row["exact"]?.toString() != "0") return false
+        val ms = row["ms"]?.toString()?.toIntOrNull() ?: return false
+        val total = row["total"]?.toString()?.toIntOrNull() ?: return false
+        if (total !in 0..128 || ms !in previous..elapsed || ms - previous > MAX_INVENTORY_GAP_MS) return false
+        previous = ms
+    }
+    return elapsed - previous <= MAX_INVENTORY_GAP_MS
 }
 
 /** Check the same saved row around one PLAY, not the mechanism used to pair. */

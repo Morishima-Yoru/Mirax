@@ -26,6 +26,8 @@ SETTINGS: Final[str] = 'Other settings'
 DEBUG: Final[str] = 'Show debug info'
 CLOSE: Final[str] = 'Close control panel'
 WAITING: Final[str] = 'Preparing gesture protection…'
+MATTER_WAITING: Final[str] = 'Matter status: Waiting for Connection'
+INVITE: Final[str] = 'Windows · Press Win + K'
 BUTTON: Final[str] = 'android.widget.Button'
 SWITCH: Final[str] = 'android.widget.Switch'
 OVERLAY_ACTIONS: Final[tuple[str, ...]] = (
@@ -245,6 +247,33 @@ def observe_overlay(serial: str, pid: int) -> None:
             emit(verified=step)
 
 
+def bounds_inside(rect: object, size: tuple[int, int]) -> bool:
+    """Check on-screen bounds without raising on optional observation."""
+    if not isinstance(rect, dict):
+        return False
+    try:
+        coords = [rect[key] for key in ('left', 'top', 'right', 'bottom')]
+    except KeyError:
+        return False
+    if any(type(coord) is not int for coord in coords):
+        return False
+    x, y, r, b = coords
+    return 0 <= x < r <= size[0] and 0 <= y < b <= size[1]
+
+
+def visible_unique(device: u2.Device, target: u2.UiObject) -> bool:
+    """Accept one fully visible node owned by this package."""
+    if target.count != 1:
+        return False
+    info = target.info
+    return (
+        info.get('packageName') == PKG and
+        info.get('bounds') == info.get('visibleBounds') and
+        bounds_inside(info.get('visibleBounds'), device.window_size()) and
+        info.get('visibleToUser') is not False
+    )
+
+
 def act(serial: str, pid: int, name: str, step: str) -> None:
     """Only operate one live, named application process and verified window."""
     if step == 'observe-overlay':
@@ -307,10 +336,24 @@ def act(serial: str, pid: int, name: str, step: str) -> None:
         raise RuntimeError('Unstable target')
     if owner() != original:
         raise RuntimeError('Window changed')
+    if step == 'ready':
+        try:
+            matter = device(packageName=PKG, description=MATTER_WAITING)
+            invite = device(packageName=PKG, text=INVITE)
+            listening = bool(visible_unique(device, matter) and
+                             visible_unique(device, invite))
+        except Exception as error:
+            listening = False
+            print(f'Optional ready observation failed '
+                  f'({type(error).__name__})', file=sys.stderr, flush=True)
+        if owner() != original:
+            raise RuntimeError('Window changed')
+        print(json.dumps(dict(utc=utc(), window=original, pid=pid, step=step,
+                              serial=serial, sinkName=name,
+                              listening=listening, node=info)), flush=True)
+        return
     print(json.dumps(dict(utc=utc(), window=original, pid=pid, step=step,
                           node=info)), flush=True)
-    if step == 'ready':
-        return
     adb('shell', 'input', 'tap', *map(str, xy))
     print(json.dumps(dict(utc=utc(), dispatched=step)), flush=True)
     if step == 'confirm':

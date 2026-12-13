@@ -51,8 +51,8 @@ function Sink([string]$Command) {
     if ($LASTEXITCODE) { throw "Sink query failed: $Command" }
     return ($text -join "`n").Trim()
 }
-function Ui($Step) {
-    uv run --offline --no-project --python 3.14 --with uiautomator2==3.10.2 python "$PSScriptRoot/sink_ui.py" $Serial $AppPid $SinkName $Step | Tee-Object -FilePath "$dir/$Step.jsonl"
+function Ui($Step, $Capture = $Step) {
+    uv run --offline --no-project --python 3.14 --with uiautomator2==3.10.2 python "$PSScriptRoot/sink_ui.py" $Serial $AppPid $SinkName $Step | Tee-Object -FilePath "$dir/$Capture.jsonl"
     if ($LASTEXITCODE) { throw "Sink action not confirmed: $Step" }
 }
 function Topology($Step, $Budget = $null) {
@@ -148,7 +148,8 @@ try {
     MarkClock before
     $dispatch = [DateTimeOffset]::UtcNow
     "cast_begin=$($dispatch.ToString('o')) nonce=$nonce"
-    $cast = Invoke-MiraxCastTarget @castArgs -OpenPicker {
+    $search = @{}
+    $cast = Invoke-MiraxCastTarget @castArgs -Discovery $search -OpenPicker {
         Open-ConnectedPane $booking -RequireNew -Check {
             $current = DeviceState
             if (!$current.Contains('mGroup null') -or !$current.Contains('curState=InactiveState') -or
@@ -482,8 +483,26 @@ try {
     "observed_return=$(Utc) path=$EndPath"
 } catch {
     "error=$(Utc) step=$script:phase failure=$($_.Exception.Message)" | Tee-Object -FilePath "$dir/stop.log"
+    $failureUtc = Utc
     try { Topology failure } catch { Write-Warning $_ }
-    try { DeviceState } catch { Write-Warning $_ }
+    $failureState = $null
+    try { $failureState = DeviceState; $failureState } catch { Write-Warning $_ }
+    if ($script:phase -ceq 'cast' -and $search.state -cin 'WindowEnded','Ambiguous','Incomplete') {
+        $idleAfter = $false
+        try {
+            Assert-MiraxCastBookingCurrent $booking
+            if ($failureState -and $failureState.Contains('mGroup null') -and
+                $failureState.Contains('groupFormed: false') -and $failureState.Contains('curState=InactiveState')) {
+                Ui ready 'ready-after'
+                Assert-MiraxCastBookingCurrent $booking
+                $idleAfter = $true
+            }
+        } catch { Write-Warning "Discovery recheck unavailable: $($_.Exception.GetType().Name)" }
+        [ordered]@{
+            host=$SourceHost;serial=$Serial;appPid=$AppPid;sinkName=$SinkName;nonce=$nonce
+            begin=$dispatch.ToString('o');end=$failureUtc;idleAfter=$idleAfter;picker=$search
+        } | ConvertTo-Json -Depth 5 | Out-File -NoClobber "$dir/discovery.json"
+    }
     if ($peer) { try { $null = Snapshot 'failure' } catch { Write-Warning $_ } }
     throw
 } finally {

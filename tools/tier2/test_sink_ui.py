@@ -6,7 +6,7 @@ import os
 import subprocess
 import unittest
 from collections.abc import Callable
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import patch
@@ -21,6 +21,11 @@ PKG: Final[str] = 'me.trinitrix.mirax'
 WINDOW: Final[str] = (
     f'mCurrentFocus=Window{{abc42 u0 {PKG}/.ui.projection.PictureActivity}}'
 )
+HOME_WINDOW: Final[str] = (
+    f'mCurrentFocus=Window{{abc42 u0 {PKG}/.MainActivity}}'
+)
+MATTER_WAITING: Final[str] = 'Matter status: Waiting for Connection'
+INVITE: Final[str] = 'Windows · Press Win + K'
 STEPS: Final[tuple[str, ...]] = ('open', 'settings', 'enable', 'collapse')
 SELECTORS: Final[dict[str, tuple[str, str, str]]] = {
     'open': ('contentDescription', 'Open projection controls', 'ImageButton'),
@@ -31,6 +36,11 @@ SELECTORS: Final[dict[str, tuple[str, str, str]]] = {
     'ask': ('text', 'End this Miracast connection?', 'TextView'),
     'heading': ('text', 'Other settings', 'TextView'),
     'cover': ('text', 'Preparing gesture protection…', 'TextView'),
+    'toggle': ('contentDescription',
+               'Broadcast on. Activate to stop broadcast.', 'Switch'),
+    'sink': ('text', 'Fake Mirax', 'TextView'),
+    'matter': ('contentDescription', MATTER_WAITING, 'TextView'),
+    'invite': ('text', INVITE, 'TextView'),
 }
 
 
@@ -47,6 +57,12 @@ class FakeTarget:
     @property
     def matches(self) -> list[dict[str, object]]:
         """Query the current fake nodes, not a cached page."""
+        if (MATTER_WAITING in self.selector.values() or
+                INVITE in self.selector.values()):
+            if self.phone.observe_error is not None:
+                raise self.phone.observe_error()
+            if self.phone.lose_owner_on_optional:
+                self.phone.window = WINDOW
         return [node for node in self.phone.nodes() if all(
             node.get(key) == value for key, value in self.selector.items()
         )]
@@ -67,7 +83,7 @@ class FakeTarget:
 
 
 class FakePhone:
-    """Model only the four intended controls and possible obstructions."""
+    """Model only the intended controls and possible obstructions."""
 
     def __init__(self) -> None:
         self.page = 'closed'
@@ -87,6 +103,8 @@ class FakePhone:
         self.fail_tap = False
         self.taps: list[tuple[int, int]] = []
         self.tap_timeouts: list[float] = []
+        self.lose_owner_on_optional = False
+        self.observe_error: type[BaseException] | None = None
 
     def __call__(self, **selector: object) -> FakeTarget:
         return FakeTarget(self, selector)
@@ -97,6 +115,7 @@ class FakePhone:
             'closed': ['open'],
             'panel': ['collapse', 'end', 'settings'],
             'settings': ['collapse', 'end', 'enable', 'heading'],
+            'home': ['toggle', 'sink', 'matter', 'invite'],
         }[self.page]
         if self.dialog:
             names.append('ask')
@@ -107,14 +126,17 @@ class FakePhone:
         result: list[dict[str, object]] = []
         for name in names:
             key, value, cls = SELECTORS[name]
-            x = 10 + 40 * list(SELECTORS).index(name)
+            slot = list(SELECTORS).index(name) % 8
+            x = 10 + 40 * slot
             bounds = dict(left=x, top=10, right=x + 20, bottom=30)
             node: dict[str, object] = {
                 'packageName': PKG, 'className': f'android.widget.{cls}',
                 'text': 'private UI text', 'contentDescription': '',
-                'resourceId': '', 'clickable': name in (*STEPS, 'end'),
-                'enabled': True, 'checkable': name == 'enable',
-                'checked': name == 'enable' and self.checked,
+                'resourceId': '', 'clickable': name in (*STEPS, 'end',
+                                                        'toggle'),
+                'enabled': True, 'checkable': name in ('enable', 'toggle'),
+                'checked': ((name == 'enable' and self.checked) or
+                            name == 'toggle'),
                 'bounds': bounds, 'visibleBounds': bounds.copy(), key: value,
             }
             node.update(self.alter.get(name, {}))
@@ -434,3 +456,95 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(verified['verified'], 'open')
         self.assertEqual(self.phone.taps, [(20, 20)])
         self.assertEqual(self.parent.replies, [])
+
+
+class ReadyTests(unittest.TestCase):
+    """Observe real waiting without tapping on the ready step."""
+
+    def setUp(self) -> None:
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        reader, writer = os.pipe()
+        stack.callback(os.close, writer)
+        stack.callback(os.close, reader)
+        self.phone = FakePhone()
+        self.phone.page = 'home'
+        self.phone.window = HOME_WINDOW
+        self.parent = FakeParent(reader)
+        self.parent.tty = True
+        self.errors = io.StringIO()
+        stack.enter_context(patch.object(
+            sink_ui.u2, 'connect', return_value=self.phone,
+        ))
+        stack.enter_context(patch.object(subprocess, 'run', self.phone.adb))
+        stack.enter_context(patch('sys.stdin', self.parent))
+        stack.enter_context(redirect_stdout(self.parent))
+        stack.enter_context(redirect_stderr(self.errors))
+
+    def run_ready(self) -> dict[str, object]:
+        """Read the owned home once and return its receipt."""
+        sink_ui.act(SERIAL, PID, 'Fake Mirax', 'ready')
+        rows = self.parent.getvalue().splitlines()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(self.phone.taps, [])
+        receipt = json.loads(rows[0])
+        self.assertEqual(receipt['window'], HOME_WINDOW)
+        self.assertEqual(receipt['pid'], PID)
+        self.assertEqual(receipt['step'], 'ready')
+        node = receipt['node']
+        assert isinstance(node, dict)
+        self.assertEqual(node['packageName'], PKG)
+        self.assertTrue(node['enabled'])
+        self.assertTrue(node['clickable'])
+        self.assertIs(node['checked'], True)
+        return receipt
+
+    def test_ready_observes_unique_visible_waiting(self) -> None:
+        receipt = self.run_ready()
+        self.assertEqual(receipt['serial'], SERIAL)
+        self.assertEqual(receipt['sinkName'], 'Fake Mirax')
+        self.assertIs(receipt['listening'], True)
+
+    def test_ready_without_waiting_is_not_listening(self) -> None:
+        for key, value in (
+            ('duplicate', 'matter'), ('duplicate', 'invite'),
+            ('alter', {'matter': {'visibleBounds': dict(
+                left=15, top=10, right=30, bottom=30)}}),
+            ('alter', {'invite': {'visibleBounds': dict(
+                left=15, top=10, right=30, bottom=30)}}),
+            ('alter', {'matter': {'packageName': 'other.app'}}),
+            ('alter', {'invite': {'packageName': 'other.app'}}),
+        ):
+            with self.subTest(key=key, value=value):
+                original = getattr(self.phone, key)
+                setattr(self.phone, key, value)
+                try:
+                    receipt = self.run_ready()
+                finally:
+                    self.parent.seek(0)
+                    self.parent.truncate(0)
+                    self.errors.seek(0)
+                    self.errors.truncate(0)
+                    setattr(self.phone, key, original)
+                self.assertEqual(receipt['serial'], SERIAL)
+                self.assertEqual(receipt['sinkName'], 'Fake Mirax')
+                self.assertIs(receipt['listening'], False)
+
+    def test_ready_rejects_lost_owner_during_optional_query(self) -> None:
+        self.phone.lose_owner_on_optional = True
+        with self.assertRaises(RuntimeError):
+            sink_ui.act(SERIAL, PID, 'Fake Mirax', 'ready')
+        self.assertEqual(self.parent.getvalue(), '')
+        self.assertEqual(self.phone.taps, [])
+
+    def test_ready_reports_optional_failure_without_ui_contents(self) -> None:
+        self.phone.observe_error = ConnectionError
+        receipt = self.run_ready()
+        self.assertEqual(receipt['serial'], SERIAL)
+        self.assertEqual(receipt['sinkName'], 'Fake Mirax')
+        self.assertIs(receipt['listening'], False)
+        diagnostic = self.errors.getvalue()
+        self.assertIn('ConnectionError', diagnostic)
+        self.assertNotIn(MATTER_WAITING, diagnostic)
+        self.assertNotIn(INVITE, diagnostic)
+        self.assertNotIn('private UI text', diagnostic)

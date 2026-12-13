@@ -146,7 +146,8 @@ function Invoke-MiraxCastTarget {
         [Parameter(Mandatory)] [object] $Reservation,
         [Parameter(Mandatory)] [object] $ActualSerial,
         [Parameter(Mandatory)] [object] $TargetName,
-        [ValidateNotNull()] [scriptblock] $OpenPicker
+        [ValidateNotNull()] [scriptblock] $OpenPicker,
+        [hashtable] $Discovery
     )
 
     $ErrorActionPreference = 'Stop'
@@ -168,7 +169,7 @@ function Invoke-MiraxCastTarget {
         if ($null -ne $deadline -and [DateTimeOffset]::UtcNow -ge $deadline) { throw $Failure }
     }
 
-    function Wait-MiraxCastState([int] $Seconds, [string] $Failure, [scriptblock] $Observe) {
+    function Wait-MiraxCastState([int] $Seconds, [string] $Failure, [scriptblock] $Observe, [object] $Tracker = $null) {
         $deadline = [DateTimeOffset]::UtcNow.AddSeconds($Seconds)
         if ($booking.End -lt $deadline) { $deadline = $booking.End }
         while ([DateTimeOffset]::UtcNow -lt $deadline) {
@@ -183,7 +184,42 @@ function Invoke-MiraxCastTarget {
             Start-Sleep -Milliseconds $sleep
         }
         Assert-MiraxCastBookingCurrent $booking
+        if ($null -ne $Tracker) { $Tracker.Expired = $true }
         throw $Failure
+    }
+
+    function Get-MiraxCastSearchStep($Observed, [hashtable] $Discovery, [string] $SinkName) {
+        if ($null -ne $Observed) { $Observed.InFlight = $true }
+        $surface = Get-MiraxOwnedCastPicker
+        $rows = @(Get-MiraxCastRows $surface)
+        $exact = @(Find-MiraxCastMatches $rows $SinkName)
+        if ($null -ne $Observed) {
+            $Observed.Samples.Add([pscustomobject]@{ms = [int]$Observed.Watch.ElapsedMilliseconds; total = [int]$rows.Count; exact = [int]$exact.Count})
+            $Observed.InFlight = $false
+        }
+        if ($null -ne $Discovery) {
+            if ($exact.Count -gt 1) { $Discovery['state'] = 'Ambiguous' }
+            elseif ($exact.Count -eq 1) { $Discovery['state'] = 'Seen' }
+        }
+        if ($exact.Count -gt 1) { throw 'More than one Cast row matches the reserved sink.' }
+        if ($exact.Count -eq 1) { return $exact[0].RuntimeKey }
+        return $null
+    }
+
+    function Confirm-MiraxCastSearchWindow($Observed, [hashtable] $Discovery, $Booking) {
+        if (-not $Observed.Expired -or $Observed.InFlight) { return $false }
+        if ($Discovery['state'] -cne 'Incomplete') { return $false }
+        if ($Booking.End -isnot [DateTimeOffset] -or [DateTimeOffset]::UtcNow -ge $Booking.End) { return $false }
+        $elapsed = $Discovery['elapsedMs']
+        if ($elapsed -isnot [int] -or $elapsed -lt 22000 -or $elapsed -gt $Observed.Budget) { return $false }
+        try {
+            if ($null -eq (Get-MiraxOwnedCastPicker)) { return $false }
+        } catch {
+            Write-Warning 'Cast discovery recheck unavailable: ownership lost.' -WarningAction Continue
+            return $false
+        }
+        $Discovery['state'] = 'WindowEnded'
+        return $true
     }
 
     function Get-MiraxSessionSettings {
@@ -433,12 +469,35 @@ function Invoke-MiraxCastTarget {
         }
 
         $picker = Wait-MiraxCastState 22 'No unique foreground Cast picker appeared.' { Get-MiraxCastPicker }
-        $expectedRuntimeKey = Wait-MiraxCastState 22 'The reserved sink did not appear in the Cast picker.' {
-            $surface = Get-MiraxOwnedCastPicker
-            $rows = @(Get-MiraxCastRows $surface)
-            $exact = @(Find-MiraxCastMatches $rows $booking.SinkName)
-            if ($exact.Count -gt 1) { throw 'More than one Cast row matches the reserved sink.' }
-            if ($exact.Count -eq 1) { $exact[0].RuntimeKey }
+        $observed = $null
+        if ($null -ne $Discovery -and $Discovery.Count -eq 0) {
+            $observed = [pscustomobject]@{
+                Budget = [int][Math]::Floor([Math]::Max(0.0, ($booking.End - [DateTimeOffset]::UtcNow).TotalMilliseconds))
+                Watch = [Diagnostics.Stopwatch]::StartNew()
+                Samples = [Collections.Generic.List[object]]::new()
+                Expired = $false
+                InFlight = $false
+            }
+            $Discovery['state'] = 'Incomplete'
+            $Discovery['availableMs'] = $observed.Budget
+            $Discovery['elapsedMs'] = 0
+            $Discovery['samples'] = @()
+        }
+        try {
+            $expectedRuntimeKey = Wait-MiraxCastState 22 'The reserved sink did not appear in the Cast picker.' {
+                Get-MiraxCastSearchStep $observed $Discovery $booking.SinkName
+            } $observed
+        } catch {
+            if ($null -ne $observed) {
+                $Discovery['elapsedMs'] = [int]$observed.Watch.ElapsedMilliseconds
+                $Discovery['samples'] = $observed.Samples.ToArray()
+                $null = Confirm-MiraxCastSearchWindow $observed $Discovery $booking
+            }
+            throw
+        }
+        if ($null -ne $observed) {
+            $Discovery['elapsedMs'] = [int]$observed.Watch.ElapsedMilliseconds
+            $Discovery['samples'] = $observed.Samples.ToArray()
         }
 
         # Rebind and enumerate again; only the fresh row can be dispatched.

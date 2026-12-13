@@ -81,6 +81,11 @@ foreach ($name in 'panel','windows','readiness') {
             -AppPid $AppPid -SourceHost $SourceHost -EndPath $endPath -RunDir $dir @options > "$dest/$name.log" 2>&1
         $rc = $LASTEXITCODE
         $rc > "$dest/$name.exit"
+        if ($rc -ne 0 -and (Test-Path -LiteralPath "$dir/discovery.json" -PathType Leaf)) {
+            # No Cast row was invoked. Keep the attempt nonce, not a fabricated RTSP session.
+            $legs[$name] = @{DiscoveryNonce=(Get-Content -LiteralPath "$dir/nonce.txt" -Raw).Trim();Exit=$rc}
+            throw 'Discovery stopped before dispatch; no further legs'
+        }
         $trace = Read-MiraxTrace $dir
         $run = Get-MiraxMedia $trace -CustomMode:$CustomMode
         $run.dropObserved = $false
@@ -143,10 +148,16 @@ foreach ($file in Get-ChildItem -LiteralPath $dest -File -Recurse) {
 foreach ($name in $legs.Keys) {
     $leg = $legs[$name]
     $record = "$dest/$name.v1.json"
-    $bound = $binding + [ordered]@{scenario="retained-$name";sessionId=$leg.Trace.sessionId;nonce=$leg.Trace.nonce;driverExit=$leg.Exit}
-    if ($ObserveGroup -and $name -ceq 'panel') { $bound.observeGroup = $true }
-    if ($ObserveOverlay -and $name -ceq 'readiness') { $bound.observeOverlay = $true }
-    [ordered]@{ruleVersion=1;binding=$bound;evidence=$evidence;run=$leg.Run} | ConvertTo-Json -Depth 10 | Out-File -NoClobber $record
+    if ($leg.ContainsKey('DiscoveryNonce')) {
+        $bound = $binding + [ordered]@{scenario="discovery-$name";nonce=$leg.DiscoveryNonce;driverExit=$leg.Exit}
+        $receipt = [ordered]@{ruleVersion=1;binding=$bound;evidence=$evidence}
+    } else {
+        $bound = $binding + [ordered]@{scenario="retained-$name";sessionId=$leg.Trace.sessionId;nonce=$leg.Trace.nonce;driverExit=$leg.Exit}
+        if ($ObserveGroup -and $name -ceq 'panel') { $bound.observeGroup = $true }
+        if ($ObserveOverlay -and $name -ceq 'readiness') { $bound.observeOverlay = $true }
+        $receipt = [ordered]@{ruleVersion=1;binding=$bound;evidence=$evidence;run=$leg.Run}
+    }
+    $receipt | ConvertTo-Json -Depth 10 | Out-File -NoClobber $record
     & "$root/gradlew.bat" -p $root -q :app:replayTier2 "-Ptier2Record=$record" --offline --stacktrace --console plain `
         > "$dest/$name.verdict.json" 2> "$dest/$name.verdict.err"
     if ($LASTEXITCODE) { throw "Verdict runner failed for $name" }
