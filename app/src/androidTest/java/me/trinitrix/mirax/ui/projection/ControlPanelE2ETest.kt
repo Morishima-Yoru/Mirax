@@ -4,11 +4,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Rect
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
 import android.widget.ScrollView
+import android.widget.TextView
+import androidx.core.view.descendants
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.espresso.Espresso.onView
-import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.ViewActions.scrollTo
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -16,7 +21,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.Configurator
-import androidx.test.uiautomator.Direction
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import com.google.common.truth.Truth.assertThat
@@ -75,55 +79,105 @@ class ControlPanelE2ETest {
         return device.findObject(selector) ?: throw AssertionError("UI object not found")
     }
 
+    /**
+     * Resolve the button before the final focus check and verify the tap still targets it.
+     * @param scenario The active projection.
+     * @param label Text or content description of the button.
+     * @param byDescription Whether [label] is a content description.
+     */
+    private fun tapPanelButton(
+        scenario: ActivityScenario<PictureActivity>,
+        label: String,
+        byDescription: Boolean = false,
+    ) {
+        val ownedButton = By.pkg(packageName).clickable(true)
+        val selector = if (byDescription) ownedButton.desc(label) else ownedButton.text(label)
+        val bounds = waitForObject(selector, launchTimeoutMs).visibleBounds
+        check(!bounds.isEmpty) { "Panel button is not visible: $label" }
+        val x = bounds.centerX()
+        val y = bounds.centerY()
+        scenario.requirePictureFocus(panelVisible = true) { activity ->
+            val button = activity.controlPanelRoot.descendants.filterIsInstance<TextView>().single {
+                it.isShown && it.isEnabled && it.isClickable &&
+                    (if (byDescription) it.contentDescription else it.text)?.toString() == label
+            }
+            check(button.requireVisibleBoundsOnScreen().contains(x, y)) { "Panel button moved before tap: $label" }
+        }
+        assertThat(device.click(x, y)).isTrue()
+    }
+
+    /**
+     * Scroll down with one upward swipe inside the visible scroll pane.
+     * @param scenario The active projection.
+     * @param scrollView The package-scoped panel scroll pane.
+     */
+    private fun swipePanelUp(scenario: ActivityScenario<PictureActivity>, scrollView: UiObject2) {
+        val bounds = scrollView.visibleBounds
+        check(!bounds.isEmpty) { "Panel scroll pane is not visible" }
+        val x = bounds.centerX()
+        val inset = bounds.height() / 10
+        val startY = bounds.bottom - 1 - inset
+        val endY = bounds.top + inset
+        check(startY > endY) { "Panel scroll pane is too short for a swipe" }
+        scenario.requirePictureFocus(panelVisible = true) { activity ->
+            val pane = activity.controlPanelRoot.descendants.filterIsInstance<ScrollView>().single()
+            val visible = pane.requireVisibleBoundsOnScreen()
+            check(visible.contains(x, startY) && visible.contains(x, endY)) { "Panel scroll pane moved before swipe" }
+        }
+        assertThat(device.swipe(x, startY, x, endY, 30)).isTrue()
+    }
+
+    /** @return The nonempty visible screen bounds of an owned view, read on MAIN. */
+    private fun View.requireVisibleBoundsOnScreen(): Rect {
+        val bounds = Rect()
+        check(isShown && getLocalVisibleRect(bounds) && !bounds.isEmpty) { "${javaClass.simpleName} is not visible" }
+        val location = IntArray(2)
+        getLocationOnScreen(location)
+        bounds.offset(location[0], location[1])
+        return bounds
+    }
+
     /** Isolate default/unlocked layout cases from a saved user orientation lock. */
     @Before
     fun setUp() {
         val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
         device = UiDevice.getInstance(instrumentation)
         val app = ApplicationProvider.getApplicationContext<MiraxApp>()
-        context = app
-        val preference = LegacyPanelGesturePreference(app)
-        gesturePreference = preference
-        preference.pinOff()
         val session = app.session
         originalOrientationLock = session.snapshot().orientationLockEnabled
-        val preferences = context.getSharedPreferences("mirax_session", Context.MODE_PRIVATE)
+        val preferences = app.getSharedPreferences("mirax_session", Context.MODE_PRIVATE)
         originalPersistedOrientationLock = if (preferences.contains("orientation_lock_enabled")) {
             preferences.getBoolean("orientation_lock_enabled", false)
         } else {
             null
         }
+        val preference = LegacyPanelGesturePreference(app)
+        gesturePreference = preference
+        preference.pinOff()
+        context = app
         session.handle(SessionAction.SetOrientationLock(false))
         if (session.snapshot().controlPanelExpanded) {
             session.handle(me.trinitrix.mirax.session.SessionAction.ToggleControlPanel)
         }
-
-        device.wakeUp()
-        device.executeShellCommand("wm dismiss-keyguard")
-        device.pressHome()
     }
 
     /** Restore both the runtime lock and the exact persisted key presence after each case. */
     @After
     fun tearDown() {
         try {
-            if (::device.isInitialized) device.pressHome()
-        } finally {
-            try {
-                if (::context.isInitialized) {
-                    (context as MiraxApp).session.handle(SessionAction.SetOrientationLock(originalOrientationLock))
-                    val editor = context.getSharedPreferences("mirax_session", Context.MODE_PRIVATE).edit()
-                    val persisted = originalPersistedOrientationLock
-                    if (persisted == null) {
-                        editor.remove("orientation_lock_enabled")
-                    } else {
-                        editor.putBoolean("orientation_lock_enabled", persisted)
-                    }
-                    check(editor.commit()) { "Could not restore the original orientation-lock preference" }
+            if (::context.isInitialized) {
+                (context as MiraxApp).session.handle(SessionAction.SetOrientationLock(originalOrientationLock))
+                val editor = context.getSharedPreferences("mirax_session", Context.MODE_PRIVATE).edit()
+                val persisted = originalPersistedOrientationLock
+                if (persisted == null) {
+                    editor.remove("orientation_lock_enabled")
+                } else {
+                    editor.putBoolean("orientation_lock_enabled", persisted)
                 }
-            } finally {
-                gesturePreference?.restore()
+                check(editor.commit()) { "Could not restore the original orientation-lock preference" }
             }
+        } finally {
+            gesturePreference?.restore()
         }
     }
 
@@ -170,7 +224,7 @@ class ControlPanelE2ETest {
                     backLabel = activity.getString(R.string.nav_back)
                 }
                 val mainPanelBounds = waitForObject(By.clazz(ScrollView::class.java), launchTimeoutMs).visibleBounds
-                waitForObject(By.text(settingsLabel), launchTimeoutMs).click()
+                tapPanelButton(scenario, settingsLabel)
                 waitForObject(By.text(debugLabel), launchTimeoutMs)
                 assertThat(waitForObject(By.clazz(ScrollView::class.java), launchTimeoutMs).visibleBounds)
                     .isEqualTo(mainPanelBounds)
@@ -178,11 +232,11 @@ class ControlPanelE2ETest {
                 assertThat(device.findObject(By.text(scaleLabel))).isNull()
                 waitForObject(By.text(statusLabel), launchTimeoutMs)
                 waitForObject(By.text(endLabel), launchTimeoutMs)
-                device.pressBack()
+                scenario.pressPanelBack()
                 waitForObject(By.text(sourceLabel), launchTimeoutMs)
                 waitForObject(By.text(scaleLabel), launchTimeoutMs)
-                waitForObject(By.text(settingsLabel), launchTimeoutMs).click()
-                waitForObject(By.desc(backLabel), launchTimeoutMs).click()
+                tapPanelButton(scenario, settingsLabel)
+                tapPanelButton(scenario, backLabel, byDescription = true)
                 waitForObject(By.text(sourceLabel), launchTimeoutMs)
                 waitForObject(By.text(scaleLabel), launchTimeoutMs)
                 assertThat(waitForObject(By.clazz(ScrollView::class.java), launchTimeoutMs).visibleBounds)
@@ -228,7 +282,12 @@ class ControlPanelE2ETest {
                         else R.string.control_panel_scale_stretch,
                     )
                 }
-                onView(withText(scaleLabel)).perform(scrollTo(), click())
+                scenario.requirePictureFocus(panelVisible = true)
+                onView(withText(scaleLabel)).perform(scrollTo())
+                val instrumentation = InstrumentationRegistry.getInstrumentation()
+                instrumentation.waitForIdleSync()
+                tapPanelButton(scenario, scaleLabel)
+                instrumentation.waitForIdleSync()
                 assertThat(SessionPreferences.load(context).pictureScale).isEqualTo(targetScale)
             } finally {
                 scenario.onActivity { activity -> SessionHost.setPictureScale(activity, originalScale) }
@@ -391,7 +450,7 @@ class ControlPanelE2ETest {
                     }
                     assertThat(activity.requestedOrientation).isEqualTo(expectedOrientation)
                 }
-                device.pressBack()
+                scenario.pressPanelBack()
                 scenario.onActivity { activity ->
                     assertThat(session.snapshot().controlPanelExpanded).isFalse()
                     assertThat(activity.requestedOrientation).isEqualTo(expectedOrientation)
@@ -415,9 +474,19 @@ class ControlPanelE2ETest {
                     session.handle(me.trinitrix.mirax.session.SessionAction.SetTouchEnabled(false))
                     SessionHost.commit(activity)
                 }
-                device.pressBack()
+                scenario.pressPanelBack()
                 scenario.onActivity { assertThat(session.snapshot().controlPanelExpanded).isFalse() }
-                device.click(device.displayWidth / 2, device.displayHeight / 2)
+                val tapX = device.displayWidth / 2
+                val tapY = device.displayHeight / 2
+                scenario.requirePictureFocus { activity ->
+                    val content = activity.findViewById<ViewGroup>(android.R.id.content)
+                    val surface = content.descendants.filterIsInstance<SurfaceView>().single()
+                    val bounds = surface.requireVisibleBoundsOnScreen()
+                    check(bounds.contains(tapX, tapY)) {
+                        "Display center ($tapX,$tapY) is outside the picture bounds $bounds"
+                    }
+                }
+                assertThat(device.click(tapX, tapY)).isTrue()
                 scenario.onActivity { assertThat(session.snapshot().controlPanelExpanded).isFalse() }
             } finally {
                 scenario.onActivity { activity ->
@@ -461,13 +530,6 @@ class ControlPanelE2ETest {
                 val status = waitForObject(By.text(statusLabel), launchTimeoutMs)
                 waitForObject(By.text(sourceLabel), launchTimeoutMs)
                 waitForObject(By.text(scaleLabel), launchTimeoutMs)
-                fun requirePanelFocus() {
-                    scenario.onActivity { activity ->
-                        check(PictureActivity.current() === activity && activity.hasWindowFocus() && activity.controlPanelRoot.isShown) {
-                            "Landscape panel lost focus before input"
-                        }
-                    }
-                }
                 val scrollView = waitForObject(By.pkg(packageName).clazz(ScrollView::class.java), launchTimeoutMs)
                 assertThat(scrollView.findObject(By.text(endLabel))).isNull()
                 assertThat(scrollView.findObject(By.text(statusLabel))).isNull()
@@ -480,8 +542,7 @@ class ControlPanelE2ETest {
                 assertThat(buttonBounds.top).isLessThan(scrollView.visibleBounds.top)
                 assertThat(buttonBounds.bottom).isAtMost(device.displayHeight)
                 if (scrollView.isScrollable) {
-                    requirePanelFocus()
-                    scrollView.scroll(Direction.DOWN, 1f)
+                    swipePanelUp(scenario, scrollView)
                     // On TCL the ScrollView still consumed the next tap after UiDevice reported idle.
                     val automation = InstrumentationRegistry.getInstrumentation()
                         .getUiAutomation(Configurator.getInstance().uiAutomationFlags)
@@ -491,24 +552,20 @@ class ControlPanelE2ETest {
                     assertThat(waitForObject(By.text(statusLabel), launchTimeoutMs).visibleBounds)
                         .isEqualTo(statusBounds)
                 }
-                val settings = waitForObject(By.pkg(packageName).text(settingsLabel).clickable(true), launchTimeoutMs)
-                requirePanelFocus()
-                settings.click()
+                tapPanelButton(scenario, settingsLabel)
                 waitForObject(By.text(debugLabel), launchTimeoutMs)
                 waitForObject(By.text(sourceLabel), launchTimeoutMs)
                 assertThat(device.findObject(By.text(scaleLabel))).isNull()
                 assertThat(waitForObject(By.text(endLabel), launchTimeoutMs).visibleBounds).isEqualTo(buttonBounds)
                 assertThat(scrollView.parent.visibleBounds).isEqualTo(panelBounds)
                 if (scrollView.isScrollable) {
-                    requirePanelFocus()
-                    scrollView.scroll(Direction.DOWN, 1f)
+                    swipePanelUp(scenario, scrollView)
                 }
                 waitForObject(By.text(touchLabel), launchTimeoutMs)
                 waitForObject(By.text(cutoutLabel), launchTimeoutMs)
                 waitForObject(By.text(pgeLabel), launchTimeoutMs)
                 assertThat(waitForObject(By.text(endLabel), launchTimeoutMs).visibleBounds).isEqualTo(buttonBounds)
-                requirePanelFocus()
-                device.pressBack()
+                scenario.pressPanelBack()
                 waitForObject(By.text(scaleLabel), launchTimeoutMs)
                 waitForObject(By.text(sourceLabel), launchTimeoutMs)
                 assertThat(scrollView.parent.visibleBounds).isEqualTo(panelBounds)

@@ -20,7 +20,6 @@ import androidx.core.view.descendants
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.uiautomator.UiDevice
 import com.google.common.truth.Truth.assertThat
 import java.io.DataInputStream
 import java.net.Socket
@@ -45,6 +44,9 @@ import me.trinitrix.mirax.session.WfdOwner
 import me.trinitrix.mirax.session.WifiReport
 import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.ui.projection.PictureActivity
+import me.trinitrix.mirax.ui.projection.pressPanelBack
+import me.trinitrix.mirax.ui.projection.requirePictureFocus
+import me.trinitrix.mirax.ui.projection.requireUnlockedDisplay
 import me.trinitrix.mirax.wfd.DebugOverlayView
 import me.trinitrix.mirax.wfd.ManualAdbSocketHelperAdapter
 import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
@@ -100,9 +102,7 @@ class SyntheticProjectionDeviceTest {
                 else -> error("Unexpected synthetic group command: $command")
             }
         })
-        val device = UiDevice.getInstance(instrumentation)
-        device.wakeUp()
-        device.executeShellCommand("wm dismiss-keyguard")
+        context.requireUnlockedDisplay()
         SyntheticSource(SyntheticClip.firstAccessUnit(instrumentation.context.assets)).use { source ->
             try {
                 val startingAt = SystemClock.elapsedRealtime()
@@ -180,16 +180,16 @@ class SyntheticProjectionDeviceTest {
                         assertThat(descriptor.payload).isEqualTo(UibcPackets.digitizerDescriptor(320, 240, 2))
                         if (initialTouchEnabled) {
                             val (down, move) = onMain { picturePoints(checkNotNull(PictureActivity.current())) }
-                            tap(down)
+                            scenario.tap(down)
                             assertFingerTap(input)
-                            assertPenStroke(input, down, move)
+                            scenario.assertPenStroke(input, down, move)
                         } else {
                             lateinit var activity: PictureActivity
                             scenario.onActivity { activity = it }
-                            assertLiveTouchGate(source, peer, input, activity, sessionContext)
+                            scenario.assertLiveTouchGate(source, peer, input, activity, sessionContext)
                         }
                         openPanel(session)
-                        assertThat(device.pressBack()).isTrue()
+                        scenario.pressPanelBack()
                         val framesAtCollapse = decoder.getDebugStats().framesDecoded
                         await("collapsed panel with continued playback") {
                             onMain {
@@ -291,7 +291,15 @@ class SyntheticProjectionDeviceTest {
         }
     }
 
-    private fun assertLiveTouchGate(
+    /**
+     * Verify that changing Touch during playback releases the held contact without reconnecting.
+     * @param source Loopback source serving the current session.
+     * @param peer UIBC connection used to check silence while Touch is off.
+     * @param input HID reports from the receiver.
+     * @param activity Original projection activity that must keep focus.
+     * @param sessionContext Context used to commit each gate change.
+     */
+    private fun ActivityScenario<PictureActivity>.assertLiveTouchGate(
         source: SyntheticSource,
         peer: Socket,
         input: DataInputStream,
@@ -399,7 +407,13 @@ class SyntheticProjectionDeviceTest {
         error("No paired finger-down and finger-up reports reached the source")
     }
 
-    private fun assertPenStroke(input: DataInputStream, down: Point, move: Point) {
+    /**
+     * Verify the pen moves and releases at its last reported position.
+     * @param input HID reports from the receiver.
+     * @param down Initial screen position.
+     * @param move Screen position for MOVE and UP.
+     */
+    private fun ActivityScenario<PictureActivity>.assertPenStroke(input: DataInputStream, down: Point, move: Point) {
         val downTime = SystemClock.uptimeMillis()
         val stylus = MotionEvent.TOOL_TYPE_STYLUS
         injectPointer(down, stylus, MotionEvent.ACTION_DOWN, downTime)
@@ -455,20 +469,33 @@ class SyntheticProjectionDeviceTest {
         return bounds
     }
 
-    private fun tap(point: Point) = withFingerDown(point) {}
+    /** @param point Visible picture position for one finger tap in screen coordinates. */
+    private fun ActivityScenario<PictureActivity>.tap(point: Point) = withFingerDown(point) {}
 
-    private fun withFingerDown(point: Point, whileDown: () -> Unit) {
+    /**
+     * Attempt UP only after a successful DOWN, even if the held-contact assertion fails.
+     * @param point Screen position shared by both events.
+     * @param whileDown Assertions or gate changes to perform before releasing the finger.
+     */
+    private fun ActivityScenario<PictureActivity>.withFingerDown(point: Point, whileDown: () -> Unit) {
         val downTime = SystemClock.uptimeMillis()
         val finger = MotionEvent.TOOL_TYPE_FINGER
+        injectPointer(point, finger, MotionEvent.ACTION_DOWN, downTime)
         try {
-            injectPointer(point, finger, MotionEvent.ACTION_DOWN, downTime)
             whileDown()
         } finally {
             injectPointer(point, finger, MotionEvent.ACTION_UP, downTime)
         }
     }
 
-    private fun injectPointer(point: Point, tool: Int, action: Int, downTime: Long) {
+    /**
+     * Recheck focus and the current uncovered picture targets before injecting each event.
+     * @param point Expected screen position, outside the overlay and handle.
+     * @param tool Finger or stylus tool type.
+     * @param action Motion action for this sample.
+     * @param downTime Uptime in milliseconds shared by the contact sequence.
+     */
+    private fun ActivityScenario<PictureActivity>.injectPointer(point: Point, tool: Int, action: Int, downTime: Long) {
         val source = if (tool == MotionEvent.TOOL_TYPE_STYLUS) InputDevice.SOURCE_STYLUS else InputDevice.SOURCE_TOUCHSCREEN
         val properties = arrayOf(MotionEvent.PointerProperties().apply { id = 0; toolType = tool })
         val coordinates = arrayOf(MotionEvent.PointerCoords().apply {
@@ -482,7 +509,12 @@ class SyntheticProjectionDeviceTest {
             0, 0, 1f, 1f, 0, 0, source, 0,
         )
         try {
-            assertThat(instrumentation.uiAutomation.injectInputEvent(event, true)).isTrue()
+            val automation = instrumentation.uiAutomation
+            requirePictureFocus { activity ->
+                val (down, move) = picturePoints(activity)
+                check(point == down || point == move) { "Synthetic pointer target moved outside the picture" }
+            }
+            assertThat(automation.injectInputEvent(event, true)).isTrue()
         } finally {
             event.recycle()
         }

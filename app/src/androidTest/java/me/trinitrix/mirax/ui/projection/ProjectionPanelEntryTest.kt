@@ -1,15 +1,15 @@
 package me.trinitrix.mirax.ui.projection
 
+import android.app.KeyguardManager
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.media.AudioManager
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
-import android.view.Display
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -22,11 +22,13 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.UiDevice
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.MiraxUi
+import me.trinitrix.mirax.awaitActivityAction
 import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.ProjectionControlButton
@@ -39,12 +41,77 @@ import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.wfd.DebugOverlayView
 import java.io.File
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.junit.runner.RunWith
+
+/** Require an already interactive test device without waking it or dismissing a lock screen. */
+internal fun Context.requireUnlockedDisplay() {
+    check(getSystemService(PowerManager::class.java)?.isInteractive == true &&
+        getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
+    ) { "Projection tests require an awake, unlocked device" }
+}
+
+/**
+ * Recheck the intended foreground before each device gesture or screen capture.
+ * @param panelVisible True for panel actions, false for picture and handle actions.
+ * @param verifyTarget Check the current target on MAIN without sending input.
+ */
+internal fun ActivityScenario<PictureActivity>.requirePictureFocus(
+    panelVisible: Boolean = false,
+    verifyTarget: (PictureActivity) -> Unit = {},
+) {
+    awaitActivityAction(this) { activity ->
+        activity.requireUnlockedDisplay()
+        val origin = IntArray(2)
+        activity.window.decorView.getLocationOnScreen(origin)
+        val snapshot = activity.currentSnapshot()
+        check(PictureActivity.current() === activity && !activity.isFinishing && !activity.isDestroyed &&
+            activity.hasProtectionFullscreenHost() && origin[0] == 0 && origin[1] == 0 && activity.hasWindowFocus() &&
+            !activity.isProtectionWaiting && !activity.isPanelOpenPending && !activity.isConfirmDialogShowing() &&
+            snapshot.showPicture
+        ) { "Expected the focused fullscreen projection on the default display" }
+        check(snapshot.controlPanelExpanded == panelVisible && activity.controlPanelRoot.isShown == panelVisible) {
+            "Wrong projection panel state: expected visible=$panelVisible"
+        }
+        verifyTarget(activity)
+    }
+}
+
+/** Preserve the real Back event check, moving UiAutomator's idle wait before the focus check. */
+internal fun ActivityScenario<PictureActivity>.pressPanelBack() {
+    val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+    val config = Configurator.getInstance()
+    val originalTimeout = config.waitForIdleTimeout
+    device.waitForIdle()
+    try {
+        config.setWaitForIdleTimeout(0L)
+        check(config.waitForIdleTimeout == 0L)
+        requirePictureFocus(panelVisible = true)
+        assertThat(device.pressBack()).isTrue()
+    } finally {
+        config.setWaitForIdleTimeout(originalTimeout)
+        check(config.waitForIdleTimeout == originalTimeout)
+    }
+}
 
 /** Exercises projection entry points through the actual Android view hierarchy. */
 @RunWith(AndroidJUnit4::class)
 class ProjectionPanelEntryTest {
+    /** The expanded panel still owns focus but is not a valid handle-drag target. */
+    @Test
+    fun expandedPanel_rejectsHandleInputWithoutSendingAGesture() {
+        MockProjectionRule().launch { scenario ->
+            scenario.onActivity { activity ->
+                assertThat(activity.hasWindowFocus()).isTrue()
+                assertThat(activity.controlPanelRoot.isShown).isTrue()
+            }
+            val refusal = assertThrows(IllegalStateException::class.java) { scenario.requirePictureFocus() }
+            assertThat(refusal).hasMessageThat().isEqualTo("Wrong projection panel state: expected visible=false")
+            scenario.requirePictureFocus(panelVisible = true)
+        }
+    }
+
     /** An edge contact may report its last displacement only in UP, without a final MOVE. */
     @Test
     fun edgeReleaseWithoutMove_isDrag_notPanelTap() = withHiddenPanel { scenario ->
@@ -175,6 +242,7 @@ class ProjectionPanelEntryTest {
         val app = ApplicationProvider.getApplicationContext<MiraxApp>()
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val device = UiDevice.getInstance(instrumentation)
+        val automation = checkNotNull(instrumentation.getUiAutomation(Configurator.getInstance().uiAutomationFlags))
         val original = app.session.snapshot()
         val artifacts = File(app.cacheDir, "handle-continuous-drag").apply { mkdirs() }
         val viewport = Rect()
@@ -182,17 +250,20 @@ class ProjectionPanelEntryTest {
         val downTime = SystemClock.uptimeMillis()
         var dragging = false
         fun inject(action: Int, x: Float, y: Float) {
-            scenario.onActivity { activity ->
-                val decor = activity.window.decorView
-                check(PictureActivity.current() === activity && !activity.isFinishing &&
-                    activity.hasWindowFocus() && decor.isShown && decor.display?.displayId == Display.DEFAULT_DISPLAY
-                ) { "Projection must own the focused default-display window during drag" }
-            }
+            check(viewport.contains(x.toInt(), y.toInt())) { "Drag point outside the projection viewport" }
             val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x, y, 0).apply {
                 source = InputDevice.SOURCE_TOUCHSCREEN
             }
             try {
-                check(instrumentation.uiAutomation.injectInputEvent(event, true))
+                scenario.requirePictureFocus { activity ->
+                    val bounds = Rect()
+                    check(activity.window.decorView.getGlobalVisibleRect(bounds) && bounds == viewport)
+                    if (action == MotionEvent.ACTION_DOWN) {
+                        val button = activity.controlButton
+                        check(button.isShown && button.getGlobalVisibleRect(bounds) && bounds.contains(x.toInt(), y.toInt()))
+                    }
+                }
+                check(automation.injectInputEvent(event, true))
             } finally {
                 event.recycle()
             }
@@ -236,6 +307,7 @@ class ProjectionPanelEntryTest {
                     val stage = activity.findViewById<FrameLayout>(android.R.id.content).getChildAt(0) as FrameLayout
                     controlButton(stage).getGlobalVisibleRect(handle)
                 }
+                scenario.requirePictureFocus()
                 val dump = device.executeShellCommand("dumpsys SurfaceFlinger")
                 File(artifacts, "layers-$index.txt").writeText(dump)
                 val windowLayer = checkNotNull(pictureLayer.findAll(dump).singleOrNull()) {
@@ -247,10 +319,12 @@ class ProjectionPanelEntryTest {
                 ).find(windowLayer))
                 val crop = Rect(region.groupValues[1].toInt(), region.groupValues[2].toInt(),
                     region.groupValues[3].toInt(), region.groupValues[4].toInt())
-                device.takeScreenshot(File(artifacts, "held-$index.png"))
+                scenario.requirePictureFocus()
+                check(device.takeScreenshot(File(artifacts, "held-$index.png")))
                 assertWithMessage("Compositor region $crop must contain logical viewport $viewport")
                     .that(crop.contains(viewport)).isTrue()
-                val screenshot = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+                scenario.requirePictureFocus()
+                val screenshot = checkNotNull(automation.takeScreenshot())
                 try {
                     val x = handle.right - inset
                     for (y in listOf(handle.top + inset, handle.centerY(), handle.bottom - inset)) {
@@ -283,10 +357,18 @@ class ProjectionPanelEntryTest {
         val app = ApplicationProvider.getApplicationContext<MiraxApp>()
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val device = UiDevice.getInstance(instrumentation)
+        val automation = checkNotNull(instrumentation.getUiAutomation(Configurator.getInstance().uiAutomationFlags))
         val originalScale = app.session.snapshot().pictureScale
         val originalDebug = app.session.snapshot().showDebugOverlay
         val artifacts = File(app.cacheDir, "handle-compositor-regression").apply { mkdirs() }
-        var bounds = Rect()
+        fun requireVisibleHandleBounds(): Rect {
+            val bounds = Rect()
+            scenario.requirePictureFocus { activity ->
+                val button = activity.controlButton
+                check(button.isShown && button.getGlobalVisibleRect(bounds) && !bounds.isEmpty) { "Drag handle is not visible" }
+            }
+            return bounds
+        }
         try {
             scenario.onActivity { activity ->
                 SessionHost.setPictureScale(activity, PictureScale.MATCH_EDGES)
@@ -303,20 +385,20 @@ class ProjectionPanelEntryTest {
                 } finally {
                     surface.holder.unlockCanvasAndPost(canvas)
                 }
-                controlButton(stage).getGlobalVisibleRect(bounds)
             }
             SystemClock.sleep(200)
-            device.takeScreenshot(File(artifacts, "before.png"))
+            scenario.requirePictureFocus()
+            check(device.takeScreenshot(File(artifacts, "before.png")))
             val shift = MiraxUi.dp(app, 20)
             val inset = MiraxUi.dp(app, 4)
             for ((index, delta) in listOf(shift, -shift, shift).withIndex()) {
-                val oldBounds = Rect(bounds)
-                val x = bounds.right - inset
-                device.swipe(x, bounds.centerY(), x, bounds.centerY() + delta, 12)
-                scenario.onActivity { activity ->
-                    val stage = activity.findViewById<FrameLayout>(android.R.id.content).getChildAt(0) as FrameLayout
-                    controlButton(stage).getGlobalVisibleRect(bounds)
-                }
+                val oldBounds = requireVisibleHandleBounds()
+                val x = oldBounds.right - inset
+                val y = oldBounds.centerY()
+                check(oldBounds.contains(x, y) && oldBounds.contains(x, y + delta))
+                check(device.swipe(x, y, x, y + delta, 12))
+                instrumentation.waitForIdleSync()
+                val bounds = requireVisibleHandleBounds()
                 if (delta > 0) {
                     assertThat(bounds.bottom).isGreaterThan(oldBounds.bottom + inset)
                 } else {
@@ -326,7 +408,8 @@ class ProjectionPanelEntryTest {
                 var visibleRed = 255
                 val deadline = SystemClock.uptimeMillis() + 2000
                 do {
-                    val screenshot = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+                    scenario.requirePictureFocus()
+                    val screenshot = checkNotNull(automation.takeScreenshot())
                     try {
                         visibleRed = Color.red(screenshot.getPixel(x, sampleY))
                         if (visibleRed < 200) break
@@ -335,7 +418,8 @@ class ProjectionPanelEntryTest {
                     }
                     SystemClock.sleep(100)
                 } while (SystemClock.uptimeMillis() < deadline)
-                device.takeScreenshot(File(artifacts, "after-$index.png"))
+                scenario.requirePictureFocus()
+                check(device.takeScreenshot(File(artifacts, "after-$index.png")))
                 File(artifacts, "bounds-$index.txt").writeText(
                     "view=$bounds old=$oldBounds sampleY=$sampleY red=$visibleRed",
                 )
@@ -744,14 +828,7 @@ class ProjectionPanelEntryTest {
             app.session.handle(SessionAction.SetControlPanelEntry(ControlPanelEntry.FLOATING_BUTTON))
             SessionPreferences.saveControlPanelEntry(app, ControlPanelEntry.FLOATING_BUTTON)
             gesturePreference.pinOff()
-            val instrumentation = InstrumentationRegistry.getInstrumentation()
-            val device = UiDevice.getInstance(instrumentation)
-            device.wakeUp()
-            device.executeShellCommand("wm dismiss-keyguard")
-            MockProjectionRule(MockProjection.Scenario(panelExpanded = false)).launch { scenario ->
-                instrumentation.waitForIdleSync()
-                block(scenario)
-            }
+            MockProjectionRule(MockProjection.Scenario(panelExpanded = false)).launch(block)
         } finally {
             try {
                 app.session.handle(SessionAction.SetControlPanelEntry(originalEntry))
@@ -784,9 +861,6 @@ class ProjectionPanelEntryTest {
     fun blackMarginTap_doesNotOpenPanel() {
         val app = ApplicationProvider.getApplicationContext<MiraxApp>()
         val originalScale = app.session.snapshot().pictureScale
-        val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
-        device.wakeUp()
-        device.executeShellCommand("wm dismiss-keyguard")
         val gesturePreference = LegacyPanelGesturePreference(app)
         try {
             gesturePreference.pinOff()

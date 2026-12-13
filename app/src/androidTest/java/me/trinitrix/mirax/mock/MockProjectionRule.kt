@@ -1,14 +1,18 @@
 package me.trinitrix.mirax.mock
 
+import android.view.ViewTreeObserver
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.uiautomator.UiDevice
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
+import me.trinitrix.mirax.awaitActivityAction
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.ui.projection.PictureActivity
+import me.trinitrix.mirax.ui.projection.requireUnlockedDisplay
 import org.junit.rules.TestRule
 import org.junit.runner.Description
 import org.junit.runners.model.Statement
@@ -32,6 +36,7 @@ class MockProjectionRule(
      */
     fun launch(block: (ActivityScenario<PictureActivity>) -> Unit) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
+        app.requireUnlockedDisplay()
         val snapshot = app.session.snapshot()
         check(!snapshot.advertisingEnabled && !snapshot.showPicture) {
             "Mock projection requires an idle receiver, not an active or advertised connection"
@@ -45,13 +50,11 @@ class MockProjectionRule(
             presented = MockProjection.presentSession(app, scenario)
         }
         check(presented) { "Mock projection did not reach the connected picture" }
-        val entered = ActivityScenario.launch<PictureActivity>(PictureActivity::class.java)
-        activityScenario = entered
         try {
+            val entered = ActivityScenario.launch<PictureActivity>(PictureActivity::class.java)
+            activityScenario = entered
             instrumentation.waitForIdleSync()
-            val device = UiDevice.getInstance(instrumentation)
-            device.wakeUp()
-            device.executeShellCommand("wm dismiss-keyguard")
+            awaitLaunchFocus(entered)
             // Mirror the legacy entry: the panel starts expanded on the live
             // Activity, then collapses through the production path when the
             // scenario asks for a hidden panel.
@@ -71,7 +74,7 @@ class MockProjectionRule(
                 }
             } finally {
                 try {
-                    entered.close()
+                    activityScenario?.close()
                 } finally {
                     activityScenario = null
                     instrumentation.runOnMainSync { SessionHost.commit(app) }
@@ -84,18 +87,42 @@ class MockProjectionRule(
         }
     }
 
+    /**
+     * Main-thread idle can precede window focus. Wait only at launch, never after an input check.
+     * @param entered The newly launched mock projection.
+     */
+    private fun awaitLaunchFocus(entered: ActivityScenario<PictureActivity>) {
+        val focused = CountDownLatch(1)
+        val listener = ViewTreeObserver.OnWindowFocusChangeListener { if (it) focused.countDown() }
+        var observer: ViewTreeObserver? = null
+        try {
+            awaitActivityAction(entered) { activity ->
+                val decor = activity.window.decorView
+                observer = decor.viewTreeObserver
+                observer?.addOnWindowFocusChangeListener(listener)
+                if (decor.hasWindowFocus()) focused.countDown()
+            }
+            check(focused.await(5, TimeUnit.SECONDS)) { "Mock projection did not gain window focus" }
+        } finally {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                observer?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(listener)
+            }
+        }
+    }
+
     override fun apply(base: Statement, description: Description): Statement =
         object : Statement() {
             override fun evaluate() {
                 try {
                     base.evaluate()
                 } finally {
-                    activityScenario?.close()
-                    activityScenario = null
-                    val appContext = app.applicationContext
-                    InstrumentationRegistry.getInstrumentation().runOnMainSync {
-                        app.session.handle(SessionAction.ConnectionEnded)
-                        SessionHost.commit(appContext)
+                    activityScenario?.let { owned ->
+                        owned.close()
+                        activityScenario = null
+                        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                            app.session.handle(SessionAction.ConnectionEnded)
+                            SessionHost.commit(app)
+                        }
                     }
                 }
             }
