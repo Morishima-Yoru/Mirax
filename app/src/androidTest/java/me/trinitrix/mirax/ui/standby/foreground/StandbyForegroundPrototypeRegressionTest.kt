@@ -795,8 +795,9 @@ class StandbyForegroundPrototypeRegressionTest {
                     assertEquals(evidence, title.width, textLayout.width)
                     if (copy == shortCopy) {
                         assertEquals(evidence, 1, textLayout.lineCount)
-                        val glyphAdvance = title.paint.getRunAdvance(title.text, 0, copy.length, 0, copy.length, false, copy.length)
-                        assertEquals(evidence, glyphAdvance, Layout.getDesiredWidth(title.text, title.paint) - indent, 0.01f)
+                        // Compare paragraphs: a glyph run can include extra letter spacing at the edges.
+                        val plainWidth = Layout.getDesiredWidth(copy, title.paint)
+                        assertEquals(evidence, plainWidth, Layout.getDesiredWidth(title.text, title.paint) - indent, 0.01f)
                     } else {
                         assertTrue(evidence, textLayout.lineCount > 1 && !copy.contains('\n'))
                     }

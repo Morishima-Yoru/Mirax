@@ -992,10 +992,13 @@ class StandbyForegroundContractTest {
                 try {
                     scenario.onActivity { activity ->
                         // The boxed info action is gone on every theme because the dock artwork owns it.
-                        val controls = StandbyForegroundControls(activity, StandbyControlTheme.HARDLINE)
+                        val context = activity.createConfigurationContext(
+                            Configuration(activity.resources.configuration).apply { densityDpi = 240 },
+                        )
+                        val controls = StandbyForegroundControls(context, StandbyControlTheme.HARDLINE)
                         ownedControls = controls
-                        controls.viewportWidth = px(activity, widthDp)
-                        controls.viewportHeight = px(activity, heightDp)
+                        controls.viewportWidth = px(context, widthDp)
+                        controls.viewportHeight = px(context, heightDp)
                         controls.update(
                             StandbyForegroundState(
                                 ScreenPhase.FROZEN, false,
@@ -1210,7 +1213,10 @@ class StandbyForegroundContractTest {
                 var callbacks = 0
                 try {
                     scenario.onActivity { activity ->
-                        val view = HardlineStandbyForegroundView(activity)
+                        val context = activity.createConfigurationContext(
+                            Configuration(activity.resources.configuration).apply { densityDpi = 240 },
+                        )
+                        val view = HardlineStandbyForegroundView(context)
                         ownedView = view
                         view.applySecurityInsets(Insets.NONE)
                         view.render(
@@ -1218,7 +1224,7 @@ class StandbyForegroundContractTest {
                             "Title", "FROZEN", "Detail",
                             StandbyForegroundCallbacks(onShowFrozenInfo = { callbacks++ }),
                         )
-                        activity.contentRoot.addView(view, ViewGroup.LayoutParams(px(activity, widthDp), px(activity, heightDp)))
+                        activity.contentRoot.addView(view, ViewGroup.LayoutParams(px(context, widthDp), px(context, heightDp)))
                         actions = listOf(StandbyForegroundTags.BROADCAST).map { tag ->
                             requireNotNull(view.findViewWithTag<View>(tag)).apply { isFocusableInTouchMode = true }
                         }
@@ -1353,11 +1359,12 @@ class StandbyForegroundContractTest {
                     assertEquals(1, firstLayout.lineCount)
                     assertTrue(prefixAdvance + ceil(hint.paint.measureText(group(punctuation)).toDouble()) <= capacity)
                     assertTrue(prefixAdvance < capacity)
-                    val wrappedName = requireNotNull((0..(40 - punctuation.length)).map { punctuation + "廳".repeat(it) }
-                        .firstOrNull {
-                            val advance = ceil(hint.paint.measureText(group(it)).toDouble())
-                            advance <= capacity - 8 && prefixAdvance + advance > capacity + 8
-                        }) { "No legal atomic-fit vector: locale=$locale size=$initialTextSize capacity=$capacity prefix=$prefixAdvance" }
+                    // Narrow punctuation can leave even the longest mixed name on one line.
+                    val names = (0..(40 - punctuation.length)).map { punctuation + "廳".repeat(it) } + "廳".repeat(40)
+                    val wrappedName = requireNotNull(names.firstOrNull {
+                        val advance = ceil(hint.paint.measureText(group(it)).toDouble())
+                        advance <= capacity - 8 && prefixAdvance + advance > capacity + 8
+                    }) { "No legal atomic-fit vector: locale=$locale size=$initialTextSize capacity=$capacity prefix=$prefixAdvance" }
                     for (name in listOf(punctuation, wrappedName)) {
                         render(name)
                         val expected = context.getString(R.string.standby_foreground_connection_hint_format, name)
