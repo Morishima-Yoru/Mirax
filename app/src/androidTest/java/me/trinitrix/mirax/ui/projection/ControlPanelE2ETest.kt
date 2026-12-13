@@ -12,8 +12,10 @@ import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.ViewActions.scrollTo
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.Direction
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
@@ -459,7 +461,14 @@ class ControlPanelE2ETest {
                 val status = waitForObject(By.text(statusLabel), launchTimeoutMs)
                 waitForObject(By.text(sourceLabel), launchTimeoutMs)
                 waitForObject(By.text(scaleLabel), launchTimeoutMs)
-                val scrollView = waitForObject(By.clazz(ScrollView::class.java), launchTimeoutMs)
+                fun requirePanelFocus() {
+                    scenario.onActivity { activity ->
+                        check(PictureActivity.current() === activity && activity.hasWindowFocus() && activity.controlPanelRoot.isShown) {
+                            "Landscape panel lost focus before input"
+                        }
+                    }
+                }
+                val scrollView = waitForObject(By.pkg(packageName).clazz(ScrollView::class.java), launchTimeoutMs)
                 assertThat(scrollView.findObject(By.text(endLabel))).isNull()
                 assertThat(scrollView.findObject(By.text(statusLabel))).isNull()
                 val panelBounds = scrollView.parent.visibleBounds
@@ -471,25 +480,34 @@ class ControlPanelE2ETest {
                 assertThat(buttonBounds.top).isLessThan(scrollView.visibleBounds.top)
                 assertThat(buttonBounds.bottom).isAtMost(device.displayHeight)
                 if (scrollView.isScrollable) {
+                    requirePanelFocus()
                     scrollView.scroll(Direction.DOWN, 1f)
+                    // On TCL the ScrollView still consumed the next tap after UiDevice reported idle.
+                    val automation = InstrumentationRegistry.getInstrumentation()
+                        .getUiAutomation(Configurator.getInstance().uiAutomationFlags)
+                    checkNotNull(automation).waitForIdle(750L, launchTimeoutMs)
                     assertThat(waitForObject(By.text(endLabel), launchTimeoutMs).visibleBounds)
                         .isEqualTo(buttonBounds)
                     assertThat(waitForObject(By.text(statusLabel), launchTimeoutMs).visibleBounds)
                         .isEqualTo(statusBounds)
                 }
-                waitForObject(By.text(settingsLabel), launchTimeoutMs).click()
+                val settings = waitForObject(By.pkg(packageName).text(settingsLabel).clickable(true), launchTimeoutMs)
+                requirePanelFocus()
+                settings.click()
                 waitForObject(By.text(debugLabel), launchTimeoutMs)
                 waitForObject(By.text(sourceLabel), launchTimeoutMs)
                 assertThat(device.findObject(By.text(scaleLabel))).isNull()
                 assertThat(waitForObject(By.text(endLabel), launchTimeoutMs).visibleBounds).isEqualTo(buttonBounds)
                 assertThat(scrollView.parent.visibleBounds).isEqualTo(panelBounds)
                 if (scrollView.isScrollable) {
+                    requirePanelFocus()
                     scrollView.scroll(Direction.DOWN, 1f)
                 }
                 waitForObject(By.text(touchLabel), launchTimeoutMs)
                 waitForObject(By.text(cutoutLabel), launchTimeoutMs)
                 waitForObject(By.text(pgeLabel), launchTimeoutMs)
                 assertThat(waitForObject(By.text(endLabel), launchTimeoutMs).visibleBounds).isEqualTo(buttonBounds)
+                requirePanelFocus()
                 device.pressBack()
                 waitForObject(By.text(scaleLabel), launchTimeoutMs)
                 waitForObject(By.text(sourceLabel), launchTimeoutMs)
