@@ -417,6 +417,24 @@ class Tier2ReplayTest {
         assertEquals(null, outcome(raw))
     }
 
+    /** A matching summary cannot establish native delivery, even with a plausible phone timestamp. */
+    @Test
+    fun replay_unboundContactSummary_cannotCreditDeliveryOrEcho() {
+        val observed = readinessRun.copy(
+            touchStimulus = TouchStimulus(PointerKind.TOUCH, "center", sentEpochMs = 2000, echoEpochMs = 2100),
+            nativeContacts = listOf(NativeContact(PointerKind.TOUCH, "center", observedEpochMs = 3000)),
+            echoAdvanced = true,
+            unexpectedDrop = true,
+        )
+        val record = retainedRecord(observed, "retained-panel")
+        val results = replayResults(record)
+
+        assertEquals("UNKNOWN", results["inputDelivery"].asString)
+        assertEquals("NOT_RUN", results["inputEcho"].asString)
+        assertEquals("PASS", results["pictureProgress"].asString)
+        assertEquals("FAIL", results["dropWatch"].asString)
+    }
+
     @Test
     fun replay_retained_requiresDigestBoundWholeCandidate() {
         for (scenario in listOf("retained-panel", "retained-windows", "retained-readiness")) {

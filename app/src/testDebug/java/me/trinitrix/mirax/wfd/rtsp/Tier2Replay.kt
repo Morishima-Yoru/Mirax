@@ -118,7 +118,12 @@ internal fun replayTier2(recordPath: Path): String {
         return gson.toJson(verdict)
     }
     if (retained) verifyRetainedCandidate(binding, observations["candidate.json"])
-    val run = Tier2Verdict.decodeRun(text).getOrThrow()
+    val decoded = Tier2Verdict.decodeRun(text).getOrThrow()
+    // The v1 collector only inspects consent and devices. It binds no native events or echo markers.
+    val run = if (decoded.nativeContacts == null && decoded.echoAdvanced == null) decoded else {
+        System.err.println("Ignoring unbound v1 contact and echo summaries")
+        decoded.copy(nativeContacts = null, echoAdvanced = null)
+    }
     require(run.streamMode == null || (!run.m3Query.isNullOrEmpty() && run.offer.isNotEmpty()))
     val results = Tier2Verdict.all(run)
     val saved = Tier2Verdict.decodeRun(Tier2Verdict.encodeRun(run)).getOrThrow()
