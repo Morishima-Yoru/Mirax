@@ -50,6 +50,99 @@ if ((Get-MiraxLandscape $fold 'lock 0') -ne 'lock 1') { throw 'Do not bind the i
 Assert-Rejected { Get-MiraxLandscape ($fold.Replace('mCurrentFocus=null','mCurrentFocus=Window{other}')) 'lock 0' } Rotation
 '2/2 foldable display controls'
 
+# Free preserves the last locked angle, not the value from before projection.
+& {
+    $main = @{Activity='Main';Record='a t7';Window='a1';Session='abc';Mode='free';Angle='2'}
+    $picture = @{Activity='Picture';Record='b t8';Window='b1';Session='abc';Mode='free';Angle='2'}
+    $phone = $picture.Clone()
+    $writes = [Collections.Generic.List[string]]::new()
+    $turn = @{
+        Original=$main;Picture=$picture;Landscape='lock 1';Turned=$false
+        Read={ $phone.Clone() }
+        Write={ param($mode)
+            $writes.Add($mode)
+            $phone.Mode = $mode
+            if ($mode -cne 'free') { $phone.Angle = $mode.Substring(5) }
+        }
+    }
+    Set-MiraxLegRotation $turn
+    $phone.Activity='Main'; $phone.Record='a t7'; $phone.Window='a2'
+    Set-MiraxLegRotation $turn -Restore
+    if (($writes -join ',') -cne 'lock 1,lock 2,free' -or $phone.Mode -cne 'free' -or $phone.Angle -cne '2') {
+        throw 'Expected free/2 after restoring lock 1 on the original dashboard'
+    }
+    foreach ($case in @(
+        @('lock 0','0','lock 1,lock 0'),
+        @('free','1','lock 1,free'),
+        @('lock 1','1','')
+    )) {
+        $writes.Clear()
+        $turn.Original = $main.Clone()
+        $turn.Original.Mode,$turn.Original.Angle,$expected = $case
+        $phone = $picture.Clone()
+        $phone.Mode = $turn.Original.Mode; $phone.Angle = $turn.Original.Angle
+        $turn.Picture = $phone.Clone()
+        Set-MiraxLegRotation $turn
+        Set-MiraxLegRotation $turn -Restore
+        if ($turn.Turned -or ($writes -join ',') -cne $expected) { throw "Wrong restoration for $case" }
+    }
+    $turn.Original = $main; $turn.Picture = $picture
+    foreach ($fault in 'session','picture','window','unowned','raw','dashboard','mid-record','mid-angle','stale-free') {
+        $writes.Clear()
+        $turn.Turned = $false
+        $phone = $picture.Clone()
+        $restore = $false
+        $turn.Read = {
+            if ($writes.Count -eq 1) {
+                if ($fault -eq 'mid-record') { $phone.Record = 'c t7' }
+                if ($fault -eq 'mid-angle') { $phone.Angle = '0' }
+            }
+            if ($writes.Count -eq 2 -and $fault -eq 'stale-free') { $phone.Angle = '1' }
+            $phone.Clone()
+        }
+        switch ($fault) {
+            'session' { $phone.Session = 'cde' }
+            'picture' { $phone.Record = 'b t9' }
+            'window' { $phone.Window = 'b2' }
+            'raw' { $phone.Angle = '0' }
+            default {
+                $restore = $true
+                $turn.Turned = $fault -cne 'unowned'
+                $phone = $main.Clone()
+                $phone.Mode = 'lock 1'; $phone.Angle = '1'
+                if ($fault -eq 'dashboard') { $phone.Record = 'c t7' }
+            }
+        }
+        Assert-Rejected { Set-MiraxLegRotation $turn -Restore:$restore } Rotation
+        $expected = switch -Wildcard ($fault) { 'mid-*' { 'lock 2' } 'stale-free' { 'lock 2,free' } default { '' } }
+        if (($writes -join ',') -cne $expected) { throw "Unexpected writes on $fault" }
+    }
+}
+'13/13 saved angle and ownership controls'
+
+# A lock followed by free needs two dispatches and two independent readbacks.
+& {
+    $budget = @{Restoring=$true;EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(2);Clock=@{ElapsedMilliseconds=0};BudgetMs=31999}
+    $prior = @{Mode='lock 1';Angle='1';Window='ab1'}
+    $calls = [Collections.Generic.List[string]]::new()
+    function Invoke-MiraxBoundedTool($guard,$tool,$argv) {
+        if ($tool -cne 'adb' -or ($argv[0..2] -join ',') -cne '-s,FIXTURE,shell') { throw 'Unbound dispatch' }
+        $calls.Add($argv[3])
+        'applied'
+    }
+    Assert-Rejected { Invoke-MiraxRotationWrite $budget FIXTURE 42 $prior 'lock 2' 2 } Rotation
+    $budget.BudgetMs = 45000
+    Assert-Rejected { Invoke-MiraxRotationWrite $budget FIXTURE 42 $prior 'lock 2; exit' 2 } Rotation
+    $invalid = $prior.Clone(); $invalid.Window = 'ab1;'
+    Assert-Rejected { Invoke-MiraxRotationWrite $budget FIXTURE 42 $invalid 'lock 2' 2 } Rotation
+    if ($calls.Count) { throw 'Invalid or insufficiently bounded write dispatched' }
+    Invoke-MiraxRotationWrite $budget FIXTURE 42 $prior 'lock 2' 2
+    if ($calls.Count -ne 1 -or !$calls[0].Contains('timeout 4 ') -or !$calls[0].Contains('wm user-rotation -d 0 lock 2')) {
+        throw 'Expected exactly one bounded rotation write'
+    }
+}
+'4/4 rotation dispatch controls'
+
 # Permission belongs to the original connection; never flip it on cleanup without a dispatch.
 $events = [Collections.Generic.List[string]]::new()
 $inspection = [pscustomobject]@{UibcToggleState='Off';SelectedMode='延伸'}

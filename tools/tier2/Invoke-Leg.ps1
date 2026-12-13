@@ -19,6 +19,7 @@ $Pattern = "$PSScriptRoot/Show-Tier2Pattern.ps1"
 . "$PSScriptRoot/Measure-Link.ps1"
 . "$PSScriptRoot/ConnectedCast.ps1"
 . "$PSScriptRoot/Retained.ps1"
+. "$PSScriptRoot/RotationOwner.ps1"
 if ($InspectInput -and ($AudioProbe -or $EndPath -ne 'Panel')) { throw 'InspectInput requires the first leg without audio' }
 if ($ObserveOverlay) {
     if ($EndPath -ne 'Windows' -or $AudioProbe -or $ObserveGroup -or $InspectInput) { throw 'Unexpected overlay profile' }
@@ -119,14 +120,28 @@ $check = {
     }
 }
 $peer = $null
-$rotated = $false
+$legFailed = $false
+$rotationBudget = @{EndUtc=$booking.End;Clock=$legClock;BudgetMs=($booking.End - $start).TotalMilliseconds;Restoring=$false}
+$turn = @{
+    Turned=$false
+    Read={
+        $sample = Get-MiraxRotationSample $rotationBudget $Serial $AppPid
+        [ordered]@{Utc=(Utc);Sample=$sample} | ConvertTo-Json -Compress >> "$dir/rotation.jsonl"
+        $sample
+    }
+    Write={ param($mode,$prior,$pending)
+        [ordered]@{Utc=(Utc);Attempt=$mode} | ConvertTo-Json -Compress >> "$dir/rotation.jsonl"
+        Invoke-MiraxRotationWrite $rotationBudget $Serial $AppPid $prior $mode $pending
+    }
+}
 $since = Sink 'date +%s'
 try {
     $idle = DeviceState
     if (!$idle.Contains('groupFormed: false') -or !$idle.Contains('mGroup null') -or !$idle.Contains('curState=InactiveState')) { throw 'No idle advertising sink' }
-    $rotation = Sink 'wm user-rotation'
-    $landscape = Get-MiraxLandscape $idle $rotation
-    $rotation > "$dir/original-rotation.txt"
+    $turn.Original = & $turn.Read
+    if ($turn.Original.Activity -cne 'Main') { throw 'Rotation: not on the dashboard' }
+    $turn.Landscape = Get-MiraxLandscape $idle $turn.Original.Mode
+    $turn.Original.Mode > "$dir/original-rotation.txt"
     Ui ready
     $pre = Topology before
     if (!($pre -match '^VERDICT result=FAIL reason=no-miracast-path ') -or ($pre -match ' tech=15 ') -or
@@ -174,6 +189,11 @@ try {
     $peer = $ips[0].Groups[1].Value
     $script:phase = 'connected'
     & $check
+    $turn.Picture = & $turn.Read
+    if ($turn.Picture.Activity -cne 'Picture' -or $turn.Picture.Session -cne $turn.Original.Session -or
+        $turn.Picture.Mode -cne $turn.Original.Mode -or $turn.Picture.Angle -cne $turn.Original.Angle) {
+        throw 'Rotation: original app or rotation changed before playback'
+    }
     MarkClock connected
     $script:bound | ConvertTo-Json > "$dir/control.json"
     if ($ObserveGroup) {
@@ -208,17 +228,13 @@ try {
     $inspection = Invoke-MiraxConnectedCast @castArgs -CheckLink $check -Action Inspect
     $inspection | ConvertTo-Json > "$dir/connected-cast.json"
     if ($inspection.SelectedMode -cne '延伸') { throw 'Expected the bound extended output' }
-    if ($rotation -cne $landscape) {
-        & $check
-        if ((Sink 'wm user-rotation') -cne $rotation) { throw 'Unexpected rotation change' }
-        $rotated = $true
-        Sink "wm user-rotation $landscape"
-    }
+    & $check
+    Set-MiraxLegRotation $turn
     $settle = [DateTimeOffset]::UtcNow.AddSeconds(8)
     do {
         $turned = Get-MiraxDisplay (DeviceState)
         $verified = $turned -match ' cur=(\d+)x(\d+)' -and [int]$Matches[1] -gt [int]$Matches[2] -and
-            (Sink 'wm user-rotation') -ceq $landscape
+            (Sink 'wm user-rotation') -ceq $turn.Landscape
         if ($verified) { break }
         Start-Sleep -Milliseconds 200
     } while ([DateTimeOffset]::UtcNow -lt $settle)
@@ -476,6 +492,7 @@ try {
     if (Test-Path -LiteralPath "$dir/clock-error.log") { throw 'Incomplete post-action clock capture' }
     "observed_return=$(Utc) path=$EndPath"
 } catch {
+    $legFailed = $true
     "error=$(Utc) step=$script:phase failure=$($_.Exception.Message)" | Tee-Object -FilePath "$dir/stop.log"
     $failureUtc = Utc
     try { Topology failure } catch { Write-Warning $_ }
@@ -522,10 +539,16 @@ try {
         }
         if ($logExit -or $traceExit) { throw 'Incomplete diagnostic capture' }
     } finally {
-        if ($rotated) {
-            if ((Sink 'wm user-rotation') -cne $landscape) { throw 'Rotation changed externally; not overwriting' }
-            Sink "wm user-rotation $rotation"
+        if ($turn.Original) {
+            $rotationBudget.Restoring = $true
+            try {
+                Set-MiraxLegRotation $turn -Restore
+                "rotation_restored=$(Utc) mode=$($turn.Original.Mode) angle=$($turn.Original.Angle)"
+            } catch {
+                "utc=$(Utc) error=$($_.Exception.Message)" > "$dir/rotation-error.log"
+                if (!$legFailed) { throw }
+                Write-Warning 'Rotation restoration not confirmed; preserving the original leg failure'
+            }
         }
-        if ($rotation -and (Sink 'wm user-rotation') -cne $rotation) { throw 'Rotation restoration not confirmed' }
     }
 }

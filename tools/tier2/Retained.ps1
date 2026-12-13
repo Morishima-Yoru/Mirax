@@ -35,6 +35,87 @@ function Get-MiraxLandscape([string]$Display, [string]$Original) {
     return "lock $axis"
 }
 
+# Free thaws to WM's cached angle. Confirm the saved lock before asking WM to thaw it.
+function Set-MiraxLegRotation($Turn, [switch]$Restore) {
+    $original = $Turn.Original
+    $current = & $Turn.Read
+    if ($Restore -and !$Turn.Turned) {
+        if ($current.Mode -cne $original.Mode -or $current.Angle -cne $original.Angle) {
+            throw 'Rotation: unowned change; not overwriting'
+        }
+        return
+    }
+    # Android may recreate the dashboard window on rotation. Its ActivityRecord and task must survive.
+    $owner = if ($Restore -and $current.Activity -ceq 'Main') { $original } else { $Turn.Picture }
+    function Assert-Owner {
+        if ($original.Activity -cne 'Main' -or $Turn.Picture.Activity -cne 'Picture' -or
+            $Turn.Picture.Session -cne $original.Session -or $current.Session -cne $original.Session -or
+            $current.Activity -cne $owner.Activity -or $current.Record -cne $owner.Record -or
+            ($owner.Activity -ceq 'Picture' -and $current.Window -cne $owner.Window)) {
+            throw 'Rotation: original activity no longer owns the foreground'
+        }
+    }
+    Assert-Owner
+    $mode = $original.Mode
+    $angle = $original.Angle
+    $steps = @()
+    if ($Restore) {
+        $mode = $Turn.Landscape
+        $angle = $mode.Substring(5)
+        if ($original.Mode -ceq 'free' -and $angle -cne $original.Angle) { $steps += "lock $($original.Angle)" }
+        $steps += $original.Mode
+    } elseif ($original.Mode -cne $Turn.Landscape) {
+        $steps += $Turn.Landscape
+    }
+    if ($current.Mode -cne $mode -or $current.Angle -cne $angle) { throw 'Rotation: unexpected setting; not overwriting' }
+    $pending = $steps.Count
+    foreach ($step in $steps) {
+        & $Turn.Write $step $current $pending
+        $pending--
+        if ($step -cne 'free') { $angle = $step.Substring(5) }
+        $current = & $Turn.Read
+        Assert-Owner
+        if ($current.Mode -cne $step -or $current.Angle -cne $angle) { throw 'Rotation: write not confirmed' }
+    }
+    $Turn.Turned = !$Restore -and $steps.Count -gt 0
+}
+
+# Recheck the foreground and saved settings on the sink after transport delay. Never retry a write.
+function Invoke-MiraxRotationWrite($Guard, [string]$Serial, [int]$AppPid, $Prior, [string]$Mode, [int]$Pending) {
+    $valid = '\A(?:free|lock [0-3])\z'
+    if ($Serial -cnotmatch '\A[A-Za-z0-9]+\z' -or $AppPid -le 0 -or $Mode -cnotmatch $valid -or
+        $Prior.Window -cnotmatch '\A[0-9a-f]+\z' -or $Prior.Angle -cnotmatch '\A[0-3]\z' -or
+        $Prior.Mode -cnotmatch $valid -or $Pending -notin 1,2) { throw 'Rotation: invalid dispatch' }
+    # Reserve an 8s worker window for each remaining write and each readback, including retirement.
+    $reserve = (2 * $Pending - 1) * 8000
+    $budget = $Guard.Clone()
+    $budget.EndUtc = $Guard.EndUtc.AddMilliseconds(-$reserve)
+    $budget.BudgetMs -= $reserve
+    if ((Get-MiraxInputWait $budget) -lt 8000) { throw 'Rotation: insufficient time for readback' }
+    $command = @'
+timeout 4 sh -ec '
+set -f -o pipefail
+test "$(am get-current-user)" = 0
+test "$(pidof me.trinitrix.mirax)" = "{0}"
+test "$(wm user-rotation -d 0)" = "{1}"
+test "$(settings --user 0 get system user_rotation)" = "{2}"
+test "$(settings --user 0 get system accelerometer_rotation)" = "{3}"
+power=$(dumpsys power | grep -E "^[[:blank:]]*mWakefulness=")
+set -- $power
+test "$*" = mWakefulness=Awake || test "$*" = "mWakefulness=Awake mWakefulness=1"
+policy=$(dumpsys window policy | grep -E "^[[:blank:]]*(showing|inputRestricted)=")
+set -- $policy
+test "$*" = "showing=false inputRestricted=false"
+focus=$(dumpsys window displays | grep mCurrentFocus=Window | cut -d"{{" -f2 | cut -d" " -f1)
+test "$focus" = "{4}"
+wm user-rotation -d 0 {5}
+echo applied'
+'@
+    $command = $command.Replace("`r`n","`n") -f $AppPid,$Prior.Mode,$Prior.Angle,[int]($Prior.Mode -ceq 'free'),$Prior.Window,$Mode
+    $reply = Invoke-MiraxBoundedTool $budget adb @('-s',$Serial,'shell',$command)
+    if ($reply -isnot [string] -or $reply -cne 'applied') { throw 'Rotation: dispatch not acknowledged' }
+}
+
 # Diagnostic precondition for sending sound. Final credit requires the sealed socket receipt and accepted PCM.
 function Test-MiraxLpcmSelection($Lines, [int]$AppPid) {
     $sets = @($Lines | Where-Object { $_ -cmatch "\s$AppPid\s+\d+\s+I MiraxSink:\s+RTSP << SET_PARAMETER .+\| wfd2?_audio_codecs:" })
@@ -119,6 +200,10 @@ function Start-MiraxInputRead([ValidateSet('pwsh','adb')]$Tool, [string[]]$Argum
 
 # Only run read-only sensor queries here, never the picker, a toggle or the shared ADB server.
 function Invoke-MiraxInputRead($Guard, [string]$Tool, [string[]]$Arguments, [int[]]$Accepted = @(0)) {
+    Invoke-MiraxBoundedTool $Guard $Tool $Arguments $Accepted
+}
+
+function Invoke-MiraxBoundedTool($Guard, [string]$Tool, [string[]]$Arguments, [int[]]$Accepted = @(0)) {
     # Charge startup, both waits and worker retirement to one observation window.
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $limit = Get-MiraxInputWait $Guard
