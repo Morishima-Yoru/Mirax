@@ -127,8 +127,49 @@ Reject { Assert-MiraxInputRoutes $target @() $initial $enabled }
         WindowStarted=$false;WindowRetired=$false;Restoring=$false;Attempted=$true;Lost=$false;Failure=$null}
     $target.MonitorSha256 = 'a'*64
     $target.Screen = '\\.\DISPLAY2'
+    $guard.Nonce = 'a' * 32
+    $guard.EnabledRoutes = @(Routes 11)
+    $guard.EnabledRoutes | ForEach-Object { $_.Gdi = $target.Screen }
+    $saved = @{}
+    if ('MiraxCastShortcut' -as [type]) { throw 'Run fixtures in a clean process' }
+    Add-Type 'public static class MiraxCastShortcut { public static System.IntPtr Other; public static System.IntPtr PatternWindow() => Other; }'
+    function Invoke-MiraxInputObservation($Budget, $Sensor) {
+        if ($Sensor -cne 'Routes' -or !$checks.Contains($case) -or $grants.Contains($case)) { throw 'Unexpected route check' }
+        $current = @(Routes 11)
+        $current | ForEach-Object { $_.Gdi = $target.Screen }
+        switch ($case) {
+            'replaced' { $current[5].DeviceSha256 = 'f' * 64 }
+            'swapped' { $current[0].Kind = 'Pen'; $current[10].Kind = 'Touch' }
+            'partial' { $current = $current[1..10] }
+            'primary' { $current[0].IsPrimary = $true }
+            'contacts' { $current[0].MaxContacts = 2 }
+            'expired' { $Budget.Clock.ElapsedMilliseconds += 8001 }
+            { $_ -in 'tight','leg-tight' } {
+                $remaining = Get-MiraxInputWait $Budget
+                if ($remaining -ne 2100) { throw "Route query had $remaining ms for $case" }
+                $Budget.Clock.ElapsedMilliseconds += 2100
+                throw [TimeoutException]::new('Input: route timeout')
+            }
+            'unavailable' { throw [IO.IOException]::new('Input: unavailable') }
+            'malformed' { return '[invalid' }
+            'competing' { [MiraxCastShortcut]::Other = [IntPtr]42 }
+            'started' { [array]::Reverse($current) }
+        }
+        ConvertTo-Json -InputObject $current -Compress
+    }
+    function Out-File([string]$FilePath, [switch]$NoClobber) {
+        if (!$NoClobber -or $FilePath -cne 'fixture/input-handoff.json' -or $grants.Contains($case)) { throw 'Unsafe receipt' }
+        $sample = $input | ConvertFrom-Json -DateKind String
+        if ($sample.Nonce -cne $guard.Nonce -or $sample.Target.MonitorSha256 -cne $target.MonitorSha256 -or !$sample.Utc) {
+            throw 'Unbound handoff receipt'
+        }
+        $saved.Add($case, $sample)
+    }
     function Start-Process { throw 'Preview started before handshake' }
-    function Start-MiraxPreview { $worker }
+    function Start-MiraxPreview {
+        if ($case -ceq 'leg-tight') { $guard.Clock.ElapsedMilliseconds += 4900 }
+        $worker
+    }
     function Save-MiraxPreviewOutput {}
     $grants = [Collections.Generic.List[string]]::new()
     function Grant-MiraxPreviewForeground($Job, $Connection) {
@@ -139,9 +180,13 @@ Reject { Assert-MiraxInputRoutes $target @() $initial $enabled }
     }
     $guard.Connection = $original
     $checks = [Collections.Generic.List[string]]::new()
-    foreach ($case in 'bad-ready','lost','late','started') {
+    $cases = 'lost','late','blocked','replaced','swapped','partial','primary','contacts','expired','unavailable','tight','leg-tight','malformed','competing','started'
+    foreach ($case in @('bad-ready') + $cases) {
+        [MiraxCastShortcut]::Other = [IntPtr]::Zero
         $guard.WindowStarted=$guard.WindowRetired=$false
-        $guard.BudgetMs=60000
+        $guard.Failure=$null
+        $guard.Clock.ElapsedMilliseconds=0
+        $guard.BudgetMs = if ($case -ceq 'leg-tight') { 54000 } else { 90000 }
         $ready = if ($case -ceq 'bad-ready') { 'not-ready' } else { 'READY' }
         $worker = [pscustomobject]@{HasExited=$false;Disposed=$false;Waits=[Collections.Generic.List[int]]::new();
             StandardInput=[IO.StringWriter]::new();StandardOutput=[IO.StringReader]::new($ready);
@@ -153,13 +198,26 @@ Reject { Assert-MiraxInputRoutes $target @() $initial $enabled }
             $checks.Add($case)
             if ($case -ceq 'lost') { throw 'Input: binding lost' }
             if ($case -ceq 'late') { $guard.BudgetMs=51000 }
+            if ($case -ceq 'blocked') { throw 'Input: competing window' }
+            if ($case -ceq 'tight') { $guard.Clock.ElapsedMilliseconds += 3900 }
         } }
+        if ($case -ceq 'malformed' -and $guard.Failure -cnotlike 'Input: invalid route observation*') {
+            throw 'Malformed inventory lost its diagnosis'
+        }
+        if ($case -in 'tight','leg-tight') {
+            $after = if ($case -ceq 'leg-tight') { 2000 } else { 8000 }
+            if ($guard.Failure -cne 'Input: route timeout' -or $worker.Waits[-1] -ne 2000 -or (Get-MiraxInputWait $guard) -ne $after) {
+                throw 'Handoff timeout consumed preview retirement or leaked into consent recovery'
+            }
+        }
         $armed = $case -ceq 'started'
-        if (!$guard.WindowRetired -or !$worker.Disposed -or !$worker.HasExited -or
+        if (!$guard.WindowRetired -or !$worker.Disposed -or !$worker.HasExited -or $guard.Lost -or
             $guard.WindowStarted -ne $armed -or ($worker.StandardInput.ToString().Trim() -ceq 'SHOW') -ne $armed -or
             ($worker.Waits | Measure-Object -Sum).Sum -gt 8000) { throw "Unsafe preview $case" }
     }
-    if (($checks -join ',') -cne 'lost,late,started') { throw 'Preview handoff did not revalidate' }
+    if (($checks -join ',') -cne ($cases -join ',')) { throw 'Preview handoff did not revalidate' }
+    if ($saved.Count -ne 9 -or $saved.replaced.Routes[5].DeviceSha256 -cne ('f'*64) -or $saved.primary.Mapped -or
+        !$saved.started.Mapped -or $saved.started.Routes[0].Kind -cne 'Pen') { throw "Missing handoff evidence: $($saved.Keys -join ',')" }
     if (($grants -join ',') -cne 'started') { throw 'Only the live validated child can receive foreground permission' }
     function Start-MiraxPreview { throw 'Unexpected dispatch' }
     Reject { Invoke-MiraxPointerPreview $guard $target 'fixture' {} }
@@ -167,7 +225,7 @@ Reject { Assert-MiraxInputRoutes $target @() $initial $enabled }
     $guard.BudgetMs=49000
     Reject { Invoke-MiraxPointerPreview $guard $target 'fixture' {} }
 }
-'6/6 bounded preview controls'
+'18/18 bounded preview and digitizer handoff controls'
 
 $rect = [Drawing.Rectangle]::new(-1280,-20,1280,720)
 $screen = [pscustomobject]@{Primary=$false;DeviceName='DISPLAY2';Bounds=$rect}

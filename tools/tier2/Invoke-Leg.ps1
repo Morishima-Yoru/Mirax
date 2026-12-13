@@ -227,7 +227,7 @@ try {
         $script:phase = 'input-route'
         $guard = @{Count=0;Attempted=$false;Restored=$false;Lost=$false;Restoring=$false;Failure=$null;
             EndUtc=$booking.End;Clock=$legClock;BudgetMs=($booking.End - $start).TotalMilliseconds;
-            Connection=$inspection;First=$null;Peer=$peer;Observer=$null;WindowStarted=$false;WindowRetired=$false}
+            Connection=$inspection;First=$null;Peer=$peer;Nonce=$nonce;Observer=$null;WindowStarted=$false;WindowRetired=$false}
         $inputCheck = {
             Invoke-MiraxInputCheck $guard {
                 Assert-MiraxCastBookingCurrent $booking
@@ -292,17 +292,11 @@ try {
             } -Observe {
                 param($step)
                 & $inputCheck
-                $devices = @(Invoke-MiraxInputCheck $guard {
-                    Invoke-MiraxInputObservation $guard Routes | ConvertFrom-Json
-                })
-                $at = Utc
-                $mapped = Test-MiraxPointerMapping -Routes $devices -Screen $screenBinding.Screen `
-                    -Left $screenBinding.Left -Top $screenBinding.Top -Width $screenBinding.Width -Height $screenBinding.Height
-                [ordered]@{Utc=$at;Nonce=$nonce;Target=$screenBinding;Routes=$devices;Mapped=$mapped} |
-                    ConvertTo-Json -Depth 5 | Out-File -NoClobber "$dir/input-$step.json"
+                $devices = (Read-MiraxInputRoutes $guard $screenBinding $dir $step).Routes
                 if ($step -ceq 'initial') { $guard.InitialRoutes = $devices }
                 if ($step -ceq 'enabled' -and $guard.Attempted) {
                     Assert-MiraxInputRoutes $screenBinding $beforeRoutes $guard.InitialRoutes $devices
+                    $guard.EnabledRoutes = $devices
                     Invoke-MiraxPointerPreview $guard $screenBinding $dir {
                         & $inputCheck
                         if ([MiraxCastShortcut]::PatternWindow() -ne [IntPtr]::Zero) { throw 'Input: competing window' }

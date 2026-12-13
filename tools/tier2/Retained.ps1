@@ -99,6 +99,10 @@ function Get-MiraxInputWait($Guard) {
     $wall = ($Guard.EndUtc - [DateTimeOffset]::UtcNow).TotalMilliseconds
     $remaining = [Math]::Min($wall, [double]($Guard.BudgetMs - $Guard.Clock.ElapsedMilliseconds))
     if (!$Guard.Restoring) { $remaining -= 45000 }
+    if ($null -ne $Guard['HandoffUntilMs']) {
+        # The preview still needs its own reap after a nested observer timeout.
+        $remaining = [Math]::Min($remaining - 2000, $Guard.HandoffUntilMs - $Guard.Clock.ElapsedMilliseconds)
+    }
     if ($Guard['Overlay']) { $remaining = [Math]::Min($remaining, 54000.0 - $Guard.Watch.ElapsedMilliseconds) }
     return [int][Math]::Floor([Math]::Clamp($remaining, 0.0, 8000.0))
 }

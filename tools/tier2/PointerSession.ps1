@@ -15,6 +15,20 @@ function Assert-MiraxInputFlows($First, $Current, [int]$Port, [DateTimeOffset]$D
     }
 }
 
+function Read-MiraxInputRoutes($Guard, $Target, $Dir, [ValidateSet('initial','enabled','handoff','restored')]$Step) {
+    $routes = @(Invoke-MiraxInputCheck $Guard {
+        $raw = Invoke-MiraxInputObservation $Guard Routes
+        try { $items = ConvertFrom-Json -InputObject $raw -NoEnumerate -DateKind String -ErrorAction Stop }
+        catch { throw [IO.IOException]::new("Input: invalid route observation ($($_.Exception.GetType().Name))") }
+        if ($items -isnot [array]) { throw [IO.IOException]::new('Input: missing route inventory') }
+        $items
+    })
+    $sample = [ordered]@{Utc=[DateTimeOffset]::UtcNow.ToString('o');Nonce=$Guard.Nonce;Target=$Target;Routes=$routes;
+        Mapped=(Test-MiraxPointerMapping $routes $Target.Screen $Target.Left $Target.Top $Target.Width $Target.Height)}
+    $sample | ConvertTo-Json -Depth 5 | Out-File -NoClobber "$Dir/input-$Step.json"
+    return $sample
+}
+
 # Only credit newly enumerated digitizers on an otherwise empty dedicated host.
 function Assert-MiraxInputRoutes($Target, $Disconnected, $Initial, $Enabled) {
     if ($Disconnected -isnot [array] -or $Disconnected.Count -or $Initial -isnot [array] -or
@@ -124,17 +138,35 @@ function Invoke-MiraxPointerPreview($Guard, $Target, $Dir, [scriptblock]$CheckLi
         $ready = $job.StandardOutput.ReadLineAsync()
         if (!$ready.Wait((PreviewTime)) -or $ready.Result -cne 'READY' -or !(PreviewTime)) { throw 'Input: preview not ready' }
         $stdout = $job.StandardOutput.ReadToEndAsync()
-        # Compilation never authorizes display. Recheck after startup and before the separate visible interval.
-        & $CheckLink | Out-Null
-        if ($Guard.Lost -or $Guard.Failure -or $job.HasExited -or (Get-MiraxInputWait $Guard) -lt 8000) {
-            throw 'Input: no time or binding for preview'
+        # The child waits eight seconds for SHOW after READY. Reserve the last two for retirement.
+        $watch.Restart()
+        $handoffEnd = $Guard.Clock.ElapsedMilliseconds + 6000
+        function HandoffTime {
+            if ([MiraxCastShortcut]::PatternWindow() -ne [IntPtr]::Zero) { throw 'Input: competing window' }
+            $ms = $handoffEnd - $Guard.Clock.ElapsedMilliseconds
+            if ($Guard.Lost -or $Guard.Failure -or $job.HasExited -or (Get-MiraxInputWait $Guard) -lt 8000 -or
+                $ms -le 0) { throw 'Input: no time or binding for handoff' }
+            return [int]$ms
         }
+        $Guard.HandoffUntilMs = $handoffEnd
+        try {
+            & $CheckLink | Out-Null
+            if ($Guard.Lost -or $Guard.Failure -or $job.HasExited -or (Get-MiraxInputWait $Guard) -le 2000) {
+                throw 'Input: no time or binding for route check'
+            }
+            $handoff = Read-MiraxInputRoutes $Guard $Target $Dir handoff
+        } finally { $Guard.Remove('HandoffUntilMs') }
+        if (!$handoff.Mapped -or $Guard.EnabledRoutes.Count -ne 11 -or
+            (Compare-Object $Guard.EnabledRoutes $handoff.Routes -Property DeviceSha256,Kind,MaxContacts -CaseSensitive)) {
+            throw 'Input: digitizers changed before preview'
+        }
+        $null = HandoffTime
         $watch.Restart()
         $allowed = Grant-MiraxPreviewForeground $job $Guard.Connection
         Write-Host "Preview foreground delegation accepted=$allowed"
-        if ($job.HasExited -or !(PreviewTime)) { throw 'Input: expired preview' }
+        $showWait = HandoffTime
         $Guard.WindowStarted = $true
-        if (!$job.StandardInput.WriteLineAsync('SHOW').Wait((PreviewTime)) -or !$job.WaitForExit((PreviewTime)) -or
+        if (!$job.StandardInput.WriteLineAsync('SHOW').Wait($showWait) -or !$job.WaitForExit((PreviewTime)) -or
             ![Threading.Tasks.Task]::WaitAll(@($stdout,$stderr),(PreviewTime)) -or !(PreviewTime)) { throw 'Input: preview timed out' }
         if ($job.ExitCode -or $stderr.Result) { throw "Input: preview ended with exit $($job.ExitCode)" }
     } finally {
