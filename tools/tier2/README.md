@@ -22,13 +22,16 @@ pwsh -NoProfile -NonInteractive -STA -File tools/tier2/Invoke-Retained.ps1 `
     -ExpectedTree $tree -ArtifactManifest $manifest -RunDir $run
 ```
 
-| Option | What the first connection exercises |
+| Option | What the run exercises |
 | --- | --- |
 | None | Standard `1280x720@30`, proportional picture. The phone is turned to landscape relative to its natural orientation. |
 | `-CustomMode` | Use `custom.xml` for every leg. Offer `1536x960@30` with `1280x720@30` as the only standard fallback. A waiver needs complete host negotiation showing no support; it does not waive fallback or stream consistency. |
 | `-AudioProbe` | Play a short sound, silence, sound sequence only on the associated Windows endpoint. Check PCM accepted by Android playback, not speaker volume. May accompany `-CustomMode`. |
 | `-InspectInput` | Standard only, without audio. Observe consent and mapped digitizers. On a dedicated desktop that started without digitizers, an attributed Off → On can admit a passive preview. Reinspect after focus changes and restore only our own change on the same link. Never interpret this as a delivered contact or echo. |
 | `-ObserveGroup` | Without `-InspectInput`. On the first leg, check for an absent history file before Cast and the same saved group before, during and after PLAY. `panel/group.json` contains per-run digests, not raw group identifiers. `savedGroupWithEmptyHistory` does not establish which handshake ran or prove fresh pairing. An incomplete observation stays UNKNOWN; check `panel/group-error.log`. No pairings are removed. |
+| `-ObserveOverlay` | Use alone with `standard.xml` and Windows input already off. Only the final `readiness` connection uses a 60-second pattern and a narrower 64-bit tag. After five ordinary geometry samples it opens the phone panel, selects Other settings → Show debug info and closes the panel. The verified Windows stop ends this last leg. No interaction with the Windows input setting. |
+
+For `-ObserveOverlay`, inspect `readiness/panel-open.png`, `overlay-{1,2}.png`, `overlay-ui.jsonl`, `overlay-captures.jsonl` and `overlay.json`. `overlayPixels` looks for a change in the drawn frame counter and growth of the FPS line with stable label pixels and advancing source tags. It does not read the numbers, grade performance, prove native input or use covered corners to judge geometry. There is no scroll or tap fallback. Missing controls, altered layout or incomplete observations leave this check UNKNOWN; retain `overlay-error.log` if present.
 
 The three connections are `panel`, `windows` and `readiness`. Each resolves its own extended output, observes the offer, selection, actual AVC mode and returning pattern, then requests an end. The next PLAY, not merely a closed socket, proves the previous sink was ready. The last connection's own readiness normally remains UNKNOWN. Inspect `input-error.log` and `audio-error.log` when present: a successful process exit does not make every requested observation successful.
 

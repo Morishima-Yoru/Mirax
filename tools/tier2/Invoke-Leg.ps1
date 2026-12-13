@@ -8,6 +8,7 @@ param(
     [switch]$AudioProbe,
     [switch]$InspectInput,
     [switch]$ObserveGroup,
+    [switch]$ObserveOverlay,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
@@ -19,6 +20,12 @@ $Pattern = "$PSScriptRoot/Show-Tier2Pattern.ps1"
 . "$PSScriptRoot/ConnectedCast.ps1"
 . "$PSScriptRoot/Retained.ps1"
 if ($InspectInput -and ($AudioProbe -or $EndPath -ne 'Panel')) { throw 'InspectInput requires the first leg without audio' }
+if ($ObserveOverlay) {
+    if ($EndPath -ne 'Windows' -or $AudioProbe -or $ObserveGroup -or $InspectInput) { throw 'Unexpected overlay profile' }
+    . "$PSScriptRoot/InputObserver.ps1"
+    . "$PSScriptRoot/Overlay.ps1"
+    Initialize-MiraxOverlayWindow
+}
 if ($ObserveGroup) {
     if ($InspectInput -or $EndPath -ne 'Panel') { throw 'ObserveGroup requires the first leg without input inspection' }
     . "$PSScriptRoot/GroupSnapshot.ps1"
@@ -103,7 +110,10 @@ $check = {
     $null = Get-MiraxDisplay $live
     $sample = Snapshot $script:phase $Budget
     $script:bound = Confirm-ProjectionFlow $sample $origin $dispatch $script:bound
-    if ($Budget) {
+    if ($Budget.Overlay) {
+        $focus = @($live -split "`n" -cmatch 'mCurrentFocus=Window\{')
+        if ($focus.Count -ne 1 -or $focus[0].Trim() -cne $Budget.Window) { throw 'Overlay: phone ownership changed' }
+    } elseif ($Budget) {
         if (!$Budget.First) { $Budget.First = $sample }
         else { Assert-MiraxInputFlows $Budget.First $sample $Budget.Port $dispatch }
     }
@@ -311,13 +321,16 @@ try {
     Add-Type -AssemblyName System.Windows.Forms
     if ([MiraxCastShortcut]::PatternWindow() -ne [IntPtr]::Zero) { throw 'Competing marker window' }
     & $check
-    $job = Start-Process pwsh -ArgumentList @('-NoProfile','-NonInteractive','-STA','-File',"`"$Pattern`"",
-        '-Show','-Seconds','28','-ExpectedScreen',$expectedScreen,'-Nonce',$nonce) -PassThru -NoNewWindow `
+    $patternArgs = @('-NoProfile','-NonInteractive','-STA','-File',"`"$Pattern`"",'-Show','-ExpectedScreen',$expectedScreen,'-Nonce',$nonce)
+    if ($ObserveOverlay) { $patternArgs += '-Seconds','60','-OverlaySafe' } else { $patternArgs += '-Seconds','28' }
+    $job = Start-Process pwsh -ArgumentList $patternArgs -PassThru -NoNewWindow `
         -RedirectStandardOutput "$dir/pattern.log" -RedirectStandardError "$dir/pattern.err"
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $patternComplete = $false
     try {
-        $watch = [Diagnostics.Stopwatch]::StartNew()
         $i = 0
-        while (!$job.HasExited -and $watch.Elapsed.TotalSeconds -lt 36) {
+        $watchSeconds = if ($ObserveOverlay) { 68 } else { 36 }
+        while (!$job.HasExited -and $watch.Elapsed.TotalSeconds -lt $watchSeconds) {
             & $check
             $job.Refresh()
             $hwnd = [MiraxCastShortcut]::PatternWindow()
@@ -333,11 +346,58 @@ try {
                 if ($LASTEXITCODE) { throw 'Sink capture failed' }
                 [ordered]@{Index=$i;Begin=$captureStart;End=(Utc);Screen=$screen.DeviceName} | ConvertTo-Json -Compress >> "$dir/captures.jsonl"
                 if ($i -eq 2) { Sink 'dumpsys SurfaceFlinger | grep -E "PictureActivity|s_wh:.*d_xywh:"' > "$dir/surface.log" }
+                if ($ObserveOverlay -and $i -eq 5) {
+                    $script:phase = 'overlay'
+                    $guard = @{Overlay=$true;Restoring=$false;Lost=$false;Observer=$null;Watch=$watch;Count=0;
+                        Pattern=$job;Hwnd=$hwnd;Window=$focus;Peer=$peer;
+                        EndUtc=$booking.End;Clock=$legClock;BudgetMs=($booking.End - $start).TotalMilliseconds}
+                    $verifyOverlay = {
+                        try {
+                            if (!$guard.Count) { & $check $guard }
+                            $guard.Count++
+                            $active = Topology "overlay-$($guard.Count)" $guard
+                            $null = Get-MiraxInputScreen $active $expectedScreen $guard.Target
+                            & $check $guard
+                            Assert-MiraxOverlayWindow $guard
+                        } catch { $guard.Lost = $true; throw }
+                    }
+                    $guard.Target = Get-MiraxInputScreen $top $expectedScreen
+                    try {
+                        if ($inspection.UibcToggleState -cne 'Off') { throw 'Overlay: Windows input not off' }
+                        $density = @(Invoke-MiraxInputRead $guard adb @('-s',$Serial,'shell','wm density'))
+                        if ($density[-1] -cnotmatch '^(?:Physical|Override) density: (\d+)$') { throw 'Overlay: no current density' }
+                        $guard.Dpi = [int]$Matches[1]
+                        & $verifyOverlay
+                        Invoke-MiraxOverlayUi $guard $Serial $AppPid $SinkName $dir $verifyOverlay {
+                            Save-MiraxOverlayFrame $guard $Serial $dir 'panel-open' $verifyOverlay
+                        }
+                        foreach ($index in 1..2) {
+                            Save-MiraxOverlayFrame $guard $Serial $dir "overlay-$index" $verifyOverlay
+                        }
+                    } catch {
+                        "utc=$(Utc) incomplete=$($_.Exception.Message)" > "$dir/overlay-error.log"
+                        if ($guard.Lost) { throw }
+                        & $check
+                    } finally {
+                        Stop-MiraxInputObserver $guard
+                    }
+                    $script:phase = 'pattern'
+                }
             }
             Start-Sleep -Milliseconds 450
         }
+        $patternComplete = $true
     } finally {
-        if (!$job.WaitForExit(32000)) { throw 'Pattern did not retire' }
+        if ($ObserveOverlay) {
+            $remaining = if ($patternComplete) { [int][Math]::Max(0L, 68000L - $watch.ElapsedMilliseconds) } else { 0 }
+            if (!$job.WaitForExit($remaining)) {
+                try { $job.Kill() } catch { if (!$job.HasExited) { throw } }
+                $reapMs = [int][Math]::Clamp(70000L - $watch.ElapsedMilliseconds, 0L, 2000L)
+                if (!$job.WaitForExit($reapMs)) { throw 'Overlay: owned pattern retirement not confirmed' }
+                if ($patternComplete) { throw 'Overlay: pattern deadline exceeded' }
+            }
+            if ([MiraxCastShortcut]::PatternWindow() -ne [IntPtr]::Zero) { throw 'Overlay: pattern window still present' }
+        } elseif (!$job.WaitForExit(32000)) { throw 'Pattern did not retire' }
         "pattern_exit=$($job.ExitCode) captures=$i"
     }
     if ($AudioProbe) {

@@ -107,6 +107,91 @@ try {
     Assert-Equal $r.CenterColor 'White' 'base tagged center'
     Assert-Equal $r.MarkerHex $expectedHex 'base tagged marker'
 
+    $compact = Join-Path $tmp 'overlay-tag.png'
+    Edit-MiraxCopy $whiteTag $compact {
+        param($g)
+        $g.FillRectangle([Drawing.Brushes]::Black, 320, 130, 640, 90)
+        $g.ScaleTransform(0.8, 1)
+        Paint-MiraxTag $g $tag8
+    }
+    $covered = Join-Path $tmp 'overlay-covered.png'
+    Edit-MiraxCopy $compact $covered {
+        param($g)
+        $g.FillRectangle([Drawing.Brushes]::Gray, 890, 24, 366, 704)
+    }
+    $plain = Measure-MiraxPicture $compact 1280 720 -OverlaySafe
+    $on = Measure-MiraxPicture $covered 1280 720 -OverlaySafe
+    Assert-Equal $plain.CornersIntact $true 'pre-overlay geometry is still required'
+    Assert-Equal $plain.MarkerHex $expectedHex 'compact tag before overlay'
+    Assert-Equal $on.MarkerHex $expectedHex 'unobscured compact tag under overlay'
+    Assert-Equal $on.CornersIntact $false 'covered corners are not geometry evidence'
+    Assert-Equal ((Measure-MiraxPicture $covered 1280 720).MarkerHex -eq $expectedHex) $false 'no layout guessing'
+
+    # 240 dpi, 1280x800 phone: labels, frame counter and a growing FPS trace on the right.
+    $overlay = @(foreach ($n in 1,2) {
+        $path = Join-Path $tmp "overlay-$n.png"
+        Edit-MiraxCopy $covered $path {
+            param($g)
+            $title = [Drawing.SolidBrush]::new((New-TestColor 142 197 239))
+            $header = [Drawing.SolidBrush]::new((New-TestColor 91 159 212))
+            try {
+                $g.FillRectangle($title, 908, 43, 85, 7)
+                $g.FillRectangle([Drawing.Brushes]::White, 908, 230, 42, 6)
+                $g.FillRectangle([Drawing.Brushes]::White, 1016, 230, 7 * $n, 7)
+                $g.FillRectangle($header, 908, 279, 80, 7)
+                $g.FillRectangle([Drawing.Brushes]::Lime, 959, 350, 23 * $n, 2)
+            } finally { $title.Dispose(); $header.Dispose() }
+        }
+        Measure-MiraxOverlayPixels $path 1.5
+    })
+    Assert-Equal $overlay[0].plotSpan 23 'FPS line measured relative to plot left'
+    Assert-Equal $overlay[1].plotSpan 46 'longer FPS line'
+    Assert-Equal $overlay[0].labelSha256 $overlay[1].labelSha256 'static label masks stay equal'
+    Assert-Equal ($overlay[0].counterSha256 -cne $overlay[1].counterSha256) $true 'counter ink changed'
+    Assert-Equal ($null -eq (Measure-MiraxOverlayPixels $compact 1.5)) $true 'source colors alone do not make an overlay'
+    Assert-Equal ($null -eq (Measure-MiraxOverlayPixels $covered 1.5)) $true 'flat cover does not have overlay text'
+
+    . "$PSScriptRoot/Receipt.ps1"
+    . "$PSScriptRoot/Retained.ps1"
+    $nonce = '2c59320e60b94716921deaa57e256fc6'
+    $hostBinding = @{serial='phone';appPid=42;host='source'}
+    $trace = @{nonce=$nonce;sessionId='case';play=@{bootNs=1000000000};end=@{bootNs=12000000000}}
+    'abc' > "$tmp/trace.tar"
+    Copy-Item $compact "$tmp/panel-open.png"
+    '{"UibcToggleState":"Off"}' > "$tmp/connected-cast.json"
+    'SHOW result=START gdi=screen bounds=0,0,1280,720 seconds=60 utc=2026-12-12T14:00:00Z' > "$tmp/pattern.log"
+    foreach ($n in 1,2) {
+        $hex = Get-MiraxMarker $nonce $n
+        "MARK tick=$n utc=2026-12-12T14:00:0${n}Z color=Cyan tag=$hex bounds=0,0,1280,720 gdi=screen" >> "$tmp/pattern.log"
+        Edit-MiraxCopy "$tmp/overlay-$n.png" "$tmp/bound.png" {
+            param($g)
+            $g.ScaleTransform(0.8, 1)
+            Paint-MiraxTag $g ([Convert]::FromHexString($hex))
+        }
+        Move-Item -Force "$tmp/bound.png" "$tmp/overlay-$n.png"
+    }
+    foreach ($step in 'open','settings','enable','collapse') {
+        @{ready=$step;window='picture';pid=42} | ConvertTo-Json -Compress >> "$tmp/overlay-ui.jsonl"
+        @{verified=$step;window='picture';pid=42;checked=$true} | ConvertTo-Json -Compress >> "$tmp/overlay-ui.jsonl"
+    }
+    $clock = 2
+    $rows = foreach ($name in 'panel-open','overlay-1','overlay-2') {
+        @{Name=$name;Window='picture';Hwnd=7;PatternPid=10;Dpi=240;Screen='screen';Before="$clock.00";After="$clock.90";
+            Begin="2026-12-12T14:00:0$clock.1Z";End="2026-12-12T14:00:0$clock.8Z"} | ConvertTo-Json -Compress
+        $clock++
+    }
+    $rows > "$tmp/overlay-captures.jsonl"
+    $evidence = Get-MiraxOverlayObservation $tmp $trace $hostBinding
+    Assert-Equal $evidence.advanced $true 'current tag pair on the same picture'
+    Assert-Equal $evidence.frames.Count 2 'two measured overlay frames'
+    Assert-Equal $evidence.castSha256 (Get-FileHash "$tmp/connected-cast.json").Hash.ToLowerInvariant() 'bound input-off inspection'
+    $trace.end.bootNs = 4900000000
+    Assert-Equal ($null -eq (Get-MiraxOverlayObservation $tmp $trace $hostBinding)) $true 'no end overlap'
+    $trace.end.bootNs = 12000000000
+    $rows[2] = $rows[2].Replace('picture','different')
+    $rows > "$tmp/overlay-captures.jsonl"
+    Assert-Equal ($null -eq (Get-MiraxOverlayObservation $tmp $trace $hostBinding)) $true 'no different phone window'
+
     $blackFlat = Join-Path $tmp 'black-flat.png'
     Save-MiraxBase $blackFlat 'Black' $null
     $blackFlat2 = Join-Path $tmp 'black-flat2.png'

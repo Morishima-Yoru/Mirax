@@ -12,6 +12,7 @@ import java.io.IOException
 import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.security.MessageDigest
@@ -49,6 +50,7 @@ internal fun replayTier2(recordPath: Path): String {
     binding["tree"].requireString("tree", GIT_TREE)
     if (binding.has("androidTree")) binding["androidTree"].requireString("androidTree", GIT_TREE)
     for (key in listOf("appSha256", "testSha256", "helperJarSha256")) binding[key].requireString(key, SHA256)
+    val observeOverlay = binding["observeOverlay"] == JsonPrimitive(true)
 
     val evidence = requireNotNull(record.getAsJsonObject("evidence")) { "Missing evidence" }
     require(evidence.size() > 0) { "Missing evidence hashes" }
@@ -67,12 +69,17 @@ internal fun replayTier2(recordPath: Path): String {
     }
     val sha256 = MessageDigest.getInstance("SHA-256")
     var group: ByteArray? = null
+    var overlay: ByteArray? = null
     for ((relative, source, expected) in files) {
         val bytes = Files.readAllBytes(source)
         require(sha256.digest(bytes).toHexString() == expected) { "Evidence changed: ${runDir.relativize(source)}" }
         if (relative == Paths.get("panel/group.json")) {
             require(group == null) { "Duplicate group observation" }
             group = bytes
+        }
+        if (observeOverlay && relative == OVERLAY_PATH) {
+            require(overlay == null) { "Duplicate overlay observation" }
+            overlay = bytes
         }
     }
     val run = Tier2Verdict.decodeRun(text).getOrThrow()
@@ -91,12 +98,23 @@ internal fun replayTier2(recordPath: Path): String {
                 matchesSavedGroup(group, binding, evidence["panel/trace.tar"])
             output.addProperty("savedGroupWithEmptyHistory", if (observed) "PASS" else "UNKNOWN")
         }
+        if (observeOverlay) {
+            // The standard profile uses proportional geometry.
+            val observed = overlay != null && binding["scenario"] == JsonPrimitive("retained-readiness") &&
+                binding["profile"] == JsonPrimitive("standard") && binding["driverExit"]?.toString() == "0" &&
+                run.windowsEnd?.projectionStopped == true && Tier2Outcome.FAIL !in results.values &&
+                results["dropWatch"] == Tier2Outcome.PASS && results["pictureProgress"] == Tier2Outcome.PASS &&
+                results["pictureGeometry"] == Tier2Outcome.PASS && !evidence.has(OVERLAY_ERROR_PATH) &&
+                Files.notExists(runDir.resolve(OVERLAY_ERROR_PATH), LinkOption.NOFOLLOW_LINKS) &&
+                matchesSavedOverlay(overlay, binding, evidence)
+            output.addProperty("overlayPixels", if (observed) "PASS" else "UNKNOWN")
+        }
         add("results", output)
     })
 }
 
 /** Reject duplicate decoded names before Gson can overwrite earlier evidence in a JSON object. */
-private class GroupObservationReader(text: String) : JsonReader(StringReader(text)) {
+private class ObservationReader(text: String) : JsonReader(StringReader(text)) {
     private val names = ArrayDeque<MutableSet<String>>()
 
     override fun beginObject() {
@@ -106,7 +124,7 @@ private class GroupObservationReader(text: String) : JsonReader(StringReader(tex
 
     override fun nextName(): String {
         val name = super.nextName()
-        if (!names.last().add(name)) throw JsonParseException("Duplicate group field")
+        if (!names.last().add(name)) throw JsonParseException("Duplicate observation field")
         return name
     }
 
@@ -116,25 +134,27 @@ private class GroupObservationReader(text: String) : JsonReader(StringReader(tex
     }
 }
 
+/** Read one complete UTF-8 observation object without overwriting duplicate decoded fields. */
+private fun readObservation(bytes: ByteArray, kind: String): JsonObject? = try {
+    ObservationReader(bytes.decodeToString(throwOnInvalidSequence = true)).use { reader ->
+        val value = Gson().getAdapter(JsonElement::class.java).read(reader)
+        if (reader.peek() == JsonToken.END_DOCUMENT) value as? JsonObject else null
+    }
+} catch (error: IOException) {
+    System.err.println("Unreadable $kind observation: ${error.javaClass.simpleName}")
+    null
+} catch (error: JsonParseException) {
+    System.err.println("Invalid $kind observation: ${error.javaClass.simpleName}")
+    null
+}
+
 /** Check the same saved row around one PLAY, not the mechanism used to pair. */
 private fun matchesSavedGroup(bytes: ByteArray, binding: JsonObject, traceHash: JsonElement?): Boolean {
     val appPid = binding["appPid"]?.toString()?.toIntOrNull() ?: return false
     if (binding["scenario"].asString != "retained-panel" || binding["driverExit"]?.toString() != "0" ||
         appPid <= 0 || traceHash == null
     ) return false
-    val data = try {
-        GroupObservationReader(bytes.decodeToString(throwOnInvalidSequence = true)).use { reader ->
-            val value = Gson().getAdapter(JsonElement::class.java).read(reader)
-            if (reader.peek() != JsonToken.END_DOCUMENT) return false
-            value as? JsonObject ?: return false
-        }
-    } catch (error: IOException) {
-        System.err.println("Unreadable group observation: ${error.javaClass.simpleName}")
-        return false
-    } catch (error: JsonParseException) {
-        System.err.println("Invalid group observation: ${error.javaClass.simpleName}")
-        return false
-    }
+    val data = readObservation(bytes, "group") ?: return false
     if (data["sessionId"] != binding["sessionId"] || data["traceSha256"] != traceHash) return false
     val play = data["playBootNs"]?.toString()?.toLongOrNull() ?: return false
     val end = data["endBootNs"]?.toString()?.toLongOrNull() ?: return false
@@ -166,10 +186,51 @@ private fun matchesSavedGroup(bytes: ByteArray, binding: JsonObject, traceHash: 
     return true
 }
 
-private fun JsonObject.hasDigests(): Boolean = listOf("group", "row").all { key ->
-    val value = get(key)
-    value is JsonPrimitive && value.isString && SHA256.matches(value.asString)
+/** Check the bound pixel observation without repeating the collector's measurements. */
+private fun matchesSavedOverlay(bytes: ByteArray, binding: JsonObject, evidence: JsonObject): Boolean {
+    val appPid = binding["appPid"].positiveInt(allowString = true) ?: return false
+    val data = readObservation(bytes, "overlay") ?: return false
+    if (data.size() != 13 || data["serial"] != binding["serial"] || data["sourceHost"] != binding["host"] ||
+        data["sessionId"] != binding["sessionId"] || data["nonce"] != binding["nonce"] ||
+        data["appPid"].positiveInt() != appPid || data["advanced"] != JsonPrimitive(true)
+    ) return false
+    for ((key, path) in OVERLAY_HASH_PATHS) {
+        val expected = evidence[path] ?: return false
+        if (data[key] != expected) return false
+    }
+    val frames = data["frames"] as? JsonArray ?: return false
+    if (frames.size() != 2) return false
+    var previousSpan = 0
+    for ((index, element) in frames.withIndex()) {
+        val frame = element as? JsonObject ?: return false
+        val expected = evidence["readiness/overlay-${index + 1}.png"] ?: return false
+        val width = frame["width"].positiveInt() ?: return false
+        val height = frame["height"].positiveInt() ?: return false
+        val span = frame["plotSpan"].positiveInt() ?: return false
+        if (frame.size() != 6 || frame["pngSha256"] != expected || !frame["labelSha256"].isSha256() ||
+            !frame["counterSha256"].isSha256() || width > 8192 || height >= width ||
+            span <= previousSpan || span > minOf(width, MAX_OVERLAY_PLOT_SPAN)
+        ) return false
+        previousSpan = span
+    }
+    val first = frames[0].asJsonObject
+    val second = frames[1].asJsonObject
+    return first["width"] == second["width"] && first["height"] == second["height"] &&
+        first["labelSha256"] == second["labelSha256"] && first["counterSha256"] != second["counterSha256"] &&
+        first["pngSha256"] != second["pngSha256"]
 }
+
+/** Accept a positive integral token; only the binding PID may use a decimal string. */
+private fun JsonElement?.positiveInt(allowString: Boolean = false): Int? {
+    val value = this as? JsonPrimitive ?: return null
+    val text = value.asString
+    if (!value.isNumber && !(allowString && value.isString && text.all { it in '0'..'9' })) return null
+    return text.toIntOrNull()?.takeIf { it > 0 }
+}
+
+private fun JsonObject.hasDigests(): Boolean = get("group").isSha256() && get("row").isSha256()
+
+private fun JsonElement?.isSha256(): Boolean = this is JsonPrimitive && isString && SHA256.matches(asString)
 
 private const val CENTISECOND_NS = 10_000_000L
 private val UPTIME = Regex("""[0-9]{1,9}\.[0-9]{2}""")
@@ -192,3 +253,14 @@ private val SESSION_ID = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 private val NONCE = Regex("[0-9a-f]{32}")
 private val GIT_TREE = Regex("[0-9a-f]{40}")
 private val SHA256 = Regex("[0-9a-f]{64}")
+private val OVERLAY_PATH = Paths.get("readiness/overlay.json")
+private const val OVERLAY_ERROR_PATH = "readiness/overlay-error.log"
+private const val MAX_OVERLAY_PLOT_SPAN = 900 // 180 dp at the collector's maximum density of 5.
+private val OVERLAY_HASH_PATHS = mapOf(
+    "traceSha256" to "readiness/trace.tar",
+    "castSha256" to "readiness/connected-cast.json",
+    "panelSha256" to "readiness/panel-open.png",
+    "uiSha256" to "readiness/overlay-ui.jsonl",
+    "capturesSha256" to "readiness/overlay-captures.jsonl",
+    "patternSha256" to "readiness/pattern.log",
+)

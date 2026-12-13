@@ -9,6 +9,7 @@
     -AudioProbe opts the first leg into a short two-tone fixture on its verified Wi-Fi Direct endpoint.
     -InspectInput checks Windows consent and digitizer mappings on the standard first leg, without sending contacts.
     -ObserveGroup compares the first PLAY with saved client groups on an initially empty app history.
+    -ObserveOverlay captures the panel and visible debug statistics on the final standard projection.
 #>
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9]+$')][string]$Serial,
@@ -21,6 +22,7 @@ param(
     [switch]$CustomMode,
     [switch]$InspectInput,
     [switch]$ObserveGroup,
+    [switch]$ObserveOverlay,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
@@ -29,6 +31,9 @@ $PSNativeCommandUseErrorActionPreference = $false
 if (!$IsWindows -or $SourceHost -cne [Environment]::MachineName) { throw 'Wrong Windows host' }
 if ($InspectInput -and ($CustomMode -or $AudioProbe)) { throw 'InspectInput requires the standard profile without audio' }
 if ($ObserveGroup -and $InspectInput) { throw 'ObserveGroup cannot be combined with InspectInput' }
+if ($ObserveOverlay -and ($CustomMode -or $InspectInput -or $AudioProbe -or $ObserveGroup)) {
+    throw 'ObserveOverlay requires the standard profile alone'
+}
 . "$PSScriptRoot/Candidate.ps1"
 . "$PSScriptRoot/Retained.ps1"
 . "$PSScriptRoot/Receipt.ps1"
@@ -44,8 +49,8 @@ function Get-ProfileBinding {
     $result = Confirm-MiraxCandidate @identity
     $result.host = $SourceHost
     $result.profile = if ($CustomMode) { 'custom' } else { 'standard' }
-    if ($InspectInput) {
-        $result.inspectInput = $true
+    if ($InspectInput) { $result.inspectInput = $true }
+    if ($InspectInput -or $ObserveOverlay) {
         $probe = 'tools/pointer-probe/MultiTouchProbe.cs'
         $hash = (Get-FileHash -LiteralPath "$root/$probe").Hash.ToLowerInvariant()
         if ($hash -cne '1fbe529b6c2288e0b1f105e8063dacdbf641b1f86c9fd6de78d25111d00da5f5') { throw 'Unexpected pointer observer' }
@@ -66,7 +71,8 @@ foreach ($name in 'panel','windows','readiness') {
             $current = Get-ProfileBinding
             if (($current | ConvertTo-Json -Depth 6) -cne ($binding | ConvertTo-Json -Depth 6)) { throw 'Candidate changed' }
         }
-        $options = @(if ($name -eq 'panel') {
+        $overlayLeg = $ObserveOverlay -and $name -eq 'readiness'
+        $options = @(if ($overlayLeg) { '-ObserveOverlay' } elseif ($name -eq 'panel') {
             if ($AudioProbe) { '-AudioProbe' }
             if ($InspectInput) { '-InspectInput' }
             if ($ObserveGroup) { '-ObserveGroup' }
@@ -94,9 +100,18 @@ foreach ($name in 'panel','windows','readiness') {
                 $legs[$name].End = Set-MiraxEnd $run $endPath $end
             }
             if (Test-Path -LiteralPath "$dir/captures.jsonl") {
-                $frame = Measure-MiraxCaptures $dir $trace.nonce
+                $frame = Measure-MiraxCaptures $dir $trace.nonce -OverlaySafe:$overlayLeg
                 $run.markerAdvanced = $frame.Advanced
                 $run.cornersIntact = $frame.CornersIntact
+            }
+            if ($overlayLeg -and $rc -eq 0 -and !(Test-Path -LiteralPath "$dir/overlay-error.log")) {
+                try {
+                    $observation = Get-MiraxOverlayObservation $dir $trace $binding
+                    if (!$observation) { throw 'Missing overlay observation' }
+                    $observation | ConvertTo-Json -Depth 4 | Out-File -NoClobber "$dir/overlay.json"
+                } catch {
+                    "Incomplete overlay measurement: $($_.Exception.GetType().Name)" > "$dir/overlay-error.log"
+                }
             }
             if ('-AudioProbe' -cin $options -and (Test-Path -LiteralPath "$dir/audio.json")) {
                 try {
@@ -130,6 +145,7 @@ foreach ($name in $legs.Keys) {
     $record = "$dest/$name.v1.json"
     $bound = $binding + [ordered]@{scenario="retained-$name";sessionId=$leg.Trace.sessionId;nonce=$leg.Trace.nonce;driverExit=$leg.Exit}
     if ($ObserveGroup -and $name -ceq 'panel') { $bound.observeGroup = $true }
+    if ($ObserveOverlay -and $name -ceq 'readiness') { $bound.observeOverlay = $true }
     [ordered]@{ruleVersion=1;binding=$bound;evidence=$evidence;run=$leg.Run} | ConvertTo-Json -Depth 10 | Out-File -NoClobber $record
     & "$root/gradlew.bat" -p $root -q :app:replayTier2 "-Ptier2Record=$record" --offline --stacktrace --console plain `
         > "$dest/$name.verdict.json" 2> "$dest/$name.verdict.err"

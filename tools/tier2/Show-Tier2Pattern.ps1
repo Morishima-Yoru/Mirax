@@ -16,6 +16,7 @@ param(
     [Parameter(ParameterSetName = 'Show')][string]$InputPane,
     [Parameter(ParameterSetName = 'Show')][DateTimeOffset]$InputUntil,
     [Parameter(ParameterSetName = 'Show')][ValidatePattern('^px:-?\d+,-?\d+,[1-9]\d*,[1-9]\d*$')][string]$InputBounds,
+    [Parameter(ParameterSetName = 'Show')][switch]$OverlaySafe,
     [Parameter(ParameterSetName = 'Show')][ValidateRange(1, 60)][int]$Seconds = 30
 )
 $ErrorActionPreference = 'Stop'
@@ -359,10 +360,12 @@ $script:marker.Controls.Add($script:label)
 
 # A 16x4 tag above the label survives the dark blink half. Read MSB first.
 $script:bits = $null
+# The phone overlay can obscure the two rightmost columns of the ordinary tag.
+$script:tagColumns = if ($OverlaySafe) { 40.0 } else { 32.0 }
 $form.Add_Paint({
     param($sender, $eventArgs)
     if ($null -eq $script:bits) { return }
-    $w = $sender.ClientSize.Width / 32.0
+    $w = $sender.ClientSize.Width / $script:tagColumns
     $h = $sender.ClientSize.Height / 32.0
     for ($i = 0; $i -lt 64; $i++) {
         if ($script:bits[$i -shr 3] -band (128 -shr ($i % 8))) {

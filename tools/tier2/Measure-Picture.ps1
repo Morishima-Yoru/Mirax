@@ -38,7 +38,8 @@ function Measure-MiraxPicture {
     param(
         [Parameter(Mandatory)] [string]$Path,
         [Parameter(Mandatory)] [int]$SourceWidth,
-        [Parameter(Mandatory)] [int]$SourceHeight
+        [Parameter(Mandatory)] [int]$SourceHeight,
+        [switch]$OverlaySafe
     )
     $ErrorActionPreference = 'Stop'
     if (-not (Test-Path -LiteralPath $Path)) { throw "Picture file not found: $Path" }
@@ -167,9 +168,10 @@ function Measure-MiraxPicture {
         $bits = @()
         $oob = $false
         $bad = $false
+        $columns = if ($OverlaySafe) { 40.0 } else { 32.0 }
         for ($r = 0; $r -lt 4; $r++) {
             for ($col = 0; $col -lt 16; $col++) {
-                $nx = (8 + $col + 0.5) / 32.0
+                $nx = (8 + $col + 0.5) / $columns
                 $ny = (4 + $r + 0.5) / 32.0
                 $xi = [int][Math]::Round($ox + $nx * $vw)
                 $yi = [int][Math]::Round($oy + $ny * $vh)
@@ -199,4 +201,57 @@ function Measure-MiraxPicture {
     } finally {
         $bmp.Dispose()
     }
+}
+
+# DebugOverlayView.drawKV and drawSeriesPlot, before any drag or scroll. Only opaque ink
+# counts: the changing desktop is visible through the dark translucent background.
+function Measure-MiraxOverlayPixels([string]$Path, [ValidateRange(1,5)][double]$Density) {
+    $image = [Drawing.Bitmap]::FromFile($Path)
+    try {
+        function Px($dp) { [int][Math]::Floor($dp * $Density) }
+        $lineHeight = Px 15
+        $gap = Px 6
+        $inset = Px 16
+        $plotWidth = Px 180
+        $left = $image.Width - $inset - (Px 10) - (Px 36) - $plotWidth - (Px 8)
+        $top = $inset + (Px 10)
+        $frames = $top + 8 * $lineHeight + $gap
+        $plots = $top + 10 * $lineHeight + 2 * $gap
+        $plotTop = $plots + 2 * $lineHeight
+        $plotLeft = $left + (Px 36)
+        $bottom = $plotTop + (Px 56)
+        if ($left -lt 0 -or $bottom -ge $image.Height) { return }
+        function Ink([int]$x, [int]$y, [int]$dp, [int]$rgb) {
+            $width = Px $dp
+            $mask = [byte[]]::new($width * $lineHeight)
+            $ink = 0
+            for ($v = 0; $v -lt $lineHeight; $v++) {
+                for ($u = 0; $u -lt $width; $u++) {
+                    if (($image.GetPixel($x+$u,$y+$v).ToArgb() -band 0xffffff) -eq $rgb) {
+                        $mask[$v * $width + $u] = 1
+                        $ink++
+                    }
+                }
+            }
+            if ($ink -lt 10 -or $ink * 2 -ge $mask.Length) { throw 'Overlay: missing or saturated text mask' }
+            return ,$mask
+        }
+        try {
+            $labels = (Ink $left $top 160 0x8ec5ef) + (Ink $left $frames 55 0xffffff) + (Ink $left $plots 110 0x5b9fd4)
+            $counter = Ink ($left + (Px 72)) $frames 22 0xffffff
+        } catch {
+            if ($_.Exception.Message -cne 'Overlay: missing or saturated text mask') { throw }
+            return
+        }
+        $span = 0
+        for ($y = $plotTop; $y -lt $bottom; $y++) {
+            for ($x = $span; $x -lt $plotWidth; $x++) {
+                $p = $image.GetPixel($plotLeft + $x,$y)
+                if ($p.G -ge 180 -and $p.R -lt 70 -and $p.B -lt 70) { $span = $x + 1 }
+            }
+        }
+        [ordered]@{width=$image.Width;height=$image.Height;plotSpan=$span;
+            labelSha256=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([byte[]]$labels));
+            counterSha256=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($counter))}
+    } finally { $image.Dispose() }
 }

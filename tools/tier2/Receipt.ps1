@@ -120,7 +120,7 @@ function Get-MiraxReturnedPattern($Nonce, $Marks, $Shots) {
     }
 }
 
-function Measure-MiraxCaptures($Dir, $Nonce) {
+function Measure-MiraxCaptures($Dir, $Nonce, [switch]$OverlaySafe) {
     $marks = Get-Content -LiteralPath "$Dir/pattern.log"
     $show = @($marks -cmatch '^SHOW result=START ')
     if ($show.Count -ne 1 -or $show[0] -cnotmatch 'gdi=(\S+) bounds=-?\d+,-?\d+,(\d+),(\d+) ') { return }
@@ -130,12 +130,64 @@ function Measure-MiraxCaptures($Dir, $Nonce) {
         if ($row.Screen -cne $screen -or $row.Index -notin 1..5 -or [DateTimeOffset]$row.End -lt [DateTimeOffset]$row.Begin) {
             throw 'Unbound picture sample'
         }
-        $pixels = Measure-MiraxPicture -Path "$Dir/phone-$($row.Index).png" -SourceWidth $width -SourceHeight $height
+        $pixels = Measure-MiraxPicture -Path "$Dir/phone-$($row.Index).png" -SourceWidth $width -SourceHeight $height -OverlaySafe:$OverlaySafe
         [ordered]@{Index=$row.Index;End=$row.End;Screen=$screen;CornersIntact=$pixels.CornersIntact;
             MarkerHex=$pixels.MarkerHex;CenterColor=$pixels.CenterColor}
     })
     $shots | ConvertTo-Json -AsArray | Out-File -NoClobber "$Dir/pixels.json"
     Get-MiraxReturnedPattern $Nonce $marks $shots
+}
+
+# Only the two post-collapse frames are compared; the covered corners are not geometry samples.
+function Get-MiraxOverlayObservation($Dir, $Trace, $Binding) {
+    if (Test-Path -LiteralPath "$Dir/overlay-error.log") { return }
+    $pane = Get-Content -Raw -LiteralPath "$Dir/connected-cast.json" | ConvertFrom-Json -DateKind String
+    $marks = Get-Content -LiteralPath "$Dir/pattern.log"
+    $show = @($marks -cmatch '^SHOW result=START ')
+    if ($pane.UibcToggleState -cne 'Off' -or $show.Count -ne 1 -or
+        $show[0] -cnotmatch 'gdi=(\S+) bounds=-?\d+,-?\d+,(\d+),(\d+) seconds=60 ') { return }
+    $screen,$width,$height = $Matches[1],$Matches[2],$Matches[3]
+    $rows = @(Read-MiraxRows "$Dir/overlay-captures.jsonl")
+    $ui = @(Read-MiraxRows "$Dir/overlay-ui.jsonl")
+    if ($rows.Count -ne 3 -or ($rows.Name -join ',') -cne 'panel-open,overlay-1,overlay-2' -or
+        !$rows[0].Window -or $rows[0].Hwnd -eq 0 -or $rows[0].PatternPid -le 0 -or
+        $ui.Count -ne 8 -or $ui[5].checked -isnot [bool] -or !$ui[5].checked) { return }
+    $steps = 'open','settings','enable','collapse'
+    for ($n = 0; $n -lt 8; $n++) {
+        $key = if ($n % 2) { 'verified' } else { 'ready' }
+        if ($ui[$n].$key -cne $steps[$n -shr 1] -or $ui[$n].pid -ne $Binding.appPid -or
+            $ui[$n].window -cne $rows[0].Window) { return }
+    }
+    $last = $Trace.play.bootNs
+    $stop = [DateTimeOffset]::MinValue
+    foreach ($row in $rows) {
+        if ($row.Window -cne $rows[0].Window -or $row.Hwnd -ne $rows[0].Hwnd -or $row.Dpi -ne $rows[0].Dpi -or
+            $row.PatternPid -ne $rows[0].PatternPid -or $row.Screen -cne $screen -or
+            $row.Before -cnotmatch '^\d{1,9}\.\d{2}$' -or $row.After -cnotmatch '^\d{1,9}\.\d{2}$' -or
+            [DateTimeOffset]$row.Begin -le $stop -or [DateTimeOffset]$row.End -lt [DateTimeOffset]$row.Begin) { return }
+        $before = [long]$row.Before.Replace('.','') * 10000000L
+        $after = [long]$row.After.Replace('.','') * 10000000L
+        if ($before -le $last -or $after -lt $before -or $after + 10000000L -ge $Trace.end.bootNs) { return }
+        $last = $after
+        $stop = [DateTimeOffset]$row.End
+    }
+    function Digest($file) { (Get-FileHash -LiteralPath "$Dir/$file" -Algorithm SHA256).Hash.ToLowerInvariant() }
+    $frames = @()
+    $shots = @()
+    foreach ($n in 1,2) {
+        $file = "overlay-$n.png"
+        $ink = Measure-MiraxOverlayPixels "$Dir/$file" ($rows[$n].Dpi / 160.0)
+        if (!$ink) { return }
+        $ink.pngSha256 = Digest $file
+        $frames += $ink
+        $pixels = Measure-MiraxPicture "$Dir/$file" $width $height -OverlaySafe
+        $shots += @{Screen=$screen;End=$rows[$n].End;MarkerHex=$pixels.MarkerHex;CornersIntact=$null}
+    }
+    $progress = Get-MiraxReturnedPattern $Trace.nonce $marks $shots
+    [ordered]@{serial=$Binding.serial;sourceHost=$Binding.host;appPid=$Binding.appPid;sessionId=$Trace.sessionId;
+        nonce=$Trace.nonce;traceSha256=Digest 'trace.tar';castSha256=Digest 'connected-cast.json';
+        panelSha256=Digest 'panel-open.png';uiSha256=Digest 'overlay-ui.jsonl';
+        capturesSha256=Digest 'overlay-captures.jsonl';patternSha256=Digest 'pattern.log';advanced=$progress.Advanced;frames=$frames}
 }
 
 function Read-MiraxRows($Path) {

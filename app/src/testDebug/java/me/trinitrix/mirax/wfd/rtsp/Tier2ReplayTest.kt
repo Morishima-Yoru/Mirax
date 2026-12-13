@@ -1,8 +1,10 @@
 package me.trinitrix.mirax.wfd.rtsp
 
 import com.google.gson.Gson
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
 import me.trinitrix.mirax.session.VideoMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -13,6 +15,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
 
 /** Exercises the saved-record boundary with real evidence files and the shared verdict rules. */
 class Tier2ReplayTest {
@@ -247,11 +250,206 @@ class Tier2ReplayTest {
         assertEquals(null, outcome(raw))
     }
 
-    private fun record(): JsonObject {
+    @Test
+    fun replay_overlay_bindsPositiveObservationToRetainedStandardReadiness() {
+        val record = overlayRecord()
+        val binding = record.getAsJsonObject("binding")
+        assertEquals("PASS", replayResults(record)["overlayPixels"]?.asString)
+        binding.addProperty("appPid", "37")
+        assertEquals("PASS", replayResults(record)["overlayPixels"]?.asString)
+
+        for ((key, value) in mapOf(
+            "scenario" to JsonPrimitive("retained-windows"),
+            "profile" to JsonPrimitive("custom"),
+            "driverExit" to JsonPrimitive(1),
+            "appPid" to JsonPrimitive("38"),
+        )) {
+            val changed = record.deepCopy()
+            changed.getAsJsonObject("binding").add(key, value)
+            assertEquals(key, "UNKNOWN", replayResults(changed)["overlayPixels"]?.asString)
+        }
+    }
+
+    @Test
+    fun replay_overlay_doesNotOverrideMainVerdictsOrMissingPrerequisites() {
+        val record = overlayRecord()
+        for (observed in listOf(
+            readinessRun.copy(dropObserved = false),
+            readinessRun.copy(unexpectedDrop = true),
+            readinessRun.copy(markerAdvanced = false),
+            readinessRun.copy(cornersIntact = false),
+            readinessRun.copy(cornersIntact = null),
+            readinessRun.copy(windowsEnd = DisconnectPath(false, true, null)),
+            readinessRun.copy(streamMode = VideoMode(640, 480, 30)),
+        )) {
+            record.add("run", Gson().toJsonTree(observed))
+            val results = replayResults(record)
+            assertEquals("UNKNOWN", results.remove("overlayPixels")?.asString)
+            assertEquals(Gson().toJsonTree(Tier2Verdict.all(observed)), results)
+        }
+    }
+
+    @Test
+    fun replay_overlay_needsBoundHashesAndTwoAdvancingOrderedFrames() {
+        val record = overlayRecord()
+        val raw = Files.readAllBytes(runDir.resolve(OVERLAY_PATH)).decodeToString()
+        val overlay = JsonParser.parseString(raw).asJsonObject
+        val frames = overlay.getAsJsonArray("frames")
+        val first = frames[0].asJsonObject
+        val second = frames[1].asJsonObject
+        val invalid = mapOf(
+            "wrong session" to raw.replace("01234567-", "01234568-"),
+            "wrong serial" to raw.replace("test-serial", "other-serial"),
+            "wrong host" to raw.replace("test-host", "other-host"),
+            "wrong nonce" to raw.replace("a".repeat(32), "f".repeat(32)),
+            "quoted PID" to raw.replace("\"appPid\":37", "\"appPid\":\"37\""),
+            "trace digest substitution" to raw.replace(overlay["traceSha256"].asString, overlay["panelSha256"].asString),
+            "cast digest substitution" to raw.replace(overlay["castSha256"].asString, overlay["traceSha256"].asString),
+            "PNG digest substitution" to raw.replace(second["pngSha256"].asString, first["pngSha256"].asString),
+            "reversed frames" to raw.replace(frames.toString(), "[$second,$first]"),
+            "stale counter" to raw.replace(second["counterSha256"].asString, first["counterSha256"].asString),
+            "empty frame list" to raw.replace(frames.toString(), "[]"),
+            "empty counter" to raw.replace(second["counterSha256"].asString, ""),
+            "changed labels" to raw.replaceFirst(first["labelSha256"].asString, "e".repeat(64)),
+            "empty plot" to raw.replace("\"plotSpan\":40", "\"plotSpan\":0"),
+            "no plot growth" to raw.replace("\"plotSpan\":80", "\"plotSpan\":40"),
+            "plot past collector limit" to raw.replace("\"plotSpan\":80", "\"plotSpan\":901"),
+            "plot past image" to raw.replace("\"width\":1280", "\"width\":800")
+                .replace("\"plotSpan\":80", "\"plotSpan\":801"),
+            "dimension mismatch" to raw.replaceFirst("\"width\":1280", "\"width\":1281"),
+            "oversized dimensions" to raw.replace("\"width\":1280", "\"width\":8193"),
+            "portrait" to raw.replace("\"width\":1280", "\"width\":640"),
+            "noninteger dimensions" to raw.replace("\"height\":720", "\"height\":720.0"),
+            "quoted plot span" to raw.replace("\"plotSpan\":80", "\"plotSpan\":\"80\""),
+            "unbound timing or screen" to raw.replace("\"advanced\":true", "\"advanced\":false"),
+            "quoted progression" to raw.replace("\"advanced\":true", "\"advanced\":\"true\""),
+            "unexpected field" to raw.replace("\"advanced\":true", "\"advanced\":true,\"extra\":0"),
+        )
+        for ((reason, altered) in invalid) {
+            storeEvidence(record, OVERLAY_PATH, altered.toByteArray())
+            assertEquals(reason, "UNKNOWN", replayResults(record)["overlayPixels"]?.asString)
+        }
+
+        storeEvidence(record, OVERLAY_PATH, raw.replace("\"plotSpan\":80", "\"plotSpan\":900").toByteArray())
+        assertEquals("collector limit", "PASS", replayResults(record)["overlayPixels"]?.asString)
+
+        val duplicatePng = Files.readAllBytes(runDir.resolve("readiness/overlay-1.png"))
+        storeEvidence(record, "readiness/overlay-2.png", duplicatePng)
+        storeEvidence(record, OVERLAY_PATH, invalid.getValue("PNG digest substitution").toByteArray())
+        assertEquals("identical bound PNGs", "UNKNOWN", replayResults(record)["overlayPixels"]?.asString)
+    }
+
+    @Test
+    fun replay_overlay_malformedPayloadIsUnknownButChangedEvidenceRejectsRecord() {
+        val record = overlayRecord()
+        val raw = Files.readAllBytes(runDir.resolve(OVERLAY_PATH)).decodeToString()
+        for (bytes in listOf(
+            byteArrayOf(0xc3.toByte(), 0x28),
+            "{".toByteArray(),
+            "[]".toByteArray(),
+            "$raw {}".toByteArray(),
+            raw.replace("\"advanced\":", "\"advanc\\u0065d\":false,\"advanced\":").toByteArray(),
+            raw.replaceFirst("\"plotSpan\":", "\"plot\\u0053pan\":0,\"plotSpan\":").toByteArray(),
+        )) {
+            storeEvidence(record, OVERLAY_PATH, bytes)
+            assertEquals("UNKNOWN", replayResults(record)["overlayPixels"]?.asString)
+        }
+        Files.write(runDir.resolve(OVERLAY_PATH), raw.toByteArray())
+        assertRejected(record)
+    }
+
+    @Test
+    fun replay_overlay_isOptInAndNeedsAllReadinessEvidenceWithoutAnErrorLog() {
+        val record = overlayRecord()
+        val binding = record.getAsJsonObject("binding")
+        for (flag in listOf(null, JsonPrimitive(false), JsonPrimitive("true"))) {
+            if (flag == null) binding.remove("observeOverlay") else binding.add("observeOverlay", flag)
+            val expected = JsonObject().apply {
+                add("binding", binding)
+                add("ruleVersion", record["ruleVersion"])
+                add("evidence", record["evidence"])
+                add("results", Gson().toJsonTree(Tier2Verdict.all(readinessRun)))
+            }
+            assertEquals(Gson().toJson(expected), replayTier2(save(record)))
+        }
+        binding.addProperty("observeOverlay", true)
+        for (path in listOf(
+            OVERLAY_PATH, "readiness/overlay-ui.jsonl", "readiness/overlay-2.png", "readiness/connected-cast.json",
+        )) {
+            val changed = record.deepCopy()
+            changed.getAsJsonObject("evidence").remove(path)
+            assertEquals(path, "UNKNOWN", replayResults(changed)["overlayPixels"]?.asString)
+        }
+        val errorPath = "readiness/overlay-error.log"
+        storeEvidence(record, errorPath, "incomplete".toByteArray())
+        assertEquals("UNKNOWN", replayResults(record)["overlayPixels"]?.asString)
+        record.getAsJsonObject("evidence").remove(errorPath)
+        assertEquals("UNKNOWN", replayResults(record)["overlayPixels"]?.asString)
+    }
+
+    private val readinessRun = run.copy(
+        streamMode = mode,
+        dropObserved = true,
+        cornersIntact = true,
+        windowsEnd = DisconnectPath(true, true, null),
+    )
+
+    private fun overlayRecord(): JsonObject {
+        val record = record(readinessRun)
+        val binding = record.getAsJsonObject("binding").apply {
+            addProperty("scenario", "retained-readiness")
+            addProperty("profile", "standard")
+            addProperty("driverExit", 0)
+            addProperty("appPid", 37)
+            addProperty("observeOverlay", true)
+        }
+        val overlay = JsonObject().apply {
+            for (key in listOf("serial", "sessionId", "nonce", "appPid")) add(key, binding[key])
+            add("sourceHost", binding["host"])
+            addProperty("advanced", true)
+            for ((key, file) in mapOf(
+                "traceSha256" to "trace.tar",
+                "castSha256" to "connected-cast.json",
+                "panelSha256" to "panel-open.png",
+                "uiSha256" to "overlay-ui.jsonl",
+                "capturesSha256" to "overlay-captures.jsonl",
+                "patternSha256" to "pattern.log",
+            )) {
+                addProperty(key, storeEvidence(record, "readiness/$file", file.toByteArray()))
+            }
+            add("frames", JsonArray().apply {
+                for (index in 1..2) add(JsonObject().apply {
+                    val file = "overlay-$index.png"
+                    addProperty("pngSha256", storeEvidence(record, "readiness/$file", file.toByteArray()))
+                    addProperty("labelSha256", "d".repeat(64))
+                    addProperty("counterSha256", (if (index == 1) "b" else "c").repeat(64))
+                    addProperty("plotSpan", index * 40)
+                    addProperty("width", 1280)
+                    addProperty("height", 720)
+                })
+            })
+        }
+        storeEvidence(record, OVERLAY_PATH, overlay.toString().toByteArray())
+        return record
+    }
+
+    private fun replayResults(record: JsonObject): JsonObject =
+        JsonParser.parseString(replayTier2(save(record))).asJsonObject.getAsJsonObject("results")
+
+    private fun storeEvidence(record: JsonObject, path: String, bytes: ByteArray): String {
+        val file = runDir.resolve(path)
+        Files.createDirectories(file.parent)
+        Files.write(file, bytes)
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+        record.getAsJsonObject("evidence").addProperty(path, digest)
+        return digest
+    }
+
+    private fun record(observed: Tier2Run = run): JsonObject {
         val raw = runDir.resolve(EVIDENCE_PATH)
         Files.createDirectories(raw.parent)
         Files.write(raw, "abc".toByteArray())
-        return JsonParser.parseString(Tier2Verdict.encodeRun(run)).asJsonObject.apply {
+        return JsonParser.parseString(Tier2Verdict.encodeRun(observed)).asJsonObject.apply {
             add("binding", JsonObject().apply {
                 addProperty("host", "test-host")
                 addProperty("serial", "test-serial")
@@ -285,5 +483,6 @@ class Tier2ReplayTest {
     private companion object {
         const val EVIDENCE_PATH = "capture/raw.log"
         const val EVIDENCE_SHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        const val OVERLAY_PATH = "readiness/overlay.json"
     }
 }
