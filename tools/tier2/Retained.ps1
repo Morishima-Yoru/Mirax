@@ -10,7 +10,11 @@ function Test-MiraxProgress([string]$Nonce, [int[]]$Ticks, $Captures) {
     $emitted = @{}
     foreach ($tick in $Ticks) { $emitted[(Get-MiraxMarker $Nonce $tick)] = $tick }
     $seen = @(foreach ($tag in $Captures) { if ($tag -and $emitted.ContainsKey($tag)) { $emitted[$tag] } })
-    if ($seen.Count -ge 2) { return $seen[-1] -gt $seen[0] }
+    if ($seen.Count -lt 2) { return }
+    for ($i = 1; $i -lt $seen.Count; $i++) {
+        if ($seen[$i] -lt $seen[$i - 1]) { return $false }
+    }
+    return $seen[-1] -gt $seen[0]
 }
 
 # A folded display can remain in dumpsys with null focus. Input is limited to display zero.

@@ -37,7 +37,9 @@ if ((Test-MiraxProgress $nonce @(3,10) @($phone[0],$phone[0])) -ne $false) { thr
 if ($null -ne (Test-MiraxProgress $nonce @(3,10) @($phone[1],$null))) { throw 'One capture is insufficient' }
 if ($null -ne (Test-MiraxProgress ('0' * 32) @(3,10) $phone)) { throw 'Foreign nonce' }
 if ($null -ne (Test-MiraxProgress $nonce @(1,2) $phone)) { throw 'Missing source marker' }
-'6/6 marker controls'
+if ((Test-MiraxProgress $nonce @(3,10) @($phone[0],$phone[0],$phone[1])) -ne $true) { throw 'Repeated sample before advance' }
+if ((Test-MiraxProgress $nonce @(3,10) @($phone[0],$phone[1],$phone[0],$phone[1])) -ne $false) { throw 'Replayed frames credited as progress' }
+'8/8 marker controls'
 
 if ((Get-MiraxLandscape ' init=800x1280 240dpi cur=1280x800' 'free') -ne 'lock 1' -or
     (Get-MiraxLandscape ' init=2176x1812 480dpi cur=2176x1812' 'lock 0') -ne 'lock 0' -or
