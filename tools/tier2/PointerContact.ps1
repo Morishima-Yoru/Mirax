@@ -17,26 +17,41 @@ public sealed class MiraxPointerContact : IDisposable {
         public ulong PerformanceCount;
         public string DeviceSha256;
     }
-    public sealed class ArmRecord(string kind, DateTimeOffset utc, long qpc, int timeoutMs) {
+    public sealed class ArmRecord(string kind, DateTimeOffset utc, long qpc, int timeoutMs,
+        int left, int top, int width, int height, long qpcFrequency, string[] digests) {
         public string EventId { get; } = Guid.NewGuid().ToString("N");
         public string Kind { get; } = kind;
         public DateTimeOffset Utc { get; } = utc;
         public long Qpc { get; } = qpc;
         public int TimeoutMs { get; } = timeoutMs;
+        public int Left { get; } = left;
+        public int Top { get; } = top;
+        public int Width { get; } = width;
+        public int Height { get; } = height;
+        public long QpcFrequency { get; } = qpcFrequency;
+        public IReadOnlyList<string> Devices { get; } = Array.AsReadOnly((string[])digests.Clone());
     }
-    public sealed class Sample(uint id, uint type, uint flags, string deviceSha256, int x, int y,
-        int predictedX, int predictedY, ulong performanceCount, DateTimeOffset utc, long observedQpc) {
-        public uint Id { get; } = id;
-        public uint Type { get; } = type;
-        public uint Flags { get; } = flags;
-        public string DeviceSha256 { get; } = deviceSha256;
-        public int X { get; } = x;
-        public int Y { get; } = y;
-        public int PredictedX { get; } = predictedX;
-        public int PredictedY { get; } = predictedY;
-        public ulong PerformanceCount { get; } = performanceCount;
+    public class ClockRecord(string eventName, DateTimeOffset utc, long observedQpc) {
+        public string Event { get; } = eventName;
         public DateTimeOffset Utc { get; } = utc;
         public long ObservedQpc { get; } = observedQpc;
+    }
+    public sealed class Sample(Packet packet, DateTimeOffset utc, long observedQpc)
+        : ClockRecord(packet.Event.ToString(), utc, observedQpc) {
+        public uint Id { get; } = packet.Id;
+        public uint Type { get; } = packet.Type;
+        public uint Flags { get; } = packet.Flags;
+        public string DeviceSha256 { get; } = packet.DeviceSha256;
+        public int X { get; } = packet.X;
+        public int Y { get; } = packet.Y;
+        public int PredictedX { get; } = packet.PredictedX;
+        public int PredictedY { get; } = packet.PredictedY;
+        public ulong PerformanceCount { get; } = packet.PerformanceCount;
+        public uint MessageId { get; } = packet.MessageId;
+        public uint HistoryCount { get; } = packet.HistoryCount;
+        public bool ReadOk { get; } = packet.ReadOk;
+        public bool TargetMatches { get; } = packet.TargetMatches;
+        public bool DownVerified { get; } = packet.DownVerified;
     }
     public sealed class FailureRecord(string reason, DateTimeOffset utc, long observedQpc) {
         public string Reason { get; } = reason;
@@ -46,35 +61,47 @@ public sealed class MiraxPointerContact : IDisposable {
 
     // Value-only admission and sequence checks; the live adapter supplies the native snapshot.
     public sealed class Sequence {
+        const int MaxEvents = 32;
         readonly int left, top, width, height, center;
         readonly long duration;
         readonly DateTimeOffset end;
         readonly HashSet<string> allowed = new HashSet<string>(StringComparer.Ordinal);
+        readonly List<ClockRecord> events = new List<ClockRecord>(MaxEvents);
         DateTimeOffset lastObservedUtc;
         long lastObservedQpc;
         ulong lastPerformanceCount;
-        bool closed, consumed;
+        ClockRecord seal;
+        bool consumed;
 
         public ArmRecord Arm { get; }
         public Sample Down { get; private set; }
         public Sample Up { get; private set; }
+        public IReadOnlyList<ClockRecord> Events { get; }
+        public ClockRecord Seal => seal;
         public FailureRecord Error { get; private set; }
         public string Failure => Error?.Reason;
-        public bool Complete => closed && Up != null && Error == null;
+        public bool Complete => seal != null && Up != null && Error == null;
         internal uint ExpectedType { get; }
 
         public Sequence(int left, int top, int width, int height, string kind, string[] digests,
-            DateTimeOffset armUtc, long armQpc, int timeoutMs) {
+            DateTimeOffset armUtc, long armQpc, int timeoutMs)
+            : this(left, top, width, height, kind, digests, armUtc, armQpc, timeoutMs, Stopwatch.Frequency) { }
+
+        public Sequence(int left, int top, int width, int height, string kind, string[] digests,
+            DateTimeOffset armUtc, long armQpc, int timeoutMs, long qpcFrequency) {
             if (width <= 0 || height <= 0 || (long)left + width > int.MaxValue || (long)top + height > int.MaxValue ||
                 timeoutMs < 1 || timeoutMs > 8000 || armUtc.Offset != TimeSpan.Zero || armQpc <= 0)
                 throw new ArgumentException("Invalid contact arm bounds or deadline.");
+            if (qpcFrequency <= 0 || qpcFrequency > long.MaxValue / timeoutMs)
+                throw new ArgumentException("Invalid contact QPC frequency.");
             ExpectedType = kind switch {
                 "Touch" => MultiTouchProbe.PT_TOUCH, "Pen" => MultiTouchProbe.PT_PEN,
                 _ => throw new ArgumentException("Invalid contact tool.")
             };
             if (digests == null || digests.Length == 0 || digests.Length > 256)
                 throw new ArgumentException("Invalid contact device allow-list.");
-            foreach (string digest in digests) {
+            Arm = new ArmRecord(kind, armUtc, armQpc, timeoutMs, left, top, width, height, qpcFrequency, digests);
+            foreach (string digest in Arm.Devices) {
                 if (digest == null || digest.Length != 64) throw new ArgumentException("Invalid contact device digest.");
                 foreach (char c in digest)
                     if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f'))
@@ -83,11 +110,11 @@ public sealed class MiraxPointerContact : IDisposable {
             }
             this.left = left; this.top = top; this.width = width; this.height = height;
             center = kind == "Touch" ? 25 : 75;
-            Arm = new ArmRecord(kind, armUtc, armQpc, timeoutMs);
+            Events = events.AsReadOnly();
             lastObservedUtc = armUtc;
             lastObservedQpc = armQpc;
             end = armUtc.AddMilliseconds(timeoutMs);
-            duration = Stopwatch.Frequency * timeoutMs / 1000;
+            duration = qpcFrequency * timeoutMs / 1000;
         }
 
         bool InRegion(int x, int y) {
@@ -98,21 +125,34 @@ public sealed class MiraxPointerContact : IDisposable {
         }
 
         internal void Reject(string reason, DateTimeOffset utc, long qpc) {
-            if (!closed && Error == null) Error = new FailureRecord(reason, utc, qpc);
+            if (seal == null && Error == null) Error = new FailureRecord(reason, utc, qpc);
         }
 
-        public void Check(DateTimeOffset utc, long qpc) {
-            if (closed || Error != null) return;
+        void CheckClock(DateTimeOffset utc, long qpc) {
+            if (seal != null || Error != null) return;
             if (qpc < lastObservedQpc || utc < lastObservedUtc) Reject("clock", utc, qpc);
             else if (qpc - Arm.Qpc >= duration || utc >= end) Reject("expired", utc, qpc);
             lastObservedUtc = utc;
             lastObservedQpc = qpc;
         }
 
+        bool HasEventRoom(DateTimeOffset utc, long qpc) {
+            if (events.Count < MaxEvents) return true;
+            Reject("evidence-overflow", utc, qpc);
+            return false;
+        }
+
+        public void Check(DateTimeOffset utc, long qpc) {
+            CheckClock(utc, qpc);
+            if (seal == null && Error == null && HasEventRoom(utc, qpc))
+                events.Add(new ClockRecord("Check", utc, qpc));
+        }
+
         public void Finish(DateTimeOffset utc, long qpc) {
-            Check(utc, qpc);
+            if (seal != null) return;
+            CheckClock(utc, qpc);
             if (Up == null) Reject("incomplete", utc, qpc);
-            closed = true;
+            seal = new ClockRecord("Finish", utc, qpc);
         }
 
         // The launch and native packet share the host QPC clock. Never retry with another launch time.
@@ -123,24 +163,26 @@ public sealed class MiraxPointerContact : IDisposable {
         }
 
         public void Observe(Packet packet, DateTimeOffset utc, long qpc) {
-            Check(utc, qpc);
-            if (closed || Error != null) return;
+            CheckClock(utc, qpc);
+            if (seal != null || Error != null) return;
             string failure = Validate(packet, qpc);
             if (failure != null) { Reject(failure, utc, qpc); return; }
-            if (packet.Event == EventKind.Down || packet.Event == EventKind.Up) {
-                var sample = new Sample(packet.Id, packet.Type, packet.Flags, packet.DeviceSha256, packet.X, packet.Y,
-                    packet.PredictedX, packet.PredictedY, packet.PerformanceCount, utc, qpc);
-                if (packet.Event == EventKind.Down) Down = sample;
-                else Up = sample;
-            } else if (packet.Event != EventKind.Update || Down == null || Up != null || packet.Id != Down.Id) {
+            if (!HasEventRoom(utc, qpc)) return;
+            if (packet.Event == EventKind.CaptureLost ||
+                (packet.Event == EventKind.Update && (Down == null || Up != null || packet.Id != Down.Id))) {
+                events.Add(new ClockRecord("Check", utc, qpc));
                 return;
             }
+            var sample = new Sample(packet, utc, qpc);
+            events.Add(sample);
+            if (packet.Event == EventKind.Down) Down = sample;
+            else if (packet.Event == EventKind.Up) Up = sample;
             lastPerformanceCount = packet.PerformanceCount;
         }
 
         string Validate(Packet p, long qpc) {
             if (p.Event == EventKind.WindowLost) return "window-lost";
-            // Capture notification for our already-ended pointer adds no evidence.
+            // Capture notification for our already-ended pointer is only a clock checkpoint.
             if (p.Event == EventKind.CaptureLost) return Up != null && p.MessageId == Up.Id ? null : "capture-lost";
             if (p.Event == EventKind.Down && Down != null) return p.MessageId == Down.Id ? "duplicate-down" : "overlap";
             if (p.Event == EventKind.Up && Down == null) return "up-without-down";
@@ -186,6 +228,8 @@ public sealed class MiraxPointerContact : IDisposable {
     public ArmRecord Arm => sequence.Arm;
     public Sample Down => sequence.Down;
     public Sample Up => sequence.Up;
+    public IReadOnlyList<ClockRecord> Events => sequence.Events;
+    public ClockRecord Seal => sequence.Seal;
     public FailureRecord Error => sequence.Error;
     public string Failure => sequence.Failure;
     public bool Complete => sequence.Complete;
@@ -242,9 +286,9 @@ public sealed class MiraxPointerContact : IDisposable {
             disposed = true;
             if (hook.Handle != IntPtr.Zero) hook.ReleaseHandle();
         }
-        // An exception during validation or detachment must leave the sequence unsealed.
+        // Failed or interrupted detachment must leave the live sequence unsealed.
         if (hook.Handle != IntPtr.Zero) Reject("detach-failed");
-        sequence.Finish(DateTimeOffset.UtcNow, Stopwatch.GetTimestamp());
+        else sequence.Finish(DateTimeOffset.UtcNow, Stopwatch.GetTimestamp());
     }
 
     void Observe(ref System.Windows.Forms.Message message) {
@@ -348,8 +392,8 @@ function New-MiraxArmReceipt($Contact, $Nonce, [IntPtr]$Handle) {
 }
 
 function Complete-MiraxArm($Contact, $Nonce, [IntPtr]$Handle, $Line) {
-    $receipt = [ordered]@{Nonce=$null;Pid=$PID;Hwnd=$Handle.ToInt64();Arm=$null;Down=$null;Up=$null;Error=$null;
-        DispatchQpc=$null;Tag=$null;Failure=$null}
+    $receipt = [ordered]@{Nonce=$null;Pid=$PID;Hwnd=$Handle.ToInt64();Arm=$null;Down=$null;Up=$null;Events=$null;Seal=$null;
+        Error=$null;DispatchQpc=$null;Tag=$null;Failure=$null}
     if ($Nonce -is [string] -and $Nonce -cmatch '\A[0-9a-f]{32}\z') { $receipt.Nonce = $Nonce }
     if ($Contact -isnot [MiraxPointerContact] -and $Contact -isnot [MiraxPointerContact+Sequence]) {
         $receipt.Failure = 'missing-observer'
@@ -358,6 +402,8 @@ function Complete-MiraxArm($Contact, $Nonce, [IntPtr]$Handle, $Line) {
     $receipt.Arm = $Contact.Arm
     $receipt.Down = $Contact.Down
     $receipt.Up = $Contact.Up
+    $receipt.Events = $Contact.Events
+    $receipt.Seal = $Contact.Seal
     $receipt.Error = $Contact.Error
     [long]$dispatchQpc = 0
     if ($receipt.Nonce -and $receipt.Hwnd -ne 0 -and $Line -is [string] -and

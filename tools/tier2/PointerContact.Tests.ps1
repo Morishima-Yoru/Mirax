@@ -33,7 +33,8 @@ function New-Packet([string]$Event, [string]$Kind = 'Touch') {
     $packet.PredictedX = $packet.X + 1
     $packet.PredictedY = $packet.Y - 1
     $packet.HistoryCount = 1
-    $packet.ReadOk = $packet.TargetMatches = $packet.DownVerified = $true
+    $packet.ReadOk = $packet.TargetMatches = $true
+    $packet.DownVerified = $Event -ceq 'Down'
     $packet.DeviceSha256 = $script:one
     $packet.PerformanceCount = [ulong]($script:start + $(if ($Event -eq 'Down') { 10 } elseif ($Event -eq 'Update') { 15 } else { 20 }))
     return $packet
@@ -50,33 +51,75 @@ function Assert-Reason($Sequence, [string]$Reason) {
 }
 if ($FixturesOnly) { return }
 
-foreach ($kind in 'Touch', 'Pen') {
-    $sequence = New-Sequence $kind
-    $down = New-Packet Down $kind
-    $up = New-Packet Up $kind
-    Observe $sequence $down
-    Observe $sequence (New-Packet Update $kind)
-    Observe $sequence $up
-    if ($sequence.Complete) { throw 'An UP alone must not authorize a marker before retirement.' }
-    if (Get-MiraxContactMarker $sequence $nonce ($script:start + 1) $tags) { throw 'Premature marker.' }
-    Observe $sequence (New-Packet CaptureLost $kind)
-    $sequence.Finish($script:arm.AddMilliseconds(20), $script:start + 30)
-    Observe $sequence $down
-    if (!$sequence.Complete -or $sequence.Arm.Utc -ne $script:arm -or $sequence.Arm.Kind -cne $kind -or
-        $sequence.Down.DeviceSha256 -cne $script:one -or $sequence.Down.X -ne $down.X -or
-        $sequence.Up.Id -ne $sequence.Down.Id -or $sequence.Up.PerformanceCount -le $sequence.Down.PerformanceCount) {
-        throw "Clean $kind sequence or immutable records failed."
+function Assert-Sample($Sample, $Packet) {
+    foreach ($field in [MiraxPointerContact+Packet].GetFields().Name) {
+        $expected = if ($field -ceq 'Event') { $Packet.Event.ToString() } else { $Packet.$field }
+        if ($Sample.$field -cne $expected) { throw "Changed observed $field for $($Packet.Event)." }
     }
+    if ($Sample.Event -isnot [string] -or $Sample.Utc -ne $script:arm.AddMilliseconds(10) -or
+        $Sample.ObservedQpc -ne ([long]$Packet.PerformanceCount + 1)) { throw 'Changed sample clocks or event type.' }
+}
+
+foreach ($kind in 'Touch', 'Pen') {
+    [string[]]$allowed = $script:two, $script:one
+    $sequence = New-Sequence $kind $allowed
+    $allowed[1] = $script:third
+    $down = New-Packet Down $kind
+    $update = New-Packet Update $kind
+    $up = New-Packet Up $kind
+    $sequence.Check($script:arm.AddMilliseconds(5), $script:start + 2)
+    Observe $sequence $down
+    $hover = New-Packet Update $kind
+    $hover.MessageId = $hover.Id = 11
+    $hover.Flags = [MultiTouchProbe]::POINTER_FLAG_UPDATE
+    $hover.DeviceSha256 = $script:third
+    $hover.PerformanceCount = [ulong]($script:start + 12)
+    Observe $sequence $hover
+    Observe $sequence $update
+    Observe $sequence $up
+    Assert-Sample $sequence.Down $down
+    Assert-Sample $sequence.Up $up
+    if ($sequence.Complete -or $sequence.Seal) { throw 'An UP alone must not seal a contact.' }
+    if (Get-MiraxContactMarker $sequence $nonce ($script:start + 1) $tags) { throw 'Premature marker.' }
+    $sequence.Observe((New-Packet CaptureLost $kind), $script:arm.AddMilliseconds(11), $script:start + 22)
+    $sequence.Finish($script:arm.AddMilliseconds(20), $script:start + 30)
+    $readOnly = [Collections.IList].GetProperty('IsReadOnly')
+    if (!$readOnly.GetValue($sequence.Events) -or !$readOnly.GetValue($sequence.Arm.Devices)) {
+        throw 'Writable evidence collection.'
+    }
+    if (!$sequence.Complete -or $sequence.Arm.Utc -ne $script:arm -or $sequence.Arm.Kind -cne $kind -or
+        $sequence.Arm.Left -ne -1500 -or $sequence.Arm.Top -ne -600 -or
+        $sequence.Arm.Width -ne 1000 -or $sequence.Arm.Height -ne 800 -or
+        $sequence.Arm.QpcFrequency -ne [Diagnostics.Stopwatch]::Frequency -or
+        ($sequence.Arm.Devices -join ',') -cne "$script:two,$script:one") { throw "Changed $kind arm inputs." }
+    if (($sequence.Events.Event -join ',') -cne 'Check,Down,Check,Update,Up,Check' -or
+        ($sequence.Events.ObservedQpc -join ',') -cne '1000002,1000011,1000013,1000016,1000021,1000022' -or
+        $sequence.Events[0].Utc -ne $script:arm.AddMilliseconds(5) -or
+        $sequence.Events[2].Utc -ne $script:arm.AddMilliseconds(10) -or
+        $sequence.Events[5].Utc -ne $script:arm.AddMilliseconds(11) -or
+        ![object]::ReferenceEquals($sequence.Down, $sequence.Events[1]) -or
+        ![object]::ReferenceEquals($sequence.Up, $sequence.Events[4])) { throw 'Changed observer order or clocks.' }
+    Assert-Sample $sequence.Events[3] $update
+    if ($sequence.Seal.Event -cne 'Finish' -or $sequence.Seal.Utc -ne $script:arm.AddMilliseconds(20) -or
+        $sequence.Seal.ObservedQpc -ne $script:start + 30) { throw 'Lost finish clocks.' }
+    $bytes = $sequence | ConvertTo-Json -Depth 5 -Compress
+    $record = $bytes | ConvertFrom-Json -AsHashtable -DateKind String
+    foreach ($clock in $record.Events[0],$record.Events[2],$record.Events[5],$record.Seal) {
+        if ((($clock.Keys | Sort-Object) -join ',') -cne 'Event,ObservedQpc,Utc') {
+            throw 'Checkpoint retained unrelated packet data.'
+        }
+    }
+    if ($bytes.Contains($script:third)) { throw 'Leaked a foreign hover device.' }
+    $down.X = 999
+    Observe $sequence $down
+    $sequence.Check($script:arm.AddSeconds(2), $script:start + 60)
+    $sequence.Finish($script:arm.AddMilliseconds(30), $script:start + 20)
+    if (($sequence | ConvertTo-Json -Depth 5 -Compress) -cne $bytes) { throw 'Sealed bytes changed.' }
     $tag = Get-MiraxContactMarker $sequence $nonce ($script:start + 1) $tags
     if ($sequence.Arm.EventId -cnotmatch '\A[a-f0-9]{32}\z' -or
         $tag -cne (Get-MiraxInputMarker $nonce $sequence.Arm.EventId $tags)) { throw 'Wrong event tag.' }
     if (Get-MiraxContactMarker $sequence $nonce ($script:start + 1) $tags) { throw 'Duplicate marker.' }
     $tags.Add($tag)
-    foreach ($field in 'Type','X','Y','PredictedX','PredictedY') {
-        if ($sequence.Down.$field -ne $down.$field -or $sequence.Up.$field -ne $up.$field) {
-            throw "The $kind samples changed observed $field."
-        }
-    }
 }
 
 $sequence = New-Sequence
@@ -107,7 +150,7 @@ foreach ($entry in ([ordered]@{
     $down.($entry.Key) = $entry.Value[0]
     Observe $sequence $down
     Assert-Reason $sequence $entry.Value[1]
-    if ($sequence.Down) { throw 'Rejected DOWN produced a record.' }
+    if ($sequence.Down -or $sequence.Events.Count) { throw 'Rejected DOWN produced a record.' }
 }
 
 foreach ($entry in ([ordered]@{
@@ -217,7 +260,25 @@ foreach ($offset in -1,0,10,11) {
     if (Get-MiraxContactMarker $sequence $nonce ($script:start + 1) $tags) { throw 'Changed dispatch after refusal.' }
 }
 
-foreach ($recordType in [MiraxPointerContact+ArmRecord], [MiraxPointerContact+Sample], [MiraxPointerContact+FailureRecord]) {
+# Replay uses the recorded host frequency, not the local Stopwatch frequency.
+$sequence = [MiraxPointerContact+Sequence]::new(-1500, -600, 1000, 800, 'Touch', [string[]]@($script:one),
+    $script:arm, $script:start, 1000, 50L)
+Observe $sequence (New-Packet Down)
+Observe $sequence (New-Packet Up)
+$sequence.Check($script:arm.AddMilliseconds(20), $script:start + 49)
+if ($sequence.Arm.QpcFrequency -ne 50 -or $sequence.Error) { throw 'Recorded frequency expired early or was lost.' }
+$sequence.Check($script:arm.AddMilliseconds(20), $script:start + 50)
+Assert-Reason $sequence 'expired'
+foreach ($frequency in -1L, 0L, [long]::MaxValue) {
+    try {
+        $null = [MiraxPointerContact+Sequence]::new(-1500, -600, 1000, 800, 'Touch', [string[]]@($script:one),
+            $script:arm, $script:start, 1000, $frequency)
+        throw "Accepted invalid QPC frequency: $frequency"
+    } catch { if ($_.Exception.InnerException -isnot [ArgumentException]) { throw } }
+}
+
+foreach ($recordType in [MiraxPointerContact+ArmRecord], [MiraxPointerContact+Sample], [MiraxPointerContact+FailureRecord],
+    $sequence.Events[2].GetType(), $sequence.Seal.GetType()) {
     if ($recordType.GetProperties().Where({ $_.CanWrite }).Count) { throw "Writable record: $recordType" }
 }
 
@@ -227,6 +288,29 @@ $handle = [IntPtr]51
 $otherNonce = 'f' * 32
 $touchDevices = @($script:one) + @(1..9 | ForEach-Object { $_.ToString('x64') })
 $qpc = $script:start + 1
+
+foreach ($overflow in $false, $true) {
+    $sequence = New-Sequence
+    Observe $sequence (New-Packet Down)
+    Observe $sequence (New-Packet Up)
+    foreach ($offset in 22..51) { $sequence.Check($script:arm.AddMilliseconds(11), $script:start + $offset) }
+    if ($sequence.Events.Count -ne 32 -or $sequence.Error) { throw 'Rejected evidence within capacity.' }
+    if ($overflow) {
+        $sequence.Check($script:arm.AddMilliseconds(12), $script:start + 52)
+        Observe $sequence (New-Packet WindowLost)
+        $sequence.Check($script:arm.AddSeconds(2), $script:start + 53)
+    }
+    $sequence.Finish($script:arm.AddMilliseconds(20), $script:start + 60)
+    $result = Complete-MiraxArm $sequence $nonce $handle "DISPATCH $nonce $($sequence.Arm.EventId) $qpc"
+    if ($result.Events.Count -ne 32) { throw 'Evidence cap changed during retirement.' }
+    if ($overflow) {
+        if ($result.Tag -or $result.Failure -cne 'evidence-overflow' -or $result.Error.Reason -cne 'evidence-overflow' -or
+            $result.Error.Utc -ne $script:arm.AddMilliseconds(12) -or $result.Error.ObservedQpc -ne $script:start + 52) {
+            throw 'The 33rd event did not fail closed at its observation clocks.'
+        }
+    } elseif (!$result.Tag -or $result.Failure) { throw 'The evidence cap prevented a valid seal.' }
+}
+
 foreach ($kind in 'Touch', 'Pen') {
     $devices = @($script:one)
     $ms = 1
@@ -247,10 +331,11 @@ foreach ($kind in 'Touch', 'Pen') {
     $sequence.Finish($script:arm.AddMilliseconds(20), $script:start + 30)
     $dispatch = "DISPATCH $nonce $($armed.Arm.EventId) $qpc"
     $result = Complete-MiraxArm $sequence $nonce $handle $dispatch
-    if (($result.Keys -join ',') -cne 'Nonce,Pid,Hwnd,Arm,Down,Up,Error,DispatchQpc,Tag,Failure' -or
+    if (($result.Keys -join ',') -cne 'Nonce,Pid,Hwnd,Arm,Down,Up,Events,Seal,Error,DispatchQpc,Tag,Failure' -or
         $result.Nonce -cne $nonce -or $result.Pid -ne $armed.Pid -or $result.Hwnd -ne $armed.Hwnd -or
         ![object]::ReferenceEquals($result.Arm, $armed.Arm) -or ![object]::ReferenceEquals($result.Down, $sequence.Down) -or
-        ![object]::ReferenceEquals($result.Up, $sequence.Up) -or $result.Error -or $result.Failure -or
+        ![object]::ReferenceEquals($result.Up, $sequence.Up) -or ![object]::ReferenceEquals($result.Seal, $sequence.Seal) -or
+        ![object]::ReferenceEquals($result.Events, $sequence.Events) -or $result.Error -or $result.Failure -or
         $result.DispatchQpc -isnot [long] -or $result.DispatchQpc -ne $qpc -or
         $result.Tag -cne (Get-MiraxInputMarker $nonce $armed.Arm.EventId @())) { throw "Unbound $kind CONTACT receipt." }
     $replay = Complete-MiraxArm $sequence $nonce $handle $dispatch
@@ -291,7 +376,12 @@ foreach ($case in 'stale', 'wrong-id', 'wrong-nonce', 'extra', 'newline', 'leadi
     $armed = New-MiraxArmReceipt $sequence $nonce $handle
     Observe $sequence (New-Packet Down)
     Observe $sequence (New-Packet Up)
-    if ($case -ceq 'window-lost') { Observe $sequence (New-Packet WindowLost) }
+    if ($case -ceq 'window-lost') {
+        $lost = New-Packet WindowLost
+        $lost.DeviceSha256 = $script:third
+        Observe $sequence $lost
+        $sequence.Check($script:arm.AddMilliseconds(12), $script:start + 22)
+    }
     if ($case -cne 'unsealed') { $sequence.Finish($script:arm.AddMilliseconds(20), $script:start + 30) }
     $eventId = $armed.Arm.EventId
     $good = "DISPATCH $nonce $eventId $qpc"
@@ -312,8 +402,16 @@ foreach ($case in 'stale', 'wrong-id', 'wrong-nonce', 'extra', 'newline', 'leadi
     if ($result.Tag -or !$result.Failure -or $result.Failure.Contains('private-fixture-payload')) {
         throw "Unsafe terminal receipt for $case."
     }
-    if ($case -ceq 'window-lost' -and ($result.Failure -cne 'window-lost' -or
-        ![object]::ReferenceEquals($result.Error, $sequence.Error))) { throw 'Lost window failure evidence.' }
+    if ($case -ceq 'window-lost') {
+        $bytes = $result | ConvertTo-Json -Depth 5 -Compress
+        $record = $bytes | ConvertFrom-Json -AsHashtable -DateKind String
+        if ($result.Failure -cne 'window-lost' -or ![object]::ReferenceEquals($result.Error, $sequence.Error) -or
+            $result.Error.Utc -ne $script:arm.AddMilliseconds(10) -or $result.Error.ObservedQpc -ne $script:start + 21 -or
+            ($result.Events.Event -join ',') -cne 'Down,Up' -or $bytes.Contains($script:third) -or
+            ((($record.Error.Keys | Sort-Object) -join ',') -cne 'ObservedQpc,Reason,Utc')) {
+            throw 'Changed or leaked window failure evidence.'
+        }
+    }
     if ($case -cne 'unsealed' -and (Complete-MiraxArm $sequence $nonce $handle $good).Tag) {
         throw "Credited replacement dispatch after $case."
     }

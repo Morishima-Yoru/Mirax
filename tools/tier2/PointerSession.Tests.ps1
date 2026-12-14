@@ -31,6 +31,12 @@ if ($ContactChild) {
             }
             if ($channel.Contact -and !$channel.Done -and $channel.Pending.IsCompleted -and !$channel.Contact.Down) {
                 Observe $channel.Contact (New-Packet Down $channel.Contact.Arm.Kind)
+                $hover = New-Packet Update $channel.Contact.Arm.Kind
+                $hover.Id = $hover.MessageId = 11
+                $hover.Flags = [MultiTouchProbe]::POINTER_FLAG_UPDATE
+                $hover.DeviceSha256 = $third
+                Observe $channel.Contact $hover
+                Observe $channel.Contact (New-Packet Update $channel.Contact.Arm.Kind)
                 Observe $channel.Contact (New-Packet Up $channel.Contact.Arm.Kind)
             }
             if (!$channel.Done) { Start-Sleep -Milliseconds 10 }
@@ -315,6 +321,23 @@ Reject { Assert-MiraxPreviewPlacement 'DISPLAY2' $inputBounds $screen $rect }
 
 . "$PSScriptRoot/PointerMarker.ps1"
 $token = '2c59320e60b94716921deaa57e256fc6'
+# Replay the pipe bytes through the same sequence rules, without a live observer or a new response.
+function Test-ContactReplay($Record) {
+    $a = $Record.Arm
+    $sequence = [MiraxPointerContact+Sequence]::new($a.Left, $a.Top, $a.Width, $a.Height, $a.Kind,
+        [string[]]$a.Devices, [DateTimeOffset]$a.Utc, $a.Qpc, $a.TimeoutMs, $a.QpcFrequency)
+    foreach ($sample in $Record.Events) {
+        if ($sample.Event -ceq 'Check') {
+            $sequence.Check([DateTimeOffset]$sample.Utc, $sample.ObservedQpc)
+        } else {
+            $packet = [MiraxPointerContact+Packet]::new()
+            foreach ($key in [MiraxPointerContact+Packet].GetFields().Name) { $packet.$key = $sample.$key }
+            $sequence.Observe($packet, [DateTimeOffset]$sample.Utc, $sample.ObservedQpc)
+        }
+    }
+    $sequence.Finish([DateTimeOffset]$Record.Seal.Utc, $Record.Seal.ObservedQpc)
+    return $sequence.TakeEventId($Record.DispatchQpc) -ceq $sequence.Arm.EventId
+}
 function Check-Child([string]$Kind, [string]$Eof = '', [switch]$LoseWindow) {
     $info = [Diagnostics.ProcessStartInfo]::new("$PSHOME/pwsh.exe")
     $info.UseShellExecute = $false
@@ -357,6 +380,22 @@ function Check-Child([string]$Kind, [string]$Eof = '', [switch]$LoseWindow) {
             $tag = Get-MiraxInputMarker $token $id @()
             if ($record.DispatchQpc -ne 1000001 -or $record.Failure -or $record.Down.Id -ne 10 -or $record.Up.Id -ne 10 -or
                 $record.Tag -cne $tag -or $drain.Result.TrimEnd() -cne "RESPONSE $tag") { throw 'Unbound or repeated marker' }
+            if (($record.Arm | ConvertTo-Json -Compress) -cne ($armed.Arm | ConvertTo-Json -Compress) -or
+                ($record.Arm.Devices -join ',') -cne ($devices -join ',') -or
+                $record.Arm.QpcFrequency -ne [Diagnostics.Stopwatch]::Frequency -or
+                ($record.Events.Event -join ',') -cne 'Down,Check,Update,Up' -or
+                $record.Events[1].PSObject.Properties.Name.Count -ne 3 -or $record.Events[1].ObservedQpc -ne 1000016 -or
+                $record.Seal.Event -cne 'Finish' -or $record.Seal.ObservedQpc -ne 1000030) { throw 'Lost observer timeline' }
+            foreach ($sample in $record.Down,$record.Up) {
+                if ($sample.HistoryCount -ne 1 -or $sample.MessageId -ne 10 -or !$sample.ReadOk -or !$sample.TargetMatches) {
+                    throw 'Lost native packet evidence'
+                }
+            }
+            if (!$record.Down.DownVerified -or $record.Up.DownVerified -or !(Test-ContactReplay $record)) {
+                throw 'Could not replay the sealed contact'
+            }
+            $record.Events[2].HistoryCount = 2
+            if (Test-ContactReplay $record) { throw 'Replay accepted an unobserved update' }
         }
         "PASS: $Kind child=$($child.Id) exit=$($child.ExitCode) EOF=$Eof lostWindow=$LoseWindow sealedTag=$($record.Tag)"
     } finally {
