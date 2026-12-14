@@ -391,6 +391,65 @@ function New-MiraxArmReceipt($Contact, $Nonce, [IntPtr]$Handle) {
     return [ordered]@{Nonce=$Nonce;Pid=$PID;Hwnd=$Handle.ToInt64();Arm=$Contact.Arm}
 }
 
+function Confirm-MiraxArmReceipt($Line, $Command, $Nonce, [Diagnostics.Process]$Child, [IntPtr]$Handle,
+    [Drawing.Rectangle]$Bounds, $Timing, [Collections.Generic.HashSet[string]]$Seen) {
+    $ErrorActionPreference = 'Stop'
+    $request = ConvertFrom-MiraxArmRequest $Command $Nonce
+    if ($Line -isnot [string] -or $Line.Length -gt 2048 -or
+        !$Line.StartsWith('ARMED ', [StringComparison]::Ordinal) -or $Line -cmatch '[^\x20-\x7e]') {
+        throw 'Input: invalid ARMED frame.'
+    }
+    if ($null -eq $Child -or $null -eq $Seen -or $Handle -eq [IntPtr]::Zero -or
+        $Bounds.Width -le 0 -or $Bounds.Height -le 0 -or
+        [long]$Bounds.Left + $Bounds.Width -gt [int]::MaxValue -or
+        [long]$Bounds.Top + $Bounds.Height -gt [int]::MaxValue) { throw 'Input: invalid ARMED context.' }
+
+    try {
+        $receipt = ConvertFrom-Json -InputObject ($Line.Substring(6)) -Depth 4 -NoEnumerate -DateKind String -ErrorAction Stop
+        $eventId, $utcText, $qpc = $receipt.Arm.EventId, $receipt.Arm.Utc, $receipt.Arm.Qpc
+    } catch { throw 'Input: invalid ARMED body.' }
+    $utc = [DateTimeOffset]::MinValue
+    if ($eventId -isnot [string] -or $eventId -cnotmatch '\A[0-9a-f]{32}\z' -or $eventId -ceq $Nonce -or
+        $qpc -isnot [long] -or $qpc -le 0 -or $utcText -isnot [string] -or
+        ![DateTimeOffset]::TryParse($utcText, [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$utc) -or
+        $utc.Offset -ne [TimeSpan]::Zero) { throw 'Input: invalid ARMED event ID or clocks.' }
+
+    try {
+        $sentUtc, $readUtc, $endUtc = $Timing.SentUtc, $Timing.ReadUtc, $Timing.EndUtc
+        $sentQpc, $readQpc, $endQpc = $Timing.SentQpc, $Timing.ReadQpc, $Timing.EndQpc
+    } catch { throw 'Input: invalid ARMED timing context.' }
+    $frequency = [Diagnostics.Stopwatch]::Frequency
+    # Match Sequence's whole QPC ticks without overflowing the expiry or rounding through double.
+    $qpcProduct = [decimal]$frequency * $request.TimeoutMs
+    $qpcExpiry = [decimal]$qpc + [decimal]::Truncate($qpcProduct / 1000)
+    $utcExpiry = $utc.Ticks + $request.TimeoutMs * [TimeSpan]::TicksPerMillisecond
+    if ($sentUtc -isnot [DateTimeOffset] -or $readUtc -isnot [DateTimeOffset] -or $endUtc -isnot [DateTimeOffset] -or
+        $sentUtc.Offset -ne [TimeSpan]::Zero -or $readUtc.Offset -ne [TimeSpan]::Zero -or $endUtc.Offset -ne [TimeSpan]::Zero -or
+        $sentUtc -gt $utc -or $utc -gt $readUtc -or $readUtc.Ticks -ge $utcExpiry -or $utcExpiry -ge $endUtc.Ticks) {
+        throw 'Input: ARMED UTC outside timing bracket.'
+    }
+    if ($sentQpc -isnot [long] -or $readQpc -isnot [long] -or $endQpc -isnot [long] -or $sentQpc -le 0 -or
+        $qpcProduct -le 0 -or $qpcProduct -gt [long]::MaxValue -or $sentQpc -gt $qpc -or $qpc -gt $readQpc -or
+        $qpcExpiry -le $readQpc -or $qpcExpiry -ge $endQpc) { throw 'Input: ARMED QPC outside timing bracket.' }
+
+    # Compare the original bytes, not a reserialization of the parsed receipt, to reject duplicates and extras.
+    try {
+        $expected = [ordered]@{Nonce=$Nonce;Pid=$Child.Id;Hwnd=$Handle.ToInt64();Arm=[ordered]@{
+            EventId=$eventId;Kind=$request.Kind;Utc=$utc;Qpc=$qpc;TimeoutMs=$request.TimeoutMs
+            Left=$Bounds.Left;Top=$Bounds.Top;Width=$Bounds.Width;Height=$Bounds.Height
+            QpcFrequency=$frequency;Devices=$request.Devices
+        }}
+        $canonical = 'ARMED ' + (ConvertTo-Json -InputObject $expected -Depth 4 -Compress -ErrorAction Stop)
+        $exited = $Child.HasExited
+    } catch { throw 'Input: ARMED child binding unavailable.' }
+    if ($exited -isnot [bool] -or $exited -or $expected.Pid -isnot [int] -or $expected.Pid -le 0 -or
+        ![string]::Equals($Line, $canonical, [StringComparison]::Ordinal)) {
+        throw 'Input: ARMED receipt does not match the live arm.'
+    }
+    if (!$Seen.Add($eventId)) { throw 'Input: repeated ARMED event ID.' }
+    return $receipt
+}
+
 function Complete-MiraxArm($Contact, $Nonce, [IntPtr]$Handle, $Line) {
     $receipt = [ordered]@{Nonce=$null;Pid=$PID;Hwnd=$Handle.ToInt64();Arm=$null;Down=$null;Up=$null;Events=$null;Seal=$null;
         Error=$null;DispatchQpc=$null;Tag=$null;Failure=$null}

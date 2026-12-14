@@ -320,6 +320,7 @@ Reject { Assert-MiraxPreviewPlacement 'DISPLAY2' $inputBounds $screen $rect }
 }
 
 . "$PSScriptRoot/PointerMarker.ps1"
+. "$PSScriptRoot/PointerContact.ps1"
 $token = '2c59320e60b94716921deaa57e256fc6'
 # Replay the pipe bytes through the same sequence rules, without a live observer or a new response.
 function Test-ContactReplay($Record) {
@@ -359,12 +360,49 @@ function Check-Child([string]$Kind, [string]$Eof = '', [switch]$LoseWindow) {
         if ((Reply) -cne 'TICKS 2') { throw 'Watch failed' }
         $devices = @('a'*64)
         if ($Kind -ceq 'Touch') { $devices += @(1..9 | ForEach-Object { $_.ToString('x64') }) }
-        $child.StandardInput.WriteLine("ARM $token $Kind 1000 $($devices -join ',')")
-        if ((Reply) -cnotmatch '^ARMED (\{.*\})$') { throw 'Missing ARMED receipt' }
-        $armed = $Matches[1] | ConvertFrom-Json -DateKind String
-        if ($armed.Pid -ne $child.Id -or $armed.Nonce -cne $token -or $armed.Hwnd -ne 51 -or $armed.Arm.Kind -cne $Kind -or
-            $armed.Arm.TimeoutMs -ne 1000 -or $armed.Arm.Qpc -ne 1000000 -or !$armed.Arm.Utc) { throw 'Wrong arm binding' }
+        $command = "ARM $token $Kind 1000 $($devices -join ',')"
+        $child.StandardInput.WriteLine($command)
+        $line = Reply
+        # Bracket the fixture's fixed clocks, not the current desktop clock.
+        $at = [DateTimeOffset]'2026-12-12T13:00:00Z'
+        $frequency = [Diagnostics.Stopwatch]::Frequency
+        $timing = @{SentUtc=$at.AddMilliseconds(-1);ReadUtc=$at.AddMilliseconds(1);EndUtc=$at.AddSeconds(2);
+            SentQpc=999999L;ReadQpc=1000001L;EndQpc=(1000000L + 2*$frequency)}
+        $binding = @{Command=$command;Nonce=$token;Child=$child;Handle=[IntPtr]51;Timing=$timing;
+            Bounds=[Drawing.Rectangle]::new(-1500,-600,1000,800);Seen=[Collections.Generic.HashSet[string]]::new()}
+        if ($LoseWindow) {
+            $eventId = ($line.Substring(6) | ConvertFrom-Json -DateKind String).Arm.EventId
+            $pair = $devices[0,1] -join '","'
+            $changes = @(
+                $line.Replace('"Left":-1500','"Left":-1499'), $line.Replace($pair,($devices[1,0] -join '","')),
+                $line.Replace('"Touch"','"Pen"'), $line.Replace('"TimeoutMs":1000','"TimeoutMs":999'),
+                $line.Replace('"Hwnd":51','"Hwnd":52'), $line.Replace('"Hwnd":51','"Hwnd":"51"'),
+                $line.Replace('"Hwnd":51','"Hwnd":52,"Hwnd":51'), $line.Replace('"Hwnd":51,',''),
+                $line.Replace('"Hwnd":51','"Extra":0,"Hwnd":51'), $line.Replace($token,('b'*32)),
+                $line.Replace($eventId,$token), $line.Replace($eventId,('G'*32)),
+                $line.Replace(('"Pid":'+$child.Id),'"Pid":0'), $line.Replace(('"QpcFrequency":'+$frequency),'"QpcFrequency":1'),
+                $line.Replace('"Qpc":1000000','"Qpc":1000000.0'), $line.Replace('"Qpc":1000000','"Qpc":9223372036854775807'),
+                $line.Replace('+00:00','+01:00'), "${line}`n", 'ARMED {', ('X'*2049)
+            )
+            foreach ($bad in $changes) {
+                if ($bad -ceq $line) { throw 'Ineffective ARMED mutation' }
+                Reject { $null = Confirm-MiraxArmReceipt @binding -Line $bad }
+            }
+            $outside = @{SentUtc=$at.AddTicks(1);ReadUtc=$at.AddSeconds(1);EndUtc=$at.AddSeconds(1);
+                SentQpc=1000001L;ReadQpc=(1000000L+$frequency);EndQpc=(1000000L+$frequency)}
+            foreach ($key in $outside.Keys) {
+                $binding.Timing = $timing.Clone()
+                $binding.Timing[$key] = $outside[$key]
+                Reject { $null = Confirm-MiraxArmReceipt @binding -Line $line }
+            }
+            $binding.Timing = $timing
+            if ($binding.Seen.Count) { throw 'Invalid reply claimed the event ID' }
+            "PASS: $($changes.Count) changed ARMED frames and $($outside.Count) clock boundaries rejected"
+        }
+        $armed = Confirm-MiraxArmReceipt @binding -Line $line
         $id = $armed.Arm.EventId
+        if (!$binding.Seen.Contains($id) -or $binding.Seen.Count -ne 1) { throw 'Unclaimed arm' }
+        Reject { $null = Confirm-MiraxArmReceipt @binding -Line $line }
         if ($Eof -cne 'before') { $child.StandardInput.WriteLine("DISPATCH $token $id 1000001") }
         if ($Eof) { $child.StandardInput.Close() }
         if ((Reply) -cnotmatch '^CONTACT (\{.*\})$') { throw 'Missing contact receipt' }
@@ -372,6 +410,8 @@ function Check-Child([string]$Kind, [string]$Eof = '', [switch]$LoseWindow) {
         $drain = $child.StandardOutput.ReadToEndAsync()
         if (!$child.WaitForExit(4000) -or $child.ExitCode -or $errors.Result -or $record.Arm.EventId -cne $id -or
             $record.Hwnd -ne 51 -or $record.Pid -ne $child.Id -or $record.Nonce -cne $token) { throw 'Lost child identity' }
+        $binding.Seen.Clear()
+        Reject { $null = Confirm-MiraxArmReceipt @binding -Line $line }
         if ($Eof) {
             if ($drain.Result -or !$record.Failure -or $record.Tag) { throw "EOF $Eof DISPATCH credited a marker" }
         } elseif ($LoseWindow) {
