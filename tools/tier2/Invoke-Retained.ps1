@@ -10,19 +10,22 @@
     -InspectInput checks Windows consent and digitizer mappings on the standard first leg, without sending contacts.
     -ObserveGroup compares the first PLAY with saved client groups on an initially empty app history.
     -ObserveOverlay captures the panel and visible debug statistics on the final standard projection.
+    -CheckReceiver replaces -AppPid for the cold lease check. It never opens an activity or Cast.
 #>
+[CmdletBinding(DefaultParameterSetName='Projection')]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9]+$')][string]$Serial,
     [Parameter(Mandatory)][string]$SinkName,
-    [Parameter(Mandatory)][int]$AppPid,
+    [Parameter(Mandatory,ParameterSetName='Projection')][int]$AppPid,
+    [Parameter(Mandatory,ParameterSetName='Cold')][switch]$CheckReceiver,
     [Parameter(Mandatory)][string]$SourceHost,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedTree,
     [Parameter(Mandatory)][string]$ArtifactManifest,
-    [switch]$AudioProbe,
-    [switch]$CustomMode,
-    [switch]$InspectInput,
-    [switch]$ObserveGroup,
-    [switch]$ObserveOverlay,
+    [Parameter(ParameterSetName='Projection')][switch]$AudioProbe,
+    [Parameter(ParameterSetName='Projection')][switch]$CustomMode,
+    [Parameter(ParameterSetName='Projection')][switch]$InspectInput,
+    [Parameter(ParameterSetName='Projection')][switch]$ObserveGroup,
+    [Parameter(ParameterSetName='Projection')][switch]$ObserveOverlay,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
@@ -43,7 +46,14 @@ $root = (Resolve-Path "$PSScriptRoot/../..").Path
 $dest = (New-Item -ItemType Directory -Path $RunDir).FullName
 $manifest = "$dest/artifacts.sha256"
 Copy-Item -LiteralPath $ArtifactManifest -Destination $manifest -ErrorAction Stop
-$identity = @{Root=$root;Serial=$Serial;AppPid=$AppPid;SinkName=$SinkName;ExpectedTree=$ExpectedTree;ArtifactManifest=$manifest}
+$identity = @{Root=$root;Serial=$Serial;SinkName=$SinkName;ExpectedTree=$ExpectedTree;ArtifactManifest=$manifest}
+if ($PSCmdlet.ParameterSetName -ceq 'Cold') {
+    if (!$CheckReceiver) { throw 'Cold receiver check not requested' }
+    . "$PSScriptRoot/ReceiverLease.ps1"
+    Invoke-MiraxReceiverCheck $identity $dest
+    return
+}
+$identity.AppPid = $AppPid
 $identity.CustomMode = $CustomMode
 function Get-ProfileBinding {
     $result = Confirm-MiraxCandidate @identity

@@ -9,6 +9,9 @@ import android.content.IntentFilter
 import android.graphics.Point
 import android.graphics.Rect
 import android.net.wifi.WifiManager
+import android.os.Bundle
+import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
@@ -26,6 +29,10 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
@@ -44,6 +51,7 @@ import me.trinitrix.mirax.session.WfdOwner
 import me.trinitrix.mirax.session.WifiReport
 import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.ui.projection.PictureActivity
+import me.trinitrix.mirax.ui.projection.PicturePointer
 import me.trinitrix.mirax.ui.projection.pressPanelBack
 import me.trinitrix.mirax.ui.projection.requirePictureFocus
 import me.trinitrix.mirax.ui.projection.requireUnlockedDisplay
@@ -57,6 +65,7 @@ import me.trinitrix.mirax.wfd.UibcPackets
 import me.trinitrix.mirax.wfd.UibcTouchChannel
 import me.trinitrix.mirax.wfd.WfdOwnerBridge
 import me.trinitrix.mirax.wifi.WifiRadio
+import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -75,6 +84,7 @@ class SyntheticProjectionDeviceTest {
 
     private fun loopbackPlayback(initialTouchEnabled: Boolean) {
         val context = instrumentation.targetContext
+        val fingerRequest = reserveFingerRequest(context, initialTouchEnabled)
         val sessionContext = SyntheticWifiContext(context.applicationContext)
         val session = MiraxApp.instance.session
         val original = onMain {
@@ -184,9 +194,7 @@ class SyntheticProjectionDeviceTest {
                             assertFingerTap(input)
                             scenario.assertPenStroke(input, down, move)
                         } else {
-                            lateinit var activity: PictureActivity
-                            scenario.onActivity { activity = it }
-                            scenario.assertLiveTouchGate(source, peer, input, activity, sessionContext)
+                            scenario.assertLiveTouchGate(source, peer, input, sessionContext, fingerRequest)
                         }
                         openPanel(session)
                         scenario.pressPanelBack()
@@ -236,6 +244,124 @@ class SyntheticProjectionDeviceTest {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Reserves the one opt-in request before starting synthetic playback.
+     * @param context Instrumentation target context, not the test APK context.
+     * @param initialTouchEnabled Whether this is the other, initially-on selector.
+     * @return The reserved request, or null only when the argument is absent.
+     */
+    private fun reserveFingerRequest(context: Context, initialTouchEnabled: Boolean): FingerRequest? {
+        val args = InstrumentationRegistry.getArguments()
+        if (!args.containsKey(FINGER_ARG)) return null
+        check(!initialTouchEnabled && args.keySet() == setOf("class", FINGER_ARG) &&
+            args.getString("class") == FINGER_SELECTOR
+        ) {
+            "Mirax finger request requires the exact initially-off selector"
+        }
+        val match = checkNotNull(args.getString(FINGER_ARG)?.let(FINGER_VALUE::matchEntire)) {
+            "Malformed Mirax finger request"
+        }
+        val (nonce, mode, deadline) = match.destructured
+        val deadlineMs = checkNotNull(deadline.toLongOrNull()) { "Malformed Mirax finger deadline" }
+        val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+        check(remainingMs > 0L) { "Expired Mirax finger request" }
+        check(remainingMs <= 30_000L) { "Mirax finger request exceeds the 30 second window" }
+
+        // Inspect the existing directory before the cacheDir accessor can create it.
+        val cache = context.dataDir.canonicalFile.resolve("cache")
+        check(Files.isDirectory(cache.toPath(), NOFOLLOW_LINKS) && context.cacheDir.canonicalFile == cache) {
+            "Invalid target cache directory for Mirax finger request"
+        }
+        val directory = cache.toPath().resolve("mirax-tier2")
+        return FingerRequest(nonce, deadlineMs, directory, armed = mode == "armed")
+    }
+
+    /** One event authorized by the parent after the picture became ready. */
+    private data class FingerGrant(val challenge: String, val eventId: String, val deadlineMs: Long)
+
+    /**
+     * One launch request bound to the target app's existing trace nonce.
+     * @param nonce Exact lower-case hexadecimal binding.
+     * @param deadlineMs Exclusive device elapsed-realtime deadline.
+     * @param directory Fixed trace directory inside the target app cache.
+     * @param armed Whether a second, late grant is mandatory.
+     */
+    private class FingerRequest(
+        val nonce: String,
+        val deadlineMs: Long,
+        private val directory: Path,
+        val armed: Boolean,
+    ) {
+        private val used = directory.resolve("finger-$nonce.used")
+        private val reservation: BasicFileAttributes
+
+        init {
+            requireBoundNonce()
+            check(SystemClock.elapsedRealtime() < deadlineMs) { "Expired Mirax finger request" }
+            Files.createFile(used)
+            reservation = Files.readAttributes(used, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            check(reservation.isRegularFile && reservation.size() == 0L && reservation.fileKey() != null) {
+                "Invalid finger reservation"
+            }
+        }
+
+        /** Verifies the exact bounded nonce without following links or waiting on MAIN. */
+        private fun requireBoundNonce() {
+            check(Looper.myLooper() !== Looper.getMainLooper()) { "Mirax finger nonce must be read off MAIN" }
+            val marker = directory.resolve("nonce")
+            check(Files.isDirectory(directory.parent, NOFOLLOW_LINKS) && Files.isDirectory(directory, NOFOLLOW_LINKS) &&
+                Files.isRegularFile(marker, NOFOLLOW_LINKS)
+            ) { "Invalid Mirax finger nonce path" }
+            val bytes = Files.newInputStream(marker, NOFOLLOW_LINKS).use { it.readNBytes(33) }
+            check(bytes.contentEquals(nonce.toByteArray(Charsets.US_ASCII))) { "Unbound Mirax finger request" }
+        }
+
+        /** Verifies the same single-use reservation immediately before queuing DOWN. */
+        fun requireReservation() {
+            requireBoundNonce()
+            val current = Files.readAttributes(used, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            check(current.isRegularFile && current.size() == 0L && current.fileKey() == reservation.fileKey() &&
+                current.lastModifiedTime() == reservation.lastModifiedTime()
+            ) { "Changed finger reservation" }
+        }
+
+        /**
+         * Publishes one fresh challenge and waits off MAIN for one complete private GO file.
+         * @param generation Live input generation captured on MAIN.
+         * @param windowIdentity Process-local identity of the prepared picture.
+         * @param publish Sends the PREPARED status to this instrumentation's caller.
+         * @return Grant bound to this launch and challenge, never an arbitrary input command.
+         */
+        fun awaitGrant(generation: Long, windowIdentity: Int, publish: (String) -> Unit): FingerGrant {
+            requireReservation()
+            val challenge = UUID.randomUUID().toString().replace("-", "")
+            val marker = directory.resolve("finger-$nonce-$challenge.go")
+            check(challenge != nonce && Files.notExists(marker, NOFOLLOW_LINKS)) { "Early Mirax finger GO" }
+            val preparedNs = SystemClock.elapsedRealtimeNanos()
+            val untilMs = minOf(deadlineMs, preparedNs / 1_000_000L + 8_000L)
+            check(SystemClock.elapsedRealtime() < untilMs) { "Expired Mirax finger request" }
+            publish("PREPARED:$nonce:$challenge:${Process.myPid()}:$generation:$windowIdentity:$preparedNs:$untilMs")
+            while (Files.notExists(marker, NOFOLLOW_LINKS)) {
+                val remainingMs = untilMs - SystemClock.elapsedRealtime()
+                check(remainingMs > 0) { "Mirax finger GO expired" }
+                SystemClock.sleep(minOf(remainingMs, 25L))
+            }
+            requireReservation()
+            check(Files.isRegularFile(marker, NOFOLLOW_LINKS)) { "Invalid Mirax finger GO file" }
+            // One byte beyond the longest valid GO line detects trailing data without reading the file unbounded.
+            val line = Files.newInputStream(marker, NOFOLLOW_LINKS).use { it.readNBytes(122) }.toString(Charsets.US_ASCII)
+            val (run, reply, eventId, deadline) = checkNotNull(GO_VALUE.matchEntire(line)) {
+                "Malformed Mirax finger GO"
+            }.destructured
+            check(run == nonce && reply == challenge && eventId != nonce && eventId != challenge) {
+                "Unbound Mirax finger GO"
+            }
+            val cutoff = checkNotNull(deadline.toLongOrNull()) { "Malformed Mirax finger GO deadline" }
+            check(cutoff <= untilMs && SystemClock.elapsedRealtime() < cutoff) { "Expired Mirax finger GO" }
+            return FingerGrant(challenge, eventId, cutoff)
         }
     }
 
@@ -292,52 +418,165 @@ class SyntheticProjectionDeviceTest {
     }
 
     /**
-     * Verify that changing Touch during playback releases the held contact without reconnecting.
+     * Compare the same finger tap across the gate, lift a stylus, then disable Touch with a fresh finger held.
      * @param source Loopback source serving the current session.
-     * @param peer UIBC connection used to check silence while Touch is off.
+     * @param peer UIBC connection used throughout the gate changes.
      * @param input HID reports from the receiver.
-     * @param activity Original projection activity that must keep focus.
      * @param sessionContext Context used to commit each gate change.
+     * @param request Reserved single-tap request, or null for the full gate regression.
      */
     private fun ActivityScenario<PictureActivity>.assertLiveTouchGate(
         source: SyntheticSource,
         peer: Socket,
         input: DataInputStream,
-        activity: PictureActivity,
         sessionContext: Context,
+        request: FingerRequest?,
     ) {
         val session = MiraxApp.instance.session
-        fun requireFocusedPicture(touchEnabled: Boolean): PictureActivity {
+        lateinit var activity: PictureActivity
+        lateinit var pointer: PicturePointer
+        requirePictureFocus {
+            activity = it
+            pointer = PicturePointer(it)
+        }
+        var expectedTouchEnabled = false
+        fun requireFocusedPicture(touchEnabled: Boolean) {
             val snapshot = session.snapshot()
             check(PictureActivity.current() === activity && activity.hasWindowFocus() &&
                 snapshot.phase == ScreenPhase.CONNECTED && snapshot.showPicture && !snapshot.controlPanelExpanded &&
                 activity.controlPanelRoot.visibility == View.GONE && !activity.isProtectionWaiting
             ) { "The scenario's picture must own focus with the panel hidden during playback" }
             assertThat(snapshot.touchEnabled).isEqualTo(touchEnabled)
-            return activity
         }
         fun setTouchEnabled(enabled: Boolean) = onMain {
             requireFocusedPicture(!enabled)
             session.handle(SessionAction.SetTouchEnabled(enabled))
+            expectedTouchEnabled = enabled
             SessionHost.commit(sessionContext)
             PictureActivity.refreshIfShowing()
             requireFocusedPicture(enabled)
         }
 
+        /**
+         * Runs a complete tap by default and attempts UP even if the held-contact assertions fail.
+         * @param tool Fixed picture region and Android tool for this contact.
+         * @param whileDown Optional assertions or gate change on the test thread before UP.
+         */
+        fun withPointerDown(tool: PicturePointer.Tool = PicturePointer.Tool.FINGER, whileDown: () -> Unit = {}) {
+            // Keep dispatch out of the timed focus callback so a late DOWN cannot escape cleanup.
+            requirePictureFocus()
+            onMain { pointer.down(expectedTouchEnabled, tool = tool) }
+            AutoCloseable {
+                requirePictureFocus()
+                onMain { pointer.up(expectedTouchEnabled) }
+            }.use { whileDown() }
+        }
+
         assertThat(readFingerFrame(input)).isNull()
         assertThat(readType2Input(input)).isEqualTo(byteArrayOf((UibcPackets.MAX_CONTACTS + 1).toByte(), 0, 0, 0, 0, 0, 0, 0))
-        tap(onMain { picturePoints(requireFocusedPicture(false)).first })
+        if (request == null) withPointerDown()
         assertUibcQuiet(peer, input, "with Touch initially off")
 
         setTouchEnabled(true)
-        withFingerDown(onMain { picturePoints(requireFocusedPicture(true)).first }) {
-            val slot = checkNotNull(readFingerFrame(input, 0x07)) { "No finger DOWN reached the source" }
-            assertUibcQuiet(peer, input, "while the finger is held with Touch on")
-            setTouchEnabled(false)
-            assertThat(readFingerFrame(input, 0x06)).isEqualTo(slot)
+        assertUibcQuiet(peer, input, "after enabling Touch before the fresh tap")
+        val grant: FingerGrant?
+        val requestedTap = if (request == null) {
+            grant = null
+            withPointerDown()
+            null
+        } else try {
+            grant = if (request.armed) {
+                requirePictureFocus()
+                val generation = onMain { pointer.prepareFinger() }
+                try {
+                    request.awaitGrant(generation, pointer.windowIdentity) { ready ->
+                        instrumentation.sendStatus(2, Bundle().apply { putString(FINGER_ARG, ready) })
+                    }
+                } catch (refused: IllegalStateException) {
+                    Log.w(TAG, "Checking the synthetic socket after rejecting the grant", refused)
+                    source.checkServing()
+                    assertUibcQuiet(peer, input, "after rejecting the finger grant")
+                    throw refused
+                }
+            } else null
+            val deadlineMs = grant?.deadlineMs ?: request.deadlineMs
+            requirePictureFocus()
+            source.checkServing()
+            request.requireReservation()
+            onMain {
+                val down = if (request.armed) {
+                    pointer.downPreparedFinger(checkNotNull(grant).deadlineMs)
+                } else {
+                    pointer.down(touchEnabled = true, deadlineMs = deadlineMs)
+                }
+                // Attempt safe UP on the same owner even if DOWN ran across the deadline.
+                val up = pointer.up(touchEnabled = true)
+                check(up.afterBootNs / 1_000_000L < deadlineMs) { "Expired Mirax finger request" }
+                down to up
+            }
+        } finally {
+            if (request.armed) onMain { pointer.cancelPreparedFinger() }
+        }
+        val tapSlot = checkNotNull(readFingerFrame(input, 0x07)) { "No finger DOWN reached the source for the tap" }
+        assertThat(readFingerFrame(input, 0x06)).isEqualTo(tapSlot)
+        assertUibcQuiet(peer, input, "after the completed tap")
+        if (request != null) {
+            source.checkServing()
+            val (down, up) = checkNotNull(requestedTap)
+            val receipt = JSONObject()
+                .put("nonce", request.nonce)
+                .put("deadlineMs", request.deadlineMs)
+                .put("gate", "on")
+                .put("pid", Process.myPid())
+                .put("windowIdentity", pointer.windowIdentity)
+                .put("mode", JSONObject()
+                    .put("width", pointer.mode.width)
+                    .put("height", pointer.mode.height)
+                    .put("refreshHz", pointer.mode.refreshHz))
+                .put("down", down.toReceipt())
+                .put("up", up.toReceipt())
+                .put("slot", tapSlot)
+            if (grant != null) {
+                request.requireReservation()
+                check(SystemClock.elapsedRealtime() < grant.deadlineMs) { "Mirax finger receipt missed GO deadline" }
+                receipt.put("challenge", grant.challenge)
+                    .put("eventId", grant.eventId)
+                    .put("goDeadlineMs", grant.deadlineMs)
+            }
+            instrumentation.sendStatus(if (grant == null) 2 else 3, Bundle().apply {
+                putString(FINGER_ARG, receipt.toString())
+            })
+            return
         }
 
-        tap(onMain { picturePoints(requireFocusedPicture(false)).first })
+        onMain {
+            requireFocusedPicture(true)
+            if (pointer.stylusCoveredByOverlay()) {
+                val content = activity.findViewById<ViewGroup>(android.R.id.content)
+                val overlay = content.descendants.filterIsInstance<DebugOverlayView>().single()
+                check(session.snapshot().showDebugOverlay && overlay.isShown)
+                session.handle(SessionAction.SetShowDebugOverlay(false))
+                SessionHost.commit(sessionContext)
+                PictureActivity.refreshIfShowing()
+                requireFocusedPicture(true)
+                check(!session.snapshot().showDebugOverlay && overlay.visibility == View.GONE)
+            }
+        }
+        withPointerDown(PicturePointer.Tool.STYLUS)
+        assertPenTapReport(input, flags = 0x21, pressure = 4095)
+        assertPenTapReport(input, flags = 0x20, pressure = 0)
+        assertUibcQuiet(peer, input, "after the stylus tip lift")
+
+        withPointerDown {
+            val downSlot = checkNotNull(readFingerFrame(input, 0x07)) { "No held finger DOWN reached the source" }
+            assertUibcQuiet(peer, input, "while the finger is held with Touch on")
+            setTouchEnabled(false)
+            assertThat(readFingerFrame(input, 0x06)).isEqualTo(downSlot)
+            // The lifted pen is still in range until Touch is disabled.
+            assertPenTapReport(input, flags = 0, pressure = 0)
+        }
+
+        withPointerDown()
         val decoder = SinkConnectionController.decoder
         val framesAtTap = decoder.getDebugStats().framesDecoded
         await("continued playback with Touch off") {
@@ -350,6 +589,16 @@ class SyntheticProjectionDeviceTest {
         assertUibcQuiet(peer, input, "after disabling Touch")
         source.checkServing()
     }
+
+    /** @return The local dispatch bracket and MotionEvent coordinates and times for one sample. */
+    private fun PicturePointer.Dispatch.toReceipt(): JSONObject = JSONObject()
+        .put("generation", generation)
+        .put("windowX", windowX.toDouble())
+        .put("windowY", windowY.toDouble())
+        .put("downTimeUptimeMs", downTimeUptimeMs)
+        .put("eventTimeUptimeMs", eventTimeUptimeMs)
+        .put("beforeBootNs", beforeBootNs)
+        .put("afterBootNs", afterBootNs)
 
     /** @return The slot carrying the expected contact flags, or null for an empty frame. */
     private fun readFingerFrame(input: DataInputStream, expectedFlags: Int? = null): Int? {
@@ -365,10 +614,30 @@ class SyntheticProjectionDeviceTest {
                 check(count == 1 && flags == expectedFlags && payload[2] == 0.toByte() && contactSlot == null) {
                     "Unexpected HIDC contact in slot $slot: count=$count flags=$flags expected=$expectedFlags"
                 }
+                // The Windows finger target is one quarter across and halfway down the 320x240 test picture.
+                val report = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+                assertThat(Point(report.getShort(3).toInt(), report.getShort(5).toInt())).isEqualTo(Point(80, 120))
                 contactSlot = slot
             }
         }
         return contactSlot
+    }
+
+    /**
+     * Checks the next report at the Windows pen target, 75% across the 320x240 picture.
+     * @param input Original HIDC stream after the finger report boundary.
+     * @param flags Expected pen tip and in-range bits.
+     * @param pressure Expected 12-bit tip pressure.
+     */
+    private fun assertPenTapReport(input: DataInputStream, flags: Int, pressure: Int) {
+        val payload = readType2Input(input)
+        assertThat(payload).hasLength(8)
+        val report = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        assertThat(report.get(0).toInt()).isEqualTo(11)
+        assertThat(report.get(1).toInt()).isEqualTo(flags)
+        assertThat(report.getShort(2).toInt()).isEqualTo(240)
+        assertThat(report.getShort(4).toInt()).isEqualTo(120)
+        assertThat(report.getShort(6).toInt()).isEqualTo(pressure)
     }
 
     private fun readType2Input(input: DataInputStream): ByteArray {
@@ -557,5 +826,11 @@ class SyntheticProjectionDeviceTest {
 
     private companion object {
         const val TAG = "MiraxTier1Test"
+        const val FINGER_ARG = "miraxFinger"
+        const val FINGER_SELECTOR = "me.trinitrix.mirax.synthetic.SyntheticProjectionDeviceTest#loopbackPlayback_initiallyOff_liveTouchGate"
+        const val HEX_ID = "([0-9a-f]{32})"
+        const val DEADLINE = "([1-9][0-9]{0,18})"
+        val FINGER_VALUE = Regex("$HEX_ID:(on|armed):$DEADLINE")
+        val GO_VALUE = Regex("GO $HEX_ID $HEX_ID $HEX_ID $DEADLINE")
     }
 }

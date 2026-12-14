@@ -1,0 +1,141 @@
+# Offline transcript controls. No Android or Windows session is started.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$entry = Get-Command "$PSScriptRoot/Invoke-Retained.ps1"
+$sets = @($entry.ParameterSets | Where-Object { 'CheckReceiver' -cin $_.Parameters.Name })
+if ($sets.Count -ne 1 -or 'AppPid' -cin $sets[0].Parameters.Name -or 'InspectInput' -cin $sets[0].Parameters.Name) {
+    throw 'Expected an isolated cold receiver check on Invoke-Retained'
+}
+. "$PSScriptRoot/ReceiverLease.ps1"
+$nonce = 'a' * 32
+$id = "${nonce}:6912:0:10130000000:70000"
+$cls = 'me.trinitrix.mirax.ui.projection.RetainedInputDeviceTest'
+$ready = @"
+INSTRUMENTATION_STATUS: class=$cls
+INSTRUMENTATION_STATUS: current=1
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=1
+INSTRUMENTATION_STATUS: stream=
+${cls}:
+INSTRUMENTATION_STATUS: test=holdRetainedReceiver
+INSTRUMENTATION_STATUS_CODE: 1
+INSTRUMENTATION_STATUS: miraxRetained=READY:$id
+INSTRUMENTATION_STATUS_CODE: 2
+"@
+$ready = $ready.Replace("`r`n","`n") + "`n"
+$acked = $ready + "INSTRUMENTATION_STATUS: miraxRetained=ACKED:$id`nINSTRUMENTATION_STATUS_CODE: 3`n"
+$terminal = @"
+INSTRUMENTATION_STATUS: class=$cls
+INSTRUMENTATION_STATUS: current=1
+INSTRUMENTATION_STATUS: id=AndroidJUnitRunner
+INSTRUMENTATION_STATUS: numtests=1
+INSTRUMENTATION_STATUS: stream=.
+INSTRUMENTATION_STATUS: test=holdRetainedReceiver
+INSTRUMENTATION_STATUS_CODE: 0
+INSTRUMENTATION_RESULT: stream=
+
+Time: 1.23
+
+OK (1 test)
+
+
+INSTRUMENTATION_CODE: -1
+"@
+$finished = $acked + $terminal.Replace("`r`n","`n") + "`n"
+$lease = @{Nonce=$nonce;StartMs=10000L;DeadlineMs=70000L}
+$frame = Get-MiraxReceiverFrame $lease Ready $ready
+if ($frame.AppPid -ne 6912 -or $frame.Identity -cne $id -or $frame.Stem -cne "retained-$nonce-6912-0-10130000000") { throw 'Wrong READY identity' }
+$lease.Frame = $frame
+$null = Get-MiraxReceiverFrame $lease Acked $acked.Replace("`n","`r`n")
+$null = Get-MiraxReceiverFrame $lease Finished $finished
+function Reject($Stage, $Text) {
+    try { $null = Get-MiraxReceiverFrame $lease $Stage $Text }
+    catch { if ($_.Exception.Message -clike 'Receiver:*') { return }; throw }
+    throw "Accepted invalid $Stage transcript"
+}
+Reject Ready $ready.Replace('holdRetainedReceiver','preloadFromIdle')
+Reject Ready $ready.Replace($nonce, ('b' * 32))
+Reject Ready $ready.Replace('10130000000','9999999999')
+Reject Ready $ready.Replace('10130000000','70000000000')
+Reject Ready $ready.Replace('70000','70001')
+Reject Ready $ready.Replace('6912','06912')
+Reject Ready $acked
+Reject Acked $ready
+Reject Acked $acked.Replace('6912','6913')
+Reject Acked $acked.Replace("ACKED:$id", "ACKED:$id".Replace(':0:',':1:'))
+Reject Acked $acked.Replace('CODE: 3','CODE: 0')
+Reject Acked $acked.TrimEnd()
+Reject Acked $finished
+Reject Finished $finished.Replace('CODE: 0','CODE: -2')
+Reject Finished $finished.Replace('OK (1 test)','OK (2 tests)')
+Reject Finished $finished.Replace('INSTRUMENTATION_CODE: -1','INSTRUMENTATION_CODE: 0')
+Reject Finished ($finished + $terminal)
+Write-Host 'Receiver: isolated entry, 3 valid stages, 17 invalid transcripts rejected'
+
+# Inspect the final device command without ever starting adb or creating a marker.
+$lease.Job = @{HasExited=$false}
+$lease.Stderr = @{Length=0}
+$lease.Serial = 'Fixture123'
+$lease.Idle = 'test idle'
+$commands = [Collections.Generic.List[string]]::new()
+function Invoke-MiraxBoundedTool($Guard, $Tool, $Arguments) {
+    if ($Tool -cne 'adb' -or ($Arguments[0..3] -join ' ') -cne '-s Fixture123 shell -n') { throw 'Wrong device query' }
+    $commands.Add($Arguments[4])
+    throw 'Fixture captured'
+}
+foreach ($kind in 'ack','release') {
+    try { Send-MiraxReceiverMarker $lease $kind; throw 'Unexpected dispatch' }
+    catch { if ($_.Exception.Message -cne 'Fixture captured') { throw } }
+}
+if ($commands.Count -ne 2 -or $commands[1].Contains('cat nonce')) { throw 'Wrong leg nonce dependency' }
+foreach ($i in 0,1) {
+    $kind = @('ack','release')[$i]
+    $deadline = @(40,70)[$i]
+    $parts = $commands[$i].Split('run-as me.trinitrix.mirax sh -ec ')
+    if ($parts.Count -ne 2 -or !$parts[0].Contains('/proc/uptime') -or !$parts[0].Contains("-lt $deadline`n") -or
+        $parts[1].Contains('/proc/uptime') -or !$parts[1].Contains(": > $($frame.Stem).$kind'")) {
+        throw 'Expected the clock check in the adb shell and only the private marker under run-as'
+    }
+}
+$lease.Job.HasExited = $true
+try { Send-MiraxReceiverMarker $lease release; throw 'Accepted retired worker' }
+catch { if ($_.Exception.Message -cne 'Receiver: lost runner before release') { throw } }
+Write-Host 'Receiver: ACK and RELEASE deadlines and retired worker guard verified'
+
+# Exercise the same device-side guard at launch, ACK and retirement. Never invoke adb.
+& {
+    function Confirm-MiraxCandidate { @{serial='Fixture123'} }
+    function Out-File {}
+    function Invoke-MiraxInputRead($Guard) {
+        $launcher = "Display: mDisplayId=0 (organized)`nmCurrentFocus=Window{ab12 u0 home/home.Launcher}"
+        $outer = "Display: mDisplayId=1 (organized)`nmCurrentFocus=null`n"
+        $fixture = @'
+am() { echo 0; }
+cmd() { echo 'home/.Launcher'; }
+dumpsys() {
+    case "$*" in
+        power) echo mWakefulness=Awake ;;
+        'window policy') echo 'showing=false inputRestricted=false occluded=false screenState=SCREEN_STATE_ON' ;;
+        wifip2p) printf 'curState=P2pDisabledState\nmGroup null\n' ;;
+        'window displays') printf '%s\n' "$display" ;;
+        *) return 1 ;;
+    esac
+}
+'@
+        $scriptText = "set -ef -o pipefail`ndisplay=`$1`n$fixture`n$($Guard.Idle)".Replace("`r`n","`n")
+        $valid = @($launcher, ($outer + $launcher))
+        $invalid = @($launcher.Replace('u0','u1'), $launcher.Replace('home/','other/'), $launcher.Replace('Id=0','Id=1'),
+            ($outer.Replace('null','Window{ab34 u0 home/home.Launcher}') + $launcher), ($outer.Replace('Id=1','Id=2') + $launcher),
+            ($outer + $outer + $launcher), ($outer.TrimEnd()), ($outer.Replace('null','') + $launcher))
+        foreach ($sample in $valid + $invalid) {
+            & bash --noprofile --norc -c $scriptText fixture $sample
+            if ($LASTEXITCODE -notin 0,1 -or ($LASTEXITCODE -eq 0) -ne ($sample -cin $valid)) {
+                throw "Unexpected cold launcher decision ($LASTEXITCODE): $sample"
+            }
+        }
+        throw 'Guard checked'
+    }
+    try { Invoke-MiraxReceiverCheck @{} fixture; throw 'Unexpected launch' }
+    catch { if ($_.Exception.Message -cne 'Guard checked') { throw } }
+    Write-Host 'Receiver: single and folded home admitted, 8 unowned states rejected'
+}

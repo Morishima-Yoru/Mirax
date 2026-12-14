@@ -1,21 +1,28 @@
 # Bind an already prepared sink to the staged host candidate without changing either.
 function Confirm-MiraxCandidate {
-    [CmdletBinding()]
+    [CmdletBinding(DefaultParameterSetName='Default')]
     param(
         [Parameter(Mandatory)][string]$Serial,
-        [Parameter(Mandatory)][string]$AppPid,
+        [Parameter(ParameterSetName='Default', Mandatory)][string]$AppPid,
         [Parameter(Mandatory)][string]$ExpectedTree,
         [Parameter(Mandatory)][string]$Root,
         [Parameter(Mandatory)][string]$SinkName,
         [Parameter(Mandatory)][string]$ArtifactManifest,
-        [switch]$CustomMode
+        [Parameter(ParameterSetName='Default')][switch]$CustomMode,
+        [Parameter(ParameterSetName='Cold', Mandatory)][switch]$Cold
     )
     $ErrorActionPreference = 'Stop'
     $PSNativeCommandUseErrorActionPreference = $false
     if ($Serial -cnotmatch '\A[A-Za-z0-9]+\z' -or $ExpectedTree -cnotmatch '\A[0-9a-f]{40}\z' -or
-        $AppPid -cnotmatch '\A[1-9][0-9]{0,9}\z' -or [long]$AppPid -gt [int]::MaxValue -or
         [string]::IsNullOrWhiteSpace($SinkName) -or $SinkName -match '\p{Cc}' -or
         [string]::IsNullOrWhiteSpace($Root) -or $Root -match '\p{Cc}') {
+        throw 'Invalid candidate identity input.'
+    }
+    if ($PSCmdlet.ParameterSetName -ceq 'Cold') {
+        if (!$Cold -or $PSBoundParameters.ContainsKey('AppPid') -or $PSBoundParameters.ContainsKey('CustomMode')) {
+            throw 'Invalid candidate identity input.'
+        }
+    } elseif ($AppPid -cnotmatch '\A[1-9][0-9]{0,9}\z' -or [long]$AppPid -gt [int]::MaxValue) {
         throw 'Invalid candidate identity input.'
     }
     if ($ArtifactManifest -match '\p{Cc}' -or ![IO.Path]::IsPathFullyQualified($ArtifactManifest)) {
@@ -91,8 +98,20 @@ function Confirm-MiraxCandidate {
     $appPackage = 'me.trinitrix.mirax'
     $actual = @(Invoke-CandidateQuery adb @adbArgs get-serialno)
     if ($actual.Count -ne 1 -or ![string]::Equals($actual[0], $Serial, [StringComparison]::Ordinal)) { throw 'Unexpected device serial.' }
-    $process = @(Invoke-CandidateQuery adb @adbArgs shell pidof $appPackage)
-    if ($process.Count -ne 1 -or ![string]::Equals($process[0], $AppPid, [StringComparison]::Ordinal)) { throw 'Unexpected application PID.' }
+    if ($Cold) {
+        $processes = @(Invoke-CandidateQuery adb @adbArgs shell ps -A -o NAME)
+        if ($processes.Count -lt 2 -or ![string]::Equals($processes[0].Trim(), 'NAME', [StringComparison]::Ordinal)) {
+            throw 'Unexpected process inventory.'
+        }
+        $names = @($processes[1..($processes.Count - 1)] | ForEach-Object { $_.Trim() })
+        if ($names -cnotcontains 'system_server') { throw 'Unexpected process inventory.' }
+        foreach ($name in $names) {
+            if ($name -cmatch '\Ame\.trinitrix\.mirax(\.test)?(:|$)') { throw 'Unexpected running receiver process.' }
+        }
+    } else {
+        $process = @(Invoke-CandidateQuery adb @adbArgs shell pidof $appPackage)
+        if ($process.Count -ne 1 -or ![string]::Equals($process[0], $AppPid, [StringComparison]::Ordinal)) { throw 'Unexpected application PID.' }
+    }
     $apkDigests = [ordered]@{ $appPackage = $artifactDigests.appSha256; "$appPackage.test" = $artifactDigests.testSha256 }
     $apkPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($package in $apkDigests.Keys) {
@@ -108,6 +127,15 @@ function Confirm-MiraxCandidate {
         }
     }
 
+    if ($Cold) {
+        $standardPath = 'tools/tier2/standard.xml'
+        if (!$observerDigests.Contains($standardPath)) { throw "No SHA-256 for $standardPath." }
+        $remotePrefs = @(Invoke-CandidateQuery adb @adbArgs shell run-as $appPackage sha256sum shared_prefs/mirax_session.xml)
+        $expectedPrefs = "$($observerDigests[$standardPath])  shared_prefs/mirax_session.xml"
+        if ($remotePrefs.Count -ne 1 -or ![string]::Equals($remotePrefs[0], $expectedPrefs, [StringComparison]::Ordinal)) {
+            throw 'Installed prefs SHA-256 mismatch: mirax_session.xml.'
+        }
+    }
     $xmlText = (Invoke-CandidateQuery adb @adbArgs shell run-as $appPackage cat shared_prefs/mirax_session.xml) -join "`n"
     $reader = [Xml.XmlReader]::Create([IO.StringReader]::new($xmlText))
     $prefs = [Xml.XmlDocument]::new()
@@ -137,7 +165,7 @@ function Confirm-MiraxCandidate {
 
     [ordered]@{
         serial = $Serial
-        appPid = [int]$AppPid
+        appPid = if ($Cold) { $null } else { [int]$AppPid }
         tree = $ExpectedTree
         appSha256 = $artifactDigests.appSha256
         testSha256 = $artifactDigests.testSha256

@@ -287,5 +287,148 @@ Test-Fixture 'custom binding rejects altered, extra, or ignored profile values' 
     }
 }
 
+$standardXml = [IO.File]::ReadAllText("$PSScriptRoot/standard.xml")
+$psQuery = 'shell ps -A -o NAME'
+$prefsShaQuery = "shell run-as $pkg sha256sum shared_prefs/mirax_session.xml"
+$coldInputs = @{ Serial=$serial; ExpectedTree=$tree; Root=$root; SinkName=$sink; ArtifactManifest=$manifestPath; Cold=$true }
+
+function New-ColdAdbRows {
+    # ps -A -o NAME header may be padded: "NAME                       ".
+    $rows = $adbRows.Clone()
+    $rows.Remove("shell pidof $pkg")
+    $rows[$psQuery] = @('NAME                       ', 'system_server')
+    $rows[$prefsQuery] = $standardXml -split '\r?\n'
+    $rows[$prefsShaQuery] = "$($hashes['tools/tier2/standard.xml'])  shared_prefs/mirax_session.xml"
+    $rows
+}
+
+Test-Fixture 'cold preflight returns same schema with null PID when receiver is idle and profile matches' {
+    $inputs = $coldInputs.Clone()
+    $adbRows = New-ColdAdbRows
+    $adbRows[$psQuery] = @('NAME                       ', 'init', 'system_server', 'me.trinitrix.mirax.peerprobe', 'me.trinitrix.mirax.other', 'me.trinitrix.mirax2', 'me.trinitrix.mirax.foo', 'xme.trinitrix.mirax')
+    $output = @(Confirm-MiraxCandidate @inputs)
+    Assert-Fact ($output.Count -eq 1 -and $output[0] -is [Collections.Specialized.OrderedDictionary]) 'Wrong cold output shape.'
+    $id = $output[0]
+    Assert-Fact (($id.Keys -join ',') -ceq 'serial,appPid,tree,appSha256,testSha256,helperJarSha256,sinkName,observerSha256') 'Wrong cold schema.'
+    Assert-Fact ($id.serial -ceq $serial -and $null -eq $id.appPid -and $id.Contains('appPid') -and $id.tree -ceq $tree -and
+        $id.sinkName -ceq $sink -and $id.appSha256 -ceq $hashes[$appPath] -and $id.testSha256 -ceq $hashes[$testPath] -and
+        $id.helperJarSha256 -ceq $hashes[$helperPath]) 'Wrong cold values.'
+    Assert-Fact ($id.observerSha256 -is [Collections.Specialized.OrderedDictionary] -and
+        ($id.observerSha256.Keys -join ',') -ceq "$($observerPaths[4]),$($observerPaths[3]),$($observerPaths[0])") 'Wrong cold observer inventory.'
+}
+
+Test-Fixture 'cold rejects any running receiver process but allows similarly named packages' {
+    $inputs = $coldInputs.Clone()
+    $adbRows = New-ColdAdbRows
+    foreach ($bad in @($pkg, "$pkg.test", "${pkg}:foreground", "$pkg.test:foreground", "  $pkg  ", "  $pkg.test  ", "${pkg}:", "$pkg.test:")) {
+        $adbRows[$psQuery] = @('NAME', 'system_server', $bad)
+        Assert-Rejected 'running receiver'
+    }
+    $adbRows[$psQuery] = @('NAME', 'system_server', 'me.trinitrix.mirax.peerprobe', 'me.trinitrix.mirax.other', 'me.trinitrix.mirax2', 'me.trinitrix.mirax.foo', 'xme.trinitrix.mirax')
+    Assert-Fact (@(Confirm-MiraxCandidate @inputs).Count -eq 1) 'Allowed package was rejected.'
+    $failedQuery = $psQuery
+    $exitCode = 1
+    Assert-Rejected 'adb query failed'
+}
+
+Test-Fixture 'cold rejects empty or truncated process inventory' {
+    $inputs = $coldInputs.Clone()
+    $cases = @(
+        @{ Value = $null; Name = 'empty' }, @{ Value = @(); Name = 'empty' }, @{ Value = @('NAME'); Name = 'header-only' },
+        @{ Value = @('NAME', 'init'); Name = 'missing system_server' }, @{ Value = @('name', 'system_server'); Name = 'lowercase header' },
+        @{ Value = @('  PID  ', 'system_server'); Name = 'wrong header' }
+    )
+    foreach ($bad in $cases) {
+        $adbRows = New-ColdAdbRows
+        $adbRows[$psQuery] = $bad.Value
+        Assert-Rejected 'process inventory'
+    }
+    $before = $script:nativeCalls
+    $inputs = $coldInputs.Clone()
+    $inputs.Cold = $false
+    $adbRows = New-ColdAdbRows
+    try {
+        Assert-Rejected 'Invalid candidate identity input'
+        Assert-Fact ($script:nativeCalls -eq $before) 'Explicit false Cold reached a native command.'
+    } finally {
+        $inputs = $coldInputs.Clone()
+        $adbRows = New-ColdAdbRows
+    }
+    $script:observerPaths = @($script:observerPaths | Where-Object { $_ -cne 'tools/tier2/standard.xml' })
+    try {
+        $adbRows = New-ColdAdbRows
+        Assert-Rejected 'No SHA-256 for tools/tier2/standard.xml'
+    } finally {
+        $script:observerPaths = 'tools/tier2/standard.xml', 'tools/tier2/unused.txt', 'tools/tier2/Candidate.Tests.ps1',
+            'tools/tier2/nested/sink_ui.py', 'tools/tier2/Candidate.ps1'
+        $adbRows = New-ColdAdbRows
+    }
+}
+
+Test-Fixture 'cold requires exact standard bytes and standard preferences' {
+    $inputs = $coldInputs.Clone()
+    $adbRows = New-ColdAdbRows
+    $goodSha = "$($hashes[$observerPaths[0]])  shared_prefs/mirax_session.xml"
+    Assert-Fact (@(Confirm-MiraxCandidate @inputs).Count -eq 1) 'Valid cold profile was rejected.'
+    $adbRows[$prefsQuery] = $xml -split "`n"
+    $adbRows[$prefsShaQuery] = "$('0' * 64)  shared_prefs/mirax_session.xml"
+    Assert-Rejected 'SHA-256 mismatch'
+    $lines = ($standardXml -split '\r?\n') -cnotmatch 'name="(touch_enabled|picture_scale)"'
+    $adbRows[$prefsQuery] = $lines
+    $adbRows[$prefsShaQuery] = "$('0' * 64)  shared_prefs/mirax_session.xml"
+    Assert-Rejected 'SHA-256 mismatch'
+    $adbRows[$prefsQuery] = $customXml -split '\r?\n'
+    $adbRows[$prefsShaQuery] = $goodSha
+    Assert-Rejected 'preference: preferred_mode'
+    $adbRows[$prefsQuery] = $standardXml -split '\r?\n'
+    foreach ($badSha in @(
+        "$($hashes[$observerPaths[0]].ToUpperInvariant())  shared_prefs/mirax_session.xml",
+        "$($hashes[$observerPaths[0]]) shared_prefs/mirax_session.xml",
+        "$($hashes[$observerPaths[0]])  shared_prefs/other.xml",
+        @($goodSha, $goodSha)
+    )) {
+        $adbRows[$prefsShaQuery] = $badSha
+        Assert-Rejected 'SHA-256 mismatch'
+    }
+    $failedQuery = $prefsShaQuery
+    $exitCode = 1
+    Assert-Rejected 'adb query failed'
+}
+
+Test-Fixture 'cold reuses candidate tree, serial, and installed hashes' {
+    $inputs = $coldInputs.Clone()
+    $baseRows = New-ColdAdbRows
+    $adbRows = $baseRows.Clone()
+    $adbRows['get-serialno'] = $serial.ToLowerInvariant()
+    Assert-Rejected 'Unexpected device serial'
+    $adbRows = $baseRows.Clone()
+    $adbRows["shell sha256sum $appApk"] = "$($hashes[$testPath])  $appApk"
+    Assert-Rejected 'Installed APK SHA-256 mismatch'
+    $adbRows = $baseRows.Clone()
+    $gitRows = $gitRows.Clone()
+    $gitRows["cat-file -t $tree"] = 'commit'
+    Assert-Rejected 'not a Git tree'
+}
+
+Test-Fixture 'cold is mutually exclusive with PID and custom mode; ordinary keeps mandatory PID' {
+    $command = Get-Command Confirm-MiraxCandidate
+    $appPidAttrs = @($command.Parameters['AppPid'].Attributes)
+    $coldAttr = $command.Parameters['Cold']
+    $customAttrs = @($command.Parameters['CustomMode'].Attributes)
+    # AppPid stays mandatory on the untouched ordinary entry; -Cold never takes a PID or custom profile.
+    Assert-Fact (($appPidAttrs | Where-Object { $_ -is [Management.Automation.ParameterAttribute] -and $_.Mandatory -and $_.ParameterSetName -ceq 'Default' }).Count -eq 1) 'AppPid must be mandatory in Default.'
+    Assert-Fact (($appPidAttrs | Where-Object { $_ -is [Management.Automation.ParameterAttribute] -and $_.ParameterSetName -ceq 'Cold' }).Count -eq 0) 'AppPid must be absent in Cold.'
+    Assert-Fact ($coldAttr.ParameterType -eq [switch]) 'Cold must be a switch.'
+    Assert-Fact ((@($coldAttr.Attributes) | Where-Object { $_ -is [Management.Automation.ParameterAttribute] -and $_.ParameterSetName -ceq 'Cold' -and $_.Mandatory }).Count -eq 1) 'Cold must be mandatory in Cold.'
+    Assert-Fact (($customAttrs | Where-Object { $_ -is [Management.Automation.ParameterAttribute] -and $_.ParameterSetName -ceq 'Cold' }).Count -eq 0) 'CustomMode must be absent in Cold.'
+    Assert-Fact ($command.DefaultParameterSet -ceq 'Default') 'Default set must remain ordinary.'
+    $sets = $command.ParameterSets | Where-Object { $_.Name -ceq 'Cold' }
+    Assert-Fact ($sets.Count -eq 1) 'Cold parameter set must exist once.'
+    $coldNames = @($sets[0].Parameters.Name)
+    Assert-Fact ('AppPid' -cnotin $coldNames) 'AppPid must not resolve in Cold.'
+    Assert-Fact ('CustomMode' -cnotin $coldNames) 'CustomMode must not resolve in Cold.'
+    Assert-Fact ('Cold' -cin $coldNames) 'Cold must resolve in Cold.'
+}
+
 if ($script:failures) { exit 1 }
 exit 0
