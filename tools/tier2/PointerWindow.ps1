@@ -153,6 +153,33 @@ public static class MiraxPointerWindowNative {
 }
 
 public sealed class MiraxPreviewForm : System.Windows.Forms.Form {
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int handle);
+    [DllImport("kernel32.dll")] static extern bool PeekNamedPipe(IntPtr pipe, IntPtr data, uint size,
+        IntPtr read, out uint available, IntPtr remaining);
+
+    // Only after the final read has completed. EOF or unsolicited bytes revoke the handoff.
+    public static bool ParentWaiting() => PeekNamedPipe(GetStdHandle(-10), IntPtr.Zero, 0, IntPtr.Zero,
+        out uint available, IntPtr.Zero) && available == 0;
+
+    // Never wait for the parent's next command on the window thread. One frame per turn.
+    public static System.Threading.Tasks.Task<string> ReadCommand(System.IO.Stream pipe) =>
+        System.Threading.Tasks.Task.Run(() => {
+            var buffer = new byte[704]; // Ten touch digests plus the ARM header and CRLF.
+            int used = 0;
+            while (used < buffer.Length) {
+                int count = pipe.Read(buffer, used, buffer.Length - used);
+                if (count == 0) return null;
+                int lf = Array.IndexOf(buffer, (byte)10, used, count);
+                used += count;
+                if (lf < 0) continue;
+                if (lf != used - 1) return null;
+                if (lf > 0 && buffer[lf - 1] == 13) lf--;
+                for (int i = 0; i < lf; i++) if (buffer[i] < 32 || buffer[i] > 126) return null;
+                return Encoding.ASCII.GetString(buffer, 0, lf);
+            }
+            return null;
+        });
+
     protected override bool ShowWithoutActivation => true;
     protected override System.Windows.Forms.CreateParams CreateParams {
         get {

@@ -320,3 +320,60 @@ function Get-MiraxContactMarker($Contact, $Nonce, [long]$DispatchQpc, $UsedTags)
     $eventId = $Contact.TakeEventId($DispatchQpc)
     if ($eventId) { Get-MiraxInputMarker $Nonce $eventId $UsedTags }
 }
+
+function ConvertFrom-MiraxArmRequest($Line, $Nonce) {
+    if ($Nonce -isnot [string] -or $Nonce -cnotmatch '\A[0-9a-f]{32}\z' -or $Line -isnot [string] -or
+        $Line -cnotmatch "\AARM $Nonce (Touch|Pen) ([1-9][0-9]{0,3}) ([0-9a-f]{64}(?:,[0-9a-f]{64}){0,9})\z") {
+        throw 'Input: invalid ARM frame.'
+    }
+    $kind = $Matches[1]
+    $timeoutMs = [int]$Matches[2]
+    $devices = $Matches[3].Split(',')
+    $count = if ($kind -ceq 'Touch') { 10 } else { 1 }
+    if ($timeoutMs -gt 8000 -or $devices.Length -ne $count -or @($devices | Select-Object -Unique).Count -ne $count) {
+        throw 'Input: invalid ARM timeout or device list.'
+    }
+    return [ordered]@{Kind=$kind;TimeoutMs=$timeoutMs;Devices=$devices}
+}
+
+function New-MiraxArmReceipt($Contact, $Nonce, [IntPtr]$Handle) {
+    if ($Contact -isnot [MiraxPointerContact] -and $Contact -isnot [MiraxPointerContact+Sequence]) {
+        throw 'Input: missing contact observer.'
+    }
+    if ($Nonce -isnot [string] -or $Nonce -cnotmatch '\A[0-9a-f]{32}\z' -or $Handle -eq [IntPtr]::Zero -or
+        $Contact.Down -or $Contact.Up -or $Contact.Failure -or $Contact.Complete) {
+        throw 'Input: no untouched contact arm.'
+    }
+    return [ordered]@{Nonce=$Nonce;Pid=$PID;Hwnd=$Handle.ToInt64();Arm=$Contact.Arm}
+}
+
+function Complete-MiraxArm($Contact, $Nonce, [IntPtr]$Handle, $Line) {
+    $receipt = [ordered]@{Nonce=$null;Pid=$PID;Hwnd=$Handle.ToInt64();Arm=$null;Down=$null;Up=$null;Error=$null;
+        DispatchQpc=$null;Tag=$null;Failure=$null}
+    if ($Nonce -is [string] -and $Nonce -cmatch '\A[0-9a-f]{32}\z') { $receipt.Nonce = $Nonce }
+    if ($Contact -isnot [MiraxPointerContact] -and $Contact -isnot [MiraxPointerContact+Sequence]) {
+        $receipt.Failure = 'missing-observer'
+        return $receipt
+    }
+    $receipt.Arm = $Contact.Arm
+    $receipt.Down = $Contact.Down
+    $receipt.Up = $Contact.Up
+    $receipt.Error = $Contact.Error
+    [long]$dispatchQpc = 0
+    if ($receipt.Nonce -and $receipt.Hwnd -ne 0 -and $Line -is [string] -and
+        $Line -cmatch "\ADISPATCH $Nonce $($receipt.Arm.EventId) ([1-9][0-9]{0,18})\z" -and
+        [long]::TryParse($Matches[1], [ref]$dispatchQpc)) {
+        $receipt.DispatchQpc = $dispatchQpc
+    }
+
+    # Zero still consumes a sealed result when no bound dispatch was received.
+    try { $receipt.Tag = Get-MiraxContactMarker $Contact $receipt.Nonce $dispatchQpc @() }
+    catch { $receipt.Failure = 'marker-error'; return $receipt }
+    if (!$receipt.Tag) {
+        $receipt.Failure = if ($Contact.Failure) { $Contact.Failure }
+        elseif (!$Contact.Complete) { 'unsealed' }
+        elseif (!$dispatchQpc) { 'missing-or-invalid-dispatch' }
+        else { 'dispatch-refused' }
+    }
+    return $receipt
+}

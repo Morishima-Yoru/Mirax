@@ -150,6 +150,7 @@ if ($ReadTopology -or $InputMonitorSha256) {
     . "$PSScriptRoot/PointerWindow.ps1"
     $previousDpi = Initialize-MiraxPointerWindow
 }
+$script:channel = $pipe = $null
 try {
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -166,11 +167,12 @@ if ($InputMonitorSha256) {
     Assert-MiraxIdlePickerBinding $scope $pane $consoleId
     [Console]::WriteLine('READY')
     [Console]::Out.Flush()
-    $pipe = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::ASCII)
-    try {
-        $arm = $pipe.ReadLineAsync()
-        if (!$arm.Wait(8000) -or $arm.Result -cne 'SHOW') { throw 'Preview not armed' }
-    } finally { $pipe.Dispose() }
+    $pipe = [Console]::OpenStandardInput()
+    $script:channel = Open-MiraxPreviewChannel $pipe $Nonce $Seconds
+    if ($script:channel) {
+        if ($OverlaySafe) { throw 'Input: no overlay during contact observation' }
+        Assert-MiraxPreviewPane $scope $pane $consoleId
+    }
 }
 
 function Get-TechName([uint32]$t) {
@@ -377,15 +379,16 @@ $timer.Add_Tick({
         $facts = @{Requested=$false;Reason='hwnd'}
         $first = !$script:state.sampled
         $script:state.sampled = $true
-        $readback = [bool]$script:state.pending
+        $readback = [bool]$script:state.pending -or ($script:channel -and !$first)
+        $checkOutput = {
+            $live = & "$PSScriptRoot/Show-Tier2Pattern.ps1" -ReadTopology
+            $null = Get-MiraxInputScreen $live $script:gdi $script:previewTarget
+        }
         $ready = $script:form.Handle -eq $script:previewHandle -and (Test-MiraxPointerWindow `
             $script:previewHandle $b.X $b.Y $b.Width $b.Height -Facts $facts -First:$first -Readback:$readback `
             -Pane ([IntPtr]$script:pane.ControlCenterHandle) -CheckPane {
                 Assert-MiraxPreviewPane $script:scope $script:pane $script:consoleId
-            } -CheckOutput {
-                $live = & "$PSScriptRoot/Show-Tier2Pattern.ps1" -ReadTopology
-                $null = Get-MiraxInputScreen $live $script:gdi $script:previewTarget
-            } -Activate {
+            } -CheckOutput $checkOutput -Activate {
                 Assert-MiraxCastBookingCurrent $script:scope
                 if ($script:form.Handle -ne $script:previewHandle) { throw 'Preview HWND changed' }
                 [MiraxPointerWindowNative]::SetForegroundWindow($script:previewHandle)
@@ -394,6 +397,34 @@ $timer.Add_Tick({
         $script:state.pending = $first -and $facts.Reason -ceq 'pending'
         if ($script:state.pending) { return }
         if (!$ready) { $script:form.Close(); return }
+        if ($script:channel) {
+            try {
+                Assert-MiraxCastBookingCurrent $script:scope
+                $receipt = Update-MiraxContact $script:channel $script:previewHandle $script:state.tick $script:scope.End {
+                    param($request)
+                    [MiraxPointerContact]::new($script:form, $script:previewHandle, $script:bounds,
+                        $request.Kind, $request.Devices, $request.TimeoutMs)
+                } -CheckResponse {
+                    $script:form.IsHandleCreated -and $script:form.Handle -eq $script:previewHandle -and
+                        (Test-MiraxPointerWindow $script:previewHandle $b.X $b.Y $b.Width $b.Height -Readback -CheckOutput $checkOutput)
+                }
+                if ($receipt) {
+                    if ($receipt.Failure -or !$receipt.Tag) { $script:form.Close(); return }
+                    Assert-MiraxCastBookingCurrent $script:scope
+                    $script:bits = [Convert]::FromHexString($receipt.Tag)
+                    $script:form.Refresh()
+                    [Console]::WriteLine("RESPONSE event=$($receipt.Arm.EventId) tag=$($receipt.Tag) utc=$([DateTime]::UtcNow.ToString('o')) qpc=$([Diagnostics.Stopwatch]::GetTimestamp()) gdi=$($script:gdi)")
+                    $script:state.painted = $true
+                    $script:state.hold = [Diagnostics.Stopwatch]::StartNew()
+                }
+                # Do not label the response as an ordinary emitted tick.
+                if ($script:state.hold -and $script:state.hold.ElapsedMilliseconds -lt 3000) { return }
+            } catch {
+                [Console]::Error.WriteLine("Contact observation stopped: $($_.Exception.GetType().Name)")
+                $script:form.Close()
+                return
+            }
+        }
     }
     $script:state.half++
     if (($script:state.half % 2) -eq 1) {
@@ -432,11 +463,14 @@ try {
 } finally {
     $timer.Stop()
     $timer.Dispose()
-    $form.Dispose()
+    try {
+        if ($script:channel) { $null = Close-MiraxContact $script:channel }
+    } finally { $form.Dispose() }
 }
 Write-Output "SHOW result=END ticks=$($script:state.tick) utc=$([DateTime]::UtcNow.ToString('o'))"
-if ($InputMonitorSha256 -and $script:state.tick -ne $Seconds) { exit 3 }
+if ($InputMonitorSha256 -and ($script:state.tick -ne $Seconds -or ($script:channel -and !$script:state.painted))) { exit 3 }
 } finally {
-    if ($ReadTopology -or $InputMonitorSha256) { Restore-MiraxPointerWindow $previousDpi }
+    try { if ($pipe) { $pipe.Dispose() } }
+    finally { if ($ReadTopology -or $InputMonitorSha256) { Restore-MiraxPointerWindow $previousDpi } }
 }
 exit 0

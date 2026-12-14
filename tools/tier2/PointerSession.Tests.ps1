@@ -1,9 +1,45 @@
 # Fixture only. No host or phone interaction.
+param([switch]$ContactChild, [switch]$LoseWindow)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/Measure-Link.ps1"
 . "$PSScriptRoot/Retained.ps1"
 . "$PSScriptRoot/PointerSession.ps1"
+
+# Exercise the preview's command pipe without creating a window or synthesizing Windows input.
+if ($ContactChild) {
+    . "$PSScriptRoot/PointerContact.Tests.ps1" -FixturesOnly
+    $until = [DateTimeOffset]::UtcNow.AddSeconds(15)
+    $pipe = [Console]::OpenStandardInput()
+    try {
+        [Console]::WriteLine('READY')
+        $channel = Open-MiraxPreviewChannel $pipe $nonce 28
+        [Console]::WriteLine('TICKS 2')
+        $attach = {
+            param($request)
+            $sequence = New-Sequence $request.Kind $request.Devices
+            $sequence | Add-Member ScriptMethod Check {} -Force
+            $sequence | Add-Member ScriptMethod Dispose { $this.Finish($script:arm.AddMilliseconds(20), $script:start + 30) }
+            $sequence
+        }
+        do {
+            try { $reply = Update-MiraxContact $channel ([IntPtr]51) 2 $until $attach -CheckResponse { !$LoseWindow } }
+            catch {
+                if (!$LoseWindow -or $_.Exception.Message -cne 'Input: response target lost') { throw }
+                [Console]::WriteLine('RESPONSE DENIED')
+                return
+            }
+            if ($channel.Contact -and !$channel.Done -and $channel.Pending.IsCompleted -and !$channel.Contact.Down) {
+                Observe $channel.Contact (New-Packet Down $channel.Contact.Arm.Kind)
+                Observe $channel.Contact (New-Packet Up $channel.Contact.Arm.Kind)
+            }
+            if (!$channel.Done) { Start-Sleep -Milliseconds 10 }
+        } until ($channel.Done)
+        if ($reply.Tag) { [Console]::WriteLine("RESPONSE $($reply.Tag)") }
+        if (Update-MiraxContact $channel ([IntPtr]51) 3 $until $attach) { throw 'Duplicate response' }
+    } finally { $pipe.Dispose() }
+    return
+}
 
 function Reject([scriptblock]$Check) {
     try { & $Check } catch { if ($_.Exception.Message -like 'Input:*') { return }; throw }
@@ -237,3 +273,86 @@ Reject { Assert-MiraxPreviewPlacement 'DISPLAY1' $inputBounds $screen $rect }
 $screen.Primary=$true
 Reject { Assert-MiraxPreviewPlacement 'DISPLAY2' $inputBounds $screen $rect }
 '5/5 hidden window placement controls'
+
+& {
+    . "$PSScriptRoot/PointerWindow.ps1"
+    Import-MiraxPointerWindowTypes
+    function Handshake([string]$Text, [int]$Seconds = 28) {
+        $pipe = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($Text))
+        try { Open-MiraxPreviewChannel $pipe ('b'*32) $Seconds } finally { $pipe.Dispose() }
+    }
+    if ($null -ne (Handshake "SHOW`r`n" 3)) { throw 'Passive preview acquired a contact channel' }
+    Reject { Handshake "WATCH $('b'*32)`n" 3 }
+    Reject { Handshake "WATCH $('a'*32)`n" }
+    Reject { Handshake "WATCH $('b'*32)" }
+    Reject { Handshake "WATCH $('b'*32)`nARM`n" }
+    Reject { Handshake "$('X'*800)`n" }
+    Reject { Handshake "SH`0OW`n" 3 }
+    '7/7 exclusive preview pipe controls'
+    foreach ($ticks in 1,2) {
+        $command = "ARM $('b'*32) Pen 8000 $('c'*64)"
+        $watch = @{Pending=[Threading.Tasks.Task]::FromResult($command);Nonce='b'*32;Contact=$null;Done=$false}
+        $until = [DateTimeOffset]::UtcNow.AddSeconds($(if ($ticks -eq 1) { 15 } else { 4 }))
+        Reject { Update-MiraxContact $watch ([IntPtr]51) $ticks $until { throw 'Unsafe attach' } }
+        if (!$watch.Done) { throw 'Reused early or expired command' }
+    }
+    '2/2 insufficient ticks and deadline controls'
+}
+
+. "$PSScriptRoot/PointerMarker.ps1"
+$token = '2c59320e60b94716921deaa57e256fc6'
+function Check-Child([string]$Kind, [string]$Eof = '', [switch]$LoseWindow) {
+    $info = [Diagnostics.ProcessStartInfo]::new("$PSHOME/pwsh.exe")
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $info.StandardInputEncoding = [Text.Encoding]::ASCII
+    foreach ($arg in '-NoProfile','-NonInteractive','-STA','-File',$PSCommandPath,'-ContactChild') { $info.ArgumentList.Add($arg) }
+    if ($LoseWindow) { $info.ArgumentList.Add('-LoseWindow') }
+    $child = [Diagnostics.Process]::Start($info)
+    try {
+        $errors = $child.StandardError.ReadToEndAsync()
+        function Reply {
+            $line = $child.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(12)).GetAwaiter().GetResult()
+            if (!$line) { throw "Child ended early: $($errors.GetAwaiter().GetResult())" }
+            $line
+        }
+        if ((Reply) -cne 'READY') { throw 'Missing ready' }
+        $child.StandardInput.WriteLine("WATCH $token")
+        if ((Reply) -cne 'TICKS 2') { throw 'Watch failed' }
+        $devices = @('a'*64)
+        if ($Kind -ceq 'Touch') { $devices += @(1..9 | ForEach-Object { $_.ToString('x64') }) }
+        $child.StandardInput.WriteLine("ARM $token $Kind 1000 $($devices -join ',')")
+        if ((Reply) -cnotmatch '^ARMED (\{.*\})$') { throw 'Missing ARMED receipt' }
+        $armed = $Matches[1] | ConvertFrom-Json -DateKind String
+        if ($armed.Pid -ne $child.Id -or $armed.Nonce -cne $token -or $armed.Hwnd -ne 51 -or $armed.Arm.Kind -cne $Kind -or
+            $armed.Arm.TimeoutMs -ne 1000 -or $armed.Arm.Qpc -ne 1000000 -or !$armed.Arm.Utc) { throw 'Wrong arm binding' }
+        $id = $armed.Arm.EventId
+        if ($Eof -cne 'before') { $child.StandardInput.WriteLine("DISPATCH $token $id 1000001") }
+        if ($Eof) { $child.StandardInput.Close() }
+        if ((Reply) -cnotmatch '^CONTACT (\{.*\})$') { throw 'Missing contact receipt' }
+        $record = $Matches[1] | ConvertFrom-Json -DateKind String
+        $drain = $child.StandardOutput.ReadToEndAsync()
+        if (!$child.WaitForExit(4000) -or $child.ExitCode -or $errors.Result -or $record.Arm.EventId -cne $id -or
+            $record.Hwnd -ne 51 -or $record.Pid -ne $child.Id -or $record.Nonce -cne $token) { throw 'Lost child identity' }
+        if ($Eof) {
+            if ($drain.Result -or !$record.Failure -or $record.Tag) { throw "EOF $Eof DISPATCH credited a marker" }
+        } elseif ($LoseWindow) {
+            if (!$record.Tag -or $drain.Result.TrimEnd() -cne 'RESPONSE DENIED') { throw 'Painted after foreground loss' }
+        } else {
+            $tag = Get-MiraxInputMarker $token $id @()
+            if ($record.DispatchQpc -ne 1000001 -or $record.Failure -or $record.Down.Id -ne 10 -or $record.Up.Id -ne 10 -or
+                $record.Tag -cne $tag -or $drain.Result.TrimEnd() -cne "RESPONSE $tag") { throw 'Unbound or repeated marker' }
+        }
+        "PASS: $Kind child=$($child.Id) exit=$($child.ExitCode) EOF=$Eof lostWindow=$LoseWindow sealedTag=$($record.Tag)"
+    } finally {
+        try {
+            if (!$child.HasExited) { $child.Kill(); if (!$child.WaitForExit(2000)) { throw 'Fixture retirement failed' } }
+        } finally { $child.Dispose() }
+    }
+}
+Check-Child Touch -LoseWindow
+Check-Child Pen -Eof after
+Check-Child Pen -Eof before
+Check-Child Pen
+Check-Child Touch

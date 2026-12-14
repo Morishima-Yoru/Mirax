@@ -90,6 +90,73 @@ function Assert-MiraxPreviewPane($Booking, $Pane, [int]$SessionId) {
     } catch { throw 'Input: preview no longer has the original foreground Cast pane' }
 }
 
+# The three-tick preview cannot listen, even when given a valid watch nonce.
+function Open-MiraxPreviewChannel([IO.Stream]$Pipe, [string]$Nonce, [int]$Seconds) {
+    $command = [MiraxPreviewForm]::ReadCommand($Pipe)
+    if (!$command.Wait(8000)) { throw 'Input: preview handshake expired' }
+    if ($Seconds -eq 3 -and $command.Result -ceq 'SHOW') { return }
+    if ($Seconds -ne 28 -or $Nonce -cnotmatch '\A[0-9a-f]{32}\z' -or $command.Result -cne "WATCH $Nonce") {
+        throw 'Input: preview not armed'
+    }
+    @{Pipe=$Pipe;Nonce=$Nonce;Pending=[MiraxPreviewForm]::ReadCommand($Pipe);Contact=$null;Done=$false}
+}
+
+# Closing without a dispatch receipt preserves observations but can never authorize a marker.
+function Close-MiraxContact($Channel, $Dispatch = $null) {
+    if (!$Channel -or $Channel.Done) { return }
+    $Channel.Done = $true
+    if (!$Channel.Contact) { return }
+    $Channel.Contact.Dispose()
+    if ($Dispatch -and (!$Channel.Pending.IsCompletedSuccessfully -or ![MiraxPreviewForm]::ParentWaiting())) {
+        $Dispatch = $null
+    }
+    $receipt = Complete-MiraxArm $Channel.Contact $Channel.Nonce $Channel.Handle $Dispatch
+    [Console]::WriteLine('CONTACT ' + ($receipt | ConvertTo-Json -Depth 5 -Compress))
+    return $receipt
+}
+
+# Called on the STA only after this sample verifies the original display and foreground HWND.
+function Update-MiraxContact($Channel, [IntPtr]$Handle, [int]$Ticks, [DateTimeOffset]$Until,
+    [scriptblock]$Attach, [scriptblock]$CheckResponse) {
+    if ($Channel.Done) { return }
+    try {
+        if ([DateTimeOffset]::UtcNow -ge $Until) { throw 'Input: contact window expired' }
+        if (!$Channel.Contact) {
+            if (!$Channel.Pending.IsCompleted) { return }
+            if ($Ticks -lt 2 -or $Handle -eq [IntPtr]::Zero) { throw 'Input: premature contact request' }
+            $request = ConvertFrom-MiraxArmRequest $Channel.Pending.Result $Channel.Nonce
+            if ([DateTimeOffset]::UtcNow.AddMilliseconds($request.TimeoutMs) -ge $Until) { throw 'Input: arm exceeds window' }
+            $Channel.Handle = $Handle
+            $Channel.Contact = & $Attach $request
+            $armed = New-MiraxArmReceipt $Channel.Contact $Channel.Nonce $Handle
+            $Channel.Pending = [MiraxPreviewForm]::ReadCommand($Channel.Pipe)
+            if ($armed.Arm.Utc.AddMilliseconds($armed.Arm.TimeoutMs) -ge $Until -or $Channel.Pending.IsCompleted) {
+                throw 'Input: invalid handoff before ARMED'
+            }
+            [Console]::WriteLine('ARMED ' + ($armed | ConvertTo-Json -Depth 4 -Compress))
+            [Console]::Out.Flush()
+            return
+        }
+        if ($Handle -ne $Channel.Handle) { throw 'Input: contact window changed' }
+        $Channel.Contact.Check()
+        if ($Channel.Contact.Failure) { return Close-MiraxContact $Channel }
+        if (!$Channel.Pending.IsCompleted) { return }
+        $line = $Channel.Pending.Result
+        if ($line -and !$Channel.Contact.Up -and [MiraxPreviewForm]::ParentWaiting()) { return }
+        $receipt = Close-MiraxContact $Channel $line
+        if ($receipt.Tag) {
+            # CONTACT records delivery, not permission to paint after a blocking stdout write.
+            $ready = if ($CheckResponse) { & $CheckResponse }
+            if ($ready -isnot [bool] -or !$ready -or ![MiraxPreviewForm]::ParentWaiting() -or
+                [DateTimeOffset]::UtcNow -ge $Until) { throw 'Input: response target lost' }
+        }
+        return $receipt
+    } catch {
+        $null = Close-MiraxContact $Channel
+        throw
+    }
+}
+
 # A distinct nonce prevents this focus check from ever crediting the later video captures.
 function Start-MiraxPreview($Target, $Guard) {
     $info = [Diagnostics.ProcessStartInfo]::new("$PSHOME/pwsh.exe")

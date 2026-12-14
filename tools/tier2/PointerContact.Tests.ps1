@@ -1,4 +1,5 @@
 # Exercise the observed packet boundary without creating a window or sending input.
+param([switch]$FixturesOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/PointerWindow.ps1"
@@ -47,6 +48,7 @@ function Assert-Reason($Sequence, [string]$Reason) {
         throw "Expected '$Reason'; received '$($Sequence.Failure)' complete=$($Sequence.Complete)."
     }
 }
+if ($FixturesOnly) { return }
 
 foreach ($kind in 'Touch', 'Pen') {
     $sequence = New-Sequence $kind
@@ -220,3 +222,100 @@ foreach ($recordType in [MiraxPointerContact+ArmRecord], [MiraxPointerContact+Sa
 }
 
 Write-Host 'PASS: pinned single compilation, observed tool and coordinates, callback clock order, stale time, terminal flags, overlap and cleanup; no HWND or native input calls'
+
+$handle = [IntPtr]51
+$otherNonce = 'f' * 32
+$touchDevices = @($script:one) + @(1..9 | ForEach-Object { $_.ToString('x64') })
+$qpc = $script:start + 1
+foreach ($kind in 'Touch', 'Pen') {
+    $devices = @($script:one)
+    $ms = 1
+    if ($kind -ceq 'Touch') { $devices = $touchDevices; $ms = 8000 }
+    $request = ConvertFrom-MiraxArmRequest "ARM $nonce $kind $ms $($devices -join ',')" $nonce
+    if (($request.Keys -join ',') -cne 'Kind,TimeoutMs,Devices' -or $request.Kind -cne $kind -or
+        $request.TimeoutMs -isnot [int] -or $request.TimeoutMs -ne $ms -or $request.Devices -isnot [string[]] -or
+        ($request.Devices -join ',') -cne ($devices -join ',')) { throw "Changed $kind ARM request." }
+
+    $sequence = New-Sequence $request.Kind $request.Devices
+    $armed = New-MiraxArmReceipt $sequence $nonce $handle
+    if (($armed.Keys -join ',') -cne 'Nonce,Pid,Hwnd,Arm' -or $armed.Nonce -cne $nonce -or $armed.Pid -ne $PID -or
+        $armed.Hwnd -isnot [long] -or $armed.Hwnd -ne $handle.ToInt64() -or
+        ![object]::ReferenceEquals($armed.Arm, $sequence.Arm)) { throw "Unbound $kind ARMED receipt." }
+
+    Observe $sequence (New-Packet Down $kind)
+    Observe $sequence (New-Packet Up $kind)
+    $sequence.Finish($script:arm.AddMilliseconds(20), $script:start + 30)
+    $dispatch = "DISPATCH $nonce $($armed.Arm.EventId) $qpc"
+    $result = Complete-MiraxArm $sequence $nonce $handle $dispatch
+    if (($result.Keys -join ',') -cne 'Nonce,Pid,Hwnd,Arm,Down,Up,Error,DispatchQpc,Tag,Failure' -or
+        $result.Nonce -cne $nonce -or $result.Pid -ne $armed.Pid -or $result.Hwnd -ne $armed.Hwnd -or
+        ![object]::ReferenceEquals($result.Arm, $armed.Arm) -or ![object]::ReferenceEquals($result.Down, $sequence.Down) -or
+        ![object]::ReferenceEquals($result.Up, $sequence.Up) -or $result.Error -or $result.Failure -or
+        $result.DispatchQpc -isnot [long] -or $result.DispatchQpc -ne $qpc -or
+        $result.Tag -cne (Get-MiraxInputMarker $nonce $armed.Arm.EventId @())) { throw "Unbound $kind CONTACT receipt." }
+    $replay = Complete-MiraxArm $sequence $nonce $handle $dispatch
+    if ($replay.Tag -or !$replay.Failure) { throw "Accepted repeated $kind dispatch." }
+}
+
+$penArm = "ARM $nonce Pen 1 $script:one"
+foreach ($bad in @(
+    $null, "ARM $otherNonce Pen 1 $script:one", "ARM $($nonce.ToUpperInvariant()) Pen 1 $script:one",
+    "ARM $nonce pen 1 $script:one", "ARM $nonce Pen 01 $script:one", "ARM $nonce Pen 0 $script:one",
+    "ARM $nonce Pen 8001 $script:one", "ARM $nonce Pen $([char]0xff11) $script:one",
+    "ARM $nonce Pen 1 $($script:one.ToUpperInvariant())", "ARM $nonce Pen 1 $($script:one.Substring(1))",
+    "ARM $nonce Pen 1 $script:one,$script:two", "ARM $nonce Touch 1 $script:one",
+    "ARM $nonce Touch 1 $(($touchDevices[0..8] + $script:one) -join ',')",
+    " $penArm", "$penArm`n", "$penArm private-fixture-payload"
+)) {
+    try { $null = ConvertFrom-MiraxArmRequest $bad $nonce; throw 'Accepted invalid ARM.' }
+    catch { if ($_.Exception.Message -cnotlike 'Input: *' -or $_.Exception.Message.Contains('private-fixture-payload')) { throw } }
+}
+
+$untouched = New-Sequence
+$partial = New-Sequence
+Observe $partial (New-Packet Down)
+foreach ($invalid in @(
+    { New-MiraxArmReceipt $untouched $nonce ([IntPtr]::Zero) },
+    { New-MiraxArmReceipt $untouched ($nonce.ToUpperInvariant()) $handle },
+    { New-MiraxArmReceipt @{Arm=$untouched.Arm} $nonce $handle },
+    { New-MiraxArmReceipt $partial $nonce $handle },
+    { New-MiraxArmReceipt $sequence $nonce $handle }
+)) {
+    try { $null = & $invalid; throw 'Armed without an untouched live observer.' }
+    catch { if ($_.Exception.Message -cnotlike 'Input: *') { throw } }
+}
+
+foreach ($case in 'stale', 'wrong-id', 'wrong-nonce', 'extra', 'newline', 'leading-zero', 'overflow',
+    'eof', 'at-arm', 'at-down', 'unsealed', 'window-lost') {
+    $sequence = New-Sequence
+    $armed = New-MiraxArmReceipt $sequence $nonce $handle
+    Observe $sequence (New-Packet Down)
+    Observe $sequence (New-Packet Up)
+    if ($case -ceq 'window-lost') { Observe $sequence (New-Packet WindowLost) }
+    if ($case -cne 'unsealed') { $sequence.Finish($script:arm.AddMilliseconds(20), $script:start + 30) }
+    $eventId = $armed.Arm.EventId
+    $good = "DISPATCH $nonce $eventId $qpc"
+    $line = switch ($case) {
+        'stale' { $dispatch }
+        'wrong-id' { "DISPATCH $nonce $('0' * 32) $qpc" }
+        'wrong-nonce' { "DISPATCH $otherNonce $eventId $qpc" }
+        'extra' { "$good private-fixture-payload" }
+        'newline' { "$good`n" }
+        'leading-zero' { "DISPATCH $nonce $eventId 0$qpc" }
+        'overflow' { "DISPATCH $nonce $eventId 9223372036854775808" }
+        'eof' { $null }
+        'at-arm' { "DISPATCH $nonce $eventId $($sequence.Arm.Qpc)" }
+        'at-down' { "DISPATCH $nonce $eventId $($sequence.Down.PerformanceCount)" }
+        default { $good }
+    }
+    $result = Complete-MiraxArm $sequence $nonce $handle $line
+    if ($result.Tag -or !$result.Failure -or $result.Failure.Contains('private-fixture-payload')) {
+        throw "Unsafe terminal receipt for $case."
+    }
+    if ($case -ceq 'window-lost' -and ($result.Failure -cne 'window-lost' -or
+        ![object]::ReferenceEquals($result.Error, $sequence.Error))) { throw 'Lost window failure evidence.' }
+    if ($case -cne 'unsealed' -and (Complete-MiraxArm $sequence $nonce $handle $good).Tag) {
+        throw "Credited replacement dispatch after $case."
+    }
+}
+Write-Host 'PASS: Touch and Pen ARM and CONTACT evidence, exact framing, replay refusal and sealed-result consumption'
