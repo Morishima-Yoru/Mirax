@@ -180,7 +180,7 @@ function Get-MiraxInputScreen([string[]]$Topology, [string]$Screen, $Previous = 
 }
 
 # Only the original Off repair may spend the last 45 seconds of the leg.
-function Get-MiraxInputWait($Guard) {
+function Get-MiraxInputWait($Guard, [ValidateSet('8000','14000')][int]$CapMs = 8000) {
     $wall = ($Guard.EndUtc - [DateTimeOffset]::UtcNow).TotalMilliseconds
     $remaining = [Math]::Min($wall, [double]($Guard.BudgetMs - $Guard.Clock.ElapsedMilliseconds))
     if (!$Guard.Restoring) { $remaining -= 45000 }
@@ -189,7 +189,7 @@ function Get-MiraxInputWait($Guard) {
         $remaining = [Math]::Min($remaining - 2000, $Guard.HandoffUntilMs - $Guard.Clock.ElapsedMilliseconds)
     }
     if ($Guard['Overlay']) { $remaining = [Math]::Min($remaining, 54000.0 - $Guard.Watch.ElapsedMilliseconds) }
-    return [int][Math]::Floor([Math]::Clamp($remaining, 0.0, 8000.0))
+    return [int][Math]::Floor([Math]::Clamp($remaining, 0.0, [double]$CapMs))
 }
 
 function Start-MiraxInputRead([ValidateSet('pwsh','adb')]$Tool, [string[]]$Arguments) {

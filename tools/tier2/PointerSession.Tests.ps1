@@ -217,7 +217,7 @@ Reject { Assert-MiraxInputRoutes $target @() $initial $enabled }
     $guard.Connection = $original
     $checks = [Collections.Generic.List[string]]::new()
     $cases = 'lost','late','blocked','replaced','swapped','partial','primary','contacts','expired','unavailable','tight','leg-tight','malformed','competing','started'
-    foreach ($case in @('bad-ready') + $cases) {
+    foreach ($case in @('bad-ready','ready-timeout','short-ready','wall-ready') + $cases) {
         [MiraxCastShortcut]::Other = [IntPtr]::Zero
         $guard.WindowStarted=$guard.WindowRetired=$false
         $guard.Failure=$null
@@ -227,6 +227,20 @@ Reject { Assert-MiraxInputRoutes $target @() $initial $enabled }
         $worker = [pscustomobject]@{HasExited=$false;Disposed=$false;Waits=[Collections.Generic.List[int]]::new();
             StandardInput=[IO.StringWriter]::new();StandardOutput=[IO.StringReader]::new($ready);
             StandardError=[IO.StringReader]::new('')}
+        $guard.EndUtc = [DateTimeOffset]::UtcNow.AddSeconds(90)
+        if ($case -in 'started','ready-timeout','short-ready','wall-ready') {
+            if ($case -eq 'short-ready') { $guard.BudgetMs = 54000 }
+            if ($case -eq 'wall-ready') { $guard.EndUtc = [DateTimeOffset]::UtcNow.AddSeconds(54) }
+            $startup = [pscustomobject]@{Result='READY';Delay=if ($case -eq 'ready-timeout') { 12001 } else { 9633 }}
+            $startup | Add-Member ScriptMethod Wait {
+                param($ms)
+                if ($ms -gt 12000 -or ($case -in 'short-ready','wall-ready' -and $ms -gt 7000)) { throw "Unsafe READY budget: $ms" }
+                $guard.Clock.ElapsedMilliseconds += [Math]::Min($ms,$this.Delay)
+                if ($case -eq 'started' -and $ms -lt $this.Delay) { throw "Cold READY rejected at $ms ms" }
+                return $ms -ge $this.Delay
+            }
+            $worker.StandardOutput | Add-Member ScriptMethod ReadLineAsync { $startup } -Force
+        }
         $worker | Add-Member ScriptMethod WaitForExit { param($ms) $this.Waits.Add($ms); $this.HasExited }
         $worker | Add-Member ScriptMethod Kill { $this.HasExited=$true }
         $worker | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
@@ -261,7 +275,7 @@ Reject { Assert-MiraxInputRoutes $target @() $initial $enabled }
     $guard.BudgetMs=49000
     Reject { Invoke-MiraxPointerPreview $guard $target 'fixture' {} }
 }
-'18/18 bounded preview and digitizer handoff controls'
+'21/21 bounded preview and digitizer handoff controls'
 
 $rect = [Drawing.Rectangle]::new(-1280,-20,1280,720)
 $screen = [pscustomobject]@{Primary=$false;DeviceName='DISPLAY2';Bounds=$rect}

@@ -193,9 +193,11 @@ function Invoke-MiraxPointerPreview($Guard, $Target, $Dir, [scriptblock]$CheckLi
     if (!$CheckLink -or $Guard.Restoring -or !$Guard.Attempted -or $Guard.WindowStarted -or $Guard.Failure -or $Guard.Lost -or
         $Target.Screen -cnotmatch '^\\\\\.\\DISPLAY[0-9]+$' -or $Target.MonitorSha256 -cnotmatch '^[a-f0-9]{64}$' -or
         (Get-MiraxInputWait $Guard) -lt 8000) { throw 'Input: no bound preview window' }
+    # Cold UIA and C# initialization may exceed six seconds before the child can accept SHOW.
+    $phaseMs = 14000
     $watch = [Diagnostics.Stopwatch]::StartNew()
     function PreviewTime([int]$Reserve = 2000) {
-        $left = [Math]::Min([long](Get-MiraxInputWait $Guard), 8000 - $watch.ElapsedMilliseconds)
+        $left = [Math]::Min([long](Get-MiraxInputWait $Guard -CapMs $phaseMs), $phaseMs - $watch.ElapsedMilliseconds)
         [int][Math]::Max(0L, $left - $Reserve)
     }
     $stdout = $stderr = $null
@@ -206,6 +208,7 @@ function Invoke-MiraxPointerPreview($Guard, $Target, $Dir, [scriptblock]$CheckLi
         if (!$ready.Wait((PreviewTime)) -or $ready.Result -cne 'READY' -or !(PreviewTime)) { throw 'Input: preview not ready' }
         $stdout = $job.StandardOutput.ReadToEndAsync()
         # The child waits eight seconds for SHOW after READY. Reserve the last two for retirement.
+        $phaseMs = 8000
         $watch.Restart()
         $handoffEnd = $Guard.Clock.ElapsedMilliseconds + 6000
         function HandoffTime {
