@@ -113,7 +113,7 @@ _Avoid_: AdvertisingState, 廣告狀態
 英文代碼術語：`AdvertisingPhase { IDLE, ADVERTISING, BEACON_LISTENING, DENIED }`
 
 **連線歷程**:
-一次完整連線嘗試的固定快照紀錄，包含來源主機、連線起訖時間、成功與否、協商參數與診斷日誌，最多保留 500 筆，持久化儲存（DataStore），重啟不遺失。進階設定提供一鍵清除。
+一次完整連線嘗試的固定快照紀錄，包含來源主機、連線起訖時間、成功與否、協商參數與診斷日誌，最多保留 500 筆，持久化儲存（DataStore），重啟不遺失。內部支援 `ClearConnectionHistory`，目前進階設定沒有清除入口。
 _Avoid_: 歷史記錄, LogBuffer
 
 ## E2E 測試與驗證

@@ -28,8 +28,8 @@ Mirax prefers authorized **Shizuku**, then a **root-started helper** (UID 0), th
 
 1. Install and start [Shizuku](https://shizuku.rikka.app/) on the device; enable it via wireless debugging or root as documented there.
 2. Download the latest APK from [GitHub Releases](https://github.com/Morishima-Yoru/Mirax/releases/latest) and sideload it.
-3. Open Mirax and grant Shizuku access when prompted.
-4. Turn on broadcast in Mirax (or use the Quick Settings tile).
+3. Open Mirax. Opening the app does not request Shizuku access. If the receiver is unavailable, tap the broadcast control. In the **Broadcast unavailable** dialog, choose **Open Shizuku authorization** if offered, then allow access for Mirax.
+4. Turn on broadcast in Mirax or use its Quick Settings tile. If no privilege path is available, the tile can request access to a running Shizuku service. If prompted, allow Mirax and turn on broadcast again. Check that Mirax is waiting for a connection.
 5. On Windows, press **Win+K** and select the name shown in Mirax. Choose **Extend** for a second desktop. If Windows mirrors your PC, press **Win+P** and select **Extend**.
 6. For finger or stylus input, allow input from the device in Windows Cast. In Mirax, open the projection control panel, go to settings and turn on **Touch input**. Either switch can block input while the picture keeps playing. Stylus support depends on the device.
 
