@@ -289,3 +289,17 @@ if ((Test-Recovery 'different') -cne 'check-InputOn,InputOn') { throw 'A differe
     if ($message -cne 'Input: adb observation unavailable (exit 1) ') { throw "Empty hint changed: $message" }
 }
 '2/2 failure-hint controls'
+
+# A labelled observation must name its gate; a bad label is rejected before dispatch.
+& {
+    $reader = [pscustomobject]@{HasExited=$true; ExitCode=1;
+        StandardOutput=[IO.StringReader]::new('');StandardError=[IO.StringReader]::new('')}
+    $reader | Add-Member ScriptMethod WaitForExit { param($ms) $true }
+    $reader | Add-Member ScriptMethod Dispose {}
+    function Start-MiraxInputRead { $reader }
+    $budget = @{Restoring=$true;EndUtc=[DateTimeOffset]::UtcNow.AddSeconds(90);Clock=@{ElapsedMilliseconds=0};BudgetMs=180000}
+    $message = try { Invoke-MiraxInputRead $budget adb @('fixture') @(0) ' dashboard-idle'; throw 'Unexpected success' } catch { $_.Exception.Message }
+    if ($message -cne 'Input: adb observation unavailable (exit 1) dashboard-idle ') { throw "No gate label: $message" }
+    try { Invoke-MiraxInputRead $budget adb @('fixture') @(0) 'BAD LABEL!'; throw 'Unexpected success' } catch { if ($_.Exception.Message -cne 'Input: invalid observation label') { throw } }
+}
+'2/2 gate-label controls'

@@ -22,7 +22,7 @@ case "$3" in me.trinitrix.mirax/*) ;; *) exit 1;; esac
         if ($sample.$key -cne $Lease.Dashboard.$key) { throw "Receiver: dashboard $key changed" }
     }
     $query = "set -ef -o pipefail`n$($Lease.DashboardIdle)`ntest `"`$(pidof me.trinitrix.mirax)`" = $($Lease.Frame.AppPid)`necho idle"
-    $result = Invoke-MiraxInputRead $Lease adb @('-s',$Lease.Serial,'shell','-n',$query)
+    $result = Invoke-MiraxInputRead $Lease adb @('-s',$Lease.Serial,'shell','-n',$query) @(0) ' dashboard-idle'
     if ($result -isnot [string] -or $result -cne 'idle') { throw 'Receiver: ambiguous dashboard state' }
     Assert-MiraxLeaseWaiting $Lease
 }

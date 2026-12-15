@@ -203,11 +203,12 @@ function Start-MiraxInputRead([ValidateSet('pwsh','adb')]$Tool, [string[]]$Argum
 }
 
 # Only run read-only sensor queries here, never the picker, a toggle or the shared ADB server.
-function Invoke-MiraxInputRead($Guard, [string]$Tool, [string[]]$Arguments, [int[]]$Accepted = @(0)) {
-    Invoke-MiraxBoundedTool $Guard $Tool $Arguments $Accepted
+function Invoke-MiraxInputRead($Guard, [string]$Tool, [string[]]$Arguments, [int[]]$Accepted = @(0), [string]$Label = '') {
+    Invoke-MiraxBoundedTool $Guard $Tool $Arguments $Accepted $Label
 }
 
-function Invoke-MiraxBoundedTool($Guard, [string]$Tool, [string[]]$Arguments, [int[]]$Accepted = @(0)) {
+function Invoke-MiraxBoundedTool($Guard, [string]$Tool, [string[]]$Arguments, [int[]]$Accepted = @(0), [string]$Label = '') {
+    if ($Label -cnotmatch '\A(| [a-z0-9][a-z0-9-]{0,31})\z') { throw 'Input: invalid observation label' }
     # Charge startup, both waits and worker retirement to one observation window.
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $limit = Get-MiraxInputWait $Guard
@@ -215,20 +216,20 @@ function Invoke-MiraxBoundedTool($Guard, [string]$Tool, [string[]]$Arguments, [i
         $left = [Math]::Min([long](Get-MiraxInputWait $Guard), $limit - $watch.ElapsedMilliseconds)
         return [int][Math]::Max(0L, $left - $Reserve)
     }
-    if (!(Remaining)) { throw [TimeoutException]::new('Input: no observation time') }
+    if (!(Remaining)) { throw [TimeoutException]::new("Input: no observation time$Label") }
     $worker = Start-MiraxInputRead $Tool $Arguments
     try {
         $output = $worker.StandardOutput.ReadToEndAsync()
         $errors = $worker.StandardError.ReadToEndAsync()
         if (!$worker.WaitForExit((Remaining)) -or
             ![Threading.Tasks.Task]::WaitAll(@($output,$errors), (Remaining)) -or
-            !(Remaining)) { throw [TimeoutException]::new("Input: $Tool observation timed out") }
+            !(Remaining)) { throw [TimeoutException]::new("Input: $Tool observation timed out$Label") }
         if ($worker.ExitCode -notin $Accepted -or $errors.Result -or !$output.Result.Trim()) {
             $detail = @($output.Result, $errors.Result | Where-Object { $_ } |
                 ForEach-Object { ($_ -replace '\s+', ' ').Trim() } |
                 Where-Object { $_ } | Select-Object -First 2) -join ' | '
             if ($detail.Length -gt 300) { $detail = $detail.Substring(0, 300) }
-            throw [IO.IOException]::new("Input: $Tool observation unavailable (exit $($worker.ExitCode)) $detail")
+            throw [IO.IOException]::new("Input: $Tool observation unavailable (exit $($worker.ExitCode))$Label $detail")
         }
         return $output.Result.TrimEnd() -split '\r?\n'
     } finally {

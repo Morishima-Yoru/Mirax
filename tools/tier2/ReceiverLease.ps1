@@ -87,7 +87,7 @@ echo {4}.{5}
         $state = $Lease.DashboardIdle
     }
     $command = $command.Replace("`r`n","`n") -f $state,$frame.AppPid,$nonce,$prior,$stem,$Kind,([Math]::Floor($deadline / 1000))
-    $reply = Invoke-MiraxBoundedTool $Lease adb @('-s',$Lease.Serial,'shell','-n',$command)
+    $reply = Invoke-MiraxBoundedTool $Lease adb @('-s',$Lease.Serial,'shell','-n',$command) @(0) " marker-$Kind"
     if ($reply -isnot [string] -or $reply -cne "$stem.$Kind") { throw "Receiver: unconfirmed $Kind" }
     "$([DateTimeOffset]::UtcNow.ToString('o')) $reply" >> "$($Lease.Dir)/markers.log"
 }
