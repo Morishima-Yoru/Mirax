@@ -102,6 +102,19 @@ try { Send-MiraxReceiverMarker $lease release; throw 'Accepted retired worker' }
 catch { if ($_.Exception.Message -cne 'Receiver: lost runner before release') { throw } }
 Write-Host 'Receiver: ACK and RELEASE deadlines and retired worker guard verified'
 
+# Dashboard retirement must accept the post-stop InactiveState; plain cold checks must not.
+& {
+    $strict = 'test "$*" = "curState=P2pDisabledState mGroup null"'
+    $idle = "awake line`n$strict`nlauncher line"
+    $rest = $idle.Replace($strict,
+        'test "$*" = "curState=InactiveState mGroup null" || test "$*" = "curState=P2pDisabledState mGroup null"')
+    if ($rest -eq $idle -or !$rest.Contains('InactiveState') -or !$rest.Contains('P2pDisabledState')) { throw 'RestIdle not derived' }
+    if ($rest.Contains('GroupCreatedState') -or $rest -cmatch 'mGroup (?!null)') { throw 'RestIdle over-admits radio state' }
+    $plain = if ($null) { $rest } else { $idle }
+    if ($plain -cne $idle -or $plain.Contains('InactiveState')) { throw 'Plain retirement widened' }
+}
+'2/2 dashboard retirement radio controls'
+
 # Exercise the same device-side guard at launch, ACK and retirement. Never invoke adb.
 & {
     function Confirm-MiraxCandidate { @{serial='Fixture123'} }

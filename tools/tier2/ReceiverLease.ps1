@@ -121,6 +121,9 @@ case "$4" in 'mCurrentFocus=Window{'?*) ;; *) exit 1;; esac
 test "$5" = u0; test "$6" = "$pkg/$cls}"
 '@
     $lease.Idle = $lease.Awake + $idle.Replace("`r`n","`n")
+    $lease.RestIdle = $lease.Idle.Replace(
+        'test "$*" = "curState=P2pDisabledState mGroup null"',
+        'test "$*" = "curState=InactiveState mGroup null" || test "$*" = "curState=P2pDisabledState mGroup null"')
     $absent = @'
 names=$(ps -A -o NAME)
 test "$(printf '%s\n' "$names" | grep -cE '^[[:blank:]]*system_server[[:blank:]]*$')" = 1
@@ -192,8 +195,9 @@ exec am instrument -w -r --user 0 -e class me.trinitrix.mirax.ui.projection.Reta
     } finally { $lease.Stdout.Dispose() }
     Get-MiraxReceiverFrame $lease Finished ([IO.File]::ReadAllText("$Dir/runner.log"))
     $lease.Restoring = $true
-    $retired = "set -ef -o pipefail`n$($lease.Idle)`n$absent`necho retired"
-    $result = Invoke-MiraxInputRead $lease adb @('-s',$serial,'shell','-n',$retired)
+    $rest = if ($PrepareDashboard) { $lease.RestIdle } else { $lease.Idle }
+    $retired = "set -ef -o pipefail`n$rest`n$absent`necho retired"
+    $result = Invoke-MiraxInputRead $lease adb @('-s',$serial,'shell','-n',$retired) @(0) ' pid-retirement'
     if ($result -isnot [string] -or $result -cne 'retired') { throw 'Receiver: PID retirement unconfirmed' }
     "Cold receiver retired: serial=$serial pid=$appPid" | Tee-Object -FilePath "$Dir/retired.log"
     if ($PrepareDashboard -and !$lease.Listening) { throw 'Receiver: listening not confirmed' }
