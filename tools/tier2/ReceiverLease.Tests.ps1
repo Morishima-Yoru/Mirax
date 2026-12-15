@@ -224,7 +224,33 @@ foreach ($fault in '','operator','drift','unconfirmed','lost','terminal','not-li
     'Session','Window','Record','Mode','Angle','Activity') { Test-Dashboard $fault }
 Write-Host 'Receiver: 15 dashboard ownership, dispatch and withdrawal controls'
 
-# A cold status read may take longer than an input grant. Keep the same two seconds for reap.
+# A slow pre-dispatch Assert must not consume the GO dispatch window.
+# Get-MiraxSwitchWait restarts the cycle; the lease term still guards a late leg.
+& {
+    . "$PSScriptRoot/Retained.ps1"
+    . "$PSScriptRoot/Overlay.ps1"
+    . "$PSScriptRoot/ReceiverDashboard.ps1"
+    function New-Cycle([long]$Elapsed) {
+        $cycle = [pscustomobject]@{ElapsedMilliseconds=$Elapsed}
+        $cycle | Add-Member ScriptMethod Restart { $this.ElapsedMilliseconds=0L }
+        return $cycle
+    }
+    # Healthy lease + slow assert (Fold run8: Assert took ~2.25s): full 6000ms.
+    $healthy = @{EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3);BudgetMs=180000L;Clock=@{ElapsedMilliseconds=67700L};Restoring=$false}
+    $slowCycle = New-Cycle 2250L
+    if ((Get-MiraxSwitchWait $healthy $slowCycle) -ne 6000) { throw 'Slow assert consumed the switch window' }
+    if ($slowCycle.ElapsedMilliseconds -ne 0L) { throw 'Switch wait did not restart the cycle' }
+    # Exhausted lease still throws: 45s reserve leaves under 6000ms even on a restarted cycle.
+    $late = @{EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3);BudgetMs=180000L;Clock=@{ElapsedMilliseconds=132900L};Restoring=$false}
+    if ((Get-MiraxSwitchWait $late (New-Cycle 2250L)) -ge 4000) { throw 'Late leg kept switch time' }
+    $lateWalled = @{EndUtc=[DateTimeOffset]::UtcNow.AddSeconds(47);BudgetMs=180000L;Clock=@{ElapsedMilliseconds=40000L};Restoring=$false}
+    if ((Get-MiraxSwitchWait $lateWalled (New-Cycle 2250L)) -ge 4000) { throw 'Walled leg kept switch time' }
+    # Near-boundary lease: reserve leaves just under 6000ms, still throws below 4000ms.
+    $edge = @{EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3);BudgetMs=180000L;Clock=@{ElapsedMilliseconds=129000L};Restoring=$false}
+    if ((Get-MiraxSwitchWait $edge (New-Cycle 2250L)) -ge 6000) { throw 'Edge lease over-admitted' }
+    if ((Get-MiraxSwitchWait $edge (New-Cycle 2250L)) -lt 4000) { throw 'Edge lease under-admitted' }
+}
+Write-Host 'Receiver: production switch wait restarts cycle, 6000ms healthy, under 4000ms late'
 & {
     . "$PSScriptRoot/Retained.ps1"
     . "$PSScriptRoot/InputObserver.ps1"

@@ -226,6 +226,83 @@ try {
     Assert-Equal $r.CornersIntact $false '[crop-outer] clipped outer strip fails intact'
     Assert-Equal $r.CenterColor 'White' '[crop-outer] center stays measurable'
 
+    # ADR 0006: a 320 dpi resting handle overlaps the vertex on a letterboxed 1280x1168 display.
+    $handleFrame = Join-Path $tmp 'handle.png'
+    $frame = [Drawing.Bitmap]::new(1280, 1168)
+    $source = [Drawing.Bitmap]::FromFile($whiteTag)
+    $g = [Drawing.Graphics]::FromImage($frame)
+    $fill = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(144,28,31,38))
+    $stroke = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(31,232,234,237))
+    try {
+        $g.Clear([Drawing.Color]::Black)
+        $g.DrawImageUnscaled($source, 0, 184)
+        $g.FillRectangle($fill, 1264, 144, 16, 112)
+        $g.FillRectangle($stroke, 1264, 144, 2, 112)
+        $g.FillRectangle($stroke, 1264, 144, 16, 2)
+        $g.FillRectangle($stroke, 1264, 254, 16, 2)
+        $frame.Save($handleFrame, [Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+        $fill.Dispose(); $stroke.Dispose(); $g.Dispose(); $source.Dispose(); $frame.Dispose()
+    }
+    $result = Measure-MiraxPicture $handleFrame 1280 720 -Dpi 320
+    Assert-Equal $result.CornersIntact $true 'resting handle blends the green vertex only'
+    Assert-Equal $result.MarkerHex $expectedHex 'handle does not change the bound marker'
+    Assert-Equal (Measure-MiraxPicture $handleFrame 1280 720).CornersIntact $null 'ambiguous blend without density stays unknown'
+    Assert-Equal (Measure-MiraxPicture $handleFrame 1280 720 -Dpi 240).CornersIntact $false 'no unrelated footprint'
+    foreach ($fault in 'missing-vertex','top-crop','right-crop','no-handle','wrong-blend','gap','other-crop') {
+        $damage = Join-Path $tmp "$fault.png"
+        Edit-MiraxCopy $handleFrame $damage {
+            param($canvas)
+            switch ($fault) {
+                'missing-vertex' {
+                    $blackUnderHandle = [Drawing.SolidBrush]::new((New-TestColor 16 18 21))
+                    try { $canvas.FillRectangle($blackUnderHandle, 1271, 227, 7, 7) } finally { $blackUnderHandle.Dispose() }
+                }
+                'top-crop' { $canvas.FillRectangle([Drawing.Brushes]::Black, 1080, 224, 181, 10) }
+                'right-crop' { $canvas.FillRectangle([Drawing.Brushes]::Black, 1264, 256, 16, 88) }
+                'no-handle' { $canvas.FillRectangle([Drawing.Brushes]::Black, 1264, 144, 16, 80) }
+                'wrong-blend' { $canvas.FillRectangle([Drawing.Brushes]::DarkGreen, 1271, 227, 7, 7) }
+                'gap' { $canvas.FillRectangle([Drawing.Brushes]::Black, 1264, 200, 16, 1) }
+                'other-crop' { $canvas.FillRectangle([Drawing.Brushes]::Black, 0, 935, 12, 12) }
+            }
+        }
+        Assert-Equal (Measure-MiraxPicture $damage 1280 720 -Dpi 320).CornersIntact $false "handle rejects $fault"
+        if ($fault -in 'missing-vertex','other-crop') {
+            Assert-Equal (Measure-MiraxPicture $damage 1280 720).CornersIntact $false "clear damage without density: $fault"
+        }
+    }
+
+    # The live reducer must use the density bound to this capture, never a later UI observation.
+    $sample = [IO.Directory]::CreateDirectory("$tmp/sample").FullName
+    $mark = Get-MiraxMarker $nonce 1
+    Edit-MiraxCopy $handleFrame "$sample/phone-1.png" {
+        param($canvas)
+        $canvas.TranslateTransform(0, 184)
+        Paint-MiraxTag $canvas ([Convert]::FromHexString($mark))
+    }
+    @('VERDICT result=CONFIRMED reason=ok screen=second primary=false count=2 clone=no',
+      'SHOW result=START gdi=second bounds=1280,0,1280,720 seconds=28',
+      "MARK tick=1 utc=2026-12-15T21:49:56Z color=White tag=$mark bounds=1280,0,1280,720 gdi=second") > "$sample/pattern.log"
+    $capture = @{Index=1; Screen='second'; Begin='2026-12-15T21:49:56Z'; End='2026-12-15T21:49:57Z'}
+    foreach ($case in 'physical','override','missing','malformed','conflict') {
+        $dir = [IO.Directory]::CreateDirectory("$tmp/density-$case").FullName
+        Copy-Item "$sample/*" -Destination $dir
+        $capture.Density = switch ($case) {
+            'override' { "Physical density: 240`nOverride density: 320" }
+            'missing' { $null }
+            'malformed' { "Physical density: 320`nOverride density: unknown" }
+            default { 'Physical density: 320' }
+        }
+        $capture | ConvertTo-Json -Compress > "$dir/captures.jsonl"
+        if ($case -eq 'conflict') {
+            Copy-Item "$sample/phone-1.png" "$dir/phone-2.png"
+            $other = $capture.Clone(); $other.Index = 2; $other.Density = 'Physical density: 240'
+            $other | ConvertTo-Json -Compress >> "$dir/captures.jsonl"
+        }
+        $expected = if ($case -in 'physical','override') { $true }
+        Assert-Equal (Measure-MiraxCaptures $dir $nonce).CornersIntact $expected "bound density: $case"
+    }
+
     # [crop-inner] genuine shrunk corner, most color left.
     $cropInner = Join-Path $tmp 'crop-inner.png'
     Edit-MiraxCopy $whiteTag $cropInner { param($g) $g.FillRectangle([System.Drawing.Brushes]::Black, 170, 40, 43, 120) }
@@ -304,6 +381,12 @@ try {
     $missing = Join-Path $tmp 'nope.png'
     $err = try { Measure-MiraxPicture -Path $missing -SourceWidth 1280 -SourceHeight 720; 'no-throw' } catch { $_.Exception.Message }
     Assert-Equal $err "Picture file not found: $missing" 'missing file throws'
+
+    # A Fold multi-display warning is not a PNG and must not reach Bitmap.FromFile.
+    $warningFile = Join-Path $tmp 'fold-warning.png'
+    [IO.File]::WriteAllBytes($warningFile, [Text.Encoding]::ASCII.GetBytes('Display 4630947175568309891 (HWC display 0): port=131 pnpId=QCM screenPartStatus=UNSUPPORTED displayName=""'))
+    $err = try { Measure-MiraxPicture -Path $warningFile -SourceWidth 1812 -SourceHeight 2176; 'no-throw' } catch { $_.Exception.Message }
+    Assert-Equal $err "invalid PNG: $warningFile" 'fold warning throws invalid PNG'
 
     if (-not [string]::IsNullOrEmpty($Fixtures)) {
         if (-not (Test-Path -LiteralPath $Fixtures)) {

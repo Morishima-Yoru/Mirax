@@ -124,13 +124,15 @@ $shots = @(
 )
 $seen = Get-MiraxReturnedPattern $nonce $marks $shots
 if ($seen.Advanced -ne $true -or $seen.CornersIntact -ne $false) { throw 'Picture outcomes must be independent' }
+$shots[1].CornersIntact = $null
+if ($null -ne (Get-MiraxReturnedPattern $nonce $marks $shots).CornersIntact) { throw 'Incomplete geometry credited' }
 $shots[1].End = '2026-12-12T14:00:09Z'
 if ($null -ne (Get-MiraxReturnedPattern $nonce $marks $shots).Advanced) { throw 'Credited a future marker' }
 $shots[1].End = '2026-12-12T14:00:11Z'
 $shots[1].Screen = 'other'
 if ($null -ne (Get-MiraxReturnedPattern $nonce $marks $shots).Advanced) { throw 'Credited the wrong screen' }
 if ($null -ne (Get-MiraxReturnedPattern ('1' * 32) $marks $shots).CornersIntact) { throw 'Foreign marks credited' }
-'4/4 source binding controls'
+'5/5 source binding controls'
 
 # The worker ended before either controller could even start dispatch.
 $temp = [IO.Directory]::CreateTempSubdirectory('mirax-lost-')

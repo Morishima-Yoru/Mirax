@@ -112,7 +112,8 @@ function Get-MiraxReturnedPattern($Nonce, $Marks, $Shots) {
         if ($mark -and $mark.Screen -ceq $shot.Screen -and $mark.Utc -le [DateTimeOffset]$shot.End) { $shot }
     })
     $corners = if ($bound.Count) {
-        if ($false -in $bound.CornersIntact) { $false } elseif ($true -in $bound.CornersIntact) { $true }
+        if ($false -in $bound.CornersIntact) { $false }
+        elseif (!$bound.Where({ $null -eq $_.CornersIntact }, 'First').Count) { $true }
     }
     return [ordered]@{
         Advanced=(Test-MiraxProgress $Nonce @($emitted.Values | ForEach-Object { $_.Tick }) $bound.MarkerHex)
@@ -126,11 +127,18 @@ function Measure-MiraxCaptures($Dir, $Nonce, [switch]$OverlaySafe) {
     if ($show.Count -ne 1 -or $show[0] -cnotmatch 'gdi=(\S+) bounds=-?\d+,-?\d+,(\d+),(\d+) ') { return }
     $screen,$width,$height = $Matches[1],$Matches[2],$Matches[3]
     if (!($marks -cmatch ('^VERDICT result=CONFIRMED .* screen=' + [regex]::Escape($screen) + ' primary=false .* clone=no$'))) { return }
-    $shots = @(foreach ($row in Read-MiraxRows "$Dir/captures.jsonl") {
+    $rows = @(Read-MiraxRows "$Dir/captures.jsonl")
+    $dpi = 0
+    # Require one consistent wm density response. An explicit override supersedes physical density.
+    if ($rows.Count -and !$rows.Where({ $_.Density -isnot [string] -or $_.Density -cne $rows[0].Density }, 'First').Count -and
+        $rows[0].Density -cmatch '\APhysical density: (?<dpi>[1-9][0-9]{2})(?:\nOverride density: (?<dpi>[1-9][0-9]{2}))?\z') {
+        $dpi = [int]$Matches['dpi']
+    }
+    $shots = @(foreach ($row in $rows) {
         if ($row.Screen -cne $screen -or $row.Index -notin 1..5 -or [DateTimeOffset]$row.End -lt [DateTimeOffset]$row.Begin) {
             throw 'Unbound picture sample'
         }
-        $pixels = Measure-MiraxPicture -Path "$Dir/phone-$($row.Index).png" -SourceWidth $width -SourceHeight $height -OverlaySafe:$OverlaySafe
+        $pixels = Measure-MiraxPicture -Path "$Dir/phone-$($row.Index).png" -SourceWidth $width -SourceHeight $height -OverlaySafe:$OverlaySafe -Dpi $dpi
         [ordered]@{Index=$row.Index;End=$row.End;Screen=$screen;CornersIntact=$pixels.CornersIntact;
             MarkerHex=$pixels.MarkerHex;CenterColor=$pixels.CenterColor}
     })

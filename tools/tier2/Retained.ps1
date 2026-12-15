@@ -27,6 +27,79 @@ function Get-MiraxDisplay([string]$Display) {
     return $active[0]
 }
 
+# Require the signature and a complete first chunk with the PNG IHDR type and length (13).
+function Get-MiraxPngDimensions([byte[]]$Bytes) {
+    if ($null -eq $Bytes -or $Bytes.Length -lt 33 -or
+        [Convert]::ToHexString($Bytes, 0, 16) -cne '89504E470D0A1A0A0000000D49484452') { return }
+    $width = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($Bytes, 16))
+    $height = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($Bytes, 20))
+    if ($width -le 0 -or $height -le 0) { return }
+    $depths = switch ($Bytes[25]) {
+        0 { 1,2,4,8,16 }
+        3 { 1,2,4,8 }
+        { $_ -in 2,4,6 } { 8,16 }
+    }
+    if ($Bytes[24] -notin $depths -or $Bytes[26] -ne 0 -or $Bytes[27] -ne 0 -or $Bytes[28] -gt 1) { return }
+    # CRC32 covers the 4-byte chunk type and 13-byte payload, not the length.
+    [uint32]$crc = [uint32]::MaxValue
+    for ($i = 12; $i -lt 29; $i++) {
+        $crc = $crc -bxor $Bytes[$i]
+        for ($bit = 0; $bit -lt 8; $bit++) {
+            $crc = if ($crc -band 1) { ($crc -shr 1) -bxor 0xEDB88320u } else { $crc -shr 1 }
+        }
+    }
+    if (($crc -bxor [uint32]::MaxValue).ToString('X8') -cne [Convert]::ToHexString($Bytes, 29, 4)) { return }
+    return @{Width=$width;Height=$height}
+}
+
+function Test-MiraxPngBytes([byte[]]$Bytes) {
+    return $null -ne (Get-MiraxPngDimensions $Bytes)
+}
+
+# File form of the header gate. Open/read failures propagate with their path and reason.
+function Test-MiraxPngFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $header = [byte[]]::new(33)
+        if ($stream.Length -lt $header.Length) { return $false }
+        $stream.ReadExactly($header, 0, $header.Length)
+        return (Test-MiraxPngBytes $header)
+    } finally { $stream.Dispose() }
+}
+
+# Strict-parse dumpsys --display-id lines into SurfaceFlinger ids. Duplicates fail closed.
+function Get-MiraxCaptureDisplayIds([string[]]$DisplayIdLines) {
+    $ids = [Collections.Generic.List[string]]::new()
+    foreach ($rawLine in $DisplayIdLines) {
+        $line = "$rawLine".TrimEnd("`r")
+        if ($line -eq '') { continue }
+        if ($line -cnotmatch '^Display (\d{1,20}) \(HWC display \d+\): .*$') {
+            throw "Capture display: unparsable display-id line: $line"
+        }
+        if ($Matches[1] -in $ids) { throw 'Capture display: duplicate display id' }
+        $ids.Add($Matches[1])
+    }
+    if ($ids.Count -eq 0) { throw 'Capture display: no display ids' }
+    # WriteObject forces a single array output; plain return would enumerate the ids.
+    Write-Output -NoEnumerate $ids.ToArray()
+}
+
+# A single display needs no pin. Multiple ids require definite dimensions for every display.
+function Get-MiraxCaptureDisplayId([string[]]$DisplayIdLines, [int]$BoundWidth, [int]$BoundHeight, [scriptblock]$Probe) {
+    $ids = Get-MiraxCaptureDisplayIds $DisplayIdLines
+    if ($ids.Count -eq 1) { return $null }
+    $matches = @()
+    foreach ($id in $ids) {
+        $dims = & $Probe $id
+        if ($null -eq $dims -or $dims.Width -isnot [int] -or $dims.Height -isnot [int] -or
+            $dims.Width -le 0 -or $dims.Height -le 0) { throw 'Capture display ambiguous or missing' }
+        if ($dims.Width -eq $BoundWidth -and $dims.Height -eq $BoundHeight) { $matches += $id }
+    }
+    if ($matches.Count -ne 1) { throw 'Capture display ambiguous or missing' }
+    return $matches[0]
+}
+
 # User rotation is relative to each device's natural display, not a portrait assumption.
 function Get-MiraxLandscape([string]$Display, [string]$Original) {
     $natural = [regex]::Matches((Get-MiraxDisplay $Display), '\binit=(\d+)x(\d+)\s')
@@ -200,6 +273,68 @@ function Start-MiraxInputRead([ValidateSet('pwsh','adb')]$Tool, [string[]]$Argum
     $info.StandardOutputEncoding = [Text.Encoding]::UTF8
     foreach ($arg in $Arguments) { $info.ArgumentList.Add($arg) }
     [Diagnostics.Process]::Start($info)
+}
+
+# Startup, process exit, pipe drains and retirement share the observation budget.
+function Invoke-MiraxCaptureProbe($Guard, [string]$Serial, [string]$Id, [string]$LogPath) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $limit = Get-MiraxInputWait $Guard
+    function CaptureTime([int]$Reserve = 2000) {
+        $left = [Math]::Min([long](Get-MiraxInputWait $Guard), $limit - $watch.ElapsedMilliseconds)
+        return [int][Math]::Max(0L, $left - $Reserve)
+    }
+    $bytes = [IO.MemoryStream]::new()
+    $worker = $stdout = $stderr = $null
+    $drains = @()
+    try {
+        try {
+            if (!(CaptureTime)) { throw [TimeoutException]::new('Capture display: no probe time') }
+            $worker = Start-MiraxInputRead adb @('-s',$Serial,'exec-out','screencap','-p','-d',$Id)
+            $stdout = $worker.StandardOutput.BaseStream
+            $stderr = $worker.StandardError
+            $drains += $stdout.CopyToAsync($bytes)
+            $stderrTask = $stderr.ReadToEndAsync()
+            $drains += $stderrTask
+            if (!$worker.WaitForExit((CaptureTime))) { throw [TimeoutException]::new('Capture display: probe exit timed out') }
+            if (![Threading.Tasks.Task]::WaitAll($drains, (CaptureTime)) -or !(CaptureTime)) {
+                throw [TimeoutException]::new('Capture display: probe streams did not drain in time')
+            }
+            if ($worker.ExitCode -ne 0 -or $stderrTask.Result) {
+                $detail = ($stderrTask.Result -replace '\s+', ' ').Trim()
+                $detail = $detail.Substring(0, [Math]::Min(300, $detail.Length))
+                throw [IO.IOException]::new("Capture display: probe unavailable (exit $($worker.ExitCode)) $detail")
+            }
+            $count = $bytes.Length
+            $dims = if ($count -ge 33) { Get-MiraxPngDimensions ($bytes.GetBuffer()) }
+            if (!$dims) { throw 'Capture display: probe did not return a valid PNG IHDR' }
+        } finally {
+            try {
+                $limit = [Math]::Min([long]$limit, $watch.ElapsedMilliseconds + 2000L)
+                if ($null -ne $worker -and !$worker.HasExited) {
+                    # Retire this host client, never the shared ADB server.
+                    try { $worker.Kill() } catch { if (!$worker.HasExited) { throw } }
+                    if (!$worker.WaitForExit((CaptureTime 0))) { throw 'Capture display: probe worker retirement unconfirmed' }
+                }
+                if (($drains | Where-Object { !$_.IsCompleted }) -and
+                    ![Threading.Tasks.Task]::WaitAll($drains, (CaptureTime 0))) { throw 'Capture display: probe stream retirement unconfirmed' }
+            } finally {
+                try {
+                    if ($null -ne $stdout) { $stdout.Dispose() }
+                    if ($null -ne $stderr) { $stderr.Dispose() }
+                } finally {
+                    if ($null -ne $worker) { $worker.Dispose() }
+                    $bytes.Dispose()
+                }
+            }
+        }
+    } catch {
+        $detail = ($_.Exception.Message -replace '\s+', ' ').Trim()
+        $detail = $detail.Substring(0, [Math]::Min(300, $detail.Length))
+        "utc=$([DateTimeOffset]::UtcNow.ToString('o')) id=$Id result=error error=$detail" >> $LogPath
+        throw
+    }
+    "utc=$([DateTimeOffset]::UtcNow.ToString('o')) id=$Id result=ok width=$($dims.Width) height=$($dims.Height) bytes=$count" >> $LogPath
+    return $dims
 }
 
 # Only run read-only sensor queries here, never the picker, a toggle or the shared ADB server.

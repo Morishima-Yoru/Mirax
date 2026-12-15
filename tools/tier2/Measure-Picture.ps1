@@ -1,6 +1,8 @@
 # Scalar picture measurement for the retained Tier 2 pattern. No verdicts.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
+# Shared PNG file gate. Measure-Picture.ps1 is also loaded standalone, so load Retained.ps1 here.
+. "$PSScriptRoot/Retained.ps1"
 
 function Test-MiraxRed([System.Drawing.Color]$Color) {
     return ($Color.R -ge 150 -and $Color.G -le 110 -and $Color.B -le 110 -and ($Color.R - $Color.G) -ge 80 -and ($Color.R - $Color.B) -ge 80)
@@ -34,16 +36,56 @@ function Get-MiraxViewport([int]$PhoneWidth, [int]$PhoneHeight, [int]$SourceWidt
     return @{ Scale = $scale; W = $w; H = $h; X = ($PhoneWidth - $w) / 2.0; Y = ($PhoneHeight - $h) / 2.0 }
 }
 
+# ADR 0006: the resting handle can cross the top-right mark on letterboxed displays.
+function Test-MiraxHandleVertex($Image, [int]$Dpi, [int]$X, [int]$Y, [int]$Across, [int]$Below) {
+    function Near($Color, $R, $G, $B) {
+        [Math]::Abs($Color.R - $R) -le 3 -and [Math]::Abs($Color.G - $G) -le 3 -and [Math]::Abs($Color.B - $B) -le 3
+    }
+    # ProjectionControlButton draws #1C1F26 at alpha 144 over the same row as the exposed edge.
+    $transmission = (255 - 144) / 255.0
+    function MatchesFill([int]$Row) {
+        $base = $Image.GetPixel($Across, $Row)
+        Near ($Image.GetPixel($X, $Row)) (16 + $base.R * $transmission) (18 + $base.G * $transmission) (21 + $base.B * $transmission)
+    }
+    if ($Across -lt 0 -or $Across -ge $X -or $Below -le $Y -or $Below -ge $Image.Height -or
+        !(Test-MiraxLime ($Image.GetPixel($Across, $Y))) -or !(Test-MiraxLime ($Image.GetPixel($X, $Below))) -or
+        !(MatchesFill $Y)) { return $false }
+    if ($Dpi -lt 160 -or $Dpi -gt 800) { return $null }
+
+    $strip = [Math]::Floor(8 * $Dpi / 160)
+    $stroke = [Math]::Floor($Dpi / 160)
+    $left = $Image.Width - $strip
+    $top = [Math]::Floor(72 * $Dpi / 160)
+    $bottom = $top + [Math]::Floor(56 * $Dpi / 160)
+    $row = $top + $strip
+    if ($Across -ge $left -or $X -lt $left + $strip / 2 -or $Below -le $bottom -or
+        $Y -le $row -or $Y -ge $bottom - $strip / 2 -or
+        !(Near ($Image.GetPixel($left - 1, $row)) 0 0 0) -or
+        !(Near ($Image.GetPixel($left, $row)) 42 44 47) -or
+        !(Near ($Image.GetPixel($X, $top)) 42 44 47) -or
+        !(Near ($Image.GetPixel($X, $row)) 16 18 21) -or
+        !(Test-MiraxLime ($Image.GetPixel($X, $bottom)))) { return $false }
+
+    # Isolated matching pixels cannot establish an uninterrupted strip over the original vertex.
+    for ($i = $top + $stroke; $i -lt $bottom - $stroke; $i++) {
+        if (!(MatchesFill $i)) { return $false }
+    }
+    return $true
+}
+
 function Measure-MiraxPicture {
     param(
         [Parameter(Mandatory)] [string]$Path,
         [Parameter(Mandatory)] [int]$SourceWidth,
         [Parameter(Mandatory)] [int]$SourceHeight,
-        [switch]$OverlaySafe
+        [switch]$OverlaySafe,
+        [int]$Dpi = 0
     )
     $ErrorActionPreference = 'Stop'
     if (-not (Test-Path -LiteralPath $Path)) { throw "Picture file not found: $Path" }
     if ($SourceWidth -le 0 -or $SourceHeight -le 0) { throw 'Source dimensions must be positive.' }
+    # Reject non-PNG captures before Bitmap reports an opaque out-of-memory error.
+    if (-not (Test-MiraxPngFile $Path)) { throw "invalid PNG: $Path" }
     $bmp = [System.Drawing.Bitmap]::FromFile($Path)
     try {
         $pw = $bmp.Width
@@ -63,6 +105,7 @@ function Measure-MiraxPicture {
 
         # Corners: outer edge, far-end inside on both axes (outside handle), adjacent black.
         $cornersIntact = $true
+        $uncertainHandle = $false
         $cw = [Math]::Max(120, [int]($SourceWidth / 6.0))
         $ch = [Math]::Max(120, [int]($SourceHeight / 6.0))
         $cornerDefs = @(
@@ -102,7 +145,13 @@ function Measure-MiraxPicture {
                 $c = $bmp.GetPixel($xi, $yi)
                 $ok = $false
                 if ($d.Test -ceq 'Red') { $ok = Test-MiraxRed $c }
-                elseif ($d.Test -ceq 'Lime') { $ok = Test-MiraxLime $c }
+                elseif ($d.Test -ceq 'Lime') {
+                    $ok = Test-MiraxLime $c
+                    if (!$ok -and [object]::ReferenceEquals($p, $pts[0])) {
+                        $ok = Test-MiraxHandleVertex $bmp $Dpi $xi $yi ($px1 - $w / 2) ($py0 + $h / 2)
+                        if ($null -eq $ok) { $uncertainHandle = $true; continue }
+                    }
+                }
                 elseif ($d.Test -ceq 'Blue') { $ok = Test-MiraxBlue $c }
                 else { $ok = Test-MiraxYellow $c }
                 if (-not $ok) { $failed = $true; break }
@@ -119,6 +168,8 @@ function Measure-MiraxPicture {
             if ($oob) { $cornersIntact = $null; break }
             if ($cornersIntact -ne $true) { break }
         }
+
+        if ($uncertainHandle -and $cornersIntact) { $cornersIntact = $null }
 
         # Center: majority vote over a grid survives the label text.
         $center = $null

@@ -122,7 +122,7 @@ function Invoke-MiraxOverlayUi($Guard, [string]$Serial, [int]$AppPid, [string]$S
 }
 
 # Keep PNG bytes in memory until both the phone and the pattern are revalidated.
-function Save-MiraxOverlayFrame($Guard, [string]$Serial, $Dir, $Name, [scriptblock]$VerifyLive) {
+function Save-MiraxOverlayFrame($Guard, [string]$Serial, $Dir, $Name, [scriptblock]$VerifyLive, [string]$CaptureDisplayId = $null) {
     function ReadBootSeconds {
         $value = Invoke-MiraxInputRead $Guard adb @('-s',$Serial,'shell','read -r up rest < /proc/uptime && echo "$up"')
         if ($value -isnot [string] -or $value -cnotmatch '^\d{1,9}\.\d{2}$') { throw 'Overlay: missing phone clock' }
@@ -136,7 +136,10 @@ function Save-MiraxOverlayFrame($Guard, [string]$Serial, $Dir, $Name, [scriptblo
     $bytes = [IO.MemoryStream]::new()
     try {
         $drains = @()
-        $reader = Start-MiraxInputRead adb @('-s',$Serial,'exec-out','screencap','-p')
+        # Fold devices need the pinned SurfaceFlinger display, otherwise screencap writes a warning instead of a PNG.
+        $captureArgs = @('-s',$Serial,'exec-out','screencap','-p')
+        if (-not [string]::IsNullOrEmpty($CaptureDisplayId)) { $captureArgs += '-d', $CaptureDisplayId }
+        $reader = Start-MiraxInputRead adb $captureArgs
         try {
             $drains += $reader.StandardOutput.BaseStream.CopyToAsync($bytes)
             $drains += $reader.StandardError.ReadToEndAsync()
@@ -147,7 +150,7 @@ function Save-MiraxOverlayFrame($Guard, [string]$Serial, $Dir, $Name, [scriptblo
         } finally { Close-MiraxOverlayWorker $Guard $cycle $reader $drains }
         & $VerifyLive
         $after = ReadBootSeconds
-        if ($bytes.Length -lt 32 -or [Convert]::ToHexString($bytes.GetBuffer(),0,8) -cne '89504E470D0A1A0A') {
+        if ($bytes.Length -lt 33 -or !(Test-MiraxPngBytes $bytes.GetBuffer())) {
             throw 'Overlay: missing PNG'
         }
         $file = [IO.File]::Open("$Dir/$Name.png",'CreateNew')

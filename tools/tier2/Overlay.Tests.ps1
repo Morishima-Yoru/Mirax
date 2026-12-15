@@ -96,3 +96,49 @@ $check = { $observed.Add('link') }
 & $live
 if (($observed -join ',') -cne 'link,qdc,link,window,qdc,link,window') { throw 'Cold QDC or missing fresh check' }
 '1/1 bound observer startup order'
+
+# Save-MiraxOverlayFrame pins the capture display only when one was resolved.
+& {
+    $guard = @{Overlay=$true;Watch=@{ElapsedMilliseconds=1000};Clock=@{ElapsedMilliseconds=0};BudgetMs=360000;EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(6);Target=@{Screen='fixture'};Hwnd=[IntPtr]::Zero;Pattern=@{Id=1};Window='w';Dpi=240}
+    $cases = @(
+        @{Id='4630947175568309891';ExpectPinned=$true}
+        @{Id=$null;ExpectPinned=$false}
+        @{Id='';ExpectPinned=$false}
+    )
+    foreach ($case in $cases) {
+        $source = [IO.MemoryStream]::new()
+        $bitmap = [Drawing.Bitmap]::new(2, 2)
+        try { $bitmap.Save($source, [Drawing.Imaging.ImageFormat]::Png) } finally { $bitmap.Dispose() }
+        $source.Position = 0
+        $fake = [pscustomobject]@{HasExited=$false;Disposed=$false;ExitCode=0;
+            StandardOutput=@{BaseStream=$source};StandardError=[IO.StringReader]::new('')}
+        $fake | Add-Member ScriptMethod WaitForExit { param($ms) $this.HasExited=$true; $true }
+        $fake | Add-Member ScriptMethod Kill { $this.HasExited=$true }
+        $fake | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+        function Invoke-MiraxInputRead { '443.20' }
+        function Start-MiraxInputRead {
+            param($tool, $argv)
+            $script:seenArgs = @($argv)
+            $fake
+        }
+        $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("mirax-overlay-" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $tmpDir | Out-Null
+        try {
+            Save-MiraxOverlayFrame $guard 'phone' $tmpDir 'fixture' {} -CaptureDisplayId $case.Id
+            if (-not (Test-Path -LiteralPath "$tmpDir/fixture.png")) { throw 'Overlay frame did not save the PNG file' }
+            $saved = [IO.File]::ReadAllBytes("$tmpDir/fixture.png")
+            if (-not (Test-MiraxPngBytes $saved)) { throw 'Saved overlay frame is not a PNG' }
+            $row = Get-Content -LiteralPath "$tmpDir/overlay-captures.jsonl" -Raw | ConvertFrom-Json
+            if ($row.Name -cne 'fixture' -or $row.Screen -cne 'fixture') { throw 'Overlay capture row does not match the frame' }
+            $argsText = $script:seenArgs -join ' '
+            $hasD = ($script:seenArgs -contains '-d')
+            if ($case.ExpectPinned) {
+                if (-not $hasD -or $argsText -notmatch ('-d ' + [regex]::Escape($case.Id))) { throw "Pinned capture missing -d: $argsText" }
+            } elseif ($hasD) { throw "Unpinned capture unexpectedly carries -d: $argsText" }
+        } finally {
+            $source.Dispose()
+            if (Test-Path -LiteralPath $tmpDir) { Remove-Item -Recurse -Force -LiteralPath $tmpDir }
+        }
+    }
+}
+'3/3 overlay capture pinning controls'

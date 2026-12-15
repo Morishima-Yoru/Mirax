@@ -303,3 +303,205 @@ if ((Test-Recovery 'different') -cne 'check-InputOn,InputOn') { throw 'A differe
     try { Invoke-MiraxInputRead $budget adb @('fixture') @(0) 'BAD LABEL!'; throw 'Unexpected success' } catch { if ($_.Exception.Message -cne 'Input: invalid observation label') { throw } }
 }
 '2/2 gate-label controls'
+
+# Production call shape regression: Get-MiraxCaptureDisplayIds returns a bare string[],
+# so callers must not wrap it in @() (which would collapse it to one wrapper element).
+$rawIds = Get-MiraxCaptureDisplayIds @(
+    'Display 4630947175568309891 (HWC display 0): port=131 pnpId=QCM screenPartStatus=UNSUPPORTED displayName=""'
+    'Display 4630946481096930692 (HWC display 3): port=132 pnpId=QCM screenPartStatus=UNSUPPORTED displayName=""'
+)
+if ($rawIds.Count -ne 2 -or $rawIds[0] -cne '4630947175568309891' -or $rawIds[1] -cne '4630946481096930692') { throw 'Bare Fold id list must keep both ids in order' }
+$rawSingle = Get-MiraxCaptureDisplayIds @('Display 0 (HWC display 0): no identification data')
+if ($rawSingle.Count -ne 1 -or $rawSingle[0] -cne '0') { throw 'Bare HA1 id list must contain the single id' }
+'2/2 bare capture-id list controls'
+
+# The two observed single-display formats need no display pin.
+$ha1Line = 'Display 0 (HWC display 0): no identification data'
+$tclLine = 'Display 0 (HWC display 0): no display identification data'
+if ($null -ne (Get-MiraxCaptureDisplayId @($ha1Line) 1812 2176 { throw 'probe must not run for single display' })) { throw 'HA1 single display must return null' }
+if ($null -ne (Get-MiraxCaptureDisplayId @($tclLine) 1812 2176 { throw 'probe must not run for single display' })) { throw 'TCL single display must return null' }
+'2/2 single-display capture-id controls'
+
+# Fold has two SurfaceFlinger ids. The inner and cover sizes independently pin their ids.
+$foldLines = @(
+    'Display 4630947175568309891 (HWC display 0): port=131 pnpId=QCM screenPartStatus=UNSUPPORTED displayName=""'
+    'Display 4630946481096930692 (HWC display 3): port=132 pnpId=QCM screenPartStatus=UNSUPPORTED displayName=""'
+)
+$foldId = '4630947175568309891'
+$probeInner = {
+    param($id)
+    if ($id -ceq $foldId) { return @{Width=1812;Height=2176} }
+    return @{Width=904;Height=2316}
+}
+if ((Get-MiraxCaptureDisplayId $foldLines 1812 2176 $probeInner) -cne $foldId -or
+    (Get-MiraxCaptureDisplayId $foldLines 904 2316 $probeInner) -cne '4630946481096930692') {
+    throw 'Fold resolver picked the wrong display'
+}
+'2/2 fold capture-id controls'
+
+$ambiguous = try { Get-MiraxCaptureDisplayId $foldLines 1812 2176 { return @{Width=1812;Height=2176} }; 'no-throw' } catch { $_.Exception.Message }
+if ($ambiguous -cne 'Capture display ambiguous or missing') { throw "Ambiguous fold displays must throw exactly: $ambiguous" }
+$missingProbe = try { Get-MiraxCaptureDisplayId $foldLines 1812 2176 { return $null }; 'no-throw' } catch { $_.Exception.Message }
+if ($missingProbe -cne 'Capture display ambiguous or missing') { throw "Missing fold probe must throw exactly: $missingProbe" }
+Assert-Rejected { Get-MiraxCaptureDisplayId @() 1812 2176 { return $null } } 'Capture display'
+Assert-Rejected { Get-MiraxCaptureDisplayId @('  garbage line') 1812 2176 { return $null } } 'Capture display'
+Assert-Rejected { Get-MiraxCaptureDisplayId @($foldLines + 'garbage') 1812 2176 { return $null } } 'Capture display'
+'5/5 rejected capture-id controls'
+
+# Report each independent regression in one focused run.
+$captureFailures = [Collections.Generic.List[string]]::new()
+foreach ($fault in 'null','throw','invalid','coerced') {
+    $reason = try {
+        $resolved = Get-MiraxCaptureDisplayId $foldLines 1812 2176 {
+            param($id)
+            if ($id -ceq $foldId) { return @{Width=1812;Height=2176} }
+            switch ($fault) {
+                'null' { return $null }
+                'throw' { throw 'probe boom' }
+                'invalid' { return @{Width=0;Height=2316} }
+                'coerced' { return @{Width='904';Height=2316} }
+            }
+        }
+        "accepted pin $resolved"
+    } catch { $_.Exception.Message }
+    $expected = if ($fault -ceq 'throw') { 'probe boom' } else { 'Capture display ambiguous or missing' }
+    if ($reason -cne $expected) { $captureFailures.Add("Match plus ${fault}: $reason") }
+}
+
+# A repeated id fails closed; it must never collapse to the legacy single-display path.
+$dupMsg = try { Get-MiraxCaptureDisplayId @($foldLines[0], $foldLines[0]) 1812 2176 { return @{Width=1812;Height=2176} }; 'no-throw' } catch { $_.Exception.Message }
+if ($dupMsg -cne 'Capture display: duplicate display id') { throw "Duplicate id must throw: $dupMsg" }
+'1/1 duplicate-id control'
+
+# Exercise only the caller's capture selection and density expressions with fake reads.
+& {
+    $tokens = $parseErrors = $null
+    $leg = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/Invoke-Leg.ps1", [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors) { throw $parseErrors[0] }
+    $assignments = $leg.FindAll({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] }, $true)
+    $idRead = $assignments | Where-Object { $_.Left.Extent.Text -ceq '$displayIdLines' }
+    $select = $leg.Find({ param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -ceq '$captureIds.Count -gt 1'
+    }, $true)
+    $calls = [Collections.Generic.List[string]]::new()
+    $rotationBudget = @{}; $Serial = 'FIXTURE'
+    $display = $fold
+    function Sink { $calls.Add('unbounded-ids'); $foldLines }
+    function DeviceState($budget) {
+        $calls.Add($(if ([object]::ReferenceEquals($budget, $rotationBudget)) { 'bounded-state' } else { 'unbounded-state' }))
+        $display
+    }
+    function Invoke-MiraxInputRead($budget, $tool, $argv) {
+        if (![object]::ReferenceEquals($budget, $rotationBudget) -or $tool -cne 'adb' -or ($argv[0..2] -join ',') -cne '-s,FIXTURE,shell') { throw 'Unbound capture query' }
+        switch ($argv[3]) {
+            'dumpsys SurfaceFlinger --display-id' { $calls.Add('bounded-ids'); $foldLines }
+            'wm density -d 0' { $calls.Add('bounded-density'); 'Physical density: 420'; 'Override density: 480' }
+            default { throw 'Unexpected capture query' }
+        }
+    }
+    function Invoke-MiraxCaptureProbe($budget, $serial, $id) { & $probeInner $id }
+    . ([scriptblock]::Create($idRead.Extent.Text))
+    $captureIds = Get-MiraxCaptureDisplayIds $displayIdLines
+    $pin = [scriptblock]::Create($select.Extent.Text)
+    . $pin
+    if ($captureDisplayId -cne $foldId) { throw 'Unique active size did not pin the inner display' }
+    $display = $display.Replace('cur=1812x2176', 'cur=1812x2176 cur=904x2316')
+    $reason = try { & $pin; 'duplicate cur= accepted' } catch { $_.Exception.Message }
+    if ($reason -cne 'Capture display: no unique bound size') { $captureFailures.Add("Active display size: $reason") }
+    if (($calls -join ',') -cne 'bounded-ids,bounded-state,bounded-state') { $captureFailures.Add("Capture selection reads: $($calls -join ',')") }
+    $densityRead = @($assignments | Where-Object { $_.Left.Extent.Text -ceq '$captureDensity' })
+    if ($densityRead.Count -ne 1 -or (& ([scriptblock]::Create($densityRead[0].Right.Extent.Text))) -cne "Physical density: 420`nOverride density: 480" -or
+        @($calls -ceq 'bounded-density').Count -ne 1) { $captureFailures.Add('Missing single bounded raw capture density read') }
+}
+
+$png = [Convert]::FromHexString('89504E470D0A1A0A0000000D49484452000000010000000108060000001F15C48900000010494441547801010500FAFF000000000000050001647895380000000049454E44AE426082')
+$warningBytes = [Text.Encoding]::ASCII.GetBytes('Display 4630947175568309891 (HWC display 0): port=131 pnpId=QCM screenPartStatus=UNSUPPORTED displayName=""')
+if (!(Test-MiraxPngBytes $png) -or (Test-MiraxPngBytes $null)) { throw 'PNG byte gate positive or null control failed' }
+$badHeaders = [ordered]@{'Warning text'=$warningBytes; 'PNG signature only'=$png[0..7]; 'Truncated IHDR'=$png[0..31]}
+$badHeaders['IHDR size'] = $png.Clone(); $badHeaders['IHDR size'][11] = 12
+$badHeaders['IHDR type'] = $png.Clone(); $badHeaders['IHDR type'][15] = 0x41
+$badHeaders['Zero width'] = $png.Clone(); $badHeaders['Zero width'][19] = 0
+$badHeaders['Out-of-range height'] = $png.Clone(); $badHeaders['Out-of-range height'][20] = 0x80
+$badHeaders['Changed width with stale CRC'] = $png.Clone(); $badHeaders['Changed width with stale CRC'][19] = 2
+# The field vectors carry correct CRCs so the checksum alone cannot reject them.
+$prefix = [Convert]::ToHexString($png, 0, 24)
+$badHeaders['Reserved color type'] = [Convert]::FromHexString($prefix + '08050000000DA06B67')
+$badHeaders['Bit depth invalid for RGBA'] = [Convert]::FromHexString($prefix + '0406000000DAE52988')
+$badHeaders['Unknown compression method'] = [Convert]::FromHexString($prefix + '08060100001ED7AEBE')
+$badHeaders['Unknown filter method'] = [Convert]::FromHexString($prefix + '0806000100060EF5C8')
+$badHeaders['Unknown interlace method'] = [Convert]::FromHexString($prefix + '0806000002F11BA5A5')
+if (!(Test-MiraxPngBytes ([Convert]::FromHexString($prefix + '04030000019A3CE92C')))) { throw 'Valid indexed, interlaced IHDR rejected' }
+
+& {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("mirax-pngfile-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $file = Join-Path $tmp 'fixture.png'
+        if (Test-MiraxPngFile $file) { throw 'Missing file must fail the PNG file gate' }
+        [IO.File]::WriteAllBytes($file, $png)
+        if (!(Test-MiraxPngFile $file)) { throw 'Valid PNG header file must pass the PNG file gate' }
+        foreach ($name in $badHeaders.Keys) {
+            $raw = [byte[]]$badHeaders[$name]
+            if (Test-MiraxPngBytes $raw) { $captureFailures.Add("$name passed the PNG byte gate") }
+            [IO.File]::WriteAllBytes($file, $raw)
+            if (Test-MiraxPngFile $file) { $captureFailures.Add("$name passed the PNG file gate") }
+        }
+
+        $budget = @{Restoring=$true;EndUtc=[DateTimeOffset]::UtcNow.AddSeconds(30);Clock=@{ElapsedMilliseconds=0};BudgetMs=3200}
+        foreach ($fault in 'ok','drain','reap') {
+            $source = [pscustomobject]@{Bytes=$png; Pending=$null}
+            if ($fault -ceq 'drain') { $source.Pending = [Threading.Tasks.TaskCompletionSource[bool]]::new() }
+            $source | Add-Member ScriptMethod CopyToAsync {
+                param($destination)
+                # A valid IHDR prefix appears before EOF, even though stdout is still pending.
+                $destination.Write($this.Bytes, 0, $(if ($this.Pending) { 33 } else { $this.Bytes.Length }))
+                if ($this.Pending) { return $this.Pending.Task }
+                [Threading.Tasks.Task]::CompletedTask
+            }
+            $source | Add-Member ScriptMethod Dispose { if ($this.Pending) { $null = $this.Pending.TrySetCanceled() } }
+            $reader = [pscustomobject]@{HasExited=($fault -cne 'reap');ExitCode=0;Kills=0;Disposed=$false;
+                Waits=[Collections.Generic.List[int]]::new();StandardOutput=@{BaseStream=$source};StandardError=[IO.StringReader]::new('')}
+            $reader | Add-Member ScriptMethod WaitForExit { param($ms) $this.Waits.Add($ms); $this.HasExited }
+            $reader | Add-Member ScriptMethod Kill { $this.Kills++ }
+            $reader | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+            function Start-MiraxInputRead {
+                param($tool,$argv)
+                if ($tool -cne 'adb' -or ($argv -join ',') -cne "-s,FIXTURE,exec-out,screencap,-p,-d,$foldId") { throw 'Unpinned probe dispatch' }
+                $reader
+            }
+            $log = Join-Path $tmp "probe-$fault.log"
+            $dims = $null; $reason = ''
+            try { $dims = Invoke-MiraxCaptureProbe $budget FIXTURE $foldId $log } catch { $reason = $_.Exception.Message }
+            if (!$reader.Disposed -or !$reader.Waits.Count) { throw "Probe fixture did not reach its wait ($fault): $reason" }
+            $detail = (Get-Content -LiteralPath $log -Raw).Trim()
+            switch ($fault) {
+                'ok' {
+                    if ($dims.Width -ne 1 -or $dims.Height -ne 1 -or $detail -notmatch 'result=ok width=1 height=1') { throw "Valid pinned probe failed: $reason $detail" }
+                }
+                'drain' {
+                    if ($null -ne $dims -or $reason -notmatch 'stream.*(did not drain|retirement unconfirmed)' -or
+                        $detail -notmatch 'result=error' -or !$source.Pending.Task.IsCompleted) {
+                        $captureFailures.Add("Stalled stdout not rejected and closed: $reason $detail")
+                    }
+                }
+                'reap' {
+                    if ($null -ne $dims -or $reason -notmatch 'worker retirement unconfirmed' -or $detail -notmatch 'result=error' -or
+                        $reader.Kills -ne 1 -or $reader.Waits.Count -ne 2 -or $reader.Waits[0] -notin 1..1200 -or
+                        $reader.Waits[1] -notin 0..2000 -or ($reader.Waits[0] + $reader.Waits[1]) -gt $budget.BudgetMs) {
+                        $captureFailures.Add("Unreaped worker not rejected within budget: waits=$($reader.Waits -join ',') $reason $detail")
+                    }
+                }
+            }
+        }
+    } finally {
+        Remove-Item -Recurse -Force -LiteralPath $tmp
+    }
+}
+if ($captureFailures.Count) {
+    $captureFailures | ForEach-Object { "FAIL: $_" }
+    throw "$($captureFailures.Count) capture-probe regressions"
+}
+'4/4 match-plus-unknown controls'
+'4/4 capture caller controls'
+'31/31 PNG header byte/file controls'
+'3/3 bounded pinned probe controls'

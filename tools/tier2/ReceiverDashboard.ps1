@@ -27,6 +27,13 @@ case "$3" in me.trinitrix.mirax/*) ;; *) exit 1;; esac
     Assert-MiraxLeaseWaiting $Lease
 }
 
+# The pre-dispatch Assert is a fresh foreground re-verification, not part of the GO
+# dispatch window. Restart the cycle so the 8s cap bounds dispatch/verify only.
+function Get-MiraxSwitchWait($Lease, $Cycle) {
+    $Cycle.Restart()
+    return Get-MiraxOverlayWait $Lease $Cycle
+}
+
 # Only the named switch may get GO, and only after a fresh, independent foreground sample.
 function Invoke-MiraxDashboardStep($Lease, $Name, [ValidateSet('start','ready','stop')]$Step) {
     $serial = $Lease.Serial
@@ -76,7 +83,14 @@ function Invoke-MiraxDashboardStep($Lease, $Name, [ValidateSet('start','ready','
         } else {
             Assert-MiraxDashboard $Lease
             $Lease.Dashboard | ConvertTo-Json | Out-File -NoClobber "$path-owner.json"
-            if ((& $wait) -lt 4000 -or $ui.HasExited) { throw 'Receiver: no switch time' }
+            # Log the Assert consumption before restarting: the restart is the fix,
+            # so the pre-restart elapsed is the value that explains a failure.
+            $points.Add("switch-assert-cycle-ms=$($cycle.ElapsedMilliseconds)")
+            $switchInput = Get-MiraxInputWait $Lease
+            $points.Add("switch-input-wait-ms=$switchInput")
+            $switchWait = Get-MiraxSwitchWait $Lease $cycle
+            $points.Add("switch-wait-ms=$switchWait")
+            if ($switchWait -lt 4000 -or $ui.HasExited) { throw 'Receiver: no switch time' }
             $grant = "GO $Step $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 4000)"
             $null = Wait-MiraxInputObserverTask ($ui.StandardInput.WriteLineAsync($grant)) $wait
             $cycle.Restart()

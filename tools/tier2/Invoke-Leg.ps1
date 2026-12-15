@@ -189,6 +189,24 @@ try {
     $peer = $ips[0].Groups[1].Value
     $script:phase = 'connected'
     & $check
+    # Pin the screencap SurfaceFlinger display once per leg. Multi-display Fold devices warn instead of capturing without it.
+    # Parse ids first: a single display keeps the legacy path and never needs the bound size.
+    $displayIdLines = @(Invoke-MiraxInputRead $rotationBudget adb @('-s',$Serial,'shell','dumpsys SurfaceFlinger --display-id'))
+    $captureIds = Get-MiraxCaptureDisplayIds $displayIdLines
+    $captureDisplayId = $null
+    if ($captureIds.Count -gt 1) {
+        $boundBlock = Get-MiraxDisplay (DeviceState $rotationBudget)
+        $boundSizes = [regex]::Matches($boundBlock, '(?<!\S)cur=(\S*)')
+        if ($boundSizes.Count -ne 1 -or $boundSizes[0].Groups[1].Value -cnotmatch '\A([0-9]+)x([0-9]+)\z') {
+            throw 'Capture display: no unique bound size'
+        }
+        $boundWidth = [int]$Matches[1]; $boundHeight = [int]$Matches[2]
+        if ($boundWidth -le 0 -or $boundHeight -le 0) { throw 'Capture display: bound size invalid' }
+        $captureDisplayId = Get-MiraxCaptureDisplayId $displayIdLines $boundWidth $boundHeight {
+            param($id)
+            Invoke-MiraxCaptureProbe $rotationBudget $Serial $id "$dir/capture-probe.log"
+        }
+    }
     $turn.Picture = & $turn.Read
     if ($turn.Picture.Activity -cne 'Picture' -or $turn.Picture.Session -cne $turn.Original.Session -or
         $turn.Picture.Mode -cne $turn.Original.Mode -or $turn.Picture.Angle -cne $turn.Original.Angle) {
@@ -239,6 +257,8 @@ try {
         Start-Sleep -Milliseconds 200
     } while ([DateTimeOffset]::UtcNow -lt $settle)
     if (!$verified) { throw 'Landscape not verified' }
+    $captureDensity = (Invoke-MiraxInputRead $rotationBudget adb @('-s',$Serial,'shell','wm density -d 0')) -join "`n"
+    if (!$captureDensity) { Write-Warning 'Capture display: missing density observation' }
     if ($InspectInput) {
         $script:phase = 'input-route'
         $guard = @{Count=0;Attempted=$false;Restored=$false;Lost=$false;Restoring=$false;Failure=$null;
@@ -353,9 +373,15 @@ try {
                 $focus = Sink 'dumpsys window displays | grep mCurrentFocus=Window'
                 if ($focus.Contains("`n") -or $focus -notmatch ' u0 me\.trinitrix\.mirax/(me\.trinitrix\.mirax)?\.ui\.projection\.PictureActivity\}') { throw 'Picture lost foreground' }
                 $captureStart = Utc
-                adb -s $Serial exec-out screencap -p > "$dir/phone-$i.png"
+                # Pin the display on multi-display devices; keep single-display captures byte-identical.
+                if ($null -ne $captureDisplayId) {
+                    adb -s $Serial exec-out screencap -p -d $captureDisplayId > "$dir/phone-$i.png"
+                } else {
+                    adb -s $Serial exec-out screencap -p > "$dir/phone-$i.png"
+                }
                 if ($LASTEXITCODE) { throw 'Sink capture failed' }
-                [ordered]@{Index=$i;Begin=$captureStart;End=(Utc);Screen=$screen.DeviceName} | ConvertTo-Json -Compress >> "$dir/captures.jsonl"
+                if (-not (Test-MiraxPngFile "$dir/phone-$i.png")) { throw 'Sink capture invalid PNG' }
+                [ordered]@{Index=$i;Begin=$captureStart;End=(Utc);Screen=$screen.DeviceName;Density=$captureDensity} | ConvertTo-Json -Compress >> "$dir/captures.jsonl"
                 if ($i -eq 2) { Sink 'dumpsys SurfaceFlinger | grep -E "PictureActivity|s_wh:.*d_xywh:"' > "$dir/surface.log" }
                 if ($ObserveOverlay -and $i -eq 5) {
                     $script:phase = 'overlay'
@@ -380,10 +406,10 @@ try {
                         $guard.Dpi = [int]$Matches[1]
                         & $verifyOverlay
                         Invoke-MiraxOverlayUi $guard $Serial $AppPid $SinkName $dir $verifyOverlay {
-                            Save-MiraxOverlayFrame $guard $Serial $dir 'panel-open' $verifyOverlay
+                            Save-MiraxOverlayFrame $guard $Serial $dir 'panel-open' $verifyOverlay -CaptureDisplayId $captureDisplayId
                         }
                         foreach ($index in 1..2) {
-                            Save-MiraxOverlayFrame $guard $Serial $dir "overlay-$index" $verifyOverlay
+                            Save-MiraxOverlayFrame $guard $Serial $dir "overlay-$index" $verifyOverlay -CaptureDisplayId $captureDisplayId
                         }
                     } catch {
                         "utc=$(Utc) incomplete=$($_.Exception.Message)" > "$dir/overlay-error.log"
