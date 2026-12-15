@@ -141,7 +141,7 @@ class HardlineStandbyForegroundView @JvmOverloads constructor(
         addView(statusRow, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(14f)
         })
-        addView(title)
+        addView(title, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(detail, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(6f)
         })
@@ -351,7 +351,7 @@ class HardlineStandbyForegroundView @JvmOverloads constructor(
         }
         val centerTop = (height * 0.47f).toInt() - paddingTop - centerBand.measuredHeight / 2
         placeForeground(centerBand, 0, centerTop)
-        insetLanes = if (viewport.portrait && portraitReceiver) placeInsetLayout(edge) else null
+        insetLanes = placeInsetLayout(edge, viewport.portrait && portraitReceiver)
         if (previous != null || insetLanes != null) applyAmbientOffset()
         controls.avoidForegroundObstacles(listOf(statusRow, title, detail), listOf(headerRow, receiver))
         completeForegroundLayout()
@@ -359,15 +359,17 @@ class HardlineStandbyForegroundView @JvmOverloads constructor(
 
     /**
      * @param edge Normal scene margin in native pixels.
-     * @return The approved two-row layout only if the collided portrait roles still fit.
+     * @param portraitFooter Whether the source layout stacks the receiver above the dock in portrait.
+     * @return Two fitted rows when the source layout collides inside the safe area.
      */
-    private fun placeInsetLayout(edge: Int): InsetLanes? {
+    private fun placeInsetLayout(edge: Int, portraitFooter: Boolean): InsetLanes? {
         if (safeTop == 0 && safeBottom == 0) return null
         val dock = controls.foregroundDockBounds ?: return null
         val band = foregroundLayoutBounds(centerBand)
         val showReceiver = receiver.visibility == VISIBLE
-        if (!Rect.intersects(band, dock) &&
-            !(showReceiver && Rect.intersects(band, foregroundLayoutBounds(receiver)))
+        val primary = if (portraitFooter) band else foregroundLayoutBounds(title)
+        if (!Rect.intersects(primary, dock) &&
+            !(portraitFooter && showReceiver && Rect.intersects(band, foregroundLayoutBounds(receiver)))
         ) return null
         val spare = dock.top - paddingTop - band.height()
         if (spare < 0) return null
