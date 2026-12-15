@@ -197,9 +197,12 @@ class AdvancedAutoStopStepperTest {
                     cutoutRect.left - infoRect.right
                 }
                 val minGapPx = dpPx(activity, 8)
+                // Visible-rect edges land on physical pixels while dp() truncates;
+                // allow 1px rounding slack below the exact margin.
+                val thresholdPx = minGapPx - 1
                 assertWithMessage(
-                    "cutout-info vs cutout horizontal gap=${gapPx}px, need >=${minGapPx}px (8dp)",
-                ).that(gapPx).isAtLeast(minGapPx)
+                    "cutout-info vs cutout horizontal gap=${gapPx}px, need >=${thresholdPx}px (8dp minus 1px rounding)",
+                ).that(gapPx).isAtLeast(thresholdPx)
                 val overlapPx = minOf(cutoutRect.bottom, infoRect.bottom) - maxOf(cutoutRect.top, infoRect.top)
                 assertThat(overlapPx).isGreaterThan(0)
                 val cutoutCenterY = (cutoutRect.top + cutoutRect.bottom) / 2
