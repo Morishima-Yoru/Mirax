@@ -371,6 +371,55 @@ class SessionHostAdvertisingTest {
         assertThat(snapshot.effects).isEmpty()
     }
 
+    @Test
+    fun tileTap_withoutOwner_offerable_emitsRequestEffectThroughCommit() {
+        MiraxSession.shizukuAskedThisProcess = false
+        val session = MiraxSession(
+            SessionSettings(advertisingEnabled = false, provisioningConsumed = true),
+            TestConnectionHistory(),
+        )
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        session.handle(SessionAction.TileTap)
+        val seen = mutableListOf<SessionEffect>()
+        val snapshot = SessionHost.commitAdvertising(
+            session = session,
+            syncAdvertise = { true },
+            applyEffects = { seen += it.effects },
+            publish = {},
+            syncSink = {},
+        )
+        assertThat(seen).contains(SessionEffect.RequestShizukuPermission)
+        assertThat(seen).doesNotContain(SessionEffect.ShowShizukuNotOpenToast)
+        assertThat(snapshot.shouldRequestShizukuPermission).isTrue()
+        assertThat(snapshot.effects).contains(SessionEffect.RequestShizukuPermission)
+    }
+
+    @Test
+    fun setAdvertising_withoutOwner_offerable_emitsRequestEffectThroughCommit() {
+        MiraxSession.shizukuAskedThisProcess = false
+        val session = MiraxSession(
+            SessionSettings(advertisingEnabled = false, provisioningConsumed = true),
+            TestConnectionHistory(),
+        )
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        session.handle(SessionAction.SetAdvertising(true))
+        val seen = mutableListOf<SessionEffect>()
+        val snapshot = SessionHost.commitAdvertising(
+            session = session,
+            syncAdvertise = { true },
+            applyEffects = { seen += it.effects },
+            publish = {},
+            syncSink = {},
+        )
+        assertThat(seen).contains(SessionEffect.RequestShizukuPermission)
+        assertThat(snapshot.advertisingEnabled).isFalse()
+        assertThat(snapshot.shouldRequestShizukuPermission).isTrue()
+    }
+
     private class CalibrationFixture(
         provisioningConsumed: Boolean = true,
         preferredMode: VideoMode? = null,

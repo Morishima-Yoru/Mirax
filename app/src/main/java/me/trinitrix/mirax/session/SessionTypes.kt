@@ -366,6 +366,13 @@ sealed interface SessionEffect {
     data object ShowShizukuNotOpenToast : SessionEffect
 
     /**
+     * Open the Shizuku authorization dialog after an explicit user broadcast
+     * action found Shizuku offerable (service running, unauthorized).
+     * The host calls the platform permission request exactly once per emission.
+     */
+    data object RequestShizukuPermission : SessionEffect
+
+    /**
      * Advertise arm failed: privileged owner did not reach listening.
      * Host shows a short toast; the session already cleared the switch.
      */
@@ -572,10 +579,12 @@ sealed interface SessionAction {
     /**
      * Quick Settings tile click after the host refreshed [PrivilegeReport].
      *
-     * With a WFD owner, toggles advertising. With no owner (gray tile), emits
-     * [SessionEffect.ShowShizukuNotOpenToast] and does not request authorization.
-     * A gray-tile probe that finds Shizuku ready is handled by the host via
-     * [SetAdvertising] `(true)` after the privilege report, not by this action alone.
+     * With a WFD owner, toggles advertising. With no owner (gray tile) and
+     * Shizuku offerable, emits [SessionEffect.RequestShizukuPermission];
+     * otherwise emits [SessionEffect.ShowShizukuNotOpenToast] without
+     * requesting authorization. A gray-tile probe that finds Shizuku ready
+     * is handled by the host via [SetAdvertising] `(true)` after the
+     * privilege report, not by this action alone.
      */
     data object TileTap : SessionAction
 

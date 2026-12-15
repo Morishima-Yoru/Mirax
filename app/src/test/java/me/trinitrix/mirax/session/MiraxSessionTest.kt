@@ -67,27 +67,59 @@ class MiraxSessionTest {
     }
 
     @Test
-    fun openApp_shizukuRunningUnauthorized_requestsPermissionOnce() {
+    fun openApp_neverRequestsShizukuPermission() {
         val session = freshSession()
         session.report(
             PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
         )
         session.handle(SessionAction.OpenApp)
-        assertThat(session.snapshot().shouldRequestShizukuPermission).isTrue()
-
-        session.handle(SessionAction.Retry)
-        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
-
-        session.handle(SessionAction.AutoWait)
         assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
     }
 
     @Test
-    fun openApp_shizukuNotRunning_doesNotRequestPermission() {
+    fun tileTap_withoutOwner_requestsPermissionOnceWhenOfferable() {
         val session = freshSession()
-        session.report(PrivilegeReport())
-        session.handle(SessionAction.OpenApp)
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        session.handle(SessionAction.TileTap)
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isTrue()
+        assertThat(session.snapshot().effects).doesNotContain(SessionEffect.ShowShizukuNotOpenToast)
+
+        session.handle(SessionAction.Retry)
         assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+    }
+
+    @Test
+    fun setAdvertising_withoutOwner_requestsPermissionOnceWhenOfferable() {
+        val session = freshSession()
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        session.handle(SessionAction.SetAdvertising(true))
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isTrue()
+        assertThat(session.snapshot().advertisingEnabled).isFalse()
+    }
+
+    @Test
+    fun broadcastAction_withHelperOwner_neverRequestsPermission() {
+        val session = freshSession()
+        session.report(PrivilegeReport(helperRunning = true))
+        session.handle(SessionAction.TileTap)
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+        session.handle(SessionAction.SetAdvertising(true))
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+    }
+
+    @Test
+    fun setAdvertisingOff_offerableProbe_neverRequestsPermission() {
+        val session = freshSession()
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        session.handle(SessionAction.SetAdvertising(false))
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+        assertThat(session.snapshot().effects).doesNotContain(SessionEffect.RequestShizukuPermission)
     }
 
     @Test
@@ -96,18 +128,18 @@ class MiraxSessionTest {
         first.report(
             PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
         )
-        first.handle(SessionAction.OpenApp)
+        first.handle(SessionAction.TileTap)
         assertThat(first.snapshot().shouldRequestShizukuPermission).isTrue()
         first.handle(SessionAction.Retry)
         assertThat(first.snapshot().shouldRequestShizukuPermission).isFalse()
 
-        // Same process, new session: the dialog already fired once, so later cold
-        // launches skip instead of re-popping and stalling MAIN (batch-only flake).
+        // Same process, new session: the dialog already fired once, so later
+        // user broadcast actions skip instead of re-popping.
         val second = freshSession()
         second.report(
             PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
         )
-        second.handle(SessionAction.OpenApp)
+        second.handle(SessionAction.TileTap)
         assertThat(second.snapshot().shouldRequestShizukuPermission).isFalse()
     }
 
@@ -584,11 +616,23 @@ class MiraxSessionTest {
     }
 
     @Test
-    fun tileTap_withoutOwner_showsShizukuNotOpen_keepsSwitchOff_doesNotRequestPermission() {
+    fun tileTap_withoutOwner_offerable_requestsPermissionInsteadOfToast() {
         val session = freshSession()
         session.report(
             PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
         )
+        session.handle(SessionAction.TileTap)
+        val snap = session.snapshot()
+        assertThat(snap.advertisingEnabled).isFalse()
+        assertThat(snap.phase).isEqualTo(ScreenPhase.FROZEN)
+        assertThat(snap.shouldRequestShizukuPermission).isTrue()
+        assertThat(snap.effects).doesNotContain(SessionEffect.ShowShizukuNotOpenToast)
+    }
+
+    @Test
+    fun tileTap_withoutOwner_unofferable_showsToastWithoutRequest() {
+        val session = freshSession()
+        session.report(PrivilegeReport())
         session.handle(SessionAction.TileTap)
         val snap = session.snapshot()
         assertThat(snap.advertisingEnabled).isFalse()

@@ -180,8 +180,9 @@ object SessionHost {
      * Quick Settings tile click. Refreshes privilege first.
      *
      * Gray tile: probe only — turn advertising on when an owner appears;
-     * otherwise show the shared Shizuku-not-open toast without requesting
-     * authorization. Non-gray: [SessionAction.TileTap] toggles advertising.
+     * otherwise request Shizuku authorization when offerable, else show the
+     * shared Shizuku-not-open toast. Non-gray: [SessionAction.TileTap]
+     * toggles advertising.
      */
     fun onTileClick(context: Context): SessionSnapshot {
         val session = MiraxApp.instance.session
@@ -693,6 +694,10 @@ object SessionHost {
                 context.getString(R.string.shizuku_not_open),
                 Toast.LENGTH_SHORT,
             ).show()
+            consumed = true
+        }
+        if (SessionEffect.RequestShizukuPermission in snapshot.effects) {
+            SessionPlatformBinding.platform.requestShizukuPermission(context)
             consumed = true
         }
         if (SessionEffect.ShowAdvertiseFailedToast in snapshot.effects) {

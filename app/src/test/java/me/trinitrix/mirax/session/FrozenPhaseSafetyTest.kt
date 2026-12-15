@@ -222,12 +222,16 @@ class FrozenPhaseSafetyTest {
         session.handle(SessionAction.OpenApp)
         val frozen = session.snapshot()
         assertThat(frozen.phase).isEqualTo(ScreenPhase.FROZEN)
-        assertThat(frozen.shouldRequestShizukuPermission).isTrue()
+        assertThat(frozen.shouldRequestShizukuPermission).isFalse()
+        assertThat(frozen.canOfferShizukuPermission).isTrue()
         assertThat(frozen.effects).isEmpty()
 
+        session.handle(SessionAction.TileTap)
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isTrue()
+
         session.report(PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = true))
-        session.handle(SessionAction.OpenApp)
-        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+        session.handle(SessionAction.TileTap)
+        assertThat(session.snapshot().canOfferShizukuPermission).isFalse()
     }
 
 }

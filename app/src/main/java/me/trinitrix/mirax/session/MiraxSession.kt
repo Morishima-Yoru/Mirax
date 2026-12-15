@@ -64,9 +64,8 @@ class MiraxSession(
     internal companion object {
         private const val TAG = "MiraxSession"
 
-        // Ask Shizuku once per process: the session is recreated per process but the
-        // dialog re-pops on every cold launch (recreate/relaunch), stalling MAIN and
-        // flaking UI suites. First ask unchanged; later launches skip.
+        // Ask Shizuku at most once per process from explicit user broadcast
+        // actions only; cold launch never asks. Later actions skip.
         @Volatile
         internal var shizukuAskedThisProcess: Boolean = false
 
@@ -419,18 +418,10 @@ class MiraxSession(
     }
 
     private fun onOpenApp() {
-        val shouldAsk =
-            privilege.shizukuServiceRunning &&
-                !privilege.shizukuAuthorized &&
-                !permissionRequestedThisStay &&
-                !shizukuAskedThisProcess
-        if (shouldAsk) {
-            permissionRequestedThisStay = true
-            shizukuAskedThisProcess = true
-            pendingPermissionRequest = true
-        } else {
-            pendingPermissionRequest = false
-        }
+        // Never ask Shizuku on launch: a helper owner already works, and an
+        // unsolicited dialog steals focus from UI suites. The user-triggered
+        // broadcast path requests authorization only when no owner exists.
+        pendingPermissionRequest = false
         maybeRequestProvisioningRead()
     }
 
@@ -474,8 +465,10 @@ class MiraxSession(
     private fun onTileTap() {
         val owner = resolveOwner(privilege)
         if (owner == WfdOwner.NONE) {
-            pendingPermissionRequest = false
-            pendingEffects = pendingEffects + SessionEffect.ShowShizukuNotOpenToast
+            requestShizukuIfOfferable()
+            if (!pendingPermissionRequest) {
+                pendingEffects = pendingEffects + SessionEffect.ShowShizukuNotOpenToast
+            }
             return
         }
         setAdvertising(!advertisingState.advertisingEnabledState)
@@ -484,7 +477,9 @@ class MiraxSession(
     private fun setAdvertising(enabled: Boolean) {
         val owner = resolveOwner(privilege)
         when (val res = advertisingState.setAdvertising(enabled, owner, wifiEnabled)) {
-            AdvertisingState.SetAdvertisingResult.NoOwner -> Unit
+            AdvertisingState.SetAdvertisingResult.NoOwner -> {
+                if (enabled) requestShizukuIfOfferable()
+            }
             AdvertisingState.SetAdvertisingResult.WifiDisabled -> {
                 pendingEffects = pendingEffects + SessionEffect.PromptEnableWifi
             }
@@ -494,6 +489,26 @@ class MiraxSession(
                 }
             }
         }
+    }
+
+    /**
+     * Requests Shizuku authorization only from an explicit user broadcast action.
+     *
+     * Fires at most once per process while the service runs unauthorized. Only
+     * paths with no WFD owner reach here; a helper or authorized-Shizuku owner
+     * resolves before NONE.
+     */
+    private fun requestShizukuIfOfferable() {
+        if (!privilege.shizukuServiceRunning || privilege.shizukuAuthorized ||
+            permissionRequestedThisStay || shizukuAskedThisProcess
+        ) {
+            pendingPermissionRequest = false
+            return
+        }
+        permissionRequestedThisStay = true
+        shizukuAskedThisProcess = true
+        pendingPermissionRequest = true
+        enqueueEffect(SessionEffect.RequestShizukuPermission)
     }
 
     private fun onBeaconListening() {
