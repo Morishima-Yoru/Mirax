@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import runpy
 import subprocess
 import unittest
 from collections.abc import Callable
@@ -24,6 +25,12 @@ WINDOW: Final[str] = (
 HOME_WINDOW: Final[str] = (
     f'mCurrentFocus=Window{{abc42 u0 {PKG}/.MainActivity}}'
 )
+BROADCAST_OFF: Final[str] = 'Broadcast off. Activate to start broadcast.'
+BROADCAST_ON: Final[str] = 'Broadcast on. Activate to stop broadcast.'
+IDLE: Final[str] = (
+    'curState=InactiveState\nmWifiP2pInfo groupFormed: false '
+    'isGroupOwner: false groupOwnerIpAddress: none\nmGroup null'
+)
 MATTER_WAITING: Final[str] = 'Matter status: Waiting for Connection'
 INVITE: Final[str] = 'Windows · Press Win + K'
 STEPS: Final[tuple[str, ...]] = ('open', 'settings', 'enable', 'collapse')
@@ -36,8 +43,7 @@ SELECTORS: Final[dict[str, tuple[str, str, str]]] = {
     'ask': ('text', 'End this Miracast connection?', 'TextView'),
     'heading': ('text', 'Other settings', 'TextView'),
     'cover': ('text', 'Preparing gesture protection…', 'TextView'),
-    'toggle': ('contentDescription',
-               'Broadcast on. Activate to stop broadcast.', 'Switch'),
+    'toggle': ('contentDescription', BROADCAST_ON, 'Switch'),
     'sink': ('text', 'Fake Mirax', 'TextView'),
     'matter': ('contentDescription', MATTER_WAITING, 'TextView'),
     'invite': ('text', INVITE, 'TextView'),
@@ -94,6 +100,12 @@ class FakePhone:
         self.pid = str(PID)
         self.display = 0
         self.second_focus = 'null'
+        self.power = 'mWakefulness=Awake'
+        self.policy = ('showing=false\ninputRestricted=false\n'
+                       'occluded=false\nscreenState=SCREEN_STATE_ON')
+        self.group = IDLE
+        self.broadcast = True
+        self.after_tap: Callable[[], None] = lambda: None
         self.alter: dict[str, dict[str, object]] = {}
         self.duplicate = ''
         self.obscured = False
@@ -103,6 +115,7 @@ class FakePhone:
         self.fail_tap = False
         self.taps: list[tuple[int, int]] = []
         self.tap_timeouts: list[float] = []
+        self.explicit_display_taps = 0
         self.lose_owner_on_optional = False
         self.observe_error: type[BaseException] | None = None
 
@@ -126,6 +139,8 @@ class FakePhone:
         result: list[dict[str, object]] = []
         for name in names:
             key, value, cls = SELECTORS[name]
+            if name == 'toggle' and not self.broadcast:
+                value = BROADCAST_OFF
             slot = list(SELECTORS).index(name) % 8
             x = 10 + 40 * slot
             bounds = dict(left=x, top=10, right=x + 20, bottom=30)
@@ -136,7 +151,7 @@ class FakePhone:
                                                         'toggle'),
                 'enabled': True, 'checkable': name in ('enable', 'toggle'),
                 'checked': ((name == 'enable' and self.checked) or
-                            name == 'toggle'),
+                            (name == 'toggle' and self.broadcast)),
                 'bounds': bounds, 'visibleBounds': bounds.copy(), key: value,
             }
             node.update(self.alter.get(name, {}))
@@ -175,6 +190,7 @@ class FakePhone:
     ):
         """Capture only assigned-device reads and the exact midpoint taps."""
         assert cmd[:3] == ['adb', '-s', SERIAL], cmd
+        assert options['stdin'] == subprocess.DEVNULL
         args = cmd[3:]
         if args == ['get-serialno']:
             out = self.serial
@@ -189,7 +205,16 @@ class FakePhone:
                        f'  mCurrentFocus={self.second_focus}')
             else:
                 out = self.window
+        elif args[0] == 'shell' and 'dumpsys power |' in args[1]:
+            out = self.power
+        elif args[0] == 'shell' and 'dumpsys window policy |' in args[1]:
+            out = self.policy
+        elif args[0] == 'shell' and 'dumpsys wifip2p |' in args[1]:
+            out = self.group
         else:
+            if args[:5] == ['shell', 'input', '-d', '0', 'tap']:
+                self.explicit_display_taps += 1
+                args = args[:2] + args[4:]
             assert args[:3] == ['shell', 'input', 'tap'], args
             xy = int(args[3]), int(args[4])
             self.taps.append(xy)
@@ -198,9 +223,12 @@ class FakePhone:
             self.tap_timeouts.append(timeout)
             if self.fail_tap:
                 raise subprocess.TimeoutExpired(cmd, timeout)
-            step = STEPS[(xy[0] - 20) // 40]
+            step = ('toggle' if self.page == 'home' else
+                    STEPS[(xy[0] - 20) // 40])
             if step != self.ignore_tap:
-                if step == 'open':
+                if step == 'toggle':
+                    self.broadcast = not self.broadcast
+                elif step == 'open':
                     self.page = 'panel'
                 elif step == 'settings':
                     self.page = 'settings'
@@ -208,6 +236,7 @@ class FakePhone:
                     self.checked = not self.checked
                 else:
                     self.page = 'closed'
+            self.after_tap()
             out = ''
         return subprocess.CompletedProcess(cmd, 0, out + '\n', '')
 
@@ -238,7 +267,8 @@ class FakeParent(io.StringIO):
 
     def read_go(self, size: int = -1) -> bytes:
         """Return a reply only after the child flushes its ready line."""
-        step = self.receipts[-1]['ready']
+        row = self.receipts[-1]
+        step = row['ready'] if 'ready' in row else row['step']
         assert isinstance(step, str)
         self.replies.append(step)
         self.before_go(step)
@@ -458,8 +488,8 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(self.parent.replies, [])
 
 
-class ReadyTests(unittest.TestCase):
-    """Observe real waiting without tapping on the ready step."""
+class DashboardTests(unittest.TestCase):
+    """Exercise guarded dashboard actions and read-only readiness."""
 
     def setUp(self) -> None:
         stack = ExitStack()
@@ -478,8 +508,304 @@ class ReadyTests(unittest.TestCase):
         ))
         stack.enter_context(patch.object(subprocess, 'run', self.phone.adb))
         stack.enter_context(patch('sys.stdin', self.parent))
+        stack.enter_context(patch(
+            'time.time_ns', lambda: self.parent.clock * 1_000_000,
+        ))
         stack.enter_context(redirect_stdout(self.parent))
         stack.enter_context(redirect_stderr(self.errors))
+
+    def run_dashboard(self, step: str = 'start') -> None:
+        """Run one guarded step with the original dashboard window."""
+        sink_ui.act(SERIAL, PID, 'Fake Mirax', step, dashboard_window='abc42')
+
+    def before_tap(self) -> None:
+        """Set up a guarded action with broadcast off and a pipe."""
+        self.phone.broadcast = False
+        self.parent.tty = False
+
+    def assert_not_tapped(self, *, ready: bool = False) -> None:
+        """Check that the action did not escape the requested boundary."""
+        self.assertEqual(self.phone.taps, [])
+        self.assertEqual(self.parent.replies, ['start'] if ready else [])
+        self.assertEqual(len(self.parent.getvalue().splitlines()), int(ready))
+
+    def test_guarded_start_and_stop_verify_checked(self) -> None:
+        self.before_tap()
+        self.phone.group = IDLE.replace('InactiveState', 'P2pDisabledState')
+        self.phone.window = (
+            f'mCurrentFocus=Window{{abc42 u0 {PKG}/{PKG}.MainActivity}}'
+        )
+        for step, checked, label in (
+            ('start', False, BROADCAST_OFF), ('stop', True, BROADCAST_ON),
+        ):
+            with self.subTest(step=step):
+                def before_go(action: str) -> None:
+                    self.assertEqual(action, step)
+                    self.assertEqual(self.phone.taps, [])
+                    self.assertEqual(len(self.parent.receipts), 1)
+
+                self.parent.before_go = before_go
+                self.run_dashboard(step)
+                first, sent, verified = map(
+                    json.loads, self.parent.getvalue().splitlines(),
+                )
+                self.assertEqual(set(first), {
+                    'utc', 'window', 'pid', 'step', 'node',
+                })
+                self.assertEqual(first['step'], step)
+                self.assertEqual(first['pid'], PID)
+                self.assertEqual(first['window'], self.phone.window)
+                self.assertEqual(first['node']['className'],
+                                 'android.widget.Switch')
+                self.assertEqual(first['node']['contentDescription'], label)
+                self.assertIs(first['node']['checked'], checked)
+                self.assertEqual(set(sent), {'utc', 'dispatched'})
+                self.assertEqual(sent['dispatched'], step)
+                self.assertEqual(set(verified), {
+                    'utc', 'verified', 'window', 'checked',
+                })
+                self.assertEqual(verified['verified'], step)
+                self.assertEqual(verified['window'], first['window'])
+                self.assertIs(verified['checked'], not checked)
+                self.assertIs(self.phone.broadcast, not checked)
+                self.assertEqual(self.phone.taps, [(20, 20)])
+                self.assertEqual(self.parent.replies, [step])
+                self.parent.seek(0)
+                self.parent.truncate(0)
+                self.parent.replies.clear()
+                self.phone.taps.clear()
+                self.phone.group = IDLE
+        self.assertEqual(self.phone.explicit_display_taps, 2)
+        self.assertEqual(len(self.phone.tap_timeouts), 2)
+        self.assertTrue(all(0 < t <= 5 for t in self.phone.tap_timeouts))
+
+    def test_guarded_start_rejects_missing_or_invalid_go(self) -> None:
+        self.before_tap()
+        for reply in (b'', f'GO stop {NOW + 1}\n'.encode(),
+                      f'GO start {NOW}\n'.encode(),
+                      f'GO start {NOW + 5001}\n'.encode(),
+                      f'GO start {NOW + 1}'.encode()):
+            with self.subTest(reply=reply):
+                self.parent.reply = reply
+                with self.assertRaises(RuntimeError):
+                    self.run_dashboard()
+                self.assert_not_tapped(ready=True)
+                self.parent.seek(0)
+                self.parent.truncate(0)
+                self.parent.replies.clear()
+
+    def test_guarded_start_rejects_tty(self) -> None:
+        self.phone.broadcast = False
+        with self.assertRaises(RuntimeError):
+            self.run_dashboard()
+        self.assert_not_tapped()
+
+    def test_guarded_admission_rejects_ambiguous_owner_or_target(self) -> None:
+        self.before_tap()
+        for key, value in (
+            ('serial', 'OTHER'), ('pid', '42 43'), ('user', '10'),
+            ('window', HOME_WINDOW.replace('abc42', 'bbb33')),
+            ('window', HOME_WINDOW.replace('.MainActivity', '.OtherActivity')),
+            ('window', HOME_WINDOW.replace('u0 ', 'u10 ')),
+            ('display', 2), ('second_focus', 'Window{a u0 other/.Home}'),
+            ('group', IDLE + '\nmGroup network: DIRECT-other'),
+            ('group', IDLE.replace('groupFormed: false', 'groupFormed: true')),
+            ('group', IDLE.replace('InactiveState', 'GroupCreatedState')),
+            ('policy', 'showing=true\ninputRestricted=false'),
+            ('power', 'mWakefulness=Awake\nmWakefulness=Dozing'),
+            ('duplicate', 'sink'), ('duplicate', 'toggle'),
+            ('alter', {'toggle': {'checked': True}}),
+            ('alter', {'toggle': {'checkable': False}}),
+            ('alter', {'toggle': {'enabled': False}}),
+            ('alter', {'toggle': {'visibleBounds': dict(
+                left=15, top=10, right=30, bottom=30)}}),
+            ('obscured', True),
+        ):
+            with self.subTest(key=key, value=value):
+                original = getattr(self.phone, key)
+                setattr(self.phone, key, value)
+                try:
+                    with self.assertRaises(RuntimeError):
+                        self.run_dashboard()
+                    self.assert_not_tapped()
+                finally:
+                    setattr(self.phone, key, original)
+
+    def test_guarded_rechecks_owner_before_go(self) -> None:
+        self.before_tap()
+        for key, value in (
+            ('window', HOME_WINDOW.replace('abc42', 'bbb33')),
+            ('pid', '43'),
+        ):
+            with self.subTest(key=key, value=value):
+                original = getattr(self.phone, key)
+                calls = 0
+
+                def drift_after_owner2(
+                    cmd: list[str], **kwargs: object,
+                ) -> subprocess.CompletedProcess[str]:
+                    nonlocal calls
+                    calls += 1
+                    # owner1 (1-7) and owner2 (8-10) run first; drift only
+                    # once the pre-GO recheck starts, so the first row is
+                    # already flushed.
+                    if calls > 10:
+                        setattr(self.phone, key, value)
+                    return self.phone.adb(cmd, **kwargs)
+
+                with patch.object(subprocess, 'run', drift_after_owner2):
+                    with self.assertRaises(RuntimeError):
+                        self.run_dashboard()
+                setattr(self.phone, key, original)
+                self.assertEqual(self.phone.taps, [])
+                self.assertEqual(self.parent.replies, [])
+                self.assertEqual(len(self.parent.getvalue().splitlines()), 1)
+                self.parent.seek(0)
+                self.parent.truncate(0)
+                self.parent.replies.clear()
+
+    def test_guarded_rechecks_target_before_go(self) -> None:
+        self.before_tap()
+        moved = dict(left=11, top=10, right=31, bottom=30)
+        for key, value in (
+            ('alter', {'sink': {'text': 'Fake Mirax extra'}}),
+            ('alter', {'toggle': {'bounds': moved, 'visibleBounds': moved}}),
+            ('alter', {'toggle': {'checked': True}}), ('obscured', True),
+        ):
+            with self.subTest(key=key, value=value):
+                original = getattr(self.phone, key)
+                reads = 0
+                armed = self.phone.nodes
+
+                def drift_on_prego_probe() -> list[dict[str, object]]:
+                    # The first probe reads nodes 8 times before owner2;
+                    # drift only when the pre-GO probe re-reads them.
+                    nonlocal reads
+                    reads += 1
+                    if reads > 8:
+                        setattr(self.phone, key, value)
+                    return armed()
+
+                self.phone.nodes = (  # type: ignore[method-assign]
+                    drift_on_prego_probe
+                )
+                try:
+                    with self.assertRaises(RuntimeError):
+                        self.run_dashboard()
+                finally:
+                    del self.phone.nodes
+                setattr(self.phone, key, original)
+                self.assertEqual(self.phone.taps, [])
+                self.assertEqual(self.parent.replies, [])
+                self.assertEqual(len(self.parent.getvalue().splitlines()), 1)
+                self.parent.seek(0)
+                self.parent.truncate(0)
+                self.parent.replies.clear()
+
+    def test_guarded_start_rejects_expiry_before_tap(self) -> None:
+        self.before_tap()
+        self.parent.reply = f'GO start {NOW + 5001}\n'.encode('ascii')
+        with self.assertRaises(RuntimeError):
+            self.run_dashboard()
+        self.assertEqual(self.phone.taps, [])
+        self.assertEqual(self.parent.replies, ['start'])
+        self.assertEqual(len(self.parent.getvalue().splitlines()), 1)
+
+    def test_guarded_start_requires_state_and_name_after_tap(self) -> None:
+        self.before_tap()
+        for key, value in (
+            ('alter', {'toggle': {'checked': False}}), ('duplicate', 'sink'),
+            ('window', HOME_WINDOW.replace('abc42', 'bbb33')),
+        ):
+            with self.subTest(key=key):
+                original = getattr(self.phone, key)
+                self.phone.after_tap = lambda: setattr(self.phone, key, value)
+                try:
+                    with self.assertRaises(RuntimeError):
+                        self.run_dashboard()
+                    self.assertEqual(self.phone.taps, [(20, 20)])
+                    first, sent = self.parent.receipts
+                    self.assertEqual(first['step'], 'start')
+                    self.assertEqual(sent['dispatched'], 'start')
+                    self.assertEqual(
+                        len(self.parent.getvalue().splitlines()), 2,
+                    )
+                finally:
+                    setattr(self.phone, key, original)
+                    self.phone.broadcast = False
+                    self.phone.taps.clear()
+                    self.parent.seek(0)
+                    self.parent.truncate(0)
+                    self.parent.replies.clear()
+
+    def test_guarded_cli_ready_accepts_alias_without_go(self) -> None:
+        self.phone.window = HOME_WINDOW.replace('.MainActivity',
+                                                '.ui.home.MainActivity')
+        with patch('sys.argv', [
+            'sink_ui.py', SERIAL, str(PID), 'Fake Mirax', 'ready',
+            '--dashboard-window', 'abc42',
+        ]):
+            runpy.run_path(sink_ui.__file__, run_name='__main__')
+        row, = self.parent.receipts
+        self.assertEqual(row['window'], self.phone.window)
+        self.assertEqual(row['serial'], SERIAL)
+        self.assertEqual(row['sinkName'], 'Fake Mirax')
+        self.assertIs(row['listening'], True)
+        self.assertEqual(self.phone.taps, [])
+        self.assertEqual(self.parent.replies, [])
+
+    def test_guarded_ready_rechecks_owner(self) -> None:
+        self.phone.window = HOME_WINDOW.replace('abc42', 'bbb33')
+        with self.assertRaises(RuntimeError):
+            self.run_dashboard('ready')
+        self.assert_not_tapped()
+        self.phone.window = HOME_WINDOW
+        self.phone.pid = '43'
+        with self.assertRaises(RuntimeError):
+            self.run_dashboard('ready')
+        self.assert_not_tapped()
+
+    def test_guarded_first_row_recheck_rejects_pid_or_focus(self) -> None:
+        self.before_tap()
+        for key, value in (
+            ('pid', '43'),
+            ('window', HOME_WINDOW.replace('abc42', 'bbb33')),
+            ('second_focus', 'Window{a u0 other/.Home}'),
+        ):
+            with self.subTest(key=key, value=value):
+                original = getattr(self.phone, key)
+                calls = 0
+
+                def drift_on_probe(
+                    cmd: list[str], **kwargs: object,
+                ) -> subprocess.CompletedProcess[str]:
+                    nonlocal calls
+                    calls += 1
+                    # owner1 runs first; drift only when the probe reads nodes.
+                    if calls > 7:
+                        setattr(self.phone, key, value)
+                    return self.phone.adb(cmd, **kwargs)
+
+                with patch.object(subprocess, 'run', drift_on_probe):
+                    with self.assertRaises(RuntimeError):
+                        self.run_dashboard()
+                setattr(self.phone, key, original)
+                self.assert_not_tapped()
+                self.parent.seek(0)
+                self.parent.truncate(0)
+                self.parent.replies.clear()
+
+    def test_guarded_dashboard_argument_validates_before_action(self) -> None:
+        for serial, step, window in (
+            ('', 'ready', 'abc42'), ('-d', 'ready', 'abc42'),
+            (SERIAL, 'ready', 'ABC42'), (SERIAL, 'ready', ''),
+            (SERIAL, 'open', 'abc42'), (SERIAL, 'observe-overlay', 'abc42'),
+        ):
+            with self.subTest(serial=serial, step=step, window=window):
+                with self.assertRaises(ValueError):
+                    sink_ui.act(serial, PID, 'Fake Mirax', step,
+                                dashboard_window=window)
+        self.assert_not_tapped()
 
     def run_ready(self) -> dict[str, object]:
         """Read the owned home once and return its receipt."""

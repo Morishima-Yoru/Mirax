@@ -10,7 +10,8 @@
     -InspectInput checks Windows consent and digitizer mappings on the standard first leg, without sending contacts.
     -ObserveGroup compares the first PLAY with saved client groups on an initially empty app history.
     -ObserveOverlay captures the panel and visible debug statistics on the final standard projection.
-    -CheckReceiver replaces -AppPid for the cold lease check. It never opens an activity or Cast.
+    -CheckReceiver replaces -AppPid for the cold lease check. Alone it never opens an activity or Cast.
+    -PrepareDashboard supplies a trusted operator block to check broadcast start and stop without Cast.
 #>
 [CmdletBinding(DefaultParameterSetName='Projection')]
 param(
@@ -18,6 +19,7 @@ param(
     [Parameter(Mandatory)][string]$SinkName,
     [Parameter(Mandatory,ParameterSetName='Projection')][int]$AppPid,
     [Parameter(Mandatory,ParameterSetName='Cold')][switch]$CheckReceiver,
+    [Parameter(ParameterSetName='Cold')][ValidateNotNull()][scriptblock]$PrepareDashboard,
     [Parameter(Mandatory)][string]$SourceHost,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedTree,
     [Parameter(Mandatory)][string]$ArtifactManifest,
@@ -50,7 +52,13 @@ $identity = @{Root=$root;Serial=$Serial;SinkName=$SinkName;ExpectedTree=$Expecte
 if ($PSCmdlet.ParameterSetName -ceq 'Cold') {
     if (!$CheckReceiver) { throw 'Cold receiver check not requested' }
     . "$PSScriptRoot/ReceiverLease.ps1"
-    Invoke-MiraxReceiverCheck $identity $dest
+    if ($PrepareDashboard) {
+        . "$PSScriptRoot/RotationOwner.ps1"
+        . "$PSScriptRoot/InputObserver.ps1"
+        . "$PSScriptRoot/Overlay.ps1"
+        . "$PSScriptRoot/ReceiverDashboard.ps1"
+    }
+    Invoke-MiraxReceiverCheck $identity $dest $PrepareDashboard
     return
 }
 $identity.AppPid = $AppPid

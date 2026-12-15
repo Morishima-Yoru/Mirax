@@ -47,6 +47,7 @@ function Wait-MiraxReceiverFrame($Lease, $Stage) {
         $stream = [IO.File]::Open($Lease.Stdout.Name,'Open','Read','ReadWrite')
         try { $text = [IO.StreamReader]::new($stream).ReadToEnd() } finally { $stream.Dispose() }
         if ($text.Contains("INSTRUMENTATION_STATUS_CODE: $expected`n") -or $text.Contains("INSTRUMENTATION_STATUS_CODE: $expected`r`n")) {
+            if ($Stage -eq 'Acked') { $Lease.AckBytes = [Text.Encoding]::UTF8.GetByteCount($text) }
             return Get-MiraxReceiverFrame $Lease $Stage $text
         }
         $null = $job.WaitForExit(50)
@@ -79,26 +80,36 @@ run-as me.trinitrix.mirax sh -ec 'umask 077; set -C; test ! -L cache; test ! -L 
 echo {4}.{5}
 '@
     if ($Lease.Job.HasExited -or $Lease.Stderr.Length) { throw "Receiver: lost runner before $Kind" }
-    $command = $command.Replace("`r`n","`n") -f $Lease.Idle,$frame.AppPid,$nonce,$prior,$stem,$Kind,([Math]::Floor($deadline / 1000))
+    $state = $Lease.Idle
+    if ($Kind -ceq 'release' -and $Lease['Dashboard']) {
+        if (!$Lease.Off) { throw 'Receiver: dashboard withdrawal unconfirmed' }
+        Assert-MiraxDashboard $Lease
+        $state = $Lease.DashboardIdle
+    }
+    $command = $command.Replace("`r`n","`n") -f $state,$frame.AppPid,$nonce,$prior,$stem,$Kind,([Math]::Floor($deadline / 1000))
     $reply = Invoke-MiraxBoundedTool $Lease adb @('-s',$Lease.Serial,'shell','-n',$command)
     if ($reply -isnot [string] -or $reply -cne "$stem.$Kind") { throw "Receiver: unconfirmed $Kind" }
     "$([DateTimeOffset]::UtcNow.ToString('o')) $reply" >> "$($Lease.Dir)/markers.log"
 }
 
 # Cold check only. Never use am instrument to attach to an already running app.
-function Invoke-MiraxReceiverCheck($Identity, $Dir) {
+function Invoke-MiraxReceiverCheck($Identity, $Dir, [scriptblock]$PrepareDashboard) {
     $cold = Confirm-MiraxCandidate @Identity -Cold
     $cold | ConvertTo-Json -Depth 6 | Out-File -NoClobber "$Dir/cold.json"
     $serial = $cold.serial
+    $budget = if ($PrepareDashboard) { 180000L } else { 90000L }
     $lease = @{Serial=$serial;Dir=$Dir;Nonce=[guid]::NewGuid().ToString('N');Clock=[Diagnostics.Stopwatch]::StartNew();
-        BudgetMs=90000L;EndUtc=[DateTimeOffset]::UtcNow.AddSeconds(90);Restoring=$false}
-    $idle = @'
+        BudgetMs=$budget;EndUtc=[DateTimeOffset]::UtcNow.AddMilliseconds($budget);Restoring=$false;Off=$false}
+    $awake = @'
 test "$(am get-current-user)" = 0
 power=$(dumpsys power | grep -E "^[[:blank:]]*mWakefulness="); set -- $power
 test "$*" = mWakefulness=Awake || test "$*" = "mWakefulness=Awake mWakefulness=1"
 policy=$(dumpsys window policy | grep -E "^ *(showing|inputRestricted|occluded|screenState)="); set -- $policy
 test "$*" = "showing=false inputRestricted=false occluded=false screenState=SCREEN_STATE_ON"
 group=$(dumpsys wifip2p | grep -E "^mGroup |^curState="); set -- $group
+'@
+    $lease.Awake = $awake.Replace("`r`n","`n") + "`n"
+    $idle = @'
 test "$*" = "curState=P2pDisabledState mGroup null"
 home=$(cmd package resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME | tail -n 1)
 pkg=${home%/*}; cls=${home#*/}; case "$cls" in .*) cls=$pkg$cls;; esac
@@ -109,7 +120,7 @@ test "$#" = 6; test "$1 $2 $3" = 'Display: mDisplayId=0 (organized)'
 case "$4" in 'mCurrentFocus=Window{'?*) ;; *) exit 1;; esac
 test "$5" = u0; test "$6" = "$pkg/$cls}"
 '@
-    $lease.Idle = $idle.Replace("`r`n","`n")
+    $lease.Idle = $lease.Awake + $idle.Replace("`r`n","`n")
     $absent = @'
 names=$(ps -A -o NAME)
 test "$(printf '%s\n' "$names" | grep -cE '^[[:blank:]]*system_server[[:blank:]]*$')" = 1
@@ -152,13 +163,16 @@ exec am instrument -w -r --user 0 -e class me.trinitrix.mirax.ui.projection.Reta
                 $binding | ConvertTo-Json -Depth 6 | Out-File -NoClobber "$Dir/candidate.json"
                 Send-MiraxReceiverMarker $lease ack
                 Wait-MiraxReceiverFrame $lease Acked
+                if ($PrepareDashboard) {
+                    Invoke-MiraxDashboardCheck $lease $Identity $binding $PrepareDashboard
+                }
                 Send-MiraxReceiverMarker $lease release
             } catch {
                 $handshakeError = $_
                 throw
             } finally {
                 try {
-                    $left = [int][Math]::Max(0L,105000L - $lease.Clock.ElapsedMilliseconds)
+                    $left = [int][Math]::Max(0L,$lease.BudgetMs + 15000L - $lease.Clock.ElapsedMilliseconds)
                     $timedOut = !$job.WaitForExit($left)
                     if ($timedOut) {
                         # Only retire this host adb client, never the daemon or the Android receiver.
@@ -182,4 +196,5 @@ exec am instrument -w -r --user 0 -e class me.trinitrix.mirax.ui.projection.Reta
     $result = Invoke-MiraxInputRead $lease adb @('-s',$serial,'shell','-n',$retired)
     if ($result -isnot [string] -or $result -cne 'retired') { throw 'Receiver: PID retirement unconfirmed' }
     "Cold receiver retired: serial=$serial pid=$appPid" | Tee-Object -FilePath "$Dir/retired.log"
+    if ($PrepareDashboard -and !$lease.Listening) { throw 'Receiver: listening not confirmed' }
 }

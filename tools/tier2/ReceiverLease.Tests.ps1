@@ -139,3 +139,103 @@ dumpsys() {
     catch { if ($_.Exception.Message -cne 'Guard checked') { throw } }
     Write-Host 'Receiver: single and folded home admitted, 8 unowned states rejected'
 }
+
+if ('PrepareDashboard' -cnotin $sets[0].Parameters.Name -or
+    $entry.Parameters['PrepareDashboard'].ParameterType -ne [scriptblock] -or
+    'PrepareDashboard' -cin ($entry.ParameterSets | Where-Object IsDefault).Parameters.Name) {
+    throw 'Expected an opt-in operator block only on the receiver check'
+}
+. "$PSScriptRoot/ReceiverDashboard.ps1"
+function Test-Dashboard([string]$Fault) {
+    $calls = [Collections.Generic.List[string]]::new()
+    $guard = @{Serial='Fixture123';Frame=@{AppPid=42};Clock=@{ElapsedMilliseconds=25000};BudgetMs=180000L;
+        Job=@{HasExited=$false};Stderr=@{Length=0};Stdout=@{Length=700};AckBytes=700;Restoring=$false;
+        EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3);Dir='fixture';Awake="test awake`n"}
+    $binding = [ordered]@{serial='Fixture123';appPid=42;sinkName='Fake Mirax'}
+    function Get-MiraxInputWait { 8000 }
+    function Confirm-MiraxCandidate([int]$AppPid) {
+        if ($AppPid -ne 42) { throw 'Bad candidate request' }
+        if ($Fault -eq 'drift') { return @{appPid=99} }
+        return $binding
+    }
+    function Get-MiraxRotationSample {
+        $sample = [pscustomobject]@{Activity='Main';Session='a1';Window='ab12';Record='abc:t12';Mode='free';Angle='1'}
+        if ($calls.Contains('start') -and $Fault -in 'Session','Window','Record','Mode','Angle','Activity') { $sample.$Fault = 'other' }
+        return $sample
+    }
+    function Invoke-MiraxInputRead {
+        if ($Fault -eq 'busy' -and $calls.Contains('start')) { throw 'Receiver: busy' }
+        'idle'
+    }
+    function Invoke-MiraxDashboardStep($Lease, $Name, $Step) {
+        if ($Name -cne 'Fake Mirax') { throw 'Name drift' }
+        $calls.Add($Step)
+        if ($Step -eq 'start' -and $Fault -eq 'unconfirmed') { throw 'Receiver: unconfirmed' }
+        if ($Step -eq 'ready') {
+            if ($Fault -eq 'lost') { $Lease.Job.HasExited = $true }
+            if ($Fault -eq 'terminal') { $Lease.Stdout.Length++ }
+            return $Fault -ne 'not-listening'
+        }
+        if ($Step -eq 'stop' -and $Fault -eq 'not-off') { throw 'Receiver: still on' }
+    }
+    $failure = $false
+    try {
+        Invoke-MiraxDashboardCheck $guard @{} $binding {
+            param($Serial, $AppPid)
+            if ($Serial -cne 'Fixture123' -or $AppPid -ne 42) { throw 'Wrong operator identity' }
+            $calls.Add('prepare')
+            return $Fault -ne 'operator'
+        }
+        if (!$guard.Off) { throw 'No verified Off' }
+        $calls.Add('release')
+        if (!$guard.Listening) { $calls.Add('incomplete') }
+    } catch {
+        if ($_.Exception.Message -cnotlike 'Receiver:*') { throw }
+        $failure = $true
+    }
+    $expected = switch ($Fault) {
+        '' { 'prepare,start,ready,stop,release' }
+        'not-listening' { 'prepare,start,ready,stop,release,incomplete' }
+        'operator' { 'prepare' }
+        'drift' { 'prepare' }
+        'lost' { 'prepare,start,ready' }
+        'terminal' { 'prepare,start,ready' }
+        'not-off' { 'prepare,start,ready,stop' }
+        default { 'prepare,start' }
+    }
+    if (($calls -join ',') -cne $expected -or $failure -ne ($Fault -notin '','not-listening')) {
+        throw "Unexpected dashboard actions: $Fault -> $calls"
+    }
+}
+foreach ($fault in '','operator','drift','unconfirmed','lost','terminal','not-listening','not-off','busy',
+    'Session','Window','Record','Mode','Angle','Activity') { Test-Dashboard $fault }
+Write-Host 'Receiver: 15 dashboard ownership, dispatch and withdrawal controls'
+
+# A cold status read may take longer than an input grant. Keep the same two seconds for reap.
+& {
+    . "$PSScriptRoot/Retained.ps1"
+    . "$PSScriptRoot/InputObserver.ps1"
+    . "$PSScriptRoot/Overlay.ps1"
+    $guard = @{EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3);BudgetMs=180000L;Clock=@{ElapsedMilliseconds=40000L};Restoring=$false}
+    $cycle = @{ElapsedMilliseconds=0L}
+    $row = [pscustomobject]@{Delay=6001}
+    $row | Add-Member ScriptMethod Wait { param($ms) $cycle.ElapsedMilliseconds += $this.Delay; $this.Delay -le $ms }
+    $row | Add-Member ScriptMethod GetAwaiter { [Threading.Tasks.Task]::FromResult('observed').GetAwaiter() }
+    $wait = { Get-MiraxOverlayWait $guard $cycle -CapMs 14000 }
+    if ((Wait-MiraxInputObserverTask $row $wait) -cne 'observed' -or (& $wait) -ne 5999 -or
+        (Get-MiraxOverlayWait $guard $cycle) -ne 0) { throw 'Unexpected dashboard or dispatch budget' }
+    $cycle.ElapsedMilliseconds = 12000L
+    if ((& $wait) -ne 0) { throw 'Read consumed retirement reserve' }
+    $job = [pscustomobject]@{HasExited=$false;Disposed=$false;ReapMs=0}
+    $job | Add-Member ScriptMethod Kill { param($tree) $this.HasExited=$tree }
+    $job | Add-Member ScriptMethod WaitForExit { param($ms) $this.ReapMs=$ms; $this.HasExited }
+    $job | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+    Close-MiraxOverlayWorker $guard $cycle $job @() -Tree -CapMs 14000
+    if (!$job.Disposed -or $job.ReapMs -notin 1..2000) { throw 'Lost dashboard worker retirement budget' }
+    $cycle.ElapsedMilliseconds = 0L
+    $guard.Clock.ElapsedMilliseconds = 132900L
+    if ((& $wait) -ne 100) { throw 'Lost monotonic withdrawal reserve' }
+    $guard.EndUtc = [DateTimeOffset]::UtcNow.AddSeconds(47)
+    if ((& $wait) -ne 0) { throw 'Lost wall-clock withdrawal reserve' }
+}
+Write-Host 'Receiver: delayed status, short grant, reap and both withdrawal clocks verified'
