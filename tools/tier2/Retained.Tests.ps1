@@ -272,3 +272,20 @@ if ((Test-Recovery 'different') -cne 'check-InputOn,InputOn') { throw 'A differe
     if (($events -join ',') -cne 'screen,tcp') { throw 'Skipped link guard' }
 }
 '1/1 nested reopen control'
+
+# A failed observation must name its exit plus a bounded stderr hint.
+& {
+    $reader = [pscustomobject]@{HasExited=$true; ExitCode=1;
+        StandardOutput=[IO.StringReader]::new('');StandardError=[IO.StringReader]::new("sh: test: x: unexpected operator`n")}
+    $reader | Add-Member ScriptMethod WaitForExit { param($ms) $true }
+    $reader | Add-Member ScriptMethod Dispose {}
+    function Start-MiraxInputRead { $reader }
+    $budget = @{Restoring=$true;EndUtc=[DateTimeOffset]::UtcNow.AddSeconds(90);Clock=@{ElapsedMilliseconds=0};BudgetMs=180000}
+    $message = try { Invoke-MiraxInputRead $budget adb @('fixture'); throw 'Unexpected success' } catch { $_.Exception.Message }
+    if ($message -cnotmatch '\AInput: adb observation unavailable \(exit 1\) sh: ') { throw "No bounded hint: $message" }
+    if ($message.Length -gt 120) { throw "Hint not bounded: $message" }
+    $reader.StandardError = [IO.StringReader]::new('')
+    $message = try { Invoke-MiraxInputRead $budget adb @('fixture'); throw 'Unexpected success' } catch { $_.Exception.Message }
+    if ($message -cne 'Input: adb observation unavailable (exit 1) ') { throw "Empty hint changed: $message" }
+}
+'2/2 failure-hint controls'

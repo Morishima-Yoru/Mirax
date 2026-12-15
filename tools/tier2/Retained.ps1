@@ -224,7 +224,11 @@ function Invoke-MiraxBoundedTool($Guard, [string]$Tool, [string[]]$Arguments, [i
             ![Threading.Tasks.Task]::WaitAll(@($output,$errors), (Remaining)) -or
             !(Remaining)) { throw [TimeoutException]::new("Input: $Tool observation timed out") }
         if ($worker.ExitCode -notin $Accepted -or $errors.Result -or !$output.Result.Trim()) {
-            throw [IO.IOException]::new("Input: $Tool observation unavailable (exit $($worker.ExitCode))")
+            $detail = @($output.Result, $errors.Result | Where-Object { $_ } |
+                ForEach-Object { ($_ -replace '\s+', ' ').Trim() } |
+                Where-Object { $_ } | Select-Object -First 2) -join ' | '
+            if ($detail.Length -gt 300) { $detail = $detail.Substring(0, 300) }
+            throw [IO.IOException]::new("Input: $Tool observation unavailable (exit $($worker.ExitCode)) $detail")
         }
         return $output.Result.TrimEnd() -split '\r?\n'
     } finally {
