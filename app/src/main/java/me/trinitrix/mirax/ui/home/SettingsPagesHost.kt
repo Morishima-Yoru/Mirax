@@ -54,7 +54,6 @@ import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.session.StandardModeGroups
 import me.trinitrix.mirax.session.StandardModeRow
 import me.trinitrix.mirax.session.StandardVideoModes
-import me.trinitrix.mirax.host.SessionPlatformBinding
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.ui.standby.settings.LanguagePersistenceException
 import me.trinitrix.mirax.ui.standby.settings.StandbySettingsPanelModel
@@ -1646,9 +1645,6 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             activity.getString(R.string.prevent_gesture_exit),
             snapshot.preventGestureExit,
         ) { enabled ->
-            if (enabled) {
-                SessionPlatformBinding.platform.requestShizukuPermission(activity)
-            }
             activity.navigation.render(SessionHost.setPreventGestureExit(activity, enabled))
         }.apply {
             tag = "prevent-gesture-exit"

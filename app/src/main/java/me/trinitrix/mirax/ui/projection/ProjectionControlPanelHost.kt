@@ -25,7 +25,6 @@ import me.trinitrix.mirax.ProjectionControlsLayer
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.gesture.PictureGestureProtection
-import me.trinitrix.mirax.host.SessionPlatformBinding
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.SessionAction
@@ -689,9 +688,6 @@ internal class ProjectionControlPanelHost(
         settingsPage.addView(createSwitchRow(activity.getString(R.string.prevent_gesture_exit)) { switch ->
             controlPanelPreventGestureExitSwitch = switch
             switch.setOnCheckedChangeListener { _, isChecked ->
-                if (isChecked) {
-                    SessionPlatformBinding.platform.requestShizukuPermission(activity)
-                }
                 val snapshot = SessionHost.setPreventGestureExit(activity, isChecked)
                 applySession(snapshot)
             }
