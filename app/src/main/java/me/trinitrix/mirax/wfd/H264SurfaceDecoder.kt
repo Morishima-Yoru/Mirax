@@ -31,27 +31,44 @@ class H264SurfaceDecoder internal constructor(
 
     private enum class QueueResult { ACCEPTED, STARVED, FAILED }
 
-    private class CodecLease(val native: AvcCodec, surface: AvcSurface) {
+    /** Opaque identity for a confirmed video loss, sampled before the M13 write. */
+    internal class RecoveryRequest
+
+    private class Recovery(
+        val request: RecoveryRequest = RecoveryRequest(),
+        var flushed: Boolean = false,
+        var acceptedPicturePtsUs: Long = 0L,
+    )
+
+    private class CodecLease(val native: AvcCodec, surface: AvcSurface, val generation: Long) {
         val outputLock = ReentrantLock()
         val outputInfo = AvcOutputInfo()
         @Volatile var outputSurface: AvcSurface? = surface
         @Volatile var retiring = false
         @Volatile var outputFailed = false
         @Volatile var lastPicturePtsUs = 0L
+        @Volatile var firstRenderablePtsUs = 1L
     }
 
     private data class OutputSlot(val index: Int, val ptsUs: Long, val picture: Boolean)
+    private data class Rendered(val lease: Long, val surface: AvcSurface, val atMs: Long)
     private data class ReleasedPicture(val ptsUs: Long, val atMs: Long, val rendered: Boolean)
     private data class OutputBatch(val surface: AvcSurface, val pictures: List<ReleasedPicture>, val ready: Int)
 
     private val parameters = AvcParameters()
     private val pending = ArrayDeque<PendingPicture>()
     private var configured: AvcParameters.Binding? = null
+    private var recovery: Recovery? = null
+    private var renderedCallbacks = 0
+    @Volatile private var ordinaryRecoveryCompleted = false
+    private var codecGeneration = 0L
+    private val releasedRenders = LinkedHashMap<Long, Rendered>()
     @Volatile private var codec: CodecLease? = null
     private var surface: AvcSurface? = null
     @Volatile private var videoW = 0
     @Volatile private var videoH = 0
     @Volatile private var videoFps = 60
+    @Volatile private var latencyRole = PlaybackLatencyRole.NORMAL
     @Volatile private var awaitingKeyframe = true
     @Volatile private var frames = 0L
     private var submitted: Long = 0
@@ -102,13 +119,29 @@ class H264SurfaceDecoder internal constructor(
 
 
 
-    /** Record that an RTSP IDR request was flushed toward the source. */
-    fun markIdrRequested() {
-        // Keep the earliest outstanding request so RTT is not reset by retries.
-        if (lastIdrRequestElapsedMs == 0L) {
-            lastIdrRequestElapsedMs = elapsedRealtime()
+    /** Sample the unflushed attempt before sending M13. */
+    internal fun pendingRecoveryRequest(): RecoveryRequest? = synchronized(this) {
+        recovery?.takeUnless { it.flushed }?.request
+    }
+
+    /** Record only a successful M13 flush of the sampled attempt; null is an ordinary nudge. */
+    internal fun markIdrRequested(request: RecoveryRequest?) {
+        synchronized(this) {
+            if (videoW <= 0) return
+            if (request != null) {
+                val pending = recovery ?: return
+                if (pending.request !== request || pending.flushed) return
+                pending.flushed = true
+                releasedRenders.clear()
+                lastIdrRequestElapsedMs = elapsedRealtime()
+            } else if (recovery == null && lastIdrRequestElapsedMs == 0L) {
+                lastIdrRequestElapsedMs = elapsedRealtime()
+            }
         }
     }
+
+    /** Untagged requests do not count toward confirmed recovery. */
+    fun markIdrRequested() = markIdrRequested(null)
 
 
 
@@ -143,6 +176,8 @@ class H264SurfaceDecoder internal constructor(
         val outputHeight: Int,
         val framesDecoded: Long,
         val framesDropped: Long,
+        val renderedCallbackFrames: Int,
+        val ordinaryRecoveryCompleted: Boolean,
         val pendingFrames: Int,
         val awaitingKeyframe: Boolean,
         val currentBitrateKbps: Long,
@@ -163,6 +198,8 @@ class H264SurfaceDecoder internal constructor(
                 outputHeight = outputHeight,
                 framesDecoded = framesDecoded,
                 framesDropped = 0,
+                renderedCallbackFrames = renderedCallbacks,
+                ordinaryRecoveryCompleted = ordinaryRecoveryCompleted,
                 pendingFrames = pendingFrames,
                 awaitingKeyframe = isAwaitingKeyframe,
                 currentBitrateKbps = currentBitrateKbps,
@@ -276,8 +313,11 @@ class H264SurfaceDecoder internal constructor(
 
 
 
-    fun setFormat(width: Int, height: Int, fps: Int) {
+    fun setFormat(width: Int, height: Int, fps: Int) = setFormat(width, height, fps, role = null)
+
+    internal fun setFormat(width: Int, height: Int, fps: Int, role: PlaybackLatencyRole?) {
         synchronized(this) {
+            if (role != null) updateLatencyRole(role)
             val changed = videoW != 0 && (width != videoW || height != videoH)
             videoW = width
             videoH = height
@@ -294,6 +334,34 @@ class H264SurfaceDecoder internal constructor(
 
 
 
+    internal fun updateLatencyRole(role: PlaybackLatencyRole) {
+        synchronized(this) {
+            latencyRole = role
+            if (pending.size > role.avcPendingLimit) beginVideoRecovery("hard backlog")
+        }
+    }
+
+    /** Notify the decoder of confirmed discontinuity in the current source's video. */
+    internal fun onVideoDiscontinuity() {
+        synchronized(this) {
+            if (videoW > 0) beginVideoRecovery("confirmed video discontinuity")
+        }
+    }
+
+    private fun beginVideoRecovery(reason: String) {
+        pending.clear()
+        awaitingKeyframe = true
+        codec?.let { it.firstRenderablePtsUs = it.lastPicturePtsUs + 1 }
+        lastIdrRequestElapsedMs = 0L
+        Log.w(TAG, "$reason; wait for IDR")
+        if (videoW > 0) {
+            recovery = Recovery()
+            // A confirmed loss must reach the pump even during the ordinary nudge cooldown.
+            lastKeyframeRequestMs = uptimeMillis()
+            onNeedKeyframe?.invoke()
+        }
+    }
+
     fun submitAccessUnit(au: ByteArray) {
         synchronized(this) {
             val picture = parameters.inspect(au)
@@ -301,14 +369,9 @@ class H264SurfaceDecoder internal constructor(
                 if (awaitingKeyframe) requestKeyframeSoon()
                 return
             }
-            if (pending.size >= HARD_PENDING_FRAMES) {
-                pending.clear()
-                awaitingKeyframe = true
-                Log.w(TAG, "hard backlog; wait for IDR")
-                if (!picture.idr) {
-                    requestKeyframeSoon(force = true)
-                    return
-                }
+            if (pending.size >= latencyRole.avcPendingLimit) {
+                beginVideoRecovery("hard backlog")
+                if (!picture.idr) return
             }
             pending.addLast(PendingPicture(picture))
             drainPending()
@@ -322,9 +385,15 @@ class H264SurfaceDecoder internal constructor(
         synchronized(this) {
             pending.clear()
             parameters.clear()
+            recovery = null
+            renderedCallbacks = 0
+            ordinaryRecoveryCompleted = false
+            releasedRenders.clear()
+            lastIdrRequestElapsedMs = 0L
             stopCodec()
             videoW = 0
             videoH = 0
+            latencyRole = PlaybackLatencyRole.NORMAL
             awaitingKeyframe = true
             frames = 0
             submitted = 0
@@ -374,7 +443,7 @@ class H264SurfaceDecoder internal constructor(
                 QueueResult.ACCEPTED -> {
                     pending.removeFirst()
                     configured = binding
-                    if (picture.idr) acceptIdr(picture.bytes.size)
+                    if (picture.idr) acceptIdr(picture.bytes.size, active.lastPicturePtsUs)
                 }
             }
         }
@@ -398,8 +467,12 @@ class H264SurfaceDecoder internal constructor(
         }
     }
 
-    private fun acceptIdr(size: Int) {
+    private fun acceptIdr(size: Int, ptsUs: Long) {
         awaitingKeyframe = false
+        val pending = recovery
+        // Late arrivals before the successful M13 flush clear the attempt without credit.
+        if (pending == null || !pending.flushed || pending.acceptedPicturePtsUs > 0) recovery = null
+        pending?.acceptedPicturePtsUs = ptsUs
         val idrAt = lastIdrRequestElapsedMs
         lastIdrRequestElapsedMs = 0L
         if (idrAt > 0L) {
@@ -421,7 +494,11 @@ class H264SurfaceDecoder internal constructor(
             return
         }
         val selectedName = created.name
-        var phase = H264LowLatencyConfigurePolicy.initialPhase()
+        var phase = if (latencyRole.useLowLatencyCodecHints) {
+            H264LowLatencyConfigurePolicy.initialPhase()
+        } else {
+            H264LowLatencyConfigurePolicy.Phase.WITHOUT_LOW_LATENCY
+        }
         while (true) {
             try {
                 created.configure(output, videoW, videoH, videoFps, phase)
@@ -453,7 +530,13 @@ class H264SurfaceDecoder internal constructor(
                 }
             }
         }
-        val active = CodecLease(created, output)
+        codecGeneration++
+        val active = CodecLease(created, output, codecGeneration)
+        try {
+            active.native.setFrameRenderedListener { ptsUs -> onFrameRendered(active, ptsUs) }
+        } catch (err: Exception) {
+            Log.w(TAG, "failed to register render callback", err)
+        }
         codec = active
         frames = 0
         submitted = 0
@@ -536,7 +619,7 @@ class H264SurfaceDecoder internal constructor(
         for (attempt in 0 until MAX_OUTPUT_EVENTS) {
             if (active.retiring || active.outputSurface !== target) break
             val index = try {
-                active.native.dequeueOutputBuffer(info, if (attempt == 0) OUTPUT_DEQUEUE_US else 0)
+                active.native.dequeueOutputBuffer(info, if (attempt == 0) latencyRole.drainPollMs * 1_000 else 0)
             } catch (err: Exception) {
                 Log.e(TAG, "dequeue output failed", err)
                 active.outputFailed = true
@@ -565,15 +648,36 @@ class H264SurfaceDecoder internal constructor(
             }
             if (slot.picture) pictures.add(ReleasedPicture(slot.ptsUs, elapsedRealtime(), render))
         }
-        val newest = ready.lastOrNull { it.picture }
+        val newest = ready.lastOrNull { it.picture && it.ptsUs >= active.firstRenderablePtsUs }
         for (slot in ready) {
             if (slot !== newest) release(slot, false)
         }
         if (newest != null) {
-            val show = !active.outputFailed && !active.retiring && active.outputSurface === target && target.isValid
+            val show = !active.outputFailed && !active.retiring && active.outputSurface === target &&
+                newest.ptsUs >= active.firstRenderablePtsUs && target.isValid
             release(newest, show)
         }
         return OutputBatch(target, pictures, ready.size)
+    }
+
+    private fun onFrameRendered(source: CodecLease, ptsUs: Long) {
+        val record = synchronized(this) {
+            val current = codec?.takeIf { it === source } ?: return
+            releasedRenders.remove(ptsUs)?.takeIf { it.lease == current.generation && it.surface === current.outputSurface }
+        } ?: return
+        lastFrameElapsedRealtimeMs = record.atMs
+        synchronized(this) {
+            if (codec !== source) return
+            renderedCallbacks++
+            val pending = recovery
+            if (pending != null && pending.flushed &&
+                pending.acceptedPicturePtsUs > 0 && ptsUs >= pending.acceptedPicturePtsUs
+            ) {
+                ordinaryRecoveryCompleted = true
+                recovery = null
+                Log.i(TAG, "ordinary recovery confirmed")
+            }
+        }
     }
 
     private fun publishOutput(batch: OutputBatch, currentSurface: AvcSurface?) {
@@ -584,10 +688,12 @@ class H264SurfaceDecoder internal constructor(
                 continue
             }
             if (picture.rendered) {
+                val lease = codec?.generation ?: 0L
+                releasedRenders[picture.ptsUs] = Rendered(lease, batch.surface, picture.atMs)
+                if (releasedRenders.size > MAX_SUBMIT_TIMES) releasedRenders.remove(releasedRenders.keys.first())
                 val previous = lastFrameElapsedRealtimeMs
                 val gap = if (previous > 0L) picture.atMs - previous else 0L
                 rateWindowFrames++
-                lastFrameElapsedRealtimeMs = picture.atMs
                 if (gap >= PRESENT_HITCH_MS) {
                     val now = uptimeMillis()
                     if (now - lastPresentGapLogMs >= 200L) {
@@ -780,6 +886,12 @@ class H264SurfaceDecoder internal constructor(
         codec = null
         configured = null
         submitTimesMs.clear()
+        releasedRenders.clear()
+        try {
+            active.native.setFrameRenderedListener(null)
+        } catch (err: Exception) {
+            Log.w(TAG, "failed to unregister render callback", err)
+        }
         lastFrameElapsedRealtimeMs = 0L
         lastSubmitToFrameMs = 0L
         try {
@@ -798,9 +910,6 @@ class H264SurfaceDecoder internal constructor(
 
     companion object {
         private const val TAG = "MiraxH264"
-        /** Freeze for IDR when backlog is ~400 ms at 60 fps / ~800 ms at 30. */
-        private const val HARD_PENDING_FRAMES = 24
-
         /** Log when two presents are this far apart (source RTP idle signal). */
         private const val PRESENT_HITCH_MS = 80L
 
@@ -817,7 +926,6 @@ class H264SurfaceDecoder internal constructor(
         private const val OUTPUT_HARD_STALL_MS = 3_000L
         /** In-flight AUs that count as a codec wedge (not sparse-park). */
         private const val OUTPUT_WEDGE_IN_FLIGHT = 6
-        private const val OUTPUT_DEQUEUE_US = 10_000L
         private const val MAX_OUTPUT_EVENTS = 16
         private const val CODEC_PTS_STEP_US = 1_000L
         private const val MAX_SUBMIT_TIMES = 120

@@ -3,6 +3,8 @@ package me.trinitrix.mirax.wfd
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Handler
+import android.os.Looper
 import android.view.Surface
 import java.nio.ByteBuffer
 
@@ -41,6 +43,7 @@ internal interface AvcCodec {
     fun queueInputBuffer(index: Int, size: Int, presentationTimeUs: Long, flags: Int)
     fun dequeueOutputBuffer(info: AvcOutputInfo, timeoutUs: Long): Int
     fun releaseOutputBuffer(index: Int, render: Boolean)
+    fun setFrameRenderedListener(listener: ((presentationTimeUs: Long) -> Unit)?)
 }
 
 internal class AvcOutputInfo(var presentationTimeUs: Long = 0, var flags: Int = 0)
@@ -106,4 +109,12 @@ private class AndroidAvcCodec(private val codec: MediaCodec) : AvcCodec {
     }
 
     override fun releaseOutputBuffer(index: Int, render: Boolean) = codec.releaseOutputBuffer(index, render)
+
+    override fun setFrameRenderedListener(listener: ((presentationTimeUs: Long) -> Unit)?) {
+        if (listener == null) {
+            codec.setOnFrameRenderedListener(null, null)
+        } else {
+            codec.setOnFrameRenderedListener({ _, pts, _ -> listener(pts) }, Handler(Looper.getMainLooper()))
+        }
+    }
 }

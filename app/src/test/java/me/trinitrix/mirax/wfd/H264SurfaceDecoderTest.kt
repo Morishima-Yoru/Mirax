@@ -185,8 +185,9 @@ class H264SurfaceDecoderTest {
             assertThat(stats.framesDecoded).isEqualTo(2)
             assertThat(stats.submitToFrameMs).isEqualTo(200)
         } finally {
-            output.close()
+            output.releaseAll()
             decoder.reset()
+            output.releaseAll()
             worker.join(5_000)
         }
     }
@@ -254,8 +255,9 @@ class H264SurfaceDecoderTest {
             assertThat(newest.outputReads).isEqualTo(0)
             assertThat(newest.lifetime).containsExactly("stop", "release").inOrder()
         } finally {
-            output.close()
+            output.releaseAll()
             decoder.reset()
+            output.releaseAll()
             worker.join(5_000)
         }
     }
@@ -368,6 +370,264 @@ class H264SurfaceDecoderTest {
         decoder.reset()
     }
 
+    @Test
+    fun negotiatedRoleControlsConfigureQueueAndIdleWaitWithoutRestart() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val decoder = decoder(codecs, workers::add)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60, PlaybackLatencyRole.HIGH)
+        assertThat(codecs.selection).containsExactly("create:hardware", "hardware:WITHOUT_LOW_LATENCY").inOrder()
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            assertThat(output.awaitDequeue().timeoutUs).isEqualTo(4_000)
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1 + IDR_3)
+            codec.freeInputSlots = 0
+            repeat(13) { decoder.submitAccessUnit(P_3) }
+            assertThat(decoder.pendingFrames).isEqualTo(13)
+
+            decoder.updateLatencyRole(PlaybackLatencyRole.LOW)
+            assertThat(decoder.pendingFrames).isEqualTo(0)
+            assertThat(decoder.isAwaitingKeyframe).isTrue()
+            assertThat(codecs.opened).hasSize(1)
+            output.resume.release()
+            assertThat(output.awaitDequeue().timeoutUs).isEqualTo(1_000)
+            decoder.submitAccessUnit(IDR_3)
+            repeat(11) { decoder.submitAccessUnit(P_3) }
+            assertThat(decoder.pendingFrames).isEqualTo(12)
+            decoder.submitAccessUnit(P_3)
+            assertThat(decoder.pendingFrames).isEqualTo(0)
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+
+        decoder.setFormat(16, 16, 60)
+        assertThat(codecs.selection.last()).isEqualTo("hardware:WITH_VENDOR_LOW_LATENCY")
+        val normal = codecs.opened.last()
+        decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1 + IDR_3)
+        normal.freeInputSlots = 0
+        repeat(13) { decoder.submitAccessUnit(P_3) }
+        assertThat(decoder.pendingFrames).isEqualTo(13)
+        decoder.reset()
+    }
+
+    @Test
+    fun confirmedVideoDiscontinuityDropsTheBacklogButKeepsBoundParameters() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val decoder = decoder(codecs, workers::add, now::get)
+        var requests = 0
+        decoder.onNeedKeyframe = { requests++ }
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+        decoder.submitAccessUnit(IDR_3)
+        assertThat(requests).isEqualTo(1)
+
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            output.ready.add(Output(40, codec.input.last().ptsUs))
+            output.resume.release()
+            output.awaitDequeue()
+            now.set(30_000)
+            output.resume.release()
+            output.awaitDequeue()
+            assertThat(requests).isEqualTo(1)
+            assertThat(decoder.isAwaitingKeyframe).isFalse()
+
+            codec.freeInputSlots = 1
+            decoder.submitAccessUnit(P_3)
+            val stalePts = codec.input.last().ptsUs
+            decoder.submitAccessUnit(P_3)
+            assertThat(decoder.pendingFrames).isEqualTo(1)
+            decoder.onVideoDiscontinuity()
+            assertThat(decoder.pendingFrames).isEqualTo(0)
+            assertThat(decoder.isAwaitingKeyframe).isTrue()
+            decoder.onVideoDiscontinuity() // New loss before the ordinary request cooldown.
+            assertThat(requests).isEqualTo(3)
+
+            output.ready.add(Output(41, stalePts))
+            output.resume.release()
+            output.awaitDequeue()
+            assertThat(codec.outputReleases).containsExactly(40 to true, 41 to false).inOrder()
+
+            codec.freeInputSlots = 2
+            decoder.submitAccessUnit(P_3)
+            assertThat(codec.input).hasSize(3)
+            decoder.submitAccessUnit(NEXT_IDR_3)
+            assertThat(codec.input.map { it.bytes }).containsExactly(
+                (SPS_1 + PPS_3_TO_1).toList(), IDR_3.toList(), P_3.toList(), NEXT_IDR_3.toList(),
+            ).inOrder()
+            assertThat(decoder.isAwaitingKeyframe).isFalse()
+            assertThat(codecs.opened).hasSize(1)
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun onlyTheMatchingFlushedAttemptConsumesTheRecoveryRequest() {
+        val codecs = FakeCodecs()
+        val decoder = decoder(codecs)
+        val surface = FakeSurface()
+        decoder.attachSurface(surface)
+        decoder.setFormat(16, 16, 60, PlaybackLatencyRole.LOW)
+        val codec = codecs.opened.single()
+        decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1 + IDR_3)
+
+        decoder.onVideoDiscontinuity()
+        val early = checkNotNull(decoder.pendingRecoveryRequest())
+        codec.freeInputSlots = 0
+        decoder.submitAccessUnit(NEXT_IDR_3)
+        assertThat(decoder.pendingRecoveryRequest()).isSameInstanceAs(early)
+        codec.freeInputSlots = 2
+        decoder.attachSurface(surface)
+        assertThat(decoder.isAwaitingKeyframe).isFalse()
+        assertThat(decoder.pendingRecoveryRequest()).isNull()
+
+        decoder.onVideoDiscontinuity()
+        val current = checkNotNull(decoder.pendingRecoveryRequest())
+        decoder.markIdrRequested(early)
+        decoder.markIdrRequested() // Untagged flush, such as a touch nudge.
+        assertThat(decoder.pendingRecoveryRequest()).isSameInstanceAs(current)
+        decoder.markIdrRequested(current)
+        assertThat(decoder.pendingRecoveryRequest()).isNull()
+        assertThat(decoder.isAwaitingKeyframe).isTrue()
+
+        decoder.submitAccessUnit(IDR_3)
+        codec.freeInputSlots = 0
+        repeat(13) { decoder.submitAccessUnit(P_3) }
+        val overflow = checkNotNull(decoder.pendingRecoveryRequest())
+        assertThat(overflow).isNotSameInstanceAs(current)
+        assertThat(decoder.pendingFrames).isEqualTo(0)
+        decoder.reset()
+        decoder.markIdrRequested(overflow)
+        assertThat(decoder.pendingRecoveryRequest()).isNull()
+    }
+
+    @Test
+    fun flushThenAcceptedIdrThenRenderedCallbackCompletesOrdinaryRecoveryOnce() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val decoder = decoder(codecs, workers::add)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            val rendered = checkNotNull(codec.renderedListener) { "decoder did not register a render callback" }
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1 + IDR_3)
+            val idrPts = codec.input.last().ptsUs
+            decoder.onVideoDiscontinuity()
+            val request = checkNotNull(decoder.pendingRecoveryRequest())
+            decoder.markIdrRequested(request)
+            decoder.submitAccessUnit(IDR_3)
+
+            // None of these is proof that the accepted IDR reached the current picture.
+            rendered(idrPts)
+            rendered(idrPts)
+            rendered(7_000)
+            assertThat(decoder.getDebugStats().ordinaryRecoveryCompleted).isFalse()
+
+            decoder.submitAccessUnit(P_3)
+            val laterPts = codec.input.last().ptsUs
+            assertThat(laterPts).isGreaterThan(idrPts)
+            output.ready.addAll(listOf(Output(50, idrPts), Output(51, laterPts)))
+            output.resume.release()
+            output.awaitDequeue()
+            assertThat(codec.outputReleases).containsExactly(50 to false, 51 to true).inOrder()
+            assertThat(decoder.getDebugStats().ordinaryRecoveryCompleted).isFalse()
+            rendered(laterPts)
+            assertThat(decoder.getDebugStats().ordinaryRecoveryCompleted).isTrue()
+            assertThat(decoder.getDebugStats().renderedCallbackFrames).isEqualTo(1)
+            rendered(laterPts)
+            assertThat(decoder.getDebugStats().renderedCallbackFrames).isEqualTo(1)
+            decoder.markIdrRequested(request)
+            assertThat(decoder.getDebugStats().ordinaryRecoveryCompleted).isTrue()
+            decoder.reset()
+            assertThat(decoder.getDebugStats().ordinaryRecoveryCompleted).isFalse()
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun preFlushReleaseCannotSatisfyTheAcceptedIdrGate() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val decoder = decoder(codecs, workers::add)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            val rendered = checkNotNull(codec.renderedListener) { "decoder did not register a render callback" }
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1 + IDR_3)
+            val preFlushPts = codec.input.last().ptsUs
+            output.ready.add(Output(60, preFlushPts))
+            output.resume.release()
+            output.awaitDequeue()
+            assertThat(codec.outputReleases).containsExactly(60 to true)
+
+            decoder.onVideoDiscontinuity()
+            val request = checkNotNull(decoder.pendingRecoveryRequest())
+            decoder.markIdrRequested(request)
+
+            // The pre-flush release is stale once flushed; its late callback is inert.
+            rendered(preFlushPts)
+            assertThat(decoder.getDebugStats().renderedCallbackFrames).isEqualTo(0)
+            assertThat(decoder.lastFrameElapsedRealtimeMs).isEqualTo(0L)
+            assertThat(decoder.getDebugStats().ordinaryRecoveryCompleted).isFalse()
+
+            decoder.submitAccessUnit(IDR_3)
+            val acceptedPts = codec.input.last().ptsUs
+            assertThat(acceptedPts).isGreaterThan(preFlushPts)
+            output.ready.add(Output(61, acceptedPts))
+            output.resume.release()
+            output.awaitDequeue()
+            assertThat(codec.outputReleases).containsExactly(60 to true, 61 to true).inOrder()
+            // A stale request from another attempt cannot flush; only the sampled identity counts.
+            decoder.markIdrRequested(H264SurfaceDecoder.RecoveryRequest())
+            rendered(acceptedPts)
+            assertThat(decoder.getDebugStats().ordinaryRecoveryCompleted).isTrue()
+            assertThat(decoder.getDebugStats().renderedCallbackFrames).isEqualTo(1)
+            decoder.reset()
+            assertThat(decoder.getDebugStats().ordinaryRecoveryCompleted).isFalse()
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
     private fun decoder(
         codecs: FakeCodecs,
         startOutput: (Thread) -> Unit = {},
@@ -392,7 +652,7 @@ class H264SurfaceDecoderTest {
             val holdsDecoder = Thread.holdsLock(decoder)
             if (!closed.get() && Thread.currentThread() === worker && (timeoutUs > 0 || holdsDecoder)) {
                 calls.add(DequeueCall(timeoutUs, holdsDecoder))
-                resume.acquire()
+                if (!resume.tryAcquire(5, SECONDS)) throw IllegalStateException("output resume timed out")
             }
             val output = ready.poll() ?: return MediaCodec.INFO_TRY_AGAIN_LATER
             info.presentationTimeUs = output.ptsUs
@@ -402,9 +662,10 @@ class H264SurfaceDecoderTest {
 
         fun awaitDequeue(): DequeueCall = checkNotNull(calls.poll(5, SECONDS)) { "output worker did not dequeue" }
 
-        fun close() {
+        /** Release the worker on both sides of reset: reset blocks until the parked dequeue returns. */
+        fun releaseAll() {
             closed.set(true)
-            resume.release()
+            resume.release(16)
         }
     }
 
@@ -448,6 +709,7 @@ class H264SurfaceDecoderTest {
         var failSwap = false
         var outputReads = 0
         var readOutput: (AvcOutputInfo, Long) -> Int = { _, _ -> MediaCodec.INFO_TRY_AGAIN_LATER }
+        var renderedListener: ((Long) -> Unit)? = null
         var freeInputSlots = Int.MAX_VALUE
         var inputCapacity = 4096
         private var inputBuffer = ByteBuffer.allocate(inputCapacity)
@@ -500,6 +762,10 @@ class H264SurfaceDecoderTest {
             outputReleases += index to render
             lifetime += "output:$index:$render"
             check(index != failOutputIndex) { "output release rejected" }
+        }
+
+        override fun setFrameRenderedListener(listener: ((presentationTimeUs: Long) -> Unit)?) {
+            renderedListener = listener
         }
     }
 

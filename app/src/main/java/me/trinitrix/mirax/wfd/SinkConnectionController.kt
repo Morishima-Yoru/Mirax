@@ -879,6 +879,11 @@ object SinkConnectionController {
                     if (role != lastLatencyRole) {
                         lastLatencyRole = role
                         note(runToken, "receiver latency role ${role.wireValue}")
+                        postRunEffect(currentState) {
+                            synchronized(decoder) {
+                                currentState.media?.let { decoder.updateLatencyRole(role) }
+                            }
+                        }
                     }
                     if (uibcNoted) {
                         val enabled = session.uibcEnabled
@@ -965,10 +970,15 @@ object SinkConnectionController {
         val media = state.media ?: return false
         if (!ownsMedia(state, media)) return false
         val requested = state.requestedIdr.get()
-        if (requested != state.flushedIdr && writeRequest(state, session.requestIdr(), "IDR refresh")) {
-            state.flushedIdr = requested
-            synchronized(decoder) {
-                if (ownsMedia(state, media)) decoder.markIdrRequested()
+        if (requested != state.flushedIdr) {
+            val attempt = synchronized(decoder) {
+                decoder.pendingRecoveryRequest().takeIf { ownsMedia(state, media) }
+            }
+            if (writeRequest(state, session.requestIdr(), "IDR refresh")) {
+                state.flushedIdr = requested
+                synchronized(decoder) {
+                    if (ownsMedia(state, media)) decoder.markIdrRequested(attempt)
+                }
             }
         }
         if (touchEnabled && !state.uibcEnableSent) {
@@ -1081,7 +1091,7 @@ object SinkConnectionController {
                         }
                         val media = MediaRoute(socket, rtcp)
                         state.media = media
-                        decoder.setFormat(mode.width, mode.height, mode.refreshHz)
+                        decoder.setFormat(mode.width, mode.height, mode.refreshHz, state.session.latencyRole)
                         if (!ownsMedia(state, media)) return@admitPlay false
                         audioPlayer.start()
                         startRtpReader(media, mode, state)
@@ -1166,16 +1176,18 @@ object SinkConnectionController {
                     synchronized(decoder) {
                         if (ownsMedia()) {
                             decoder.reset()
-                            decoder.setFormat(mode.width, mode.height, mode.refreshHz)
+                            decoder.setFormat(mode.width, mode.height, mode.refreshHz, state.session.latencyRole)
                         }
                     }
                     synchronized(audioPlayer) {
                         if (ownsMedia()) audioPlayer.start()
                     }
-                } else if (event != WfdRtpReader.Event.AUDIO_DAMAGE && event != WfdRtpReader.Event.AUDIO_EVICTED &&
-                    ownsMedia()
+                } else if (event == WfdRtpReader.Event.RTP_GAP || event == WfdRtpReader.Event.VIDEO_DAMAGE ||
+                    event == WfdRtpReader.Event.MEDIA_DAMAGE || event == WfdRtpReader.Event.VIDEO_EVICTED
                 ) {
-                    state.requestedIdr.incrementAndGet()
+                    synchronized(decoder) {
+                        if (ownsMedia()) decoder.onVideoDiscontinuity()
+                    }
                 }
             },
         )
