@@ -21,6 +21,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.session.PicturePlacement
 import me.trinitrix.mirax.session.PictureScale
+import me.trinitrix.mirax.session.PictureTouchMap
+import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.SinkConnectionController
 
 /**
@@ -73,6 +75,7 @@ internal class ProjectionViewportController(
     private var currentFixedW: Int = 0
     private var currentFixedH: Int = 0
     private var lastPictureFrame: PictureFrame? = null
+    private val appliedFrames = PictureTouchMap.AppliedFrameState()
     private val pictureLayoutRunnable = Runnable { layoutPicture() }
 
     /** Pixel and visible-viewport geometry for the current picture. */
@@ -123,6 +126,7 @@ internal class ProjectionViewportController(
     ) {
         surfaceView.holder.addCallback(this)
         surfaceView.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            commitAppliedFrame()
             if (l != oldL || t != oldT || r != oldR || b != oldB) {
                 onGeometryChanged()
             }
@@ -161,6 +165,7 @@ internal class ProjectionViewportController(
 
     /** Releases the decoder surface and the host's format listener. */
     fun clearDecoder() {
+        appliedFrames.clear()
         SinkConnectionController.decoder.attachSurface(null)
         SinkConnectionController.decoder.onFormat = null
     }
@@ -252,6 +257,22 @@ internal class ProjectionViewportController(
         val rect = placePicture(pictureW, pictureH, snapshot.pictureScale)
         val targetW = maxOf(1, rect.width)
         val targetH = maxOf(1, rect.height)
+        val clipLeft = stage.paddingLeft
+        val clipTop = stage.paddingTop
+        val clipRight = stage.width - stage.paddingRight
+        val clipBottom = stage.height - stage.paddingBottom
+        appliedFrames.publish(
+            mode = picture,
+            scale = snapshot.pictureScale,
+            left = clipLeft + rect.left,
+            top = clipTop + rect.top,
+            width = targetW,
+            height = targetH,
+            clipLeft = clipLeft,
+            clipTop = clipTop,
+            clipRight = clipRight,
+            clipBottom = clipBottom,
+        )
         val frame = PictureFrame(
             pictureWidth = pictureW,
             pictureHeight = pictureH,
@@ -291,8 +312,32 @@ internal class ProjectionViewportController(
             currentFixedH = fixedH
             surfaceView.holder.setFixedSize(fixedW, fixedH)
         }
+        surfaceView.post { commitAppliedFrame() }
         onPictureLaidOut()
     }
+
+    /** Commits the pending placement only after the actual view bounds and cutout clip match. */
+    private fun commitAppliedFrame() {
+        if (!::stage.isInitialized || !::surfaceView.isInitialized) return
+        if (stage.width <= 0 || stage.height <= 0 || surfaceView.width <= 0 || surfaceView.height <= 0) {
+            appliedFrames.clear()
+            return
+        }
+        appliedFrames.layoutApplied(
+            surfaceView.left,
+            surfaceView.top,
+            surfaceView.width,
+            surfaceView.height,
+            stage.paddingLeft,
+            stage.paddingTop,
+            stage.width - stage.paddingRight,
+            stage.height - stage.paddingBottom,
+        )
+    }
+
+    /** @return Committed placement for the current mode and scale, or null until measured. */
+    fun appliedFrame(mode: VideoMode?, scale: PictureScale): PictureTouchMap.AppliedFrame? =
+        appliedFrames.admit(mode, scale)
 
     /** @return Picture placement in the available stage, excluding its cutout padding. */
     fun placePicture(pictureW: Int, pictureH: Int, scale: PictureScale): PicturePlacement.Rect =
@@ -305,6 +350,7 @@ internal class ProjectionViewportController(
         )
 
     private fun clearPictureFrame() {
+        appliedFrames.clear()
         if (lastPictureFrame != null) {
             onGeometryChanged()
         }

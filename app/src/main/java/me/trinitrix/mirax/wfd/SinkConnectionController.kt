@@ -2,7 +2,9 @@ package me.trinitrix.mirax.wfd
 
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.os.Handler
+import android.os.PowerManager
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
@@ -11,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.trinitrix.mirax.ui.projection.PictureActivity
+import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.session.FrozenAvcOffer
 import me.trinitrix.mirax.session.SessionAction
@@ -23,6 +26,7 @@ import me.trinitrix.mirax.wfd.rtsp.RtspSinkSession
 import me.trinitrix.mirax.wfd.rtsp.terminalFailureToForward
 import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
 import me.trinitrix.mirax.wfd.rtsp.WfdRtpReader
+import java.io.Closeable
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -37,6 +41,20 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import me.trinitrix.mirax.session.SinkAttemptSource
+
+/** Thermal policy for PLAY; no action changes the negotiated mode. */
+internal enum class PlaybackThermalAction {
+    NONE, WARN, END;
+
+    companion object {
+        /** @return The action for the current Android thermal [status]. */
+        fun forStatus(status: Int): PlaybackThermalAction = when {
+            status >= PowerManager.THERMAL_STATUS_CRITICAL -> END
+            status >= PowerManager.THERMAL_STATUS_SEVERE -> WARN
+            else -> NONE
+        }
+    }
+}
 
 /**
  * App-process Miracast receive path.
@@ -79,6 +97,8 @@ object SinkConnectionController {
     private val activeClient = AtomicReference<Socket?>(null)
     private val endedByUser = SinkUserEnd()
     private val automaticEnd = SinkAutomaticEnd()
+    private val playbackPowerGate = Any()
+    private var activePlaybackPower: PlaybackPower? = null
     private val sourceBinding = AtomicReference<SinkSourceBinding?>(null)
     private val provenDownBinding = AtomicReference<SinkSourceBinding?>(null)
     private val registeredBinding = AtomicReference<SinkSourceBinding?>(null)
@@ -105,7 +125,108 @@ object SinkConnectionController {
         val lastTouchIdleIdrMs = AtomicInteger(0)
         val lastUibcActivityMs = AtomicInteger(0)
         @Volatile var end: LocalEnd? = null
+        @Volatile var power: PlaybackPower? = null
     }
+
+    /** Owns the low-latency Wi-Fi lock and thermal listener for one admitted PLAY socket. */
+    private class PlaybackPower(private val socket: Socket, private val runToken: SinkRunToken) : Closeable {
+        private var closed = false
+        private var wifiLock: WifiManager.WifiLock? = null
+        private var removeThermalListener: (() -> Unit)? = null
+        private var lastAction = PlaybackThermalAction.NONE
+        @Volatile var mustEnd = false
+            private set
+
+        @Synchronized fun start(context: Context) {
+            if (closed || !isCurrentLocked()) return
+            try {
+                val manager = context.getSystemService(PowerManager::class.java)
+                if (manager == null) {
+                    Log.w(TAG, "PLAY thermal service unavailable")
+                } else {
+                    val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                        onThermalStatus(status)
+                    }
+                    removeThermalListener = { manager.removeThermalStatusListener(listener) }
+                    manager.addThermalStatusListener(context.mainExecutor, listener)
+                }
+            } catch (err: RuntimeException) {
+                Log.w(TAG, "PLAY thermal listener registration failed", err)
+            }
+            try {
+                val manager = context.getSystemService(WifiManager::class.java)
+                if (manager == null) {
+                    Log.w(TAG, "PLAY Wi-Fi service unavailable")
+                } else {
+                    val lock = manager.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Mirax:PLAY")
+                    wifiLock = lock
+                    lock.setReferenceCounted(false)
+                    lock.acquire()
+                    Log.i(TAG, "PLAY Wi-Fi low-latency lock acquired")
+                }
+            } catch (err: RuntimeException) {
+                Log.w(TAG, "PLAY Wi-Fi low-latency lock acquisition failed", err)
+            }
+        }
+
+        private fun isCurrentLocked(): Boolean =
+            synchronized(playbackPowerGate) {
+                activePlaybackPower === this && activeClient.get() === socket &&
+                    !socket.isClosed && isCurrentRun(runToken)
+            }
+
+        private fun onThermalStatus(status: Int) {
+            val action = PlaybackThermalAction.forStatus(status)
+            val notify = synchronized(playbackPowerGate) {
+                if (!isCurrentLocked() || mustEnd) return
+                val changed = lastAction != action
+                lastAction = action
+                if (action == PlaybackThermalAction.END) mustEnd = true
+                changed && action != PlaybackThermalAction.NONE
+            }
+            if (notify) Log.w(TAG, "PLAY thermal status=$status action=$action")
+        }
+
+        @Synchronized override fun close() {
+            if (closed) return
+            closed = true
+            try {
+                removeThermalListener?.invoke()
+            } catch (err: RuntimeException) {
+                Log.w(TAG, "PLAY thermal listener removal failed", err)
+            } finally {
+                removeThermalListener = null
+                try {
+                    wifiLock?.takeIf { it.isHeld }?.release()
+                } catch (err: RuntimeException) {
+                    Log.w(TAG, "PLAY Wi-Fi lock release failed", err)
+                } finally {
+                    wifiLock = null
+                }
+            }
+        }
+    }
+
+    private fun startPlaybackPower(state: PlayState) {
+        val power = PlaybackPower(state.socket, state.runToken)
+        synchronized(playbackPowerGate) {
+            if (!ownsClient(state)) return
+            activePlaybackPower?.close()
+            activePlaybackPower = power
+            state.power = power
+        }
+        appContext?.let { power.start(it.applicationContext) }
+    }
+
+    private fun stopPlaybackPower(state: PlayState?) {
+        synchronized(playbackPowerGate) {
+            state?.power?.close()
+            state?.power = null
+            activePlaybackPower?.close()
+            activePlaybackPower = null
+        }
+    }
+
     private val playState = AtomicReference<PlayState?>(null)
     private data class PendingSourceRegistration(
         val source: SinkAttemptSource,
@@ -798,9 +919,9 @@ object SinkConnectionController {
         val connectedAt = SystemClock.elapsedRealtime()
         var sawData = false
         var poked = false
-        var uibcNoted = false
+        var uibcAdmitted = false
+        val uibcHost = (socket.remoteSocketAddress as? InetSocketAddress)?.address?.hostAddress
         var pump: PlayState? = null
-        var lastUibcHidType = 0
         val groupWatch = SinkLiveGroupReader.watch(GROUP_POLL_MS)
         fun groupChanged(): Boolean {
             val sample = groupWatch.poll(SystemClock.elapsedRealtime()) ?: return false
@@ -828,6 +949,43 @@ object SinkConnectionController {
             pump = currentState
             mainHandler.post {
                 if (ownsClient(currentState)) playState.set(currentState)
+            }
+            fun reconcileUibc() {
+                if (!offer.touchEnabled || !ownsClient(currentState)) return
+                val port = session.uibcPort
+                if (port <= 0) {
+                    if (uibcAdmitted) {
+                        UibcTouchChannel.withdrawEndpoint()
+                        UibcTouchChannel.onStatus = null
+                        uibcAdmitted = false
+                        note(runToken, "UIBC endpoint withdrawn")
+                    }
+                    return
+                }
+                val host = uibcHost ?: return
+                val snapshot = MiraxApp.instance.session.snapshot()
+                val authorized = snapshot.touchEnabled && snapshot.showPicture && !snapshot.controlPanelExpanded
+                if (!uibcAdmitted && !authorized) return
+                if (!uibcAdmitted) {
+                    note(
+                        runToken,
+                        "UIBC endpoint port=$port hidType=${session.uibcHidType} " +
+                            "desktop=${session.uibcDesktopHidTypes}",
+                    )
+                    UibcTouchChannel.onStatus = { line -> note(runToken, line) }
+                }
+                val endpoint = UibcTouchChannel.Endpoint(
+                    host = host,
+                    port = port,
+                    hidType = session.uibcHidType,
+                    desktopHidTypes = session.uibcDesktopHidTypes,
+                    physicalSize = offer.displaySize,
+                )
+                if (!UibcTouchChannel.admitEndpoint(endpoint, session.uibcEnabled, authorized, offer.displaySize)) {
+                    return
+                }
+                uibcAdmitted = true
+                session.selectedMode?.let { UibcTouchChannel.setPictureSize(it.width, it.height) }
             }
             loop@ while (ownsClient(currentState)) {
                 if (groupChanged()) break@loop
@@ -869,11 +1027,6 @@ object SinkConnectionController {
                         postRunEffect(currentState) {
                             eventArbiter.action(runToken, SessionAction.SourceSelectedMode(selected))
                         }
-                        if (offer.touchEnabled) {
-                            postRunEffect(currentState) {
-                                UibcTouchChannel.setPictureSize(selected.width, selected.height)
-                            }
-                        }
                     }
                     val role = session.latencyRole
                     if (role != lastLatencyRole) {
@@ -885,39 +1038,7 @@ object SinkConnectionController {
                             }
                         }
                     }
-                    if (uibcNoted) {
-                        val enabled = session.uibcEnabled
-                        postRunEffect(currentState) { UibcTouchChannel.setEnabled(enabled) }
-                        if (session.uibcHidType != lastUibcHidType) {
-                            lastUibcHidType = session.uibcHidType
-                            val hidType = lastUibcHidType
-                            postRunEffect(currentState) { UibcTouchChannel.setHidType(hidType) }
-                        }
-                    }
-                    val uibcDecision = "UIBC decision: uibcNoted=$uibcNoted " +
-                        "uibcPort=${session.uibcPort} uibcEnabled=${session.uibcEnabled} " +
-                        "touchEnabled=${offer.touchEnabled}"
-                    postRunEffect(currentState) { Log.d("MiraxUibc", uibcDecision) }
-                    if (!uibcNoted && session.uibcPort > 0 && offer.touchEnabled) {
-                        uibcNoted = true
-                        val host = (socket.remoteSocketAddress as? java.net.InetSocketAddress)
-                            ?.address
-                            ?.hostAddress
-                        note(runToken, "UIBC port ${session.uibcPort} type ${session.uibcHidType}")
-                        if (host != null) {
-                            val port = session.uibcPort
-                            val hidType = session.uibcHidType
-                            val enabled = session.uibcEnabled
-                            val selectedMode = session.selectedMode
-                            postRunEffect(currentState) {
-                                UibcTouchChannel.onStatus = { line -> note(runToken, line) }
-                                UibcTouchChannel.open(host, port, hidType, enabled = enabled)
-                                selectedMode?.let {
-                                    UibcTouchChannel.setPictureSize(it.width, it.height)
-                                }
-                            }
-                        }
-                    }
+                    reconcileUibc()
                     if (session.state == "PLAYING" && !reachedPlay) {
                         if (selected == null || !admitPlayback(currentState, selected)) {
                             noteWarn(runToken, "PLAY rejected locally: missing mode or media route")
@@ -925,6 +1046,7 @@ object SinkConnectionController {
                         }
                         reachedPlay = true
                         note(runToken, "playback started")
+                        startPlaybackPower(currentState)
                     }
                     if (session.state == "TEARDOWN" || session.state == "ERROR") {
                         note(runToken, "RTSP session ${session.state}")
@@ -969,6 +1091,10 @@ object SinkConnectionController {
         if (session.state != "PLAYING") return true
         val media = state.media ?: return false
         if (!ownsMedia(state, media)) return false
+        if (state.power?.mustEnd == true) {
+            note(state.runToken, "PLAY thermal critical; ending")
+            return false
+        }
         val requested = state.requestedIdr.get()
         if (requested != state.flushedIdr) {
             val attempt = synchronized(decoder) {
@@ -1253,6 +1379,7 @@ object SinkConnectionController {
 
     private fun resetPlayback() {
         val retired = playState.getAndSet(null)
+        stopPlaybackPower(retired)
         val media = retired?.media
         retired?.media = null
         closeQuietly(media?.rtp)
@@ -1362,6 +1489,7 @@ object SinkConnectionController {
         val broadcastName: String,
         val touchEnabled: Boolean,
         val maxVideoBitrateBps: Long,
+        val displaySize: WfdDisplaySize,
     )
 
     /** Reads wm size and freezes the current run's M3 offer before RTSP. */
@@ -1460,6 +1588,7 @@ object SinkConnectionController {
                             broadcastName = snap.effectiveBroadcastName.ifEmpty { fallback.broadcastName },
                             touchEnabled = snap.touchEnabled,
                             maxVideoBitrateBps = snap.maxVideoBitrateBps,
+                            displaySize = SessionHost.pictureDisplaySize(ctx, snap.miraxDisplayId),
                         ),
                     )
                     if (isCurrentRun(runToken)) SessionHost.refreshSinkDiagnostics()

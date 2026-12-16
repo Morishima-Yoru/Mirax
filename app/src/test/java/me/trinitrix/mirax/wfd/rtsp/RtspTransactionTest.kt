@@ -2,6 +2,7 @@ package me.trinitrix.mirax.wfd.rtsp
 
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.UibcPackets
 import org.junit.Test
 
 /** RTSP slot ownership observed through messages, requests, and an injected clock. */
@@ -203,9 +204,99 @@ class RtspTransactionTest {
         assertThat(session.requestOptionsPoke()).isEmpty()
     }
 
+    @Test
+    fun uibcCapabilityFreezesUsbDevicesAndReplacesEndpoint() {
+        val session = newSession()
+        val play = startPlay(
+            session,
+            uibcCapability = "wfd_uibc_capability: input_category_list=HIDC; " +
+                "hidc_cap_list=MultiTouch/USB, Keyboard/USB, Mouse/USB; port=50010\r\n",
+        )
+        assertThat(session.uibcPort).isEqualTo(50010)
+        assertThat(session.uibcHidType).isEqualTo(3)
+        assertThat(session.uibcDesktopHidTypes)
+            .containsExactly(UibcPackets.HID_KEYBOARD, UibcPackets.HID_MOUSE)
+        assertThat(session.uibcEnabled).isFalse()
+        assertThat(session.handle(reply(play)).single()).endsWith("wfd_idr_request\r\n")
+
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 60\r\n\r\n" +
+                "wfd_uibc_capability: input_category_list=HIDC; " +
+                "hidc_cap_list=SingleTouch/USB, MultiTouch/USB; port=50011\r\n",
+        )
+        assertThat(session.uibcPort).isEqualTo(50011)
+        assertThat(session.uibcHidType).isEqualTo(2)
+        assertThat(session.uibcDesktopHidTypes).isEmpty()
+
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 61\r\n\r\n" +
+                "wfd_uibc_capability: none\r\n",
+        )
+        assertThat(session.uibcPort).isEqualTo(-1)
+        assertThat(session.uibcHidType).isNull()
+        assertThat(session.uibcDesktopHidTypes).isEmpty()
+    }
+
+    @Test
+    fun sourceDisableAndStaleM15CannotEnableReplacedOrWithdrawnEndpoint() {
+        val session = newSession()
+        val play = startPlay(
+            session,
+            uibcCapability = "wfd_uibc_capability: input_category_list=HIDC; " +
+                "hidc_cap_list=MultiTouch/USB, Keyboard/USB; port=50010\r\n",
+        )
+        val startupIdr = session.handle(reply(play)).single()
+        session.handle(reply(startupIdr))
+        val enable = session.requestUibcEnable()
+        assertThat(enable).endsWith("wfd_uibc_setting: enable\r\n")
+
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 77\r\n\r\n" +
+                "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=MultiTouch/USB; port=50011\r\n",
+        )
+        assertThat(session.uibcPort).isEqualTo(50011)
+        assertThat(session.handle(reply(enable))).isEmpty()
+        assertThat(session.uibcEnabled).isFalse()
+
+        val next = session.requestUibcEnable()
+        assertThat(next).isNotEmpty()
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 78\r\n\r\n" +
+                "wfd_uibc_capability: none\r\n",
+        )
+        assertThat(session.handle(reply(next))).isEmpty()
+        assertThat(session.uibcEnabled).isFalse()
+        assertThat(session.uibcPort).isEqualTo(-1)
+    }
+
+    @Test
+    fun sourceUiSettingWinsWithoutEnablingUnrequestedM15() {
+        val session = newSession()
+        val play = startPlay(session)
+        val startupIdr = session.handle(reply(play)).single()
+        session.handle(reply(startupIdr))
+
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 70\r\n\r\n" +
+                "wfd_uibc_setting: enable\r\n",
+        )
+        assertThat(session.uibcEnabled).isTrue()
+        assertThat(session.requestUibcEnable()).isEmpty()
+
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 71\r\n\r\n" +
+                "wfd_uibc_setting: disable\r\n",
+        )
+        assertThat(session.uibcEnabled).isFalse()
+        assertThat(session.requestUibcEnable()).isEmpty()
+        assertThat(session.uibcPort).isEqualTo(50010)
+    }
+
     private fun startPlay(
         session: RtspSinkSession,
         setupHeaders: String = "Session: mirax-session;timeout=30\r\n",
+        uibcCapability: String =
+            "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=MultiTouch/USB; port=50010\r\n",
     ): String {
         val options = session.handle(options(31)).last()
         session.handle(reply(options))
@@ -213,8 +304,7 @@ class RtspTransactionTest {
             trigger(
                 "SETUP",
                 48,
-                "wfd_presentation_URL: rtsp://source.invalid/wfd1.0/streamid=0 none\r\n" +
-                    "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=MultiTouch/USB; port=50010\r\n",
+                "wfd_presentation_URL: rtsp://source.invalid/wfd1.0/streamid=0 none\r\n" + uibcCapability,
             ),
         ).last()
         return session.handle(reply(setup, headers = setupHeaders)).single()
