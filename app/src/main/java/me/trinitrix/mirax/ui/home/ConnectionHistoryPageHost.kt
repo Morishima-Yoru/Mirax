@@ -541,6 +541,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             setOnClickListener { selectRow(key, this) }
         }
 
+        /** @return The button class name exposed to accessibility services for this history row. */
         override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
 
         /** @param selected Whether to show and announce the selected state without resizing the row. */
@@ -648,6 +649,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         val more = activity.getString(R.string.history_standard_modes_more, modes.moreCount)
         val extra = factText(modes.extra)
         val toggle = object : TextView(activity) {
+            /** @return The button class name exposed to accessibility services for the mode disclosure. */
             override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
         }.apply {
             tag = MODES_TAG

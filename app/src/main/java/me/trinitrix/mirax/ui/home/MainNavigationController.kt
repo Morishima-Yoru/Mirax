@@ -444,15 +444,11 @@ internal class MainNavigationController(private val activity: MainActivity) {
 
     /** @param incoming Session state before a pane move can commit an active edit. */
     internal fun render(incoming: SessionSnapshot) {
-        var snapshot = incoming
-        if (page == Page.RATES && !activity.settings.hasSelectedSize(snapshot)) {
+        if (page == Page.RATES && !activity.settings.hasSelectedSize(incoming)) {
             navState = navState.navigateTo(Page.MODES)
         }
         val widthDp = availableWidthDp()
         val (startPage, endPage, reserveEnd) = navState.panes(widthDp)
-        if (page == Page.HISTORY) activity.history.prepare(snapshot, reserveEnd)
-        else if (shownStart == Page.HISTORY) activity.history.leave()
-        val historyDetail = page == Page.HISTORY && activity.history.hasDetail
         val moving = (shownEnd ?: shownStart) == page && shownStart != startPage
         val movingFocus = if (moving) binding.split.findFocus()?.tag else restoredFocus
         if (moving && page == Page.CUSTOM) customDraft.putAll(readCustomDraft())
@@ -462,17 +458,17 @@ internal class MainNavigationController(private val activity: MainActivity) {
             else -> null
         }
         val focusedTarget = if (focusedHost === binding.pageStart) startPage else endPage
-        val keepingDetail = historyDetail && focusedHost === binding.pageEnd && shownStart == Page.HISTORY
-        if (focusedHost != null && !keepingDetail &&
-            (focusedTarget == null || focusedHost.getChildAt(0)?.tag != focusedTarget)
-        ) {
-            val editing = activity.currentFocus is EditText
+        val outgoing = focusedHost?.takeIf { focusedTarget == null || it.getChildAt(0)?.tag != focusedTarget }
+        // Commit first so filtered modes, history keys and their rows use one snapshot.
+        val snapshot = if (outgoing != null && activity.currentFocus is EditText) {
             if (!finishEditingBeforeNavigation()) return
-            // A resize can remove Picture while committing the bitrate used to build Modes.
-            if (editing) snapshot = MiraxApp.instance.session.snapshot()
-            // Replacing a noneditable control does not require a successful editing handoff.
-            if (hostHasFocus(focusedHost)) parkNonEditingFocus()
-        }
+            MiraxApp.instance.session.snapshot()
+        } else incoming
+        if (page == Page.HISTORY) activity.history.prepare(snapshot, reserveEnd)
+        else if (shownStart == Page.HISTORY) activity.history.leave()
+        val historyDetail = page == Page.HISTORY && activity.history.hasDetail
+        val keepingDetail = historyDetail && outgoing === binding.pageEnd && shownStart == Page.HISTORY
+        if (outgoing != null && !keepingDetail && hostHasFocus(outgoing)) parkNonEditingFocus()
         lastWidthDp = widthDp
         rememberScroll(binding.pageStart)
         rememberScroll(binding.pageEnd)

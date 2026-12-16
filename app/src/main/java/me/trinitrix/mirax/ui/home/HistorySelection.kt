@@ -38,33 +38,30 @@ internal data class HistorySelection(val key: String, val expanded: Boolean = fa
     }
 
     companion object {
+        private val gson = Gson()
+
         /**
          * @param runs Displayed attempts, newest first. Storage retains even exact duplicates.
-         * @return One anchor per occurrence. A changed collision count invalidates old anchors.
+         * @return Stable anchors; only indistinguishable copies depend on count and order.
          */
         fun keys(runs: List<ConnectionRun>): List<String> {
             val ids = runs.map(::key)
             val counts = ids.groupingBy { it }.eachCount()
             if (counts.size == ids.size) return ids
-            val gson = Gson()
             val occurrences = mutableMapOf<String, Int>()
-            return ids.mapIndexed { index, id ->
+            return ids.map { id ->
                 val count = counts.getValue(id)
-                if (count == 1) return@mapIndexed id
-                // Fingerprint only collisions; never save the actual log or settings in an anchor.
-                val contentId = UUID.nameUUIDFromBytes(gson.toJson(runs[index]).toByteArray())
-                val group = "duplicate:$count:$contentId"
-                val occurrence = occurrences.getOrDefault(group, 0) + 1
-                occurrences[group] = occurrence
-                "$occurrence:$group"
+                if (count == 1) return@map id
+                val occurrence = occurrences.getOrDefault(id, 0) + 1
+                occurrences[id] = occurrence
+                "$id:$count:$occurrence"
             }
         }
 
         /**
-         * @param run Finished attempt.
-         * @return Base identity before disambiguating repeated records.
+         * @param run Finished attempt, including facts and log that can differ at the same timestamp.
+         * @return A compact content identity so saved state never carries the record itself.
          */
-        fun key(run: ConnectionRun): String =
-            "${run.startedAtEpochMs}:${run.endedAtEpochMs}:${run.succeeded}:${run.remoteHost}"
+        fun key(run: ConnectionRun): String = UUID.nameUUIDFromBytes(gson.toJson(run).toByteArray()).toString()
     }
 }

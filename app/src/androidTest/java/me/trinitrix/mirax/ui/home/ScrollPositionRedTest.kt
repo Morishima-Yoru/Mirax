@@ -342,13 +342,20 @@ class ScrollPositionRedTest {
         }
     }
 
-    /** Verifies no fixture row is selected and no detail terminal is attached. */
+    /**
+     * Verifies no fixture row is selected and no detail terminal is attached.
+     * @param scenario The active History scenario.
+     */
     private fun assertHistoryClosed(scenario: ActivityScenario<MainActivity>) = onActivity(scenario) { activity ->
         assertTrue(headers(activity).none { it.isSelected })
         assertNull(activity.window.decorView.findViewWithTag<ScrollView>("history-terminal"))
     }
 
-    /** Verifies the fixture row at [index] is the sole selection and shows its own log. */
+    /**
+     * Verifies the expected fixture row is the sole selection and shows its own log.
+     * @param scenario The active History scenario.
+     * @param index The expected row index among the fixture headers.
+     */
     private fun assertHistorySelection(scenario: ActivityScenario<MainActivity>, index: Int) =
         onActivity(scenario) { activity ->
             assertEquals(StandbyDestination.HISTORY, activity.page)
@@ -359,7 +366,11 @@ class ScrollPositionRedTest {
             assertTrue("History detail must show the selected run", log.text.contains(marker))
         }
 
-    /** @return The detail container for fixture row [index], inline or in the end pane. */
+    /**
+     * @param activity The activity hosting History.
+     * @param index The fixture row index used when detail is inline.
+     * @return The inline row container or the end pane's content host.
+     */
     private fun historyDetailRoot(activity: MainActivity, index: Int): View =
         if (activity.findViewById<View>(R.id.paneEnd).isShown) {
             activity.findViewById(R.id.pageEnd)

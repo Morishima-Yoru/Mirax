@@ -15,7 +15,10 @@ class HistorySelectionTest {
         val selection = HistorySelection(HistorySelection.key(run))
         assertThat(selection.resolve(listOf(other, run))).isEqualTo(run)
         assertThat(selection.resolve(listOf(other))).isNull()
-        assertThat(selection.resolve(listOf(run, run.copy(log = "ambiguous")))).isNull()
+        val sameTime = run.copy(log = "different attempt")
+        assertThat(selection.resolve(listOf(sameTime, run))).isSameInstanceAs(run)
+        assertThat(selection.resolve(listOf(sameTime))).isNull()
+        assertThat(selection.resolve(listOf(run, run.copy()))).isNull()
         assertThat(selection.resolve(emptyList())).isNull()
     }
 
@@ -43,6 +46,17 @@ class HistorySelectionTest {
         val second = run.copy(log = "BB")
         val selected = HistorySelection(HistorySelection.keys(listOf(first, second)).first())
         assertThat(selected.resolve(listOf(second, first))?.log).isEqualTo("Aa")
+    }
+
+    /** Trimming an older entry must not close a surviving detail from the same timestamp. */
+    @Test
+    fun trimmingSameTimePeer_preservesOnlyTheSurvivingAttempt() {
+        val expired = run.copy(log = "oldest")
+        val keys = HistorySelection.keys(listOf(run, expired))
+        val selected = HistorySelection(keys.first(), expanded = true)
+        val updated = listOf(run.copy(startedAtEpochMs = 200, endedAtEpochMs = 250), run)
+        assertThat(selected.resolve(updated)).isEqualTo(run)
+        assertThat(HistorySelection(keys.last()).resolve(updated)).isNull()
     }
 
     /** The additional modes are local to the selected attempt. */
