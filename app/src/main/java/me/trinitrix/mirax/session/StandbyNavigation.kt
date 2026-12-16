@@ -7,6 +7,7 @@ enum class StandbyDestination {
     STANDBY,
     DASHBOARD,
     HISTORY,
+    HISTORY_LOG,
     BROADCAST,
     PICTURE,
     CUSTOM,
@@ -106,6 +107,7 @@ data class StandbyNavigationState(
             StandbyDestination.CONTROL, StandbyDestination.APP -> homeOrigin
             StandbyDestination.LANGUAGE, StandbyDestination.APPEARANCE -> StandbyDestination.APP
             StandbyDestination.RATES -> StandbyDestination.MODES
+            StandbyDestination.HISTORY_LOG -> StandbyDestination.HISTORY
             StandbyDestination.CUSTOM, StandbyDestination.MODES -> StandbyDestination.PICTURE
         }
     }

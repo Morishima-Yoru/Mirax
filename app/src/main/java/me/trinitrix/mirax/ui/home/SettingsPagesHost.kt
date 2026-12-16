@@ -1015,8 +1015,8 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 topMargin = if (pane) dp(12) else 0
             }
             background = if (pane) focusBackground(R.color.mirax_chip, 16) else settingsRowBackground()
-            val inset = if (pane) dp(18) else 0
-            setPaddingRelative(inset, dp(16), inset, dp(16))
+            val inset = if (pane) dp(18) else dp(4)
+            setPaddingRelative(inset + dp(2), dp(16), dp(18), dp(16))
             isFocusable = true
             setOnClickListener { onClick(it) }
             clipRipple(this)
@@ -1265,9 +1265,14 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         minWidth = dp(48)
         minHeight = dp(48)
         stateListAnimator = null
-        background = settingsRowBackground()
+        background = rounded(android.R.color.transparent, 8)
         setPadding(dp(8), dp(8), dp(8), dp(8))
-        clipRipple(this)
+        outlineProvider = null
+        clipToOutline = false
+        val ripple = TypedValue()
+        if (activity.theme.resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)) {
+            foreground = activity.getDrawable(ripple.resourceId)
+        }
         setOnClickListener { anchor ->
             MaterialAlertDialogBuilder(activity).apply {
                 setTitle(title)
@@ -1831,7 +1836,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                     if (modesRatio != label) {
                         modesRatio = label
                         modesSize = null
-                        activity.navigation.openPage(Page.MODES)
+                        if (activity.navigation.page == Page.RATES) {
+                            activity.navigation.render(MiraxApp.instance.session.snapshot())
+                        } else {
+                            activity.navigation.openPage(Page.MODES)
+                        }
                     }
                 }
             }
@@ -1977,7 +1986,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         gravity = Gravity.START or Gravity.CENTER_VERTICAL
         setSingleLine(false)
         ellipsize = null
-        setPaddingRelative(dp(16), dp(12), dp(16), dp(12))
+        setPaddingRelative(dp(16) + dp(2), dp(12), dp(16), dp(12))
         clipRipple(this)
     }
 

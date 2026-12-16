@@ -50,6 +50,18 @@ class StandbyNavigationTest {
         }
     }
 
+    /** The log is a child of History, like Rates is a child of Modes. */
+    @Test
+    fun historyLog_pairsWithHistory_andReturnsToTheList() {
+        val history = StandbyNavigationState().navigateTo(Page.HISTORY)
+        val log = history.navigateTo(Page.HISTORY_LOG)
+
+        assertThat(log.panes(599)).isEqualTo(StandbyPanes(Page.HISTORY_LOG))
+        assertThat(log.panes(600)).isEqualTo(StandbyPanes(Page.HISTORY, Page.HISTORY_LOG, true))
+        assertThat(log.stepUp()).isEqualTo(history)
+        assertThat(log.showsMenu()).isFalse()
+    }
+
     /** Opening a child must not resize the start pane at the breakpoint. */
     @Test
     fun wideSettingsAndHistory_reserveHalfBeforeOpeningDetails_notHomesOrAbout() {

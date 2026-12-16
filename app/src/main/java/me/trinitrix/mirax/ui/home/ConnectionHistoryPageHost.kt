@@ -8,7 +8,6 @@ import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.TypefaceSpan
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -102,6 +101,9 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
 
     /** True only when the end pane has a uniquely resolved record to show. */
     internal val hasDetail: Boolean get() = wide && selection != null && resolved != null
+
+    /** @return Occurrence key of the current selection, if any. */
+    internal val selectedKey: String? get() = selection?.key
 
     /** @param outState Destination for transient identities, flags and offsets only. */
     internal fun saveState(outState: Bundle) {
@@ -257,15 +259,24 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
     }
 
     /**
+     * @param snapshot Current history snapshot.
+     * @return Record matched to the selection, or null when it cannot be resolved.
+     */
+    private fun currentRecord(snapshot: SessionSnapshot): ResolvedRun? {
+        val selected = selection ?: return null
+        val runs = snapshot.connectionRuns
+        return if (runs === preparedRuns) resolved?.takeIf { it.key == selected.key }
+        else selected.key.let { key -> runs.getOrNull(runKeys.indexOf(key))?.let { ResolvedRun(key, it) } }
+    }
+
+    /**
      * Updates only the end pane when the selected occurrence or its content changes.
      * @param host End pane content container.
      * @param snapshot Current history snapshot.
      */
     internal fun renderDetail(host: FrameLayout, snapshot: SessionSnapshot) {
+        val record = currentRecord(snapshot) ?: return
         val selected = selection ?: return
-        val runs = snapshot.connectionRuns
-        val record = if (runs === preparedRuns) resolved ?: return
-        else ResolvedRun(selected.key, selected.resolve(runs) ?: return)
         val shown = detailView
         if (shown != null && shown.wide && shown.record == record &&
             settings.enclosingScroll(shown.body)?.parent === host
@@ -498,25 +509,19 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
     }
 
     /**
-     * A stable row with a fixed-size selection marker.
+     * A stable row with a fixed-size navigation marker.
      * @param run Record supplying the summary.
      * @param key Occurrence key bound to this row's click.
      * @param split Whether the row opens the end pane.
      * @param selected Whether this is the current occurrence.
      */
-    private inner class HistoryHeader(run: ConnectionRun, key: String, split: Boolean, selected: Boolean) :
+    private inner class HistoryHeader(run: ConnectionRun, key: String, private val split: Boolean, selected: Boolean) :
         LinearLayout(activity) {
         private val chevron = ImageView(context).apply {
             setImageDrawable(activity.getDrawable(R.drawable.ic_nav_back)?.mutate()?.apply { isAutoMirrored = split })
             imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_hint))
             if (split) rotation = 180f
         }
-        private val check = if (split) TextView(context).apply {
-            text = "✓"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
-            setTextColor(activity.getColor(R.color.mirax_link))
-            gravity = Gravity.CENTER
-        } else null
 
         init {
             orientation = LinearLayout.HORIZONTAL
@@ -526,12 +531,8 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             contentDescription = summary.contentDescription
             summary.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             addView(summary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            val marker = if (check == null) chevron else FrameLayout(context).apply {
-                addView(chevron, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                addView(check, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            }
-            marker.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            addView(marker, LinearLayout.LayoutParams(settings.dp(16), settings.dp(24)).apply {
+            chevron.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            addView(chevron, LinearLayout.LayoutParams(settings.dp(16), settings.dp(24)).apply {
                 marginStart = settings.dp(8)
             })
             isFocusable = true
@@ -548,11 +549,8 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         fun showSelection(selected: Boolean) {
             isSelected = selected
             stateDescription = disclosureState(selected)
-            if (check == null) {
+            if (!split) {
                 chevron.rotation = if (selected) 90f else 270f
-            } else {
-                chevron.visibility = if (selected) View.INVISIBLE else View.VISIBLE
-                check.visibility = if (selected) View.VISIBLE else View.INVISIBLE
             }
         }
     }
@@ -603,13 +601,79 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         addView(section(R.string.history_configuration))
         addView(facts(run.configuration, selected))
         addView(section(R.string.history_log))
-        addView(settings.hint(text(R.string.history_log_hint)).apply {
+        addView(historyLogLink(record))
+        detailView = DetailView(record, wide, this)
+    }
+
+    /**
+     * @param record Occurrence shown in the detail.
+     * @return A focusable row that opens the log page for the same occurrence.
+     */
+    private fun historyLogLink(record: ResolvedRun): LinearLayout = splitLink(text(R.string.history_log)) {
+        val focused = focusOwner()?.takeIf { it.tag == LOG_TAG }
+        rememberAnchors()
+        if (focused != null) focusAnchor = FocusAnchor(record.key, FocusTarget.LOG, touchExploration)
+        activity.navigation.openPage(Page.HISTORY_LOG)
+    }
+
+    /**
+     * @param label Spoken and visible label of the row.
+     * @param onClick Opens the row destination while preserving focusability.
+     * @return A stable navigation row that stays centered with comfortable height.
+     */
+    private fun splitLink(label: String, onClick: () -> Unit): LinearLayout = object : LinearLayout(activity) {
+        /** @return The button class name exposed to accessibility services for this split link. */
+        override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
+    }.apply {
+        tag = LOG_TAG
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = settings.dp(48)
+        contentDescription = label
+        isFocusable = true
+        background = settings.settingsRowBackground()
+        setPadding(0, settings.dp(4), 0, settings.dp(4))
+        settings.clipRipple(this)
+        setOnClickListener { onClick() }
+        addView(TextView(context).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            text = label
+            textSize = 15f
+            typeface = settings.weight(600)
+            setTextColor(activity.getColor(R.color.mirax_on_surface))
+            setLineSpacing(0f, 1.2f)
+            gravity = Gravity.CENTER_VERTICAL
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(ImageView(context).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setImageDrawable(activity.getDrawable(R.drawable.ic_nav_back)?.mutate()?.apply { isAutoMirrored = true })
+            imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_hint))
+            rotation = 180f
+        }, LinearLayout.LayoutParams(settings.dp(16), settings.dp(24)).apply { marginStart = settings.dp(8) })
+    }
+
+    /**
+     * @param snapshot Current history snapshot.
+     * @return Standalone log page for the current selection, never sharing the detail terminal.
+     */
+    internal fun buildLogPage(snapshot: SessionSnapshot): LinearLayout {
+        val column = settings.column()
+        val record = currentRecord(snapshot) ?: return column.apply {
+            addView(settings.pageTitle(text(R.string.history_title)).apply { isAccessibilityHeading = true })
+            addView(settings.hint(text(R.string.history_empty)))
+        }
+        column.addView(runSummary(record.run, heading = true))
+        column.addView(section(R.string.history_log))
+        column.addView(settings.hint(text(R.string.history_log_hint)).apply {
             textSize = 13f
             setPadding(0, settings.dp(4), 0, settings.dp(8))
         })
-        addView(historyLogScroller(run.log.ifBlank { text(R.string.fact_none) }))
-        detailView = DetailView(record, wide, this)
+        column.addView(historyLogScroller(record.run.log.ifBlank { text(R.string.fact_none) }, fillParent = true))
+        return column
     }
+
+    /** @return Current split or input focus before the log page takes over. */
+    private fun focusOwner(): View? = activity.navigation.splitPreviousFocus ?: activity.currentFocus
 
     /**
      * @param rows Captured facts in display order.
@@ -689,12 +753,17 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
 
     /**
      * @param content Log text to display verbatim.
-     * @return Bounded nested scroll with selectable text.
+     * @param fillParent Whether the terminal fills the page instead of a capped inline height.
+     * @return Nested scroll with selectable text.
      */
-    private fun historyLogScroller(content: String): ScrollView {
+    private fun historyLogScroller(content: String, fillParent: Boolean = false): ScrollView {
         val cap = settings.dp((configuration.screenHeightDp / 2).coerceIn(180, 280))
         return object : ScrollView(activity) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                if (fillParent) {
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                    return
+                }
                 val height = when (MeasureSpec.getMode(heightMeasureSpec)) {
                     MeasureSpec.EXACTLY -> heightMeasureSpec
                     MeasureSpec.AT_MOST ->
@@ -706,6 +775,14 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         }.apply {
             tag = TERMINAL_TAG
             isNestedScrollingEnabled = true
+            if (fillParent) {
+                isFillViewport = true
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f,
+                )
+            }
             addView(settings.logText(content).apply {
                 minHeight = settings.dp(48)
                 setHorizontallyScrolling(false)
@@ -779,5 +856,6 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
     private companion object {
         const val MODES_TAG = "history-standard-modes"
         const val TERMINAL_TAG = "history-terminal"
+        const val LOG_TAG = "history-open-log"
     }
 }

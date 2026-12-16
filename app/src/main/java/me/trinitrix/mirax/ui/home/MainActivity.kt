@@ -138,7 +138,7 @@ class MainActivity : AppCompatActivity() {
         navigation.render(session.snapshot())
         lifecycleScope.launch {
             session.historyLoadState.collect {
-                if (activityStarted && (page == Page.HISTORY || drawerOpen)) renderFromHost()
+                if (activityStarted && (page == Page.HISTORY || page == Page.HISTORY_LOG || drawerOpen)) renderFromHost()
             }
         }
     }
