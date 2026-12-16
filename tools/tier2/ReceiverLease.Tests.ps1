@@ -167,7 +167,8 @@ if ('PrepareDashboard' -cnotin $sets[0].Parameters.Name -or
 function Test-Dashboard([string]$Fault) {
     . "$PSScriptRoot/Retained.ps1"
     $calls = [Collections.Generic.List[string]]::new()
-    $guard = @{Serial='Fixture123';Frame=@{AppPid=42};Clock=@{ElapsedMilliseconds=25000};BudgetMs=180000L;
+    $guard = @{Serial='Fixture123';Frame=@{AppPid=42;ReadyNs=10135000000L};DeadlineMs=190010L;
+        Clock=@{ElapsedMilliseconds=25000};BudgetMs=180000L;
         Job=@{HasExited=$false};Stderr=@{Length=0};Stdout=@{Length=700};AckBytes=700;Restoring=$false;
         EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3);Dir='fixture';Awake="test awake`n"}
     $binding = [ordered]@{serial='Fixture123';appPid=42;sinkName='Fake Mirax'}
@@ -181,9 +182,9 @@ function Test-Dashboard([string]$Fault) {
         if ($calls.Contains('start') -and $Fault -in 'Session','Window','Record','Mode','Angle','Activity') { $sample.$Fault = 'other' }
         return $sample
     }
-    function Invoke-MiraxInputRead {
+    function Invoke-MiraxInputRead($Lease, $Tool, $Arguments) {
         if ($Fault -eq 'busy' -and $calls.Contains('start')) { throw 'Receiver: busy' }
-        'idle'
+        if ($Arguments[4].Contains('/proc/uptime')) { 'idle 10.13' } else { 'idle' }
     }
     function Invoke-MiraxDashboardStep($Lease, $Name, $Step) {
         if ($Name -cne 'Fake Mirax') { throw 'Name drift' }
@@ -309,31 +310,154 @@ Write-Host 'Receiver: delayed status, short grant, reap and both withdrawal cloc
     $body = (Get-Command Invoke-MiraxDashboardStep).ScriptBlock.ToString()
     foreach ($setup in '$cycle = [Diagnostics.Stopwatch]::StartNew()', '$ui = [Diagnostics.Process]::Start($info)') {
         if (!$body.Contains($setup)) { throw "Missing dashboard fixture boundary: $setup" }
-        $body = $body.Replace($setup, '')
+        $replacement = if ($setup.StartsWith('$ui ')) { '$observed[$Step].Arguments = @($info.ArgumentList)' } else { '' }
+        $body = $body.Replace($setup, $replacement)
     }
     $protocol = [scriptblock]::Create($body)
     function New-StepRow([hashtable]$Data, [int]$Delay) {
-        $row = [pscustomobject]@{Text=($Data | ConvertTo-Json -Compress);Delay=$Delay;WaitMs=-1}
+        $row = [pscustomobject]@{Text=($Data | ConvertTo-Json -Compress);Delay=$Delay;WaitMs=-1;WaitCalls=0;IsCompleted=$false}
+        $row | Add-Member ScriptProperty IsCompletedSuccessfully { $this.IsCompleted }
         $row | Add-Member ScriptMethod Wait {
             param($ms)
+            $this.WaitCalls++
             $this.WaitMs = $ms
             $elapsed = [Math]::Min($ms,$this.Delay)
             $cycle.ElapsedMilliseconds += $elapsed
-            $lease.Clock.ElapsedMilliseconds += $elapsed
+            if ($lease.Clock -is [hashtable]) { $lease.Clock.ElapsedMilliseconds += $elapsed }
             if ($case -ceq 'expired') { $lease.EndUtc = [DateTimeOffset]::UtcNow }
-            return $this.Delay -le $ms
+            $this.IsCompleted = $this.Delay -le $ms
+            if ($null -eq $this.Text -and ($case -ceq 'worker-exited' -or ($this.IsCompleted -and $case -ceq 'owner-eof'))) {
+                $ui.HasExited = $true
+                $ui.ExitCode = 1
+            }
+            return $this.IsCompleted
         }
-        $row | Add-Member ScriptMethod GetAwaiter { [Threading.Tasks.Task]::FromResult($this.Text).GetAwaiter() }
+        $row | Add-Member ScriptMethod GetAwaiter { [Threading.Tasks.Task]::FromResult[object]($this.Text).GetAwaiter() }
         $row
     }
+    $dashboard = @{Activity='Main';Session='a1';Window='ab12';Record='abc:t12';Mode='free';Angle='1'}
     function Get-MiraxRotationSample {
-        $fresh = $lease.Dashboard.Clone()
-        if ($case -ceq 'owner-changed') { $fresh.Window = 'cd34' }
+        $fresh = $dashboard.Clone()
+        if ($case -ceq 'owner-changed' -or ($case -ceq 'owner-drift' -and $calls.Contains('start'))) { $fresh.Window = 'cd34' }
         $fresh
     }
-    function Invoke-MiraxInputRead {
-        $lease.OwnerCheckedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        'idle'
+    function Invoke-MiraxInputRead($Guard, $Tool, $Arguments, $Accepted, $Label = '') {
+        if ($Tool -cne 'adb' -or ($Arguments[0..1] -join ' ') -cne '-s Fixture123') { throw 'Unexpected fixture device query' }
+        switch -CaseSensitive ($Label) {
+            '' { '10.01' }
+            ' dashboard-idle' {
+                $Guard.OwnerCheckedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                $uptime = $Guard['FixtureUptime'] ?? '20.00'
+                if ($Arguments[4].Contains('/proc/uptime')) { "idle $uptime" } else { 'idle' }
+            }
+            ' pid-retirement' {
+                if (!$Guard.Job.Disposed -or !$Arguments[4].Contains('echo retired')) { throw 'PID queried before runner retirement' }
+                $calls.Add('pid')
+                'retired'
+            }
+            default { throw "Unexpected fixture query: $Label" }
+        }
+    }
+    function Invoke-FixtureDashboardStep($lease, $name, $step, $case, $observed) {
+        $cycle = [pscustomobject]@{ElapsedMilliseconds=0L;Restarts=0}
+        $cycle | Add-Member ScriptMethod Restart {
+            $this.ElapsedMilliseconds = 0L
+            if (++$this.Restarts -eq 2 -and $case -ceq 'short-grant') { $lease.Clock.ElapsedMilliseconds = 130000L }
+        }
+        $window = 'mCurrentFocus=Window{ab12 u0 me.trinitrix.mirax/.MainActivity}'
+        $first = @{step=$step;pid=42;window=$window;
+            node=@{packageName='me.trinitrix.mirax';className='android.widget.Switch';checked=($step -ceq 'stop')}}
+        if ($step -ceq 'stop') {
+            $first += @{serial=$lease.Serial;sinkName=$name;listening=$true;waiting=$true;winK=$true}
+        }
+        switch ($case) {
+            'stop-no-cues' { $first.waiting = $false; $first.winK = $false; $first.listening = $false }
+            'stop-missing-cue' { $first.Remove('winK') }
+            'stop-nonboolean-cue' { $first.waiting = 'true' }
+            'stop-serial' { $first.serial = 'Other123' }
+            'stop-name' { $first.sinkName = 'Other Mirax' }
+            'stop-pid' { $first.pid = 43 }
+            'stop-window' { $first.window = $window.Replace('ab12','cd34') }
+        }
+        $firstDelay = switch ($case) {
+            'late-first' { 16001 }
+            'stop-late-first' { 12001 }
+            default { if ($step -ceq 'start') { 13000 } else { 11000 } }
+        }
+        $dispatch = if ($case -ceq 'bad-dispatch') { @($step,$step) } else { $step }
+        $verifiedWindow = if ($case -cin 'verified-window-drift','late-row-drift') { $window.Replace('ab12','cd34') } else { $window }
+        $verified = @{verified=$step;window=$verifiedWindow;checked=($step -ceq 'start' -or $case -ceq 'stop-not-off')}
+        if ($case -cin 'malformed-verified','late-row-malformed') { $verified.checked = 'true' }
+        $verifyDelay = switch ($case) {
+            'eof-at-deadline' { 12000 }
+            'late-row-after-reap' { 14001; break }
+            { $_ -clike 'late-row*' -or $_ -clike 'post-snapshot-eof-*' } { 12001 }
+            { $_ -cin 'late-verified','unreaped','stderr-race','worker-exited','pending-no-row','forced-eof' } { 13000 }
+            default { 125 }
+        }
+        $rows = @(
+            New-StepRow $first $firstDelay
+            New-StepRow @{dispatched=$dispatch} $(if ($case -ceq 'late-dispatch') { 6001 } else { 0 })
+            New-StepRow $verified $verifyDelay
+        )
+        if ($case -cin 'owner-eof','eof-at-deadline','worker-exited','pending-no-row','forced-eof' -or
+            $case -clike 'post-snapshot-eof-*') { $rows[2].Text = $null }
+        $stdin = [pscustomobject]@{NewLine='';Closed=$false;Grants=[Collections.Generic.List[string]]::new();GrantAt=0L}
+        $stdin | Add-Member ScriptMethod WriteLineAsync {
+            param($line)
+            $this.GrantAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $this.Grants.Add($line)
+            [Threading.Tasks.Task]::CompletedTask
+        }
+        $stdin | Add-Member ScriptMethod Close { $this.Closed=$true }
+        $stdout = [pscustomobject]@{Index=0;Tail=$(if ($case -ceq 'late-row-tail') { "extra row`n" } else { '' })}
+        $stdout | Add-Member ScriptMethod ReadLineAsync { $rows[$this.Index++] }
+        $stdout | Add-Member ScriptMethod ReadToEndAsync { [Threading.Tasks.Task]::FromResult($this.Tail) }
+        $workerTiming = "owner1 0.076`r`nu2-attach 0.125`r`nwait+probe 2.200`r`nowner2 3.045`r`n"
+        $ownerLoss = "No owned dashboard window`r`n"
+        $stderr = [IO.StringReader]::new($workerTiming + $(if ($case -cin 'owner-eof','late-row-owner') { $ownerLoss }))
+        $racingStderr = $null
+        if ($case -ceq 'stderr-race') {
+            $racingStderr = [Threading.Tasks.TaskCompletionSource[string]]::new()
+            $stderr = [pscustomobject]@{Drain=$racingStderr.Task}
+            $stderr | Add-Member ScriptMethod ReadToEndAsync { $this.Drain }
+        }
+        $ui = [pscustomobject]@{StandardInput=$stdin;StandardOutput=$stdout;StandardError=$stderr;
+            Exited=$false;Exit=[int]($case -cin 'post-snapshot-eof-1','late-row-exit1');NaturalExit=$false;
+            Case=$case;Cycle=$cycle;Verification=$rows[2];Killed=$false;Disposed=$false;ReapMs=-1;ExitMs=-1}
+        $ui | Add-Member ScriptProperty HasExited {
+            if (!$this.Exited -and $this.Verification.WaitMs -eq 12000 -and
+                ($this.Case -clike 'late-row*' -or $this.Case -clike 'post-snapshot-eof-*')) {
+                $callers = (Get-PSCallStack).FunctionName
+                # Silent EOF arrives at shared reap, while the late row arrives just before reap.
+                if (($this.Case -clike 'late-row*' -and 'Read-Step' -cnotin $callers) -or
+                    ($this.Case -clike 'post-snapshot-eof-*' -and 'Close-MiraxOverlayWorker' -cin $callers)) {
+                    $this.Verification.IsCompleted = $true
+                    $this.Cycle.ElapsedMilliseconds = $this.Verification.Delay + 1
+                    $this.Exited = $this.NaturalExit = $true
+                }
+            }
+            $this.Exited
+        } { $this.Exited = $args[0] }
+        $ui | Add-Member ScriptProperty ExitCode {
+            if ($this.Disposed) { throw 'Fixture read exit code after disposal' }
+            $this.Exit
+        } { $this.Exit = $args[0] }
+        $ui | Add-Member ScriptMethod Kill {
+            param($tree)
+            $this.Killed = $tree
+            $this.HasExited = $tree -and $case -cne 'unreaped'
+            if ($case -ceq 'forced-eof') { $this.Verification.IsCompleted = $true }
+            if ($racingStderr) { $racingStderr.SetResult($workerTiming + $ownerLoss) }
+        }
+        $ui | Add-Member ScriptMethod WaitForExit {
+            param($ms)
+            if ($this.HasExited) { $this.ReapMs=$ms } else { $this.ExitMs=$ms; $this.HasExited=$this.StandardInput.Closed }
+            $this.HasExited
+        }
+        $ui | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+        $observed[$step] = @{Rows=$rows;Ui=$ui;Stdin=$stdin;FirstDelay=$firstDelay}
+        & $protocol $lease $name $step
     }
     $dir = [IO.Directory]::CreateTempSubdirectory('mirax-dashboard-')
     try {
@@ -342,62 +466,12 @@ Write-Host 'Receiver: delayed status, short grant, reap and both withdrawal cloc
             'stop-not-off','expired','owner-changed') {
             $step = if ($case -clike 'stop*' -or $case -cin 'expired','owner-changed') { 'stop' } else { 'start' }
             $name = 'Fake Mirax'
-            $lease = @{Serial='Fixture123';Frame=@{AppPid=42};Clock=@{ElapsedMilliseconds=40000L};BudgetMs=180000L;
+            $lease = @{Serial='Fixture123';Frame=@{AppPid=42;ReadyNs=10135000000L};DeadlineMs=190010L;
+                Clock=@{ElapsedMilliseconds=40000L};BudgetMs=180000L;
                 Job=@{HasExited=$false};Stderr=@{Length=0};Stdout=@{Length=700};AckBytes=700;Restoring=($step -ceq 'stop');
                 EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3);Dir=$dir.CreateSubdirectory($case).FullName;Lost=$false;
-                Dashboard=@{Activity='Main';Session='a1';Window='ab12';Record='abc:t12';Mode='free';Angle='1'};
-                DashboardIdle='test idle';OwnerCheckedAt=0L}
-            $cycle = [pscustomobject]@{ElapsedMilliseconds=0L;Restarts=0}
-            $cycle | Add-Member ScriptMethod Restart {
-                $this.ElapsedMilliseconds = 0L
-                if (++$this.Restarts -eq 2 -and $case -ceq 'short-grant') { $lease.Clock.ElapsedMilliseconds = 130000L }
-            }
-            $window = 'mCurrentFocus=Window{ab12 u0 me.trinitrix.mirax/.MainActivity}'
-            $first = @{step=$step;pid=42;window=$window;
-                node=@{packageName='me.trinitrix.mirax';className='android.widget.Switch';checked=($step -ceq 'stop')}}
-            if ($step -ceq 'stop') {
-                $first += @{serial=$lease.Serial;sinkName=$name;listening=$true;waiting=$true;winK=$true}
-            }
-            switch ($case) {
-                'stop-no-cues' { $first.waiting = $false; $first.winK = $false; $first.listening = $false }
-                'stop-missing-cue' { $first.Remove('winK') }
-                'stop-nonboolean-cue' { $first.waiting = 'true' }
-                'stop-serial' { $first.serial = 'Other123' }
-                'stop-name' { $first.sinkName = 'Other Mirax' }
-                'stop-pid' { $first.pid = 43 }
-                'stop-window' { $first.window = $window.Replace('ab12','cd34') }
-            }
-            $firstDelay = switch ($case) {
-                'late-first' { 16001 }
-                'stop-late-first' { 12001 }
-                default { if ($step -ceq 'start') { 13000 } else { 11000 } }
-            }
-            $rows = @(
-                New-StepRow $first $firstDelay
-                New-StepRow @{dispatched=$step} $(if ($case -ceq 'late-dispatch') { 6001 } else { 0 })
-                New-StepRow @{verified=$step;window=$window;checked=($step -ceq 'start' -or $case -ceq 'stop-not-off')} `
-                    $(if ($case -ceq 'late-verified') { 13000 } else { 125 })
-            )
-            $stdin = [pscustomobject]@{NewLine='';Closed=$false;Grants=[Collections.Generic.List[string]]::new();GrantAt=0L}
-            $stdin | Add-Member ScriptMethod WriteLineAsync {
-                param($line)
-                $this.GrantAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-                $this.Grants.Add($line)
-                [Threading.Tasks.Task]::CompletedTask
-            }
-            $stdin | Add-Member ScriptMethod Close { $this.Closed=$true }
-            $stdout = [pscustomobject]@{Index=0}
-            $stdout | Add-Member ScriptMethod ReadLineAsync { $rows[$this.Index++] }
-            $stdout | Add-Member ScriptMethod ReadToEndAsync { [Threading.Tasks.Task]::FromResult('') }
-            $ui = [pscustomobject]@{StandardInput=$stdin;StandardOutput=$stdout;StandardError=[IO.StringReader]::new('');
-                HasExited=$false;ExitCode=0;Killed=$false;Disposed=$false;ReapMs=-1;ExitMs=-1}
-            $ui | Add-Member ScriptMethod Kill { param($tree) $this.HasExited=$this.Killed=$tree }
-            $ui | Add-Member ScriptMethod WaitForExit {
-                param($ms)
-                if ($this.HasExited) { $this.ReapMs=$ms } else { $this.ExitMs=$ms; $this.HasExited=$this.StandardInput.Closed }
-                $this.HasExited
-            }
-            $ui | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+                Dashboard=$dashboard.Clone();DashboardIdle='test idle';OwnerCheckedAt=0L}
+            $observed = @{}
             $expected = switch ($case) {
                 'expired' { 'Receiver: dashboard stop first read timed out after 11000ms' }
                 'late-first' { 'Receiver: dashboard start first read timed out after 16000ms' }
@@ -415,8 +489,12 @@ Write-Host 'Receiver: delayed status, short grant, reap and both withdrawal cloc
             }
             $result = $null
             $failure = ''
-            try { $result = & $protocol $lease $name $step }
+            try { $result = Invoke-FixtureDashboardStep $lease $name $step $case $observed }
             catch { $failure = $_.Exception.Message; if ($failure -cne $expected) { throw } }
+            $rows = $observed[$step].Rows
+            $stdin = $observed[$step].Stdin
+            $ui = $observed[$step].Ui
+            $firstDelay = $observed[$step].FirstDelay
             if ($failure -cne $expected) { throw "Dashboard $case did not fail closed: $expected" }
             if (!$expected -and $step -ceq 'stop' -and ($result -isnot [bool] -or $result -ne ($case -ceq 'stop'))) {
                 throw "Dashboard $case credited incomplete listening evidence"
@@ -440,6 +518,180 @@ Write-Host 'Receiver: delayed status, short grant, reap and both withdrawal cloc
                 ($case -ceq 'expired' -and $ui.ReapMs -ne 0) -or
                 ($case -cne 'expired' -and $ui.ReapMs -notin 1..2000)) { throw "Unsafe dashboard worker retirement: $case" }
         }
+        Write-Host 'Receiver: only start first gets 16s work + 2s reap; fresh owner gets one 4s GO; other caps unchanged'
+
+        # Run the same fake dashboard workers through the real READY/ACK/RELEASE and retirement path.
+        function Confirm-MiraxCandidate([switch]$Cold, [int]$AppPid) {
+            if (!$Cold -and $AppPid -ne 42) { throw 'Wrong fixture candidate PID' }
+            if ($calls.Contains('start')) {
+                if (!$observed.start.Ui.HasExited -or !$observed.start.Ui.Disposed) { throw 'Rebind before Start retirement' }
+                $calls.Add('rebind')
+            }
+            [ordered]@{serial='Fixture123';appPid=$(if (!$Cold) { $AppPid });
+                sinkName=$(if ($case -ceq 'candidate-drift' -and $calls.Contains('rebind')) { 'Other Mirax' } else { 'Fake Mirax' });
+                observerSha256=@{'tools/tier2/standard.xml'=('a' * 64)}}
+        }
+        function Start-MiraxInputRead($Tool, $Arguments) {
+            if ($Tool -cne 'adb' -or ($Arguments[0..3] -join ' ') -cne '-s Fixture123 shell -n' -or
+                !$Arguments[4].Contains('#holdRetainedReceiver')) { throw 'Unexpected fixture runner launch' }
+            $identity = "$($lease.Nonce):42:0:10130000000:$($lease.DeadlineMs)"
+            $out = [pscustomobject]@{Bytes=[Text.Encoding]::UTF8.GetBytes($ready.Replace($id,$identity))}
+            $err = [pscustomobject]@{Bytes=[byte[]]@()}
+            foreach ($pipe in $out,$err) {
+                $pipe | Add-Member ScriptMethod CopyToAsync {
+                    param($stream)
+                    $stream.Write($this.Bytes,0,$this.Bytes.Length)
+                    [Threading.Tasks.Task]::CompletedTask
+                }
+            }
+            $run.Job = [pscustomobject]@{HasExited=$false;ExitCode=1;Disposed=$false;
+                StandardOutput=@{BaseStream=$out};StandardError=@{BaseStream=$err}}
+            $run.Job | Add-Member ScriptMethod WaitForExit { param($ms) $this.HasExited=$true; $true }
+            $run.Job | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+            $run.Job
+        }
+        function Invoke-MiraxBoundedTool($Guard, $Tool, $Arguments, $Accepted, $Label) {
+            if ($Tool -cne 'adb' -or ($Arguments[0..3] -join ' ') -cne '-s Fixture123 shell -n' -or
+                $Label -cnotmatch '\A marker-(ack|release)\z') { throw 'Unexpected fixture marker' }
+            $kind = $Matches[1]
+            $reply = "$($Guard.Frame.Stem).$kind"
+            if (!$Arguments[4].Contains(": > $reply'")) { throw 'Wrong fixture marker identity' }
+            $calls.Add($kind)
+            $text = if ($kind -ceq 'ack') {
+                $acked.Substring($ready.Length).Replace($id,$Guard.Frame.Identity)
+            } else {
+                $run.Job.ExitCode = 0
+                if ($case -ceq 'bad-terminal') { 'invalid terminal' } else { $terminal.Replace("`r`n","`n") + "`n" }
+            }
+            $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+            $Guard.Stdout.Write($bytes,0,$bytes.Length)
+            $reply
+        }
+        function Invoke-MiraxDashboardStep($Lease, $Name, $Step) {
+            if ($Name -cne 'Fake Mirax') { throw 'Fixture dashboard name changed' }
+            $calls.Add($Step)
+            if ($Step -ceq 'stop') {
+                if ($cases[$case]['Uptime']) { $Lease.FixtureUptime = $cases[$case].Uptime }
+                $stepCase = if ($case -cin 'failed-stop','normal-stop-failure') { 'stop-not-off' } else { 'stop' }
+                Invoke-FixtureDashboardStep $Lease $Name $Step $stepCase $observed
+            } else {
+                $stepCase = switch -CaseSensitive ($case) {
+                    'pre-dispatch' { 'late-first' }
+                    { $_ -cin 'bad-dispatch','verified-window-drift','malformed-verified','owner-eof','stderr-race',
+                        'eof-at-deadline','worker-exited','pending-no-row','forced-eof' -or $_ -clike 'post-snapshot-eof-*' -or
+                        $_ -clike 'late-row-*' } { $_ }
+                    'lost-worker' { 'unreaped' }
+                    'normal-stop-failure' { 'start' }
+                    default { 'late-row' }
+                }
+                try { Invoke-FixtureDashboardStep $Lease $Name $Step $stepCase $observed }
+                finally {
+                    if ($case -ceq 'expired-lease') { $Lease.EndUtc = [DateTimeOffset]::UtcNow }
+                    if ($case -ceq 'lost-runner') { $Lease.Job.HasExited = $true }
+                }
+            }
+        }
+        $cases = [ordered]@{
+            'withdrawn' = @{Tail=',rebind,stop,release,pid'}
+            'failed-stop' = @{Tail=',rebind,stop';Secondary='Receiver: switch not confirmed'}
+            'bad-terminal' = @{Tail=',rebind,stop,release';Secondary='Receiver: expected one successful named terminal'}
+            'lost-worker' = @{Tail=''}
+            'pre-dispatch' = @{Tail='';Primary='Receiver: dashboard start first read timed out after 16000ms'}
+            'bad-dispatch' = @{Tail='';Primary='Receiver: missing dispatch'}
+            'expired-lease' = @{Tail='';Secondary='Receiver: lost lease or withdrawal reserve'}
+            'lost-runner' = @{Tail='';Secondary='Receiver: lost lease or withdrawal reserve'}
+            'candidate-drift' = @{Tail=',rebind';Secondary='Receiver: dashboard candidate changed'}
+            'owner-drift' = @{Tail=',rebind';Secondary='Receiver: dashboard Window changed'}
+            'verified-window-drift' = @{Tail='';Primary='Receiver: switch not confirmed'}
+            'malformed-verified' = @{Tail='';Primary='Receiver: switch not confirmed'}
+            'owner-eof' = @{Tail='';Primary='Receiver: no dashboard observation';WorkerError='No owned dashboard window'}
+            'stderr-race' = @{Tail='';WorkerError='No owned dashboard window'}
+            'eof-at-deadline' = @{Tail=''}
+            'worker-exited' = @{Tail=''}
+            'post-snapshot-eof-1' = @{Tail=''}
+            'post-snapshot-eof-0' = @{Tail=''}
+            'pending-no-row' = @{Tail=''}
+            'forced-eof' = @{Tail=''}
+            'late-row-exit1' = @{Tail=''}
+            'late-row-tail' = @{Tail=''}
+            'late-row-owner' = @{Tail='';WorkerError='No owned dashboard window'}
+            'late-row-malformed' = @{Tail=''}
+            'late-row-drift' = @{Tail=''}
+            'late-row-after-reap' = @{Tail=''}
+            'device-expired' = @{Tail=',rebind,stop';Uptime='190.01';Secondary='Receiver: stale or expired dashboard lease'}
+            'device-regressed' = @{Tail=',rebind,stop';Uptime='19.99';Secondary='Receiver: stale or expired dashboard lease'}
+            'device-invalid' = @{Tail=',rebind,stop';Uptime='20.0';Secondary='Receiver: ambiguous dashboard state'}
+            'normal-stop-failure' = @{Tail=',stop';Primary='Receiver: switch not confirmed'}
+        }
+        $regressions = [Collections.Generic.List[string]]::new()
+        foreach ($case in $cases.Keys) {
+            $calls = [Collections.Generic.List[string]]::new()
+            $observed = @{}
+            $run = @{Job=$null}
+            $runDir = $dir.CreateSubdirectory("lease-$case").FullName
+            $failure = try {
+                Invoke-MiraxReceiverCheck @{} $runDir {
+                    param($Serial, $AppPid)
+                    if ($Serial -cne 'Fixture123' -or $AppPid -ne 42) { throw 'Wrong fixture operator identity' }
+                    $calls.Add('prepare')
+                    $true
+                } | Out-Null
+                'unexpected success'
+            } catch { $_.Exception.Message }
+            $expected = $cases[$case]
+            $primary = $expected['Primary'] ?? 'Receiver: dashboard start verified read timed out after 12000ms'
+            $worker = $observed.start.Ui
+            if ($worker.Case -clike 'late-row*' -or $worker.Case -clike 'post-snapshot-eof-*') {
+                if (!$worker.NaturalExit -or $worker.Killed -or !$worker.Verification.IsCompleted -or
+                    $worker.Verification.WaitCalls -ne 1 -or $worker.Cycle.Restarts -ne 4) {
+                    throw "Lease ${case}: fixture did not reach natural exit without another verification wait or reset"
+                }
+            }
+            if ($case -cin 'pending-no-row','forced-eof' -and
+                (!$worker.Killed -or $worker.Verification.IsCompleted -ne ($case -ceq 'forced-eof'))) {
+                throw "Lease ${case}: fixture did not reach the expected forced retirement state"
+            }
+            $flow = $calls -join ','
+            if ($failure -cne $primary -or $flow -cne "ack,prepare,start$($expected.Tail)" -or !$run.Job.Disposed) {
+                $regressions.Add("Lease ${case}: expected ack,prepare,start$($expected.Tail) with '$primary'; got $flow with '$failure'")
+                continue
+            }
+            if ($observed.start.Stdin.Grants.Count -ne [int]($case -cne 'pre-dispatch') -or
+                ($observed.ContainsKey('stop') -and $observed.stop.Stdin.Grants.Count -ne [int](!$expected['Uptime'])) -or
+                (Test-Path -LiteralPath "$runDir/retired.log") -ne ($case -ceq 'withdrawn')) {
+                throw "Lease ${case}: unexpected GO or retirement proof"
+            }
+            if ($case -ceq 'withdrawn' -and
+                (Get-Content -LiteralPath "$runDir/dashboard-start.jsonl" -Tail 1) -cne $worker.Verification.Text) {
+                throw 'Lease withdrawn: missing the original late verification row'
+            }
+            if ($expected['WorkerError'] -and
+                !(Get-Content -LiteralPath "$runDir/dashboard-start.err" -Raw).Contains($expected.WorkerError)) {
+                throw "Lease ${case}: worker owner loss was not preserved"
+            }
+            $secondary = $expected['Secondary']
+            $recoveryLog = "$runDir/withdrawal-error.log"
+            if ($case -ceq 'lost-worker') {
+                $secondary = 'Overlay: worker retirement not confirmed'
+                $recoveryLog = "$runDir/dashboard-start-retirement-error.log"
+            }
+            if ($secondary) {
+                if (!(Test-Path -LiteralPath $recoveryLog) -or
+                    !(Get-Content -LiteralPath $recoveryLog -Raw).Contains($secondary)) {
+                    $regressions.Add("Lease ${case}: missing separate recovery failure '$secondary'")
+                    continue
+                }
+            } elseif (Test-Path -LiteralPath $recoveryLog) { throw "Lease ${case}: unexpected recovery error" }
+            $exitProof = if ($worker.NaturalExit) { "; natural Start exit=$($worker.Exit)" }
+            Write-Host "Receiver: $case -> $flow$exitProof; original: $failure$(if ($secondary) { "; secondary: $secondary" })"
+        }
+        foreach ($step in 'start','stop') {
+            $arguments = $observed[$step].Arguments[-4..-1] -join ' '
+            if ($arguments -cne '--dashboard-window ab12 --dashboard-deadline-ms 190010') {
+                $regressions.Add("Dashboard $step lacked original READY deadline in worker arguments: $arguments")
+            }
+        }
+        if ($regressions.Count) { throw ($regressions -join "`n") }
+        Write-Host 'Receiver: both dashboard workers received the original 190010ms READY deadline'
     } finally { $dir.Delete($true) }
 }
-Write-Host 'Receiver: only start first gets 16s work + 2s reap; fresh owner gets one 4s GO; other caps unchanged'

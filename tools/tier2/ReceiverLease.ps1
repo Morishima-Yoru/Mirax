@@ -148,13 +148,13 @@ exec am instrument -w -r --user 0 -e class me.trinitrix.mirax.ui.projection.Reta
     $profile = $cold.observerSha256['tools/tier2/standard.xml']
     $start = $start.Replace("`r`n","`n") -f $lease.Idle,$absent,$profile,$lease.Nonce,([long]$Matches[1]+10),$lease.DeadlineMs
     $start | Out-File -NoClobber "$Dir/start.command"
-    $lease.Stdout = [IO.FileStream]::new("$Dir/runner.log",'CreateNew','Write','Read',1)
     try {
-        $lease.Stderr = [IO.FileStream]::new("$Dir/runner.err",'CreateNew','Write','Read',1)
         try {
+            $lease.Stdout = [IO.FileStream]::new("$Dir/runner.log",'CreateNew','Write','Read',1)
+            $lease.Stderr = [IO.FileStream]::new("$Dir/runner.err",'CreateNew','Write','Read',1)
             $job = Start-MiraxInputRead adb @('-s',$serial,'shell','-n',$start)
             $lease.Job = $job
-            $handshakeError = $null
+            $handshakeError = $drains = $null
             try {
                 $drains = [Threading.Tasks.Task[]]@($job.StandardOutput.BaseStream.CopyToAsync($lease.Stdout),
                     $job.StandardError.BaseStream.CopyToAsync($lease.Stderr))
@@ -183,22 +183,29 @@ exec am instrument -w -r --user 0 -e class me.trinitrix.mirax.ui.projection.Reta
                         if (!$job.WaitForExit(2000)) { throw 'Receiver: adb client retirement unconfirmed' }
                     }
                     $job.ExitCode > "$Dir/runner.exit"
-                    if (![Threading.Tasks.Task]::WaitAll($drains,2000)) { throw 'Receiver: output did not drain' }
+                    if (!$drains -or ![Threading.Tasks.Task]::WaitAll($drains,2000)) { throw 'Receiver: output did not drain' }
                     if ($timedOut) { throw 'Receiver: no timely terminal, check the device independently' }
                     if ($job.ExitCode -or $lease.Stderr.Length) { throw 'Receiver: instrumentation command failed' }
                 } catch {
                     if (!$handshakeError) { throw }
-                    $_ | Out-String > "$Dir/retirement-error.log"
+                    $_ | Out-String | Out-File -LiteralPath "$Dir/retirement-error.log" -NoClobber -ErrorAction Continue
                 } finally { $job.Dispose() }
             }
-        } finally { $lease.Stderr.Dispose() }
-    } finally { $lease.Stdout.Dispose() }
-    Get-MiraxReceiverFrame $lease Finished ([IO.File]::ReadAllText("$Dir/runner.log"))
-    $lease.Restoring = $true
-    $rest = if ($PrepareDashboard) { $lease.RestIdle } else { $lease.Idle }
-    $retired = "set -ef -o pipefail`n$rest`n$absent`necho retired"
-    $result = Invoke-MiraxInputRead $lease adb @('-s',$serial,'shell','-n',$retired) @(0) ' pid-retirement'
-    if ($result -isnot [string] -or $result -cne 'retired') { throw 'Receiver: PID retirement unconfirmed' }
-    "Cold receiver retired: serial=$serial pid=$appPid" | Tee-Object -FilePath "$Dir/retired.log"
+        } finally {
+            try { if ($lease['Stderr']) { $lease.Stderr.Dispose() } }
+            finally { if ($lease['Stdout']) { $lease.Stdout.Dispose() } }
+        }
+        Get-MiraxReceiverFrame $lease Finished ([IO.File]::ReadAllText("$Dir/runner.log"))
+        $lease.Restoring = $true
+        $rest = if ($PrepareDashboard) { $lease.RestIdle } else { $lease.Idle }
+        $retired = "set -ef -o pipefail`n$rest`n$absent`necho retired"
+        $result = Invoke-MiraxInputRead $lease adb @('-s',$serial,'shell','-n',$retired) @(0) ' pid-retirement'
+        if ($result -isnot [string] -or $result -cne 'retired') { throw 'Receiver: PID retirement unconfirmed' }
+        "Cold receiver retired: serial=$serial pid=$appPid" | Tee-Object -FilePath "$Dir/retired.log"
+    } catch {
+        if (!$lease['StartError']) { throw }
+        $_ | Out-String | Out-File -LiteralPath "$Dir/withdrawal-error.log" -NoClobber -ErrorAction Continue
+    }
+    if ($lease['StartError']) { throw $lease.StartError }
     if ($PrepareDashboard -and !$lease.Listening) { throw 'Receiver: listening not confirmed' }
 }

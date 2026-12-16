@@ -21,9 +21,20 @@ case "$3" in me.trinitrix.mirax/*) ;; *) exit 1;; esac
     foreach ($key in 'Window','Record','Session','Mode','Angle') {
         if ($sample.$key -cne $Lease.Dashboard.$key) { throw "Receiver: dashboard $key changed" }
     }
-    $query = "set -ef -o pipefail`n$($Lease.DashboardIdle)`ntest `"`$(pidof me.trinitrix.mirax)`" = $($Lease.Frame.AppPid)`necho idle"
+    $query = "set -ef -o pipefail`n$($Lease.DashboardIdle)`ntest `"`$(pidof me.trinitrix.mirax)`" = $($Lease.Frame.AppPid)`n" +
+        "read -r now rest < /proc/uptime`nprintf 'idle %s\n' `"`$now`""
     $result = Invoke-MiraxInputRead $Lease adb @('-s',$Lease.Serial,'shell','-n',$query) @(0) ' dashboard-idle'
-    if ($result -isnot [string] -or $result -cne 'idle') { throw 'Receiver: ambiguous dashboard state' }
+    if ($result -isnot [string] -or $result -cnotmatch '\Aidle (0|[1-9][0-9]{0,8})\.([0-9]{2})\z') {
+        throw 'Receiver: ambiguous dashboard state'
+    }
+    $uptimeMs = [long]$Matches[1] * 1000L + [int]$Matches[2] * 10
+    $readyNs = $Lease.Frame.ReadyNs
+    # /proc/uptime truncates to centiseconds, so compare READY at that precision.
+    if ($uptimeMs * 1000000L -lt ($readyNs - $readyNs % 10000000L) -or
+        $uptimeMs -lt ($Lease['DashboardUptimeMs'] ?? 0L) -or $uptimeMs -ge $Lease.DeadlineMs) {
+        throw 'Receiver: stale or expired dashboard lease'
+    }
+    $Lease.DashboardUptimeMs = $uptimeMs
     Assert-MiraxLeaseWaiting $Lease
 }
 
@@ -46,30 +57,37 @@ function Invoke-MiraxDashboardStep($Lease, $Name, [ValidateSet('start','stop')]$
     $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     $info.StandardInputEncoding = [Text.Encoding]::ASCII
     $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $deadline = $Lease.DeadlineMs.ToString([Globalization.CultureInfo]::InvariantCulture)
     foreach ($arg in 'run','--offline','--no-project','--python','3.14','--with','uiautomator2==3.10.2','python','-B','-X','utf8',
-        "$PSScriptRoot/sink_ui.py",$serial,$appPid,$Name,$Step,'--dashboard-window',$window) { $info.ArgumentList.Add($arg) }
+        "$PSScriptRoot/sink_ui.py",$serial,$appPid,$Name,$Step,'--dashboard-window',$window,
+        '--dashboard-deadline-ms',$deadline) { $info.ArgumentList.Add($arg) }
     $cycle = [Diagnostics.Stopwatch]::StartNew()
     $wait = { Get-MiraxOverlayWait $Lease $cycle }
     $capMs = if ($Step -ceq 'start') { 18000 } else { 14000 }
     $observe = { Get-MiraxOverlayWait $Lease $cycle -CapMs $capMs }
-    $errors = $null
+    $errors = $points = $stepError = $verificationTimeout = $null
     $ui = [Diagnostics.Process]::Start($info)
     try {
         $ui.StandardInput.NewLine = "`n"
         $errors = $ui.StandardError.ReadToEndAsync()
         $points = [Collections.Generic.List[string]]::new()
         $points.Add("start=$(Get-Date -AsUTC -Format o)")
-        function Read-Step {
-            param([scriptblock]$Clock = $wait, [string]$Phase = 'step')
-            try { $line = Wait-MiraxInputObserverTask ($ui.StandardOutput.ReadLineAsync()) $Clock }
-            catch [TimeoutException] {
-                throw [TimeoutException]::new("Receiver: dashboard $Step $Phase read timed out after $($cycle.ElapsedMilliseconds)ms")
-            }
-            if (!$line -or $line.Length -gt 4096) { throw 'Receiver: no dashboard observation' }
+        function Convert-StepRow($Line, [string]$Phase) {
+            if (!$Line -or $Line.Length -gt 4096) { throw 'Receiver: no dashboard observation' }
             if ($Phase -cin 'first','verified') { $points.Add("${Phase}-row-ms=$($cycle.ElapsedMilliseconds)") }
-            $line >> "$path.jsonl"
-            $cycle.Restart()
-            $line | ConvertFrom-Json -AsHashtable -DateKind String
+            $Line >> "$path.jsonl"
+            if ($Phase -cne 'late-verified') { $cycle.Restart() }
+            $Line | ConvertFrom-Json -AsHashtable -DateKind String -NoEnumerate:($Phase -cne 'first')
+        }
+        function Read-Step {
+            param([scriptblock]$Clock = $wait, [string]$Phase = 'step', [ref]$TimedOutRead)
+            $read = $ui.StandardOutput.ReadLineAsync()
+            $ms = & $Clock
+            if ($ms -gt 0 -and $read.Wait($ms) -and (& $Clock)) {
+                return Convert-StepRow ($read.GetAwaiter().GetResult()) $Phase
+            }
+            if ($TimedOutRead -and $ms -gt 0) { $TimedOutRead.Value = $read }
+            throw [TimeoutException]::new("Receiver: dashboard $Step $Phase read timed out after $($cycle.ElapsedMilliseconds)ms")
         }
         $points.Add("first-ready-ms=$($cycle.ElapsedMilliseconds)")
         $row = Read-Step $observe 'first'
@@ -96,37 +114,87 @@ function Invoke-MiraxDashboardStep($Lease, $Name, [ValidateSet('start','stop')]$
         $points.Add("switch-wait-ms=$switchWait")
         if ($switchWait -lt 4000 -or $ui.HasExited) { throw 'Receiver: no switch time' }
         $grant = "GO $Step $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 4000)"
+        if ($Step -ceq 'start') { $Lease.StartDispatch = 'granted' }
         $null = Wait-MiraxInputObserverTask ($ui.StandardInput.WriteLineAsync($grant)) $wait
         $cycle.Restart()
-        if ((Read-Step).dispatched -cne $Step) { throw 'Receiver: missing dispatch' }
+        $dispatch = Read-Step
+        if ($dispatch -isnot [Collections.IDictionary] -or $dispatch['dispatched'] -isnot [string] -or
+            $dispatch['dispatched'] -cne $Step) { throw 'Receiver: missing dispatch' }
+        if ($Step -ceq 'start') { $Lease.StartDispatch = 'acknowledged' }
+        function Assert-VerifiedStep($Last) {
+            if ($Step -ceq 'start' -and $Last -is [Collections.IDictionary] -and
+                (($Last['window'] -is [string] -and $Last['window'] -cne $row.window) -or
+                 ($Last['verified'] -is [string] -and $Last['verified'] -cne $Step))) { $Lease.Lost = $true }
+            if ($Last -isnot [Collections.IDictionary] -or $Last['verified'] -isnot [string] -or $Last['verified'] -cne $Step -or
+                $Last['window'] -isnot [string] -or $Last['window'] -cne $row.window -or
+                $Last['checked'] -isnot [bool] -or $Last['checked'] -eq $on) { throw 'Receiver: switch not confirmed' }
+        }
         $capMs = 14000
-        $last = Read-Step $observe 'verified'
+        $last = Read-Step $observe 'verified' ([ref]$verificationTimeout)
         $capMs = 8000
-        if ($last.verified -isnot [string] -or $last.verified -cne $Step -or
-            $last.window -isnot [string] -or $last.window -cne $row.window -or
-            $last.checked -isnot [bool] -or $last.checked -eq $on) { throw 'Receiver: switch not confirmed' }
+        Assert-VerifiedStep $last
         $ui.StandardInput.Close()
         $tail = $ui.StandardOutput.ReadToEndAsync()
         if (!$ui.WaitForExit((& $wait)) -or $ui.ExitCode -or !$tail.Wait((& $wait)) -or $tail.Result) { throw 'Receiver: incomplete dashboard step' }
         if ($on) { return $listening }
+    } catch {
+        $stepError = $_
+        throw
     } finally {
-        Close-MiraxOverlayWorker $Lease $cycle $ui $errors -Tree -CapMs $capMs
-        if ($errors -and $errors.Result) { $errors.Result > "$path.err" }
-        if ($points) { $points -join "`n" >> "$path-timing.log" }
+        try {
+            $lateExit = $lateTail = $null
+            $drains = $errors
+            try {
+                # The shared reaper can kill a live worker. Observe natural exit before calling it.
+                if ($Step -ceq 'start' -and $verificationTimeout -and $ui.HasExited) {
+                    $lateExit = $ui.ExitCode
+                    if ($lateExit -eq 0 -and $verificationTimeout.IsCompletedSuccessfully) {
+                        $lateTail = $ui.StandardOutput.ReadToEndAsync()
+                        $drains = @($errors,$lateTail)
+                    }
+                }
+            } finally { Close-MiraxOverlayWorker $Lease $cycle $ui $drains -Tree -CapMs $capMs }
+            $stderr = if ($errors) { $errors.Result } else { '' }
+            if ($stderr) { $stderr > "$path.err" }
+            if ($points) { $points -join "`n" >> "$path-timing.log" }
+            if (($null -ne $lateExit -and $lateExit -ne 0) -or ($lateTail -and $lateTail.Result -cne '')) {
+                throw 'Receiver: incomplete dashboard step'
+            }
+            if ($lateTail -and $stderr -cmatch '\A(?:(?:owner1|u2-attach|wait\+probe|owner2) [0-9]+\.[0-9]{3}\r?\n)*\z') {
+                Assert-VerifiedStep (Convert-StepRow ($verificationTimeout.GetAwaiter().GetResult()) 'late-verified')
+                if (Get-MiraxOverlayWait $Lease $cycle 0 -CapMs $capMs) { $Lease.StartVerifiedAfterTimeout = $true }
+            }
+        } catch {
+            if (!$stepError) { throw }
+            $_ | Out-String | Out-File -LiteralPath "$path-retirement-error.log" -NoClobber -ErrorAction Continue
+        }
     }
+}
+
+function Assert-MiraxDashboardCandidate($Lease, $Identity, $Binding) {
+    $actual = Confirm-MiraxCandidate @Identity -AppPid $Lease.Frame.AppPid
+    if (($actual | ConvertTo-Json -Depth 6) -cne ($Binding | ConvertTo-Json -Depth 6)) { throw 'Receiver: dashboard candidate changed' }
 }
 
 function Invoke-MiraxDashboardCheck($Lease, $Identity, $Binding, [scriptblock]$PrepareDashboard) {
     Assert-MiraxLeaseWaiting $Lease
     $prepared = & $PrepareDashboard $Lease.Serial $Lease.Frame.AppPid
     if ($prepared -isnot [bool] -or !$prepared) { throw 'Receiver: operator did not confirm dashboard preparation' }
-    $actual = Confirm-MiraxCandidate @Identity -AppPid $Lease.Frame.AppPid
-    if (($actual | ConvertTo-Json -Depth 6) -cne ($Binding | ConvertTo-Json -Depth 6)) { throw 'Receiver: dashboard candidate changed' }
+    Assert-MiraxDashboardCandidate $Lease $Identity $Binding
     Assert-MiraxDashboard $Lease
     if ($Lease.Clock.ElapsedMilliseconds + 90000L -ge $Lease.BudgetMs -or
         [DateTimeOffset]::UtcNow.AddSeconds(90) -ge $Lease.EndUtc) { throw 'Receiver: no broadcast time' }
-    Invoke-MiraxDashboardStep $Lease $Binding.sinkName start
+    # Catch only Start: a Stop attempt must never lead to another action.
+    try { Invoke-MiraxDashboardStep $Lease $Binding.sinkName start }
+    catch {
+        if ($Lease['StartDispatch'] -cne 'acknowledged' -or !$Lease['StartVerifiedAfterTimeout'] -or $Lease['Lost']) { throw }
+        $Lease.StartError = $_
+    }
     $Lease.Restoring = $true
+    if ($Lease['StartError']) {
+        Assert-MiraxLeaseWaiting $Lease
+        Assert-MiraxDashboardCandidate $Lease $Identity $Binding
+    }
     Assert-MiraxDashboard $Lease
     $Lease.Listening = Invoke-MiraxDashboardStep $Lease $Binding.sinkName stop
     Assert-MiraxDashboard $Lease

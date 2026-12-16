@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import runpy
 import subprocess
 import unittest
@@ -24,6 +25,14 @@ WINDOW: Final[str] = (
 )
 HOME_WINDOW: Final[str] = (
     f'mCurrentFocus=Window{{abc42 u0 {PKG}/.MainActivity}}'
+)
+DASHBOARD_DEADLINE_MS: Final[str] = '100999'
+DASHBOARD_TAP: Final[str] = (
+    'read -r up rest < /proc/uptime || exit 1; '
+    'case "$up" in *.[0123456789][0123456789]) ;; *) exit 1;; esac; '
+    'sec=${up%.*}; '
+    'case "$sec" in ""|0?*|??????????*|*[!0123456789]*) exit 1;; esac; '
+    'test "$sec" -lt 100 && exec input -d 0 tap 20 20'
 )
 BROADCAST_OFF: Final[str] = 'Broadcast off. Activate to start broadcast.'
 BROADCAST_ON: Final[str] = 'Broadcast on. Activate to stop broadcast.'
@@ -104,6 +113,7 @@ class FakePhone:
         self.policy = ('showing=false\ninputRestricted=false\n'
                        'occluded=false\nscreenState=SCREEN_STATE_ON')
         self.group = IDLE
+        self.uptime: str | None = '99.99'
         self.broadcast = True
         self.after_tap: Callable[[], None] = lambda: None
         self.alter: dict[str, dict[str, object]] = {}
@@ -215,6 +225,13 @@ class FakePhone:
         elif args[0] == 'shell' and 'dumpsys wifip2p |' in args[1]:
             out = self.group
         else:
+            if args == ['shell', DASHBOARD_TAP]:
+                uptime = re.fullmatch(
+                    r'(0|[1-9][0-9]{0,8})\.[0-9]{2}', self.uptime or '',
+                )
+                if uptime is None or int(uptime[1]) >= 100:
+                    raise subprocess.CalledProcessError(1, cmd)
+                args = ['shell', 'input', '-d', '0', 'tap', '20', '20']
             if args[:5] == ['shell', 'input', '-d', '0', 'tap']:
                 self.explicit_display_taps += 1
                 args = args[:2] + args[4:]
@@ -518,8 +535,9 @@ class DashboardTests(unittest.TestCase):
         stack.enter_context(redirect_stderr(self.errors))
 
     def run_dashboard(self, step: str = 'start') -> None:
-        """Run one guarded step with the original dashboard window."""
-        sink_ui.act(SERIAL, PID, 'Fake Mirax', step, dashboard_window='abc42')
+        """Run one guarded step with the original window and deadline."""
+        sink_ui.act(SERIAL, PID, 'Fake Mirax', step, dashboard_window='abc42',
+                    dashboard_deadline_ms=DASHBOARD_DEADLINE_MS)
 
     def before_tap(self) -> None:
         """Set up a guarded action with broadcast off and a pipe."""
@@ -636,6 +654,54 @@ class DashboardTests(unittest.TestCase):
                 finally:
                     setattr(self.phone, key, original)
 
+    def test_guarded_stop_uses_fresh_probe_without_waiting(self) -> None:
+        """Use one fresh On count instead of a preliminary wait."""
+        self.parent.tty = False
+        self.parent.reply = f'GO stop {NOW + 4000}\n'.encode('ascii')
+        wait = FakeTarget.wait
+        count = FakeTarget.count.fget
+        assert count is not None
+        initial_counts = 0
+
+        def initial_on(target: FakeTarget) -> bool:
+            return (not self.parent.receipts and
+                    target.selector.get('contentDescription') == BROADCAST_ON)
+
+        def wait_without_initial_on(target: FakeTarget, *,
+                                    timeout: float) -> bool:
+            return not initial_on(target) and wait(target, timeout=timeout)
+
+        def count_target(target: FakeTarget) -> int:
+            nonlocal initial_counts
+            if initial_on(target):
+                initial_counts += 1
+            return count(target)
+
+        def before_go(step: str) -> None:
+            self.assertEqual(step, 'stop')
+            self.assertEqual(len(self.parent.receipts), 1)
+            self.assertEqual(self.phone.taps, [])
+
+        self.parent.before_go = before_go
+        with (
+            patch.object(FakeTarget, 'wait', wait_without_initial_on),
+            patch.object(FakeTarget, 'count', property(count_target)),
+        ):
+            self.run_dashboard('stop')
+
+        row, sent, verified = self.parent.receipts
+        self.assertEqual(initial_counts, 1)
+        self.assertEqual(row['window'], HOME_WINDOW)
+        self.assertEqual(row['pid'], PID)
+        self.assertEqual(row['serial'], SERIAL)
+        self.assertEqual(row['sinkName'], 'Fake Mirax')
+        self.assertIs(row['listening'], True)
+        self.assertEqual(sent['dispatched'], 'stop')
+        self.assertEqual(verified['verified'], 'stop')
+        self.assertIs(verified['checked'], False)
+        self.assertEqual(self.phone.taps, [(20, 20)])
+        self.assertEqual(self.parent.replies, ['stop'])
+
     def test_guarded_stop_rechecks_owner_before_go(self) -> None:
         self.parent.tty = False
         for key, value in (
@@ -716,6 +782,24 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.parent.replies, ['stop'])
         self.assertEqual(len(self.parent.getvalue().splitlines()), 1)
 
+    def test_guarded_stop_rejects_expired_or_invalid_uptime(self) -> None:
+        """Reject an expired or invalid device clock despite a valid GO."""
+        self.parent.tty = False
+        self.parent.reply = f'GO stop {NOW + 4000}\n'.encode('ascii')
+        for uptime in ('100.00', None, '', '99', '99.9', '9.9.99'):
+            with self.subTest(uptime=uptime):
+                self.phone.uptime = uptime
+                self.phone.broadcast = True
+                self.phone.taps.clear()
+                self.parent.seek(0)
+                self.parent.truncate(0)
+                self.parent.replies.clear()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.run_dashboard('stop')
+                self.assertEqual(self.parent.replies, ['stop'])
+                self.assertEqual(len(self.parent.receipts), 1)
+                self.assertEqual(self.phone.taps, [])
+
     def test_guarded_start_requires_state_and_name_after_tap(self) -> None:
         self.before_tap()
         for key, value in (
@@ -746,11 +830,14 @@ class DashboardTests(unittest.TestCase):
     def test_guarded_cli_stop_reads_bound_cues_without_extra_queries(
         self,
     ) -> None:
+        """Check the CLI receipts and the single deadline-gated tap."""
         self.parent.tty = False
+        self.parent.reply = f'GO stop {NOW + 4000}\n'.encode('ascii')
         self.phone.window = HOME_WINDOW.replace('.MainActivity',
                                                 '.ui.home.MainActivity')
         self.phone.observe_error = AssertionError
         with (
+            patch.object(subprocess, 'run', wraps=self.phone.adb) as adb,
             patch.object(self.phone, 'dump_hierarchy',
                          wraps=self.phone.dump_hierarchy) as dump,
             patch.object(self.phone, 'window_size',
@@ -758,6 +845,7 @@ class DashboardTests(unittest.TestCase):
             patch('sys.argv', [
                 'sink_ui.py', SERIAL, str(PID), 'Fake Mirax', 'stop',
                 '--dashboard-window', 'abc42',
+                '--dashboard-deadline-ms', DASHBOARD_DEADLINE_MS,
             ]),
         ):
             runpy.run_path(sink_ui.__file__, run_name='__main__')
@@ -773,6 +861,11 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.parent.replies, ['stop'])
         self.assertEqual(dump.call_count, 3)
         self.assertEqual(size.call_count, 6)
+        commands = [call.args[0] for call in adb.call_args_list]
+        self.assertEqual([cmd for cmd in commands if 'tap' in ' '.join(cmd)],
+                         [['adb', '-s', SERIAL, 'shell', DASHBOARD_TAP]])
+        timeout, = self.phone.tap_timeouts
+        self.assertTrue(0 < timeout <= 4)
 
     def test_guarded_stop_rejects_bad_cues_without_blocking_stop(self) -> None:
         self.parent.tty = False
@@ -879,7 +972,35 @@ class DashboardTests(unittest.TestCase):
             with self.subTest(serial=serial, step=step, window=window):
                 with self.assertRaises(ValueError):
                     sink_ui.act(serial, PID, 'Fake Mirax', step,
-                                dashboard_window=window)
+                                dashboard_window=window,
+                                dashboard_deadline_ms=DASHBOARD_DEADLINE_MS)
+        self.assert_not_tapped()
+
+    def test_guarded_deadline_arguments_rejected_without_io(self) -> None:
+        """Reject missing or malformed lease bindings before any I/O."""
+        with (
+            patch.object(
+                sink_ui, 'authorization_pipe',
+                side_effect=AssertionError('Opened pipe before validation'),
+            ),
+            patch.object(subprocess, 'run') as adb,
+            patch.object(sink_ui.u2, 'connect') as connect,
+        ):
+            with self.assertRaises(ValueError):
+                sink_ui.act(SERIAL, PID, 'Fake Mirax', 'stop',
+                            dashboard_window='abc42')
+            with self.assertRaises(ValueError):
+                sink_ui.act(SERIAL, PID, 'Fake Mirax', 'stop',
+                            dashboard_deadline_ms=DASHBOARD_DEADLINE_MS)
+            for deadline in ('', '0', '01', '+1', '1\n', '\u0661',
+                             '1;exit 0', '1234567890123'):
+                with self.subTest(deadline=deadline):
+                    with self.assertRaises(ValueError):
+                        sink_ui.act(SERIAL, PID, 'Fake Mirax', 'stop',
+                                    dashboard_window='abc42',
+                                    dashboard_deadline_ms=deadline)
+        adb.assert_not_called()
+        connect.assert_not_called()
         self.assert_not_tapped()
 
     def run_ready(self) -> dict[str, object]:

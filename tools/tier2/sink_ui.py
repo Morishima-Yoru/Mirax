@@ -466,11 +466,18 @@ def dashboard_cues(
 def act(
     serial: str, pid: int, name: str, step: str, *,
     dashboard_window: str | None = None,
+    dashboard_deadline_ms: str | None = None,
 ) -> None:
     """Only operate one live, named application process and verified window."""
     home = step in ('start', 'stop', 'ready')
     pipe: BinaryIO | None = None
-    if dashboard_window is not None:
+    deadline_seconds = 0
+    if dashboard_window is not None or dashboard_deadline_ms is not None:
+        if dashboard_window is None or dashboard_deadline_ms is None:
+            raise ValueError('Dashboard requires both window and deadline')
+        if not re.fullmatch('[1-9][0-9]{0,11}', dashboard_deadline_ms):
+            raise ValueError('Invalid dashboard device deadline')
+        deadline_seconds = int(dashboard_deadline_ms) // 1000
         if step not in ('start', 'stop') or not re.fullmatch(
             '[0-9a-f]+', dashboard_window,
         ):
@@ -557,7 +564,9 @@ def act(
             observe=observe_cues if collect_cues else None,
         )
 
-    if not target.wait(timeout=6) or target.count != 1:
+    if (dashboard_window is None or step != 'stop') and (
+        not target.wait(timeout=6) or target.count != 1
+    ):
         raise RuntimeError('No unique target')
     if dashboard_window is not None:
         info, xy = probe(target, label, broadcast_on,
@@ -613,7 +622,17 @@ def act(
             raise OverlayGuardError('Dashboard target changed')
         dashboard_still_owned(adb, serial, pid, dashboard_window, original)
         seconds_left = read_go(pipe, step, 'Dashboard')
-        adb('shell', 'input', '-d', '0', 'tap', *map(str, xy))
+        # Use the same conservative whole-second cutoff as RELEASE.
+        adb(
+            'shell',
+            'read -r up rest < /proc/uptime || exit 1; '
+            'case "$up" in *.[0123456789][0123456789]) ;; *) exit 1;; esac; '
+            'sec=${up%.*}; '
+            'case "$sec" in ""|0?*|??????????*|*[!0123456789]*) '
+            'exit 1;; esac; '
+            f'test "$sec" -lt {deadline_seconds:d} && exec input -d 0 tap '
+            f'{xy[0]:d} {xy[1]:d}',
+        )
         seconds_left = None
     else:
         adb('shell', 'input', 'tap', *map(str, xy))
@@ -649,12 +668,14 @@ if __name__ == '__main__':
         'observe-overlay',
     ))
     parser.add_argument('--dashboard-window')
+    parser.add_argument('--dashboard-deadline-ms')
     args = parser.parse_args()
     if not re.fullmatch('[A-Za-z0-9]+', args.serial):
         raise ValueError('Explicit device serial required')
     try:
         act(args.serial, args.pid, args.name, args.step,
-            dashboard_window=args.dashboard_window)
+            dashboard_window=args.dashboard_window,
+            dashboard_deadline_ms=args.dashboard_deadline_ms)
     except OverlayGuardError as error:
         raise SystemExit(str(error)) from None
     except Exception as error:
