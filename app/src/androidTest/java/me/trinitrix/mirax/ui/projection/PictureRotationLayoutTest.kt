@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import android.view.SurfaceHolder
@@ -17,7 +18,6 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.uiautomator.UiDevice
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
@@ -26,7 +26,6 @@ import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureRotationReport
 import me.trinitrix.mirax.session.PictureScale
-import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.VideoMode
 import java.io.File
@@ -41,7 +40,6 @@ import org.junit.runner.RunWith
 class PictureRotationLayoutTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app = ApplicationProvider.getApplicationContext<MiraxApp>()
-    private val device = UiDevice.getInstance(instrumentation)
 
     /** Switching from clone to Extend must resize the existing picture without a rotation or panel action. */
     @Test
@@ -88,25 +86,17 @@ class PictureRotationLayoutTest {
         })
     }
 
-    /** @param checkpoints ordered display rotations, each verified without changing presentation settings */
+    /**
+     * Times each turn from the WM response, or from the checkpoint when no turn is requested.
+     * @param checkpoints Ordered display rotations and their artifact labels.
+     */
     private fun verifyRotationSequence(checkpoints: List<Pair<String, Int>>) {
         val session = app.session
         val original = session.snapshot()
         val originalSettings = session.exportSettings()
-        check(!original.advertisingEnabled && !original.showPicture && original.phase != ScreenPhase.CONNECTING) {
-            "Rotation tracer requires an idle receiver, not an active or advertised connection"
-        }
-        check(PictureActivity.current() == null) { "Another projection Activity is already present" }
-        check(original.effects.isEmpty()) { "Rotation tracer requires no pending session effects" }
         val preferences = app.getSharedPreferences("mirax_session", Context.MODE_PRIVATE)
         val persisted = preferences.all.toMap()
-        val originalRotation = device.executeShellCommand("cmd window user-rotation").trim()
-        val originalAngle = device.executeShellCommand("settings get system user_rotation").trim()
-        check(originalRotation == "free" || originalRotation.matches(Regex("lock [0-3]"))) {
-            "Unexpected rotation mode: $originalRotation"
-        }
-        check(originalAngle in listOf("0", "1", "2", "3")) { "Unexpected rotation angle: $originalAngle" }
-        val originalDisplayRotation = device.displayRotation
+        val displayRotation = TestDisplayRotation(app)
         val artifacts = File(app.cacheDir, "picture-rotation-${System.currentTimeMillis()}")
         check(artifacts.isDirectory || artifacts.mkdirs()) { "Cannot create $artifacts" }
         val timeline = File(artifacts, "timeline.txt")
@@ -115,63 +105,60 @@ class PictureRotationLayoutTest {
         instrumentation.sendStatus(0, Bundle().apply {
             putString("stream", "Rotation tracer artifacts: $artifacts\n")
         })
-        var scenario: ActivityScenario<PictureActivity>? = null
-        var holder: SurfaceHolder? = null
-        try {
-            instrumentation.runOnMainSync {
-                session.handle(SessionAction.SetPictureScale(PictureScale.PROPORTIONAL))
-                session.handle(SessionAction.SetOrientationLock(false))
-                session.handle(SessionAction.SetCameraCutoutAffectsLayout(false))
-                session.handle(SessionAction.SetShowDebugOverlay(false))
-                session.handle(SessionAction.SetControlPanelEntry(ControlPanelEntry.VOLUME_KEYS))
-            }
-            device.executeShellCommand("cmd window user-rotation lock 0")
-            MockProjectionRule(MockProjection.Scenario(panelExpanded = false)).launch { active ->
-                scenario = active
-                var initialActivity: PictureActivity? = null
-                try {
-                    active.onActivity { activity ->
-                        initialActivity = activity
-                        holder = pictureSurface(activity).holder.also { it.addCallback(painter) }
-                    }
-                    awaitScene(active, 0, artifacts, "initial")
-                    painter.draw(checkNotNull(holder))
-                    for ((label, rotation) in checkpoints) {
-                        if (label != "before") device.executeShellCommand("cmd window user-rotation lock $rotation")
-                        awaitScene(active, rotation, artifacts, label)
-                        assertComposition(active, rotation, artifacts, label)
-                        active.onActivity { activity ->
-                            assertThat(activity).isSameInstanceAs(initialActivity)
-                            val snapshot = session.snapshot()
-                            assertThat(snapshot.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
-                            assertThat(snapshot.pictureScale).isEqualTo(PictureScale.PROPORTIONAL)
-                            assertThat(session.exportSettings().preferredMode).isEqualTo(originalSettings.preferredMode)
-                            assertThat(snapshot.controlPanelExpanded).isFalse()
-                        }
-                    }
-                } finally {
-                    instrumentation.runOnMainSync { holder?.removeCallback(painter) }
-                }
-            }
-            scenario = null
-        } finally {
-            try {
+        displayRotation.use {
+            AutoCloseable {
                 instrumentation.runOnMainSync {
-                    // The rule already ended the connection and returned to
-                    // idle; restore only this case's own display settings.
+                    // Restore the tracer settings after the mock rule ends the session.
                     session.handle(SessionAction.SetPictureScale(original.pictureScale))
                     session.handle(SessionAction.SetOrientationLock(original.orientationLockEnabled))
                     session.handle(SessionAction.SetCameraCutoutAffectsLayout(original.cameraCutoutAffectsLayout))
                     session.handle(SessionAction.SetShowDebugOverlay(original.showDebugOverlay))
                     session.handle(SessionAction.SetControlPanelEntry(original.controlPanelEntry))
-                    session.report(PictureRotationReport(originalDisplayRotation * 90))
+                    session.report(PictureRotationReport(displayRotation.originalDisplayRotation * 90))
                 }
                 restorePreferences(preferences, persisted)
-            } finally {
-                if (originalRotation == "free") {
-                    device.executeShellCommand("cmd window user-rotation lock $originalAngle")
+            }.use {
+                instrumentation.runOnMainSync {
+                    session.handle(SessionAction.SetPictureScale(PictureScale.PROPORTIONAL))
+                    session.handle(SessionAction.SetOrientationLock(false))
+                    session.handle(SessionAction.SetCameraCutoutAffectsLayout(false))
+                    session.handle(SessionAction.SetShowDebugOverlay(false))
+                    session.handle(SessionAction.SetControlPanelEntry(ControlPanelEntry.VOLUME_KEYS))
                 }
-                device.executeShellCommand("cmd window user-rotation $originalRotation")
+                displayRotation.launch(
+                    0,
+                    MockProjectionRule(MockProjection.Scenario(panelExpanded = false)),
+                    panelVisible = false,
+                ) { active ->
+                    var initialActivity: PictureActivity? = null
+                    var holder: SurfaceHolder? = null
+                    AutoCloseable { instrumentation.runOnMainSync { holder?.removeCallback(painter) } }.use {
+                        active.onActivity { activity ->
+                            initialActivity = activity
+                            holder = pictureSurface(activity).holder.also { it.addCallback(painter) }
+                        }
+                        val owner = checkNotNull(initialActivity)
+                        awaitScene(active, owner, 0, artifacts, "initial")
+                        painter.draw(checkNotNull(holder))
+                        for ((label, rotation) in checkpoints) {
+                            val startedAt = if (label == "before") {
+                                SystemClock.uptimeMillis()
+                            } else {
+                                displayRotation.lockPicture(rotation, active, owner)
+                            }
+                            awaitScene(active, owner, rotation, artifacts, label, startedAt + TRANSITION_TIMEOUT_MS)
+                            assertComposition(active, owner, rotation, artifacts, label)
+                            active.onActivity { activity ->
+                                assertThat(activity).isSameInstanceAs(owner)
+                                val snapshot = session.snapshot()
+                                assertThat(snapshot.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
+                                assertThat(snapshot.pictureScale).isEqualTo(PictureScale.PROPORTIONAL)
+                                assertThat(session.exportSettings().preferredMode).isEqualTo(originalSettings.preferredMode)
+                                assertThat(snapshot.controlPanelExpanded).isFalse()
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -246,32 +233,70 @@ class PictureRotationLayoutTest {
         return checkNotNull(result)
     }
 
-    /** Wait for the display transition separately from the bounded compositor-convergence check. */
+    /**
+     * @param scenario The projection allowed to own the display during capture.
+     * @param owner The original Activity, never a replacement.
+     * @param deadline The composition sample deadline; failure diagnostics do not contribute to the verdict.
+     * @return A caller-owned image, or null if unavailable or too late.
+     */
+    private fun captureDisplay(
+        scenario: ActivityScenario<PictureActivity>,
+        owner: PictureActivity,
+        deadline: Long = Long.MAX_VALUE,
+    ): Bitmap? {
+        if (SystemClock.uptimeMillis() >= deadline) return null
+        val automation = instrumentation.uiAutomation
+        lateinit var token: IBinder
+        scenario.requirePictureFocus {
+            check(it === owner) { "Projection was replaced before capture" }
+            token = checkNotNull(it.window.decorView.windowToken)
+        }
+        if (SystemClock.uptimeMillis() >= deadline) return null
+        val bitmap = automation.takeScreenshot()
+        try {
+            scenario.requirePictureFocus {
+                check(it === owner && it.window.decorView.windowToken === token) { "Projection changed during capture" }
+            }
+            if (SystemClock.uptimeMillis() < deadline) return bitmap
+        } catch (failure: Throwable) {
+            bitmap?.recycle()
+            throw failure
+        }
+        bitmap?.recycle()
+        return null
+    }
+
+    /** Accepts a ready scene strictly before [deadline], using the turn's remaining time when supplied. */
     private fun awaitScene(
         scenario: ActivityScenario<PictureActivity>,
+        owner: PictureActivity,
         rotation: Int,
         artifacts: File,
         label: String,
+        deadline: Long = SystemClock.uptimeMillis() + TRANSITION_TIMEOUT_MS,
     ) {
-        val deadline = SystemClock.uptimeMillis() + 10_000
-        var last: Scene
-        do {
+        var last: Scene? = null
+        while (SystemClock.uptimeMillis() < deadline) {
             last = scene(scenario)
             File(artifacts, "timeline.txt").appendText("${SystemClock.uptimeMillis()} $label transition $last\n")
-            if (last.rotation == rotation && last.ready && !last.panel.isEmpty && last.picture.width() > 0) return
-            SystemClock.sleep(25)
-        } while (SystemClock.uptimeMillis() < deadline)
+            if (last.rotation == rotation && last.ready && !last.panel.isEmpty && last.picture.width() > 0 &&
+                SystemClock.uptimeMillis() < deadline
+            ) return
+            val remaining = deadline - SystemClock.uptimeMillis()
+            if (remaining <= 0) break
+            SystemClock.sleep(minOf(25, remaining))
+        }
         val failure = AssertionError("Display transition did not settle: target=$rotation scene=$last artifacts=$artifacts")
         Log.e(TAG, "$label transition failed", failure)
         try {
-            instrumentation.uiAutomation.takeScreenshot()?.let { bitmap ->
+            captureDisplay(scenario, owner)?.let { bitmap ->
                 try {
                     saveCapture(bitmap, artifacts, label)
                 } finally {
                     bitmap.recycle()
                 }
             }
-        } catch (captureFailure: Exception) {
+        } catch (captureFailure: Throwable) {
             Log.e(TAG, "Could not retain $label transition capture", captureFailure)
             failure.addSuppressed(captureFailure)
         }
@@ -281,6 +306,7 @@ class PictureRotationLayoutTest {
     /** Check independent geometry and whole-display pixels without refreshing the static source. */
     private fun assertComposition(
         scenario: ActivityScenario<PictureActivity>,
+        owner: PictureActivity,
         rotation: Int,
         artifacts: File,
         label: String,
@@ -293,7 +319,7 @@ class PictureRotationLayoutTest {
         try {
             do {
                 val before = scene(scenario)
-                val bitmap = instrumentation.uiAutomation.takeScreenshot()
+                val bitmap = captureDisplay(scenario, owner, deadline)
                 if (bitmap != null) {
                     lastCapture?.recycle()
                     lastCapture = bitmap
@@ -307,9 +333,14 @@ class PictureRotationLayoutTest {
                         "${SystemClock.uptimeMillis()} $label $lastScene expected=${lastScene.expectedPicture()} " +
                             "capture=${bitmap.width}x${bitmap.height} result=$failure\n",
                     )
-                    if (failure.isEmpty()) return
+                    if (failure.isEmpty()) {
+                        if (SystemClock.uptimeMillis() < deadline) return
+                        failure = "Composition exceeded the capture deadline"
+                    }
                 }
-                SystemClock.sleep(25)
+                val remaining = deadline - SystemClock.uptimeMillis()
+                if (remaining <= 0) break
+                SystemClock.sleep(minOf(25, remaining))
             } while (SystemClock.uptimeMillis() < deadline)
             throw AssertionError("$label: $failure; scene=$lastScene artifacts=$artifacts")
         } catch (error: Throwable) {
@@ -318,11 +349,10 @@ class PictureRotationLayoutTest {
         } finally {
             try {
                 lastCapture?.let { saveCapture(it, artifacts, label) }
-            } catch (captureFailure: Exception) {
+            } catch (captureFailure: Throwable) {
                 Log.e(TAG, "Could not retain $label capture", captureFailure)
-                val primary = primaryFailure
-                if (primary == null) throw captureFailure
-                primary.addSuppressed(captureFailure)
+                val primary = primaryFailure ?: throw captureFailure
+                if (primary !== captureFailure) primary.addSuppressed(captureFailure)
             } finally {
                 lastCapture?.recycle()
                 Log.i(TAG, "$label: $lastScene file=$artifacts/$label.png $failure")
@@ -494,5 +524,6 @@ class PictureRotationLayoutTest {
     private companion object {
         const val TAG = "PictureRotationTest"
         const val SOURCE_BORDER_PX = 12f
+        const val TRANSITION_TIMEOUT_MS = 10_000L
     }
 }

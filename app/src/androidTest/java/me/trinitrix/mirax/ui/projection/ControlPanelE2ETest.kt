@@ -202,11 +202,8 @@ class ControlPanelE2ETest {
     /** Verify portrait settings replace the body without hiding status or disconnect. */
     @Test
     fun testMockSession_portraitSettingsPageKeepsActionsVisible() {
-        val originalRotation = device.executeShellCommand("cmd window user-rotation").trim()
-        val originalAngle = device.executeShellCommand("settings get system user_rotation").trim()
-        try {
-            device.executeShellCommand("cmd window user-rotation lock 0")
-            MockProjectionRule().launch { scenario ->
+        TestDisplayRotation(context as MiraxApp).use { rotation ->
+            rotation.launch(0) { scenario ->
                 lateinit var settingsLabel: String
                 lateinit var sourceLabel: String
                 lateinit var scaleLabel: String
@@ -242,11 +239,6 @@ class ControlPanelE2ETest {
                 assertThat(waitForObject(By.clazz(ScrollView::class.java), launchTimeoutMs).visibleBounds)
                     .isEqualTo(mainPanelBounds)
             }
-        } finally {
-            if (originalRotation == "free" && originalAngle in listOf("0", "1", "2", "3")) {
-                device.executeShellCommand("cmd window user-rotation lock $originalAngle")
-            }
-            device.executeShellCommand("cmd window user-rotation $originalRotation")
         }
     }
 
@@ -500,11 +492,8 @@ class ControlPanelE2ETest {
     /** Verify landscape settings replace the right pane while the source and actions stay visible. */
     @Test
     fun testMockSession_landscapeEndActionStaysVisible() {
-        val originalRotation = device.executeShellCommand("cmd window user-rotation").trim()
-        val originalAngle = device.executeShellCommand("settings get system user_rotation").trim()
-        try {
-            device.executeShellCommand("cmd window user-rotation lock 1")
-            MockProjectionRule().launch { scenario ->
+        TestDisplayRotation(context as MiraxApp).use { rotation ->
+            rotation.launch(1) { scenario ->
                 device.waitForIdle()
                 lateinit var endLabel: String
                 lateinit var statusLabel: String
@@ -570,11 +559,6 @@ class ControlPanelE2ETest {
                 waitForObject(By.text(sourceLabel), launchTimeoutMs)
                 assertThat(scrollView.parent.visibleBounds).isEqualTo(panelBounds)
             }
-        } finally {
-            if (originalRotation == "free" && originalAngle in listOf("0", "1", "2", "3")) {
-                device.executeShellCommand("cmd window user-rotation lock $originalAngle")
-            }
-            device.executeShellCommand("cmd window user-rotation $originalRotation")
         }
     }
 
