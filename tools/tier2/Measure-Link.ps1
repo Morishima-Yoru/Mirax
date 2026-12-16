@@ -272,10 +272,15 @@ function Wait-MiraxRetirement($Guard, $Before, $Assigned, [string]$Screen, [int]
             $port = [int]$row.LocalPort
             $flow = $flows[$port]
             $done = $row.State -in $terminal
+            $owner = $row.OwningProcess
+            # Windows can report this sentinel on a TimeWait row without changing its tuple.
+            $timeWaitSentinel = $row.State -is [string] -and $row.State -ceq 'TimeWait' -and
+                ($owner -is [uint32] -or $owner -is [long] -or $owner -is [int]) -and $owner -eq 0 -and
+                $row.CreationTimeUtc -is [string] -and $row.CreationTimeUtc -ceq '1601-01-01T00:00:00.0000000Z'
             if (!$flow -or $seen.ContainsKey($port) -or $row.RemoteAddress -cne $Guard.Peer -or
                 $row.LocalAddress -cne $flow.Row.LocalAddress -or $row.RemotePort -ne $flow.Row.RemotePort -or
                 ((!$done -or $row.OwningProcess) -and $row.OwningProcess -ne $flow.Row.OwningProcess) -or
-                ((!$done -or $row.CreationTimeUtc) -and $row.CreationTimeUtc -cne $flow.Row.CreationTimeUtc) -or
+                ((!$done -or $row.CreationTimeUtc) -and !$timeWaitSentinel -and $row.CreationTimeUtc -cne $flow.Row.CreationTimeUtc) -or
                 (!$done -and $row.State -cne 'Established' -and $row.State -cnotin $closing)) { throw 'Retirement: flow identity changed' }
             $stage = if ($done) { 2 } else { [int]($row.State -cin $closing) }
             if ($stage -lt $flow.Stage) { throw 'Retirement: flow returned' }

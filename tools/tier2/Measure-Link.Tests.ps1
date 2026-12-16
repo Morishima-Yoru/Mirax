@@ -323,6 +323,52 @@ Test-Fixture 'a terminal TCP row cannot return after absence' {
         !$run.Guard.Observer) 'Accepted or retried a terminal row that returned after absence.'
 }
 
+# Both Windows legs reported this sentinel on their already-bound UIBC tuple.
+$timeWaitSentinel = New-SocketRow $uibcPort $uibc.RemotePort TimeWait ([uint32]0) '1601-01-01T00:00:00.0000000Z'
+
+Test-Fixture 'the exact TimeWait sentinel survives two independent terminal readings' {
+    $script:queryRows = @([pscustomobject]@{
+        LocalAddress=$timeWaitSentinel.LocalAddress; LocalPort=$timeWaitSentinel.LocalPort
+        RemoteAddress=$timeWaitSentinel.RemoteAddress; RemotePort=$timeWaitSentinel.RemotePort
+        State=[byte]11; OwningProcess=$timeWaitSentinel.OwningProcess
+        CreationTime=[DateTimeOffset]$timeWaitSentinel.CreationTimeUtc
+    })
+    try { $native = Get-MiraxLink -Peer $peer } finally { $script:queryRows = @() }
+    $decoded = $native | ConvertTo-Json -Depth 5 -Compress | ConvertFrom-Json -DateKind String
+    $run = Invoke-RetirementFixture @($decoded,$native,$decoded) @($gone,$gone) @($idle,$idle)
+    Assert-Fact ($null -eq $run.Failure) $run.Failure
+    $first = $run.Result.AfterAction
+    $second = $run.Result.PreCleanup
+    Assert-Fact ($run.Fixture.Reads -eq 3 -and [DateTimeOffset]$first.FinishedUtc -lt [DateTimeOffset]$second.StartedUtc) 'Terminal samples must be independent.'
+    Assert-Fact ($first.Connections[0].OwningProcess -is [uint32] -and $second.Connections[0].OwningProcess -is [long]) 'The CIM or JSON owner type changed.'
+    $raw = $timeWaitSentinel | ConvertTo-Json -Compress
+    foreach ($sample in $first,$second) {
+        Assert-Fact ($sample.Connections.Count -eq 1 -and ($sample.Connections[0] | ConvertTo-Json -Compress) -ceq $raw) 'The terminal row was rewritten.'
+    }
+}
+
+Test-Fixture 'only the exact sentinel on the bound tuple is exempt from the creation-time check' {
+    foreach ($change in @(
+        @{State='Closed'}, @{State='timewait'}, @{State=[Net.NetworkInformation.TcpState]::TimeWait},
+        @{OwningProcess='0'}, @{OwningProcess=[double]0}, @{OwningProcess=$false}, @{OwningProcess=$null}, @{OwningProcess=$uibc.OwningProcess},
+        @{CreationTimeUtc='1601-01-01T00:00:00.0000000+00:00'}, @{CreationTimeUtc=[DateTimeOffset]$timeWaitSentinel.CreationTimeUtc},
+        @{LocalPort=50011}, @{RemotePort=54440}, @{LocalAddress='192.0.2.2'}, @{RemoteAddress='192.0.2.38'}
+    )) {
+        $row = $timeWaitSentinel.PSObject.Copy()
+        foreach ($field in $change.Keys) { $row.$field = $change[$field] }
+        $run = Invoke-RetirementFixture @((New-Sample @($row))) @() @()
+        Assert-Fact (!$run.Result -and $run.Failure -ceq 'Retirement: flow identity changed' -and $run.Fixture.Reads -eq 1 -and
+            !$run.Guard.Observer) "Accepted a TimeWait sentinel near miss in $field."
+    }
+}
+
+Test-Fixture 'the exact TimeWait sentinel cannot return after absence' {
+    $sentinel = New-Sample @($timeWaitSentinel)
+    $run = Invoke-RetirementFixture @($quietLink,$sentinel) @(,$tcl) @($idle)
+    Assert-Fact (!$run.Result -and $run.Failure -ceq 'Retirement: flow returned' -and $run.Fixture.Reads -eq 2 -and
+        !$run.Guard.Observer) 'Accepted or retried a TimeWait sentinel that returned after absence.'
+}
+
 Test-Fixture 'a changed Miracast path or a returning path fails closed' {
     $other = $tcl -creplace 'tgtLuid=427283317:0', 'tgtLuid=427283318:0'
     $wrong = Invoke-RetirementFixture @($liveLink) @(,$other) @($idle)
