@@ -163,23 +163,6 @@ class MiraxE2ETest {
     }
 
     /**
-     * Wait for either localized label instead of assuming an unfinished UI update chose the other language.
-     * @param first first localized selector
-     * @param second second localized selector
-     * @param timeout maximum wait in milliseconds
-     * @return the visible UI object
-     */
-    private fun waitForEither(first: BySelector, second: BySelector, timeout: Long): UiObject2 {
-        val startTime = System.currentTimeMillis()
-        while (System.currentTimeMillis() - startTime < timeout) {
-            device.findObject(first)?.let { return it }
-            device.findObject(second)?.let { return it }
-            Thread.sleep(100)
-        }
-        throw AssertionError("Neither UI object found within ${timeout}ms")
-    }
-
-    /**
      * Accessible controls belonging to the visible standby foreground.
      *
      * @param menuDescription menu accessibility description.
@@ -1027,15 +1010,8 @@ class MiraxE2ETest {
 
             waitForPageControl(By.pkg(packageName).text(currentText(R.string.language_english))).click()
             waitForLanguageState("Language", "English")
-            // Dev-style bilingual selected-state check alongside feature state wait.
-            assertThat(
-                waitForEither(
-                    By.pkg(packageName).text("English"),
-                    By.pkg(packageName).text("英文"),
-                    5000,
-                ).isSelected,
-                Matchers.`is`(true),
-            )
+            // In split view General also shows the language as a non-clickable summary.
+            assertThat(waitForControl(By.pkg(packageName).text("English"), 5000).isSelected, Matchers.`is`(true))
             waitForPageControl(By.pkg(packageName).text("Traditional Chinese")).click()
             waitForLanguageState("語言", "繁體中文")
             waitForPageControl(By.pkg(packageName).text("英文")).click()
@@ -1046,14 +1022,7 @@ class MiraxE2ETest {
             val systemTitle = if (systemChinese) "語言" else "Language"
             val followLabel = if (systemChinese) "跟隨系統" else "Follow system"
             waitForLanguageState(systemTitle, followLabel)
-            assertThat(
-                waitForEither(
-                    By.pkg(packageName).text("Follow system"),
-                    By.pkg(packageName).text("跟隨系統"),
-                    5000,
-                ).isSelected,
-                Matchers.`is`(true),
-            )
+            assertThat(waitForControl(By.pkg(packageName).text(followLabel), 5000).isSelected, Matchers.`is`(true))
             waitForPageControl(By.pkg(packageName).text(if (systemChinese) "英文" else "English")).click()
             waitForLanguageState("Language", "English")
             waitForPageControl(By.pkg(packageName).text("Follow system")).click()
