@@ -12,10 +12,24 @@ enum class StandbyDestination {
     PICTURE,
     CUSTOM,
     MODES,
+    RATES,
     SCALE,
     ADVANCED,
     ABOUT,
 }
+
+/**
+ * Visible pages for the current window. A reserved end pane may be empty.
+ *
+ * @property start Page shown at the start of the window.
+ * @property end Immediate child, if visible beside its parent.
+ * @property reserveEnd Whether the start pane occupies only half the window.
+ */
+internal data class StandbyPanes(
+    val start: StandbyDestination,
+    val end: StandbyDestination? = null,
+    val reserveEnd: Boolean = end != null,
+)
 
 /**
  * Pure typed navigation state integrating homes, origins, and hierarchy.
@@ -68,8 +82,22 @@ data class StandbyNavigationState(
             StandbyDestination.PICTURE, StandbyDestination.ADVANCED,
             StandbyDestination.ABOUT -> homeOrigin
             StandbyDestination.LANGUAGE -> StandbyDestination.GENERAL
+            StandbyDestination.RATES -> StandbyDestination.MODES
             StandbyDestination.CUSTOM, StandbyDestination.MODES,
             StandbyDestination.SCALE -> StandbyDestination.PICTURE
+        }
+    }
+
+    /**
+     * @param widthDp Usable window width after system insets.
+     * @return Only the current page and, on a wide screen, its direct section parent.
+     */
+    internal fun panes(widthDp: Int): StandbyPanes {
+        if (widthDp < 600 || current == StandbyDestination.ABOUT) return StandbyPanes(current)
+        return when (val section = parent()) {
+            null -> StandbyPanes(current)
+            StandbyDestination.STANDBY, StandbyDestination.DASHBOARD -> StandbyPanes(current, reserveEnd = true)
+            else -> StandbyPanes(section, current)
         }
     }
 

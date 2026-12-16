@@ -257,6 +257,9 @@
     <string name="fact_none">None</string>
     <string name="picture_menu_detail">%1$s · %2$s and %3$d more</string>
     <string name="modes_checked_count">%1$d selected</string>
+    <string name="modes_rate_count">%1$d/%2$d selected</string>
+    <string name="modes_refresh_title">Refresh rates</string>
+    <string name="modes_hidden_count">Selected modes hidden by the bitrate limit: %1$d</string>
     <string name="standby_framing_title">Adjust background framing</string>
     <string name="standby_framing_instructions">Drag to move; pinch to zoom.</string>
     <string name="standby_framing_preview_description">Framing preview. Drag to move or use arrow keys and accessibility actions. Pinch or use the zoom buttons to zoom. Press Select or Tab to reach the controls.</string>

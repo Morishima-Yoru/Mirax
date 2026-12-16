@@ -191,8 +191,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString(STATE_PAGE, navigation.navState.current.name)
-        outState.putString(STATE_HOME, navigation.navState.homeOrigin.name)
+        navigation.saveState(outState)
     }
 
     private fun renderFromHost() {
@@ -285,7 +284,6 @@ class MainActivity : AppCompatActivity() {
         internal const val LEAVE_APP_CONFIRM_MS = 2_000L
         internal const val CLOCK_SKEW_MS = 50L
         internal const val MIN_CLOCK_DELAY_MS = 1_000L
-        internal const val WIDE_BREAKPOINT_DP = 600
         internal const val STATE_PAGE = "dashboard_page"
         internal const val STATE_HOME = "dashboard_home"
         internal const val PERMISSION_GUIDE_URL =

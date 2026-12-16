@@ -1,5 +1,6 @@
 package me.trinitrix.mirax.ui.home
 
+import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -13,13 +14,14 @@ import android.view.WindowManager
 import android.view.animation.PathInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
-import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.doOnPreDraw
 import androidx.core.view.isVisible
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
@@ -79,7 +81,30 @@ internal class MainNavigationController(private val activity: MainActivity) {
     /** Avoid commit re-entry while navigation is clearing focus. */
     internal var suppressMaxBitrateCommit: Boolean = false
 
-    internal fun restoreState(savedInstanceState: android.os.Bundle?) {
+    private val pageScroll = Bundle()
+    private var lastWidthDp = 0
+
+    /** @param outState Only transient UI anchors, never the settings or log payload. */
+    internal fun saveState(outState: Bundle) {
+        rememberScroll(binding.pageStart)
+        rememberScroll(binding.pageEnd)
+        outState.putString(MainActivity.STATE_PAGE, page.name)
+        outState.putString(MainActivity.STATE_HOME, homeOrigin.name)
+        outState.putBundle("pageScroll", Bundle(pageScroll))
+        outState.putString("modesRatio", activity.settings.modesRatio)
+        activity.settings.modesSize?.let { (width, height) ->
+            outState.putInt("modeWidth", width)
+            outState.putInt("modeHeight", height)
+        }
+    }
+
+    /** @param savedInstanceState Previously saved navigation and page positions. */
+    internal fun restoreState(savedInstanceState: Bundle?) {
+        savedInstanceState?.getBundle("pageScroll")?.let(pageScroll::putAll)
+        savedInstanceState?.getString("modesRatio")?.let { activity.settings.modesRatio = it }
+        if (savedInstanceState?.containsKey("modeWidth") == true) {
+            activity.settings.modesSize = savedInstanceState.getInt("modeWidth") to savedInstanceState.getInt("modeHeight")
+        }
         val restoredPage = savedInstanceState?.getString(MainActivity.STATE_PAGE)?.let { name ->
             StandbyDestination.entries.firstOrNull { it.name == name }
         } ?: StandbyDestination.STANDBY
@@ -115,6 +140,16 @@ internal class MainNavigationController(private val activity: MainActivity) {
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
             applyDashboardInsets(view, insets)
             insets
+        }
+        binding.split.addOnLayoutChangeListener { split, _, _, _, _, _, _, _, _ ->
+            val widthDp = availableWidthDp()
+            if (widthDp != lastWidthDp && navState.panes(widthDp) != navState.panes(lastWidthDp)) {
+                split.post {
+                    if (split.isAttachedToWindow && availableWidthDp() != lastWidthDp) {
+                        render(MiraxApp.instance.session.snapshot())
+                    }
+                }
+            }
         }
         ViewCompat.requestApplyInsets(binding.root)
     }
@@ -162,21 +197,11 @@ internal class MainNavigationController(private val activity: MainActivity) {
         ViewCompat.requestApplyInsets(binding.root)
     }
 
-    internal fun wideWindow(): Boolean = activity.resources.configuration.screenWidthDp >= MainActivity.WIDE_BREAKPOINT_DP
-
-    /**
-     * Subpage parent for wide-window 50/50 split rendering.
-     * Standby, Dashboard, and top-level sections remain full-width.
-     *
-     * @param target Target screen.
-     * @return Subpage parent or null.
-     */
-    private fun visualSectionParent(target: Page): Page? {
-        return when (target) {
-            Page.LANGUAGE -> Page.GENERAL
-            Page.CUSTOM, Page.MODES, Page.SCALE -> Page.PICTURE
-            else -> null
-        }
+    /** @return Width inside dashboard insets, or the launch configuration before first layout. */
+    private fun availableWidthDp(): Int {
+        val width = binding.split.width
+        return if (width > 0) (width / activity.resources.displayMetrics.density).toInt()
+        else activity.resources.configuration.screenWidthDp
     }
 
     internal fun parentOf(target: Page): Page? {
@@ -189,6 +214,7 @@ internal class MainNavigationController(private val activity: MainActivity) {
             Page.DASHBOARD -> activity.getString(R.string.nav_dashboard_legacy)
             Page.GENERAL -> activity.getString(R.string.nav_general)
             Page.PICTURE -> activity.getString(R.string.nav_picture)
+            Page.MODES -> activity.getString(R.string.standard_modes_label)
             else -> return activity.getString(R.string.nav_back)
         }
         return activity.getString(R.string.nav_back_to, name)
@@ -354,7 +380,10 @@ internal class MainNavigationController(private val activity: MainActivity) {
     }
 
     internal fun onStartBack() {
-        binding.startBack.setOnClickListener { navigateUp() }
+        binding.startBack.setOnClickListener {
+            val start = shownStart
+            if (start != null && start != page) parentOf(start)?.let(::openPage) else navigateUp()
+        }
     }
 
     internal fun onEndBack() {
@@ -398,10 +427,11 @@ internal class MainNavigationController(private val activity: MainActivity) {
 
     internal fun render(snapshot: SessionSnapshot) {
         activity.history.pruneHistoryOpen(snapshot)
-        val wide = wideWindow()
-        val visualParent = visualSectionParent(page)
-        val startPage = if (wide && visualParent != null) visualParent else page
-        val endPage = if (wide && visualParent != null) page else null
+        if (page == Page.RATES && !activity.settings.hasSelectedSize(snapshot)) {
+            navState = navState.navigateTo(Page.MODES)
+        }
+        val widthDp = availableWidthDp()
+        val (startPage, endPage, reserveEnd) = navState.panes(widthDp)
         val focusedHost = when {
             hostHasFocus(binding.pageStart) -> binding.pageStart
             hostHasFocus(binding.pageEnd) -> binding.pageEnd
@@ -414,7 +444,9 @@ internal class MainNavigationController(private val activity: MainActivity) {
             // Replacing a noneditable control does not require a successful editing handoff.
             if (hostHasFocus(focusedHost)) parkNonEditingFocus()
         }
-        val showSplit = wide && endPage != null
+        lastWidthDp = widthDp
+        rememberScroll(binding.pageStart)
+        rememberScroll(binding.pageEnd)
         val fullStandby = page == Page.STANDBY && activity.standby.standbyTheme != StandbyThemeId.LEGACY
         binding.startBar.visibility = if (fullStandby) View.GONE else View.VISIBLE
         val contentInsets = !fullStandby
@@ -429,8 +461,11 @@ internal class MainNavigationController(private val activity: MainActivity) {
             refreshDashboardInsets()
         }
 
-        binding.paneEnd.visibility = if (showSplit) View.VISIBLE else View.GONE
-        binding.paneDivider.visibility = if (showSplit) View.VISIBLE else View.GONE
+        binding.paneEnd.visibility = when {
+            endPage != null -> View.VISIBLE
+            reserveEnd -> View.INVISIBLE
+            else -> View.GONE
+        }
 
         val drawerParams = binding.drawer.layoutParams
         drawerParams.width = minOf(activity.settings.dp(320), (activity.resources.displayMetrics.widthPixels * 0.86f).toInt())
@@ -440,33 +475,28 @@ internal class MainNavigationController(private val activity: MainActivity) {
             binding.endBack.contentDescription = backContentDescription(parentOf(page))
         }
 
-        val startParams = binding.paneStart.layoutParams as LinearLayout.LayoutParams
-        if (showSplit) {
-            startParams.width = 0
-            startParams.weight = 1f
-        } else {
-            startParams.width = LinearLayout.LayoutParams.MATCH_PARENT
-            startParams.weight = 0f
-        }
-        binding.paneStart.layoutParams = startParams
-
         val startHasParent = parentOf(startPage) != null
         revealBarControl(binding.menuButton, !startHasParent)
         revealBarControl(binding.startBack, startHasParent)
         revealBarControl(binding.endBar, endPage != null)
 
         val startMotion = motionBetween(shownStart, startPage)
-        val endMotion = when {
-            endPage == null && shownEnd != null -> PageMotion.BACK
-            endPage != null && shownEnd == null -> PageMotion.FORWARD
-            endPage != null -> motionBetween(shownEnd, endPage)
-            else -> PageMotion.NONE
-        }
-        showPage(binding.pageStart, startPage, snapshot, startMotion)
+        val returning = shownEnd ?: shownStart
+        showPage(binding.pageStart, startPage, snapshot, startMotion, reserveEnd)
         if (endPage != null) {
-            showPage(binding.pageEnd, endPage, snapshot, endMotion)
+            val motion = if (shownEnd == null) PageMotion.FORWARD else motionBetween(shownEnd, endPage)
+            showPage(binding.pageEnd, endPage, snapshot, motion)
         } else {
-            clearEndPage(endMotion == PageMotion.BACK)
+            binding.pageEnd.removeAllViews()
+        }
+        if (returning != null && parentOf(returning) == page) {
+            val host = if (endPage == null) binding.pageStart else binding.pageEnd
+            val anchor = if (returning == Page.RATES) {
+                activity.settings.modesSize?.let { host.findViewWithTag<View>(it) }
+            } else {
+                host.findViewWithTag<View>("link-${returning.name}")
+            }
+            anchor?.let { restoreFocus(it) }
         }
         shownStart = startPage
         shownEnd = endPage
@@ -509,30 +539,31 @@ internal class MainNavigationController(private val activity: MainActivity) {
         target: Page,
         snapshot: SessionSnapshot,
         motion: PageMotion,
+        innerEdge: Boolean = false,
     ) {
         val signature = pageSignature(target, snapshot)
         val existing = host.getChildAt(0)
-        val pageChanged = existing?.tag != target
-        val samePage = existing?.tag == target && existing.getTag(R.id.page_signature) == signature
-        val switchingPage = existing != null && existing.tag != target
-        if (existing != null && !switchingPage && target == Page.ADVANCED) {
-            // Advanced stepper only changes local content.
-            updatePage(existing, target, snapshot)
-            return
-        }
-        if (!samePage && (!hostHasFocus(host) || switchingPage || target == Page.HISTORY)) {
+        val pageChanged = existing == null || existing.tag != target
+        val refreshList = target == Page.HISTORY || target == Page.MODES || target == Page.RATES
+        val root = if (pageChanged || (existing.getTag(R.id.page_signature) != signature &&
+                target != Page.ADVANCED && (refreshList || !hostHasFocus(host)))) {
+            val focusTag = if (pageChanged) null else existing.findFocus()?.tag
             host.removeAllViews()
             val built = buildPage(target, snapshot)
             built.setTag(R.id.page_signature, signature)
             host.addView(built)
-            if (pageChanged && motion != PageMotion.NONE) {
-                playPageEnter(host, built, motion)
+            if (pageChanged && motion != PageMotion.NONE) playPageEnter(host, built, motion)
+            if (built is ScrollView && pageScroll.containsKey(target.name)) {
+                val y = pageScroll.getInt(target.name)
+                built.doOnPreDraw { built.scrollTo(0, y) }
             }
-            return
-        }
-        if (existing != null) {
+            if (focusTag != null) built.findViewWithTag<View>(focusTag)?.let(::restoreFocus)
+            built
+        } else {
             updatePage(existing, target, snapshot)
+            existing
         }
+        if (root is ScrollView) root.isVerticalScrollBarEnabled = !innerEdge
     }
 
     private fun playPageEnter(host: View, view: View, motion: PageMotion) {
@@ -562,27 +593,23 @@ internal class MainNavigationController(private val activity: MainActivity) {
         }
     }
 
-    private fun clearEndPage(animate: Boolean) {
-        val host = binding.pageEnd
-        val child = host.getChildAt(0) ?: return
-        if (child.getTag(R.id.page_exiting) == true) {
-            return
+    /** @param host Capture both panes before either can displace the other page. */
+    private fun rememberScroll(host: ViewGroup) {
+        val scroll = host.getChildAt(0) as? ScrollView ?: return
+        val target = scroll.tag as? Page ?: return
+        if (scroll.isLaidOut) pageScroll.putInt(target.name, scroll.scrollY)
+    }
+
+    /** @param anchor Restore the initiating row without scrolling the parent a second time. */
+    private fun restoreFocus(anchor: View) {
+        anchor.doOnPreDraw {
+            if (!anchor.isShown || drawerOpen || activity.standby.mediaEditor != null) return@doOnPreDraw
+            val scroll = activity.settings.enclosingScroll(anchor)
+            val y = scroll?.scrollY ?: 0
+            anchor.isFocusableInTouchMode = true
+            anchor.requestFocus()
+            scroll?.scrollTo(0, y)
         }
-        val duration = if (animate) motionDuration(android.R.integer.config_mediumAnimTime) else 0L
-        if (duration == 0L) {
-            child.animate().cancel()
-            host.removeAllViews()
-            return
-        }
-        child.setTag(R.id.page_exiting, true)
-        val travel = host.width.coerceAtLeast(1) * 0.18f * if (isRtl()) -1f else 1f
-        child.animate()
-            .translationX(travel)
-            .alpha(0f)
-            .setDuration(duration)
-            .setInterpolator(motionInterpolator)
-            .withEndAction { host.removeView(child) }
-            .start()
     }
 
     internal fun onDrawerSwipe(ev: MotionEvent): Boolean {
@@ -853,8 +880,11 @@ internal class MainNavigationController(private val activity: MainActivity) {
             Page.PICTURE -> "${activity.settings.customSummary(snapshot)}|${activity.settings.modesSummary(snapshot)}|${activity.settings.scaleLabel(snapshot.pictureScale)}|${snapshot.touchEnabled}|${snapshot.orientationLockEnabled}|${snapshot.maxVideoBitrateBps}"
             Page.CUSTOM -> "${snapshot.autoAddWmSizeOnConnect}|${snapshot.customModes.joinToString { it.format() }}"
             Page.GENERAL -> "${snapshot.displayNameOverride}|${activity.settings.ballOn(snapshot)}|${snapshot.languagePreference}"
-            Page.MODES -> (snapshot.standardModes + snapshot.microsoftModes)
-                .joinToString { "${it.mode.format()}=${it.checked}" }
+            Page.MODES, Page.RATES -> {
+                val size = activity.settings.modesSize.takeIf { page == Page.RATES }
+                "${activity.settings.modesRatio}|$size|" + (snapshot.standardModes + snapshot.microsoftModes)
+                    .joinToString { "${it.mode.format()}=${it.checked}" }
+            }
             Page.SCALE -> snapshot.pictureScale.name
             Page.LANGUAGE -> snapshot.languagePreference.name
             Page.ADVANCED -> "${snapshot.showDebugMessages}|${snapshot.cameraCutoutAffectsLayout}|${snapshot.broadcastAutoStopMinutes}|${snapshot.controlPanelEntry}|${snapshot.preventGestureExit}|${activity.settings.preventGestureExitStatusSignature(snapshot)}"
@@ -885,6 +915,7 @@ internal class MainNavigationController(private val activity: MainActivity) {
             Page.PICTURE -> activity.settings.buildPicture(snapshot)
             Page.CUSTOM -> activity.settings.buildCustom(snapshot)
             Page.MODES -> activity.settings.buildModes(snapshot)
+            Page.RATES -> activity.settings.buildRates(snapshot)
             Page.SCALE -> activity.settings.buildScale(snapshot)
             Page.ADVANCED -> activity.settings.buildAdvanced(snapshot)
             Page.ABOUT -> activity.settings.buildAbout()
@@ -903,7 +934,7 @@ internal class MainNavigationController(private val activity: MainActivity) {
                 activity.settings.updateSwitch(root, "auto-wm", snapshot.autoAddWmSizeOnConnect)
                 activity.settings.updateCustomList(root, snapshot)
             }
-            Page.MODES -> activity.settings.updateModes(root, snapshot)
+            Page.MODES, Page.RATES -> Unit
             Page.LANGUAGE -> activity.settings.updateLanguage(root, snapshot)
             Page.SCALE -> activity.settings.updateScale(root, snapshot)
             Page.ADVANCED -> activity.settings.updateAdvanced(root, snapshot)

@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.StateListDrawable
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -24,12 +25,16 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RadioButton
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.constraintlayout.helper.widget.Flow
+import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.view.ViewCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.checkbox.MaterialCheckBox
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import kotlinx.coroutines.CancellationException
@@ -1074,14 +1079,8 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     }
 
     private var customDragFrom: Int? = null
-    private var modesRatio: String = "16:9"
-    private var modesSize: Pair<Int, Int>? = null
-
-    private data class ModeSize(
-        val width: Int,
-        val height: Int,
-        val rows: List<me.trinitrix.mirax.session.StandardModeRow>,
-    )
+    internal var modesRatio: String = "16:9"
+    internal var modesSize: Pair<Int, Int>? = null
 
     internal fun buildCustom(snapshot: SessionSnapshot): LinearLayout {
         val column = column()
@@ -1297,245 +1296,224 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         activity.navigation.render(session.snapshot())
     }
 
+    /** @return The standard size list for the current ratio and bitrate cap. */
     internal fun buildModes(snapshot: SessionSnapshot): LinearLayout {
-        val column = column()
-        column.addView(pageTitle(activity.getString(R.string.standard_modes_label)))
-        val frame = framed().apply { tag = "modes" }
-        val tabs = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            tag = "mode-tabs"
+        val groups = modeGroups(snapshot)
+        val group = groups.firstOrNull { it.label == modesRatio } ?: groups.firstOrNull()
+        val column = column().apply { tag = "modes" }
+        column.addView(pageTitle(activity.getString(R.string.standard_modes_label)).apply {
+            isAccessibilityHeading = true
+        })
+        if (group != null) {
+            column.addView(ratioTabs(groups, group.label))
         }
-        frame.addView(tabs)
-        val body = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            tag = "mode-body"
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            )
+        column.addView(frameLabel(modesSummary(snapshot), topDp = 16).apply {
+            isAccessibilityHeading = true
+        })
+        val checkedModes = MiraxApp.instance.session.exportSettings().checkedStandardModes
+        val hidden = StandardVideoModes.catalog().count {
+            it in checkedModes && StandardVideoModes.estimatedBitrateBps(it) > snapshot.maxVideoBitrateBps
         }
-        val scroller = ScrollView(activity).apply {
-            tag = "mode-scroll"
-            isFillViewport = true
-            isNestedScrollingEnabled = true
-            addView(body)
+        if (hidden > 0) {
+            column.addView(hint(activity.getString(R.string.modes_hidden_count, hidden)).apply {
+                (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(12)
+            })
         }
-        frame.addView(scroller, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            0,
-            1f,
-        ))
-        column.addView(frame, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ))
-        frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitModesFrame(frame) }
-        updateModes(column, snapshot)
+        if (group != null) {
+            for ((size, rows) in group.rows.groupBy { it.mode.width to it.mode.height }) {
+                val current = activity.navigation.page == Page.RATES && modesSize == size
+                column.addView(modeSizeRow(size, rows, current) {
+                    modesRatio = group.label
+                    modesSize = size
+                    activity.navigation.openPage(Page.RATES)
+                })
+                column.addView(modeDivider())
+            }
+        }
         return column
     }
 
-    internal fun updateModes(root: View, snapshot: SessionSnapshot) {
-        val column = contentColumn(root)
-        val frame = column.findViewWithTag<LinearLayout>("modes") ?: return
-        val tabs = frame.findViewWithTag<LinearLayout>("mode-tabs") ?: return
-        val body = frame.findViewWithTag<LinearLayout>("mode-body") ?: return
-        val microsoftRows = snapshot.microsoftModes.sortedWith(
+    /** @return Whether the stored size still has a visible rate in the selected ratio. */
+    internal fun hasSelectedSize(snapshot: SessionSnapshot): Boolean = selectedRates(snapshot).isNotEmpty()
+
+    /** @return The refresh rate checklist for the selected standard size. */
+    internal fun buildRates(snapshot: SessionSnapshot): LinearLayout {
+        val column = column()
+        val (width, height) = modesSize ?: return column
+        val rows = selectedRates(snapshot)
+        if (rows.isEmpty()) return column
+        column.addView(pageTitle("${width}×${height}").apply { isAccessibilityHeading = true })
+        column.addView(frameLabel(activity.getString(R.string.modes_refresh_title)).apply {
+            isAccessibilityHeading = true
+        })
+        if (rows.size > 1) {
+            val state = when (rows.count { it.checked }) {
+                0 -> MaterialCheckBox.STATE_UNCHECKED
+                rows.size -> MaterialCheckBox.STATE_CHECKED
+                else -> MaterialCheckBox.STATE_INDETERMINATE
+            }
+            column.addRateRow(activity.getString(R.string.modes_all_refresh_rates), "rate-all", state) {
+                SessionAction.SetStandardModesChecked(rows.map { row -> row.mode }, it)
+            }
+        }
+        for (row in rows) {
+            val state = if (row.checked) MaterialCheckBox.STATE_CHECKED else MaterialCheckBox.STATE_UNCHECKED
+            column.addRateRow("${row.mode.refreshHz} Hz", "rate-${row.mode.format()}", state) {
+                SessionAction.SetStandardModeChecked(row.mode, it)
+            }
+        }
+        return column
+    }
+
+    private fun modeGroups(snapshot: SessionSnapshot): List<StandardModeGroups.Group> {
+        val standard = StandardModeGroups.groups(snapshot.standardModes)
+        val microsoft = snapshot.microsoftModes.sortedWith(
             compareByDescending<StandardModeRow> { it.mode.width }.thenByDescending { it.mode.refreshHz },
         )
-        val groups = StandardModeGroups.groups(snapshot.standardModes) + listOfNotNull(
-            microsoftRows.takeIf { it.isNotEmpty() }?.let { StandardModeGroups.Group("3:2", it) },
-        )
-        if (groups.none { it.label == modesRatio }) {
-            modesRatio = groups.firstOrNull()?.label ?: "16:9"
-        }
-        val group = groups.firstOrNull { it.label == modesRatio }
-        val sizes = group?.let { sizesOf(it.rows) }.orEmpty()
-        val openSize = modesSize?.takeIf { size -> sizes.any { it.width == size.first && it.height == size.second } }
-        modesSize = openSize
-        tabs.removeAllViews()
-        groups.forEachIndexed { index, item ->
-            tabs.addView(ratioTab(item.label, item.label == modesRatio, index == groups.lastIndex) {
-                if (modesRatio != item.label) {
-                    modesRatio = item.label
-                    modesSize = null
-                    updateModes(column, snapshot)
+        return if (microsoft.isEmpty()) standard else standard + StandardModeGroups.Group("3:2", microsoft)
+    }
+
+    private fun selectedRates(snapshot: SessionSnapshot): List<StandardModeRow> {
+        val (width, height) = modesSize ?: return emptyList()
+        return modeGroups(snapshot).firstOrNull { it.label == modesRatio }?.rows.orEmpty()
+            .filter { it.mode.width == width && it.mode.height == height }
+    }
+
+    private fun ratioTabs(groups: List<StandardModeGroups.Group>, selectedRatio: String): ConstraintLayout {
+        val tabs = ConstraintLayout(activity).apply { tag = "mode-tabs" }
+        val ids = groups.map { group ->
+            val label = group.label
+            val selected = label == selectedRatio
+            val tab = RadioButton(activity).apply {
+                id = View.generateViewId()
+                tag = "ratio-$label"
+                text = label
+                textSize = 15f
+                typeface = weight(if (selected) 700 else 500)
+                setTextColor(activity.getColor(if (selected) R.color.mirax_on_surface else R.color.mirax_hint))
+                gravity = Gravity.CENTER
+                setButtonDrawable(null)
+                isChecked = selected
+                isFocusable = true
+                minWidth = dp(48)
+                minHeight = dp(48)
+                background = LayerDrawable(arrayOf<android.graphics.drawable.Drawable>(
+                    modeControlBackground(selected), fieldLine(selected),
+                ))
+                setPaddingRelative(dp(8), dp(8), dp(8), dp(8))
+                clipRipple(this)
+                setOnClickListener {
+                    if (modesRatio != label) {
+                        modesRatio = label
+                        modesSize = null
+                        activity.navigation.openPage(Page.MODES)
+                    }
                 }
-            })
-        }
-        body.removeAllViews()
-        if (group == null) {
-            return
-        }
-        if (group.label == "3:2") {
-            body.addView(hint(activity.getString(R.string.microsoft_modes_hint)))
-        }
-        if (openSize == null) {
-            sizes.forEachIndexed { index, size ->
-                body.addView(modeSizeRow(size, index == 0) {
-                    modesSize = size.width to size.height
-                    updateModes(column, snapshot)
-                })
             }
-            return
+            tabs.addView(tab, ConstraintLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            tab.id
         }
-        val size = sizes.first { it.width == openSize.first && it.height == openSize.second }
-        body.addView(modeDepthHeader("${size.width}×${size.height}") {
-            modesSize = null
-            updateModes(column, snapshot)
+        tabs.addView(Flow(activity).apply {
+            referencedIds = ids.toIntArray()
+            setWrapMode(Flow.WRAP_CHAIN)
+            setHorizontalStyle(ConstraintLayout.LayoutParams.CHAIN_PACKED)
+            setHorizontalBias(0f)
+            setHorizontalGap(dp(4))
+            setVerticalGap(dp(4))
+        }, ConstraintLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            startToStart = ConstraintLayout.LayoutParams.PARENT_ID
+            endToEnd = ConstraintLayout.LayoutParams.PARENT_ID
+            topToTop = ConstraintLayout.LayoutParams.PARENT_ID
         })
-        if (size.rows.size > 1) {
-            val allChecked = size.rows.all { it.checked }
-            body.addView(
-                choiceChip(
-                    activity.getString(R.string.modes_all_refresh_rates),
-                    "all-refresh",
-                    allChecked,
-                ) {
-                    val session = MiraxApp.instance.session
-                    session.handle(
-                        SessionAction.SetStandardModesChecked(
-                            modes = size.rows.map { it.mode },
-                            checked = !allChecked,
-                        ),
-                    )
-                    persist(session)
-                    activity.navigation.render(session.snapshot())
-                },
-            )
+        return tabs
+    }
+
+    private fun modeSizeRow(
+        size: Pair<Int, Int>,
+        rows: List<StandardModeRow>,
+        current: Boolean,
+        onClick: () -> Unit,
+    ): LinearLayout {
+        val label = "${size.first}×${size.second}"
+        val count = activity.getString(R.string.modes_rate_count, rows.count { it.checked }, rows.size)
+        return object : LinearLayout(activity) {
+            override fun getAccessibilityClassName(): CharSequence = android.widget.Button::class.java.name
+        }.apply {
+            tag = size
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(64)
+            isFocusable = true
+            isSelected = current
+            contentDescription = "$label, $count"
+            background = modeControlBackground(current)
+            setPaddingRelative(dp(8), dp(10), dp(8), dp(10))
+            clipRipple(this)
+            setOnClickListener { onClick() }
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                addView(TextView(context).apply {
+                    text = label
+                    textSize = 16f
+                    typeface = weight(650)
+                    setTextColor(activity.getColor(R.color.mirax_on_surface))
+                })
+                addView(TextView(context).apply {
+                    text = count
+                    textSize = 16f
+                    setTextColor(activity.getColor(R.color.mirax_hint))
+                })
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_nav_back)
+                imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_hint))
+                rotation = 180f
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginStart = dp(8) })
         }
-        size.rows.forEachIndexed { index, row ->
-            val chip = choiceChip("${row.mode.refreshHz} Hz", row.mode.format(), row.checked) {
+    }
+
+    private fun LinearLayout.addRateRow(
+        label: String,
+        focusTag: String,
+        state: Int,
+        action: (Boolean) -> SessionAction,
+    ) {
+        addView(MaterialCheckBox(activity).apply {
+            tag = focusTag
+            text = label
+            textSize = 16f
+            setTextColor(activity.getColor(R.color.mirax_on_surface))
+            checkedState = state
+            isFocusable = true
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            minHeight = dp(56)
+            background = modeControlBackground()
+            setPaddingRelative(dp(8), dp(12), dp(8), dp(12))
+            clipRipple(this)
+            setOnClickListener {
                 val session = MiraxApp.instance.session
-                session.handle(SessionAction.SetStandardModeChecked(row.mode, !row.checked))
+                session.handle(action(isChecked))
                 persist(session)
                 activity.navigation.render(session.snapshot())
             }
-            if (index == size.rows.lastIndex) {
-                (chip.layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
-            }
-            body.addView(chip)
+        })
+        addView(modeDivider())
+    }
+
+    private fun modeControlBackground(current: Boolean = false): StateListDrawable {
+        val fill = if (current) R.color.mirax_chip_on else android.R.color.transparent
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), rounded(fill, 8, R.color.mirax_link, 2))
+            addState(intArrayOf(), rounded(fill, 8))
         }
     }
 
-    private fun sizesOf(rows: List<me.trinitrix.mirax.session.StandardModeRow>): List<ModeSize> {
-        val ordered = ArrayList<ModeSize>()
-        for (row in rows) {
-            val last = ordered.lastOrNull()
-            if (last != null && last.width == row.mode.width && last.height == row.mode.height) {
-                ordered[ordered.lastIndex] = last.copy(rows = last.rows + row)
-            } else {
-                ordered.add(ModeSize(row.mode.width, row.mode.height, listOf(row)))
-            }
-        }
-        return ordered
-    }
-
-    private fun ratioTab(label: String, selected: Boolean, last: Boolean, onClick: () -> Unit): LinearLayout {
-        return LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            minimumHeight = dp(44)
-            isClickable = true
-            isFocusable = true
-            isSelected = selected
-            contentDescription = label
-            setOnClickListener { onClick() }
-            clipRipple(this)
-            addView(TextView(context).apply {
-                text = label
-                textSize = 15f
-                gravity = Gravity.CENTER
-                typeface = weight(if (selected) 700 else 500)
-                setTextColor(activity.getColor(if (selected) R.color.mirax_on_surface else R.color.mirax_hint))
-                setPadding(dp(4), dp(8), dp(4), dp(8))
-            })
-            addView(View(context).apply {
-                setBackgroundColor(activity.getColor(if (selected) R.color.mirax_accent else android.R.color.transparent))
-            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(2)))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = if (last) 0 else dp(8)
-                bottomMargin = dp(16)
-            }
-        }
-    }
-
-    private fun modeSizeRow(size: ModeSize, first: Boolean, onClick: () -> Unit): LinearLayout {
-        val checked = size.rows.count { it.checked }
-        val rates = size.rows.joinToString(" · ") { "${it.mode.refreshHz}" } + " Hz"
-        return LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(56)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            background = rounded(if (checked > 0) R.color.mirax_chip_on else R.color.mirax_chip, 14)
-            isClickable = true
-            isFocusable = true
-            isSelected = checked > 0
-            contentDescription = "${size.width}×${size.height}, $rates"
-            setOnClickListener { onClick() }
-            clipRipple(this)
-            addView(TextView(context).apply {
-                text = "${size.width}×${size.height}"
-                textSize = 16f
-                typeface = weight(650)
-                setTextColor(activity.getColor(R.color.mirax_on_surface))
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = if (first) 0 else dp(8) }
-        }
-    }
-
-    private fun modeDepthHeader(label: String, onBack: () -> Unit): LinearLayout {
-        return LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(48)
-            isClickable = true
-            isFocusable = true
-            contentDescription = activity.getString(R.string.nav_back)
-            setOnClickListener { onBack() }
-            clipRipple(this)
-            addView(ImageView(context).apply {
-                setImageResource(R.drawable.ic_nav_back)
-                scaleType = ImageView.ScaleType.CENTER_INSIDE
-                layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
-            })
-            addView(TextView(context).apply {
-                text = label
-                textSize = 18f
-                typeface = weight(650)
-                setTextColor(activity.getColor(R.color.mirax_on_surface))
-                setPadding(dp(8), 0, 0, 0)
-            })
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(12) }
-        }
-    }
-
-    private fun fitModesFrame(frame: View) {
-        val outer = enclosingScroll(frame) ?: return
-        val outerAt = IntArray(2)
-        val frameAt = IntArray(2)
-        outer.getLocationOnScreen(outerAt)
-        frame.getLocationOnScreen(frameAt)
-        if (outer.height <= 0) {
-            return
-        }
-        val columnPad = (frame.parent as? View)?.paddingBottom ?: 0
-        val available = outer.height - (frameAt[1] - outerAt[1]) - columnPad
-        val target = available.coerceAtLeast(dp(240))
-        val params = frame.layoutParams ?: return
-        if (params.height != target) {
-            params.height = target
-            frame.layoutParams = params
-        }
+    private fun modeDivider(): View = View(activity).apply {
+        setBackgroundColor(activity.getColor(R.color.mirax_stroke))
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
     }
 
     internal fun buildScale(snapshot: SessionSnapshot): LinearLayout {

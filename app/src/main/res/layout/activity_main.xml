@@ -68,19 +68,11 @@
                 android:layout_weight="1" />
         </LinearLayout>
 
-        <View
-            android:id="@+id/paneDivider"
-            android:layout_width="1dp"
-            android:layout_height="match_parent"
-            android:background="@color/mirax_stroke"
-            android:visibility="gone" />
-
         <LinearLayout
             android:id="@+id/paneEnd"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_weight="1"
-            android:background="@color/mirax_pane"
             android:orientation="vertical"
             android:visibility="gone">
 
