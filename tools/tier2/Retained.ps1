@@ -352,8 +352,14 @@ function Invoke-MiraxBoundedTool($Guard, [string]$Tool, [string[]]$Arguments, [i
         return [int][Math]::Max(0L, $left - $Reserve)
     }
     if (!(Remaining)) { throw [TimeoutException]::new("Input: no observation time$Label") }
+    $overlay = $Guard['Overlay']
+    $failure = $identity = $null
     $worker = Start-MiraxInputRead $Tool $Arguments
     try {
+        if ($overlay) {
+            $startUtc = try { $worker.StartTime.ToUniversalTime().ToString('o') } catch { 'unavailable' }
+            $identity = "pid=$($worker.Id) startUtc=$startUtc"
+        }
         $output = $worker.StandardOutput.ReadToEndAsync()
         $errors = $worker.StandardError.ReadToEndAsync()
         if (!$worker.WaitForExit((Remaining)) -or
@@ -367,13 +373,34 @@ function Invoke-MiraxBoundedTool($Guard, [string]$Tool, [string[]]$Arguments, [i
             throw [IO.IOException]::new("Input: $Tool observation unavailable (exit $($worker.ExitCode))$Label $detail")
         }
         return $output.Result.TrimEnd() -split '\r?\n'
+    } catch {
+        $failure = $_.Exception
+        throw
     } finally {
+        $cleanup = @()
+        $exitConfirmed = $false
         try {
             if (!$worker.HasExited) {
                 try { $worker.Kill() } catch { if (!$worker.HasExited) { throw } }
                 if (!$worker.WaitForExit([Math]::Min(2000, (Remaining 0)))) { throw 'Input: observation did not retire' }
             }
-        } finally { $worker.Dispose() }
+            $exitConfirmed = $true
+        } catch {
+            if (!$overlay) { throw }
+            $Guard.Lost = $true
+            $cleanup += $_.Exception
+        } finally {
+            try { $worker.Dispose() }
+            catch { if (!$overlay) { throw }; $cleanup += $_.Exception }
+        }
+        if ($cleanup.Count) {
+            if ($failure) { $cleanup = @($failure) + $cleanup }
+            $message = if ($exitConfirmed) { "Input: $Tool observation cleanup failed$Label" }
+                else { "Input: $Tool observation retirement unconfirmed$Label ($identity)" }
+            $errorWithCleanup = [AggregateException]::new($message, [Exception[]]$cleanup)
+            if (!$exitConfirmed) { $Guard.UnreapedRead = $errorWithCleanup }
+            throw $errorWithCleanup
+        }
     }
 }
 

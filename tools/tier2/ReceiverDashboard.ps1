@@ -35,7 +35,7 @@ function Get-MiraxSwitchWait($Lease, $Cycle) {
 }
 
 # Only the named switch may get GO, and only after a fresh, independent foreground sample.
-function Invoke-MiraxDashboardStep($Lease, $Name, [ValidateSet('start','ready','stop')]$Step) {
+function Invoke-MiraxDashboardStep($Lease, $Name, [ValidateSet('start','stop')]$Step) {
     $serial = $Lease.Serial
     $appPid = $Lease.Frame.AppPid
     $window = $Lease.Dashboard.Window
@@ -66,46 +66,49 @@ function Invoke-MiraxDashboardStep($Lease, $Name, [ValidateSet('start','ready','
                 throw [TimeoutException]::new("Receiver: dashboard $Step $Phase read timed out after $($cycle.ElapsedMilliseconds)ms")
             }
             if (!$line -or $line.Length -gt 4096) { throw 'Receiver: no dashboard observation' }
+            if ($Phase -cin 'first','verified') { $points.Add("${Phase}-row-ms=$($cycle.ElapsedMilliseconds)") }
             $line >> "$path.jsonl"
             $cycle.Restart()
-            $line | ConvertFrom-Json -DateKind String
+            $line | ConvertFrom-Json -AsHashtable -DateKind String
         }
         $points.Add("first-ready-ms=$($cycle.ElapsedMilliseconds)")
         $row = Read-Step $observe 'first'
-        $points.Add("first-row-ms=$($cycle.ElapsedMilliseconds)")
         $capMs = 8000
-        $on = $Step -cne 'start'
-        if ($row.step -cne $Step -or $row.pid -ne $appPid -or $row.window.Trim() -cnotmatch "\AmCurrentFocus=Window\{$window u0 me\.trinitrix\.mirax/(?:me\.trinitrix\.mirax)?\.(?:ui\.home\.)?MainActivity\}\z" -or
+        $on = $Step -ceq 'stop'
+        if ($row.step -isnot [string] -or $row.step -cne $Step -or
+            ($row.pid -isnot [long] -and $row.pid -isnot [int]) -or $row.pid -ne $appPid -or $row.window -isnot [string] -or
+            $row.window.Trim() -cnotmatch "\AmCurrentFocus=Window\{$window u0 me\.trinitrix\.mirax/(?:me\.trinitrix\.mirax)?\.(?:ui\.home\.)?MainActivity\}\z" -or
             $row.node.packageName -cne 'me.trinitrix.mirax' -or $row.node.className -cne 'android.widget.Switch' -or
             $row.node.checked -isnot [bool] -or $row.node.checked -ne $on) { throw 'Receiver: wrong dashboard step' }
-        if ($Step -ceq 'ready') {
-            if ($row.serial -cne $serial -or $row.sinkName -cne $Name -or $row.listening -isnot [bool]) { throw 'Receiver: wrong listening identity' }
-        } else {
-            Assert-MiraxDashboard $Lease
-            $Lease.Dashboard | ConvertTo-Json | Out-File -NoClobber "$path-owner.json"
-            # Log the Assert consumption before restarting: the restart is the fix,
-            # so the pre-restart elapsed is the value that explains a failure.
-            $points.Add("switch-assert-cycle-ms=$($cycle.ElapsedMilliseconds)")
-            $switchInput = Get-MiraxInputWait $Lease
-            $points.Add("switch-input-wait-ms=$switchInput")
-            $switchWait = Get-MiraxSwitchWait $Lease $cycle
-            $points.Add("switch-wait-ms=$switchWait")
-            if ($switchWait -lt 4000 -or $ui.HasExited) { throw 'Receiver: no switch time' }
-            $grant = "GO $Step $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 4000)"
-            $null = Wait-MiraxInputObserverTask ($ui.StandardInput.WriteLineAsync($grant)) $wait
-            $cycle.Restart()
-            if ((Read-Step).dispatched -cne $Step) { throw 'Receiver: missing dispatch' }
-            $capMs = 14000
-            $last = Read-Step $observe 'verified'
-            $points.Add("verified-row-ms=$($cycle.ElapsedMilliseconds)")
-            $capMs = 8000
-            if ($last.verified -cne $Step -or $last.window -cne $row.window -or
-                $last.checked -isnot [bool] -or $last.checked -eq $on) { throw 'Receiver: switch not confirmed' }
+        if ($on) {
+            if ($row.serial -isnot [string] -or $row.serial -cne $serial -or
+                $row.sinkName -isnot [string] -or $row.sinkName -cne $Name) { throw 'Receiver: wrong listening identity' }
+            $listening = $row['listening'] -is [bool] -and $row['listening'] -and
+                $row['waiting'] -is [bool] -and $row['waiting'] -and
+                $row['winK'] -is [bool] -and $row['winK']
         }
+        Assert-MiraxDashboard $Lease
+        $points.Add("switch-assert-cycle-ms=$($cycle.ElapsedMilliseconds)")
+        $Lease.Dashboard | ConvertTo-Json | Out-File -NoClobber "$path-owner.json"
+        $switchInput = Get-MiraxInputWait $Lease
+        $points.Add("switch-input-wait-ms=$switchInput")
+        $switchWait = Get-MiraxSwitchWait $Lease $cycle
+        $points.Add("switch-wait-ms=$switchWait")
+        if ($switchWait -lt 4000 -or $ui.HasExited) { throw 'Receiver: no switch time' }
+        $grant = "GO $Step $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 4000)"
+        $null = Wait-MiraxInputObserverTask ($ui.StandardInput.WriteLineAsync($grant)) $wait
+        $cycle.Restart()
+        if ((Read-Step).dispatched -cne $Step) { throw 'Receiver: missing dispatch' }
+        $capMs = 14000
+        $last = Read-Step $observe 'verified'
+        $capMs = 8000
+        if ($last.verified -isnot [string] -or $last.verified -cne $Step -or
+            $last.window -isnot [string] -or $last.window -cne $row.window -or
+            $last.checked -isnot [bool] -or $last.checked -eq $on) { throw 'Receiver: switch not confirmed' }
         $ui.StandardInput.Close()
         $tail = $ui.StandardOutput.ReadToEndAsync()
         if (!$ui.WaitForExit((& $wait)) -or $ui.ExitCode -or !$tail.Wait((& $wait)) -or $tail.Result) { throw 'Receiver: incomplete dashboard step' }
-        if ($Step -ceq 'ready') { return $row.listening }
+        if ($on) { return $listening }
     } finally {
         Close-MiraxOverlayWorker $Lease $cycle $ui $errors -Tree -CapMs $capMs
         if ($errors -and $errors.Result) { $errors.Result > "$path.err" }
@@ -123,11 +126,9 @@ function Invoke-MiraxDashboardCheck($Lease, $Identity, $Binding, [scriptblock]$P
     if ($Lease.Clock.ElapsedMilliseconds + 90000L -ge $Lease.BudgetMs -or
         [DateTimeOffset]::UtcNow.AddSeconds(90) -ge $Lease.EndUtc) { throw 'Receiver: no broadcast time' }
     Invoke-MiraxDashboardStep $Lease $Binding.sinkName start
-    Assert-MiraxDashboard $Lease
-    $Lease.Listening = Invoke-MiraxDashboardStep $Lease $Binding.sinkName ready
     $Lease.Restoring = $true
     Assert-MiraxDashboard $Lease
-    Invoke-MiraxDashboardStep $Lease $Binding.sinkName stop
+    $Lease.Listening = Invoke-MiraxDashboardStep $Lease $Binding.sinkName stop
     Assert-MiraxDashboard $Lease
     $Lease.Off = $true
 }

@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import BinaryIO, Final
-from xml.etree.ElementTree import fromstring
+from xml.etree.ElementTree import Element, fromstring
 
 import uiautomator2 as u2
 
@@ -170,10 +170,46 @@ def dashboard_still_owned(
         raise OverlayGuardError('No owned dashboard window')
 
 
+type Rect = tuple[int, int, int, int]
+
+
+def hierarchy_bounds(node: Element) -> Rect | None:
+    """Read the signed Android coordinates without guessing missing bounds."""
+    box = re.fullmatch(
+        r'\[(-?\d{1,10}),(-?\d{1,10})\]\[(-?\d{1,10}),(-?\d{1,10})\]',
+        node.get('bounds', ''),
+    )
+    if box is None:
+        return None
+    return int(box[1]), int(box[2]), int(box[3]), int(box[4])
+
+
+def overlaps(a: Rect, b: Rect) -> bool:
+    """Check whether two rectangles share an area."""
+    return (max(a[0], b[0]) < min(a[2], b[2]) and
+            max(a[1], b[1]) < min(a[3], b[3]))
+
+
 def require_unobscured(
     device: u2.Device, attr: str, label: str, cls: str, bounds: dict[str, int],
-) -> None:
-    """Cross-check the target and reject intersecting accessibility windows."""
+) -> tuple[Element, list[Rect]]:
+    """Read the unobscured target's accessibility snapshot.
+
+    Args:
+        device: Device providing the current window hierarchy.
+        attr: XML attribute used to match the target label.
+        label: Expected target text or content description.
+        cls: Expected accessibility class name.
+        bounds: Previously observed target bounds in screen pixels.
+
+    Returns:
+        The target window's XML root and bounds of the other windows.
+
+    Raises:
+        OverlayGuardError: The target does not match exactly once, or
+            another window has unknown bounds or overlaps it.
+        ParseError: The hierarchy is not valid XML.
+    """
     roots = list(fromstring(device.dump_hierarchy(root_in_active=False)))
     x, y, r, b = (bounds[k] for k in ('left', 'top', 'right', 'bottom'))
     rect = f'[{x},{y}][{r},{b}]'
@@ -184,21 +220,25 @@ def require_unobscured(
     )]
     if len(matches) != 1:
         raise OverlayGuardError('Target not visible in one window')
+    others: list[Rect] = []
     for root in roots:
         if root is matches[0]:
             continue
-        box = re.fullmatch(r'\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]',
-                           root.get('bounds', ''))
-        if not box:
+        box = hierarchy_bounds(root)
+        if box is None:
             raise OverlayGuardError('Unknown window bounds')
-        l2, t2, r2, b2 = map(int, box.groups())
-        if max(x, l2) < min(r, r2) and max(y, t2) < min(b, b2):
+        if overlaps((x, y, r, b), box):
             raise OverlayGuardError('Another window overlaps the target')
+        others.append(box)
+    return matches[0], others
 
 
 def action_target(
     device: u2.Device, target: u2.UiObject, label: str, *, text: bool = False,
     checked: bool | None = None, full_info: bool = False,
+    observe: Callable[
+        [Element, list[Rect], tuple[int, int]], None
+    ] | None = None,
 ) -> tuple[dict[str, object], tuple[int, int]]:
     """Read a unique usable control with fully visible, unobscured bounds."""
     if target.count != 1:
@@ -225,10 +265,13 @@ def action_target(
         if type(coord) is not int:
             raise OverlayGuardError('Invalid action bounds')
         bounds[key] = coord
-    point = tap_point(bounds, device.window_size())
-    require_unobscured(
+    size = device.window_size()
+    point = tap_point(bounds, size)
+    root, others = require_unobscured(
         device, 'text' if text else 'content-desc', label, cls, bounds,
     )
+    if observe is not None:
+        observe(root, others, size)
     if full_info:
         return {**info, 'bounds': bounds, 'visibleBounds': bounds}, point
     node: dict[str, object] = {
@@ -378,6 +421,48 @@ def visible_unique(device: u2.Device, target: u2.UiObject) -> bool:
     )
 
 
+def dashboard_cues(
+    root: Element, others: list[Rect], size: tuple[int, int], name: str,
+) -> dict[str, bool]:
+    """Check listening cues in the named On switch's window snapshot.
+
+    Args:
+        root: Target window's XML root.
+        others: Bounds of the other windows in the same snapshot.
+        size: Display width and height in pixels.
+        name: Expected receiver name.
+
+    Returns:
+        The ``waiting`` and ``winK`` confirmations. False means a cue
+        was not confirmed, not that broadcast is Off.
+    """
+    frame = hierarchy_bounds(root)
+
+    def visible(attr: str, label: str) -> Element | None:
+        nodes = [node for node in root.iter('node')
+                 if node.get('package') == PKG and node.get(attr) == label]
+        if (frame is None or len(nodes) != 1 or
+                nodes[0].get('visible-to-user') != 'true'):
+            return None
+        box = hierarchy_bounds(nodes[0])
+        if box is None:
+            return None
+        l, t, r, b = box
+        if (max(0, frame[0]) <= l < r <= min(size[0], frame[2]) and
+                max(0, frame[1]) <= t < b <= min(size[1], frame[3]) and
+                not any(overlaps(box, other) for other in others)):
+            return nodes[0]
+        return None
+
+    named = visible('text', name)
+    waiting = visible('content-desc', MATTER_WAITING)
+    win_k = visible('text', INVITE)
+    if named is None or waiting is win_k:
+        return dict(waiting=False, winK=False)
+    return dict(waiting=waiting is not None and waiting is not named,
+                winK=win_k is not None and win_k is not named)
+
+
 def act(
     serial: str, pid: int, name: str, step: str, *,
     dashboard_window: str | None = None,
@@ -386,15 +471,16 @@ def act(
     home = step in ('start', 'stop', 'ready')
     pipe: BinaryIO | None = None
     if dashboard_window is not None:
-        if not home or not re.fullmatch('[0-9a-f]+', dashboard_window):
-            raise ValueError('Dashboard requires start, stop or ready and '
+        if step not in ('start', 'stop') or not re.fullmatch(
+            '[0-9a-f]+', dashboard_window,
+        ):
+            raise ValueError('Dashboard requires start or stop and '
                              'a lowercase hex focus ID')
         if pid <= 0 or not name.strip() or not re.fullmatch(
             '[A-Za-z0-9]+', serial,
         ):
             raise ValueError('Explicit dashboard identity required')
-        if step != 'ready':
-            pipe = authorization_pipe('Dashboard')
+        pipe = authorization_pipe('Dashboard')
     elif step == 'observe-overlay':
         observe_overlay(serial, pid)
         return
@@ -449,8 +535,16 @@ def act(
             packageName=PKG, text=END, className='android.widget.Button',
         )
 
+    cues: dict[str, bool] = dict(waiting=False, winK=False)
+
+    def observe_cues(
+        root: Element, others: list[Rect], size: tuple[int, int],
+    ) -> None:
+        cues.update(dashboard_cues(root, others, size, name))
+
     def probe(
-        control: u2.UiObject, expected_label: str, checked: bool,
+        control: u2.UiObject, expected_label: str, checked: bool, *,
+        collect_cues: bool = False,
     ) -> tuple[dict[str, object], tuple[int, int]]:
         named = device(packageName=PKG, text=name)
         if not visible_unique(device, named):
@@ -458,13 +552,16 @@ def act(
         opposite = START if checked else STOP
         if device(packageName=PKG, description=opposite).count:
             raise OverlayGuardError('Ambiguous broadcast switch state')
-        return action_target(device, control, expected_label, checked=checked,
-                             full_info=True)
+        return action_target(
+            device, control, expected_label, checked=checked, full_info=True,
+            observe=observe_cues if collect_cues else None,
+        )
 
     if not target.wait(timeout=6) or target.count != 1:
         raise RuntimeError('No unique target')
     if dashboard_window is not None:
-        info, xy = probe(target, label, broadcast_on)
+        info, xy = probe(target, label, broadcast_on,
+                         collect_cues=step == 'stop')
         point('wait+probe', start_ns / 1_000_000_000)
     else:
         if home and device(packageName=PKG, text=name).count != 1:
@@ -489,13 +586,6 @@ def act(
     elif owner() != original:
         raise RuntimeError('Window changed')
     if step == 'ready':
-        if dashboard_window is not None:
-            # The listening screen is already proven by the verified start;
-            # owner2 above is the fresh recheck, so emit directly.
-            print(json.dumps(dict(utc=utc(), window=original, pid=pid,
-                                  step=step, serial=serial, sinkName=name,
-                                  listening=True, node=info)), flush=True)
-            return
         try:
             matter = device(packageName=PKG, description=MATTER_WAITING)
             invite = device(packageName=PKG, text=INVITE)
@@ -505,18 +595,18 @@ def act(
             listening = False
             print(f'Optional ready observation failed '
                   f'({type(error).__name__})', file=sys.stderr, flush=True)
-        if dashboard_window is not None and probe(
-            target, label, broadcast_on,
-        ) != (info, xy):
-            raise OverlayGuardError('Dashboard target changed')
         if owner() != original:
             raise RuntimeError('Window changed')
         print(json.dumps(dict(utc=utc(), window=original, pid=pid, step=step,
                               serial=serial, sinkName=name,
                               listening=listening, node=info)), flush=True)
         return
-    print(json.dumps(dict(utc=utc(), window=original, pid=pid, step=step,
-                          node=info)), flush=True)
+    row: dict[str, object] = dict(utc=utc(), window=original, pid=pid,
+                                  step=step, node=info)
+    if dashboard_window is not None and step == 'stop':
+        row.update(serial=serial, sinkName=name, **cues,
+                   listening=cues['waiting'] and cues['winK'])
+    print(json.dumps(row), flush=True)
     if pipe is not None:
         # Re-verify the target and owner before consuming the 4s grant.
         if probe(target, label, broadcast_on) != (info, xy):

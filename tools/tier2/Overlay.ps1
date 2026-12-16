@@ -63,6 +63,16 @@ function Close-MiraxOverlayWorker($Guard, $Cycle, $Worker, [Threading.Tasks.Task
     finally { $Worker.Dispose() }
 }
 
+function Stop-MiraxOverlayObserver($Guard, [Exception]$Failure) {
+    # A failed request already attempted retirement, even if the reap was unconfirmed.
+    if ($null -eq $Guard.Observer -or $Guard.Observer.Retiring) { return }
+    try { Stop-MiraxInputObserver $Guard }
+    catch {
+        if (!$Failure) { throw }
+        throw [AggregateException]::new('Overlay: operation and observer reap failed.', [Exception[]]@($Failure, $_.Exception))
+    }
+}
+
 # The phone must wait for a new link check after each potentially slow UI lookup.
 function Invoke-MiraxOverlayPanel($Guard, [int]$AppPid, [scriptblock]$Read, [scriptblock]$Send,
     [scriptblock]$VerifyLive, [scriptblock]$CapturePanel) {

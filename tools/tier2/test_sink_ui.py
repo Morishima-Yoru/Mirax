@@ -11,7 +11,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import patch
-from xml.etree.ElementTree import Element, SubElement, tostring
+from xml.etree.ElementTree import Element, SubElement, fromstring, tostring
 
 import sink_ui
 
@@ -171,6 +171,9 @@ class FakePhone:
                 'class': str(node['className']), 'text': str(node['text']),
                 'content-desc': str(node['contentDescription']),
                 'clickable': str(node['clickable']).lower(),
+                'visible-to-user': str(
+                    node.get('visibleToUser', True),
+                ).lower(),
                 'bounds': '[{left},{top}][{right},{bottom}]'.format_map(
                     bounds,
                 ),
@@ -549,9 +552,11 @@ class DashboardTests(unittest.TestCase):
                 first, sent, verified = map(
                     json.loads, self.parent.getvalue().splitlines(),
                 )
-                self.assertEqual(set(first), {
-                    'utc', 'window', 'pid', 'step', 'node',
-                })
+                fields = {'utc', 'window', 'pid', 'step', 'node'}
+                if step == 'stop':
+                    fields.update({'serial', 'sinkName', 'waiting', 'winK',
+                                   'listening'})
+                self.assertEqual(set(first), fields)
                 self.assertEqual(first['step'], step)
                 self.assertEqual(first['pid'], PID)
                 self.assertEqual(first['window'], self.phone.window)
@@ -631,8 +636,8 @@ class DashboardTests(unittest.TestCase):
                 finally:
                     setattr(self.phone, key, original)
 
-    def test_guarded_rechecks_owner_before_go(self) -> None:
-        self.before_tap()
+    def test_guarded_stop_rechecks_owner_before_go(self) -> None:
+        self.parent.tty = False
         for key, value in (
             ('window', HOME_WINDOW.replace('abc42', 'bbb33')),
             ('pid', '43'),
@@ -655,7 +660,7 @@ class DashboardTests(unittest.TestCase):
 
                 with patch.object(subprocess, 'run', drift_after_owner2):
                     with self.assertRaises(RuntimeError):
-                        self.run_dashboard()
+                        self.run_dashboard('stop')
                 setattr(self.phone, key, original)
                 self.assertEqual(self.phone.taps, [])
                 self.assertEqual(self.parent.replies, [])
@@ -702,13 +707,13 @@ class DashboardTests(unittest.TestCase):
                 self.parent.truncate(0)
                 self.parent.replies.clear()
 
-    def test_guarded_start_rejects_expiry_before_tap(self) -> None:
-        self.before_tap()
-        self.parent.reply = f'GO start {NOW + 5001}\n'.encode('ascii')
+    def test_guarded_stop_rejects_expiry_before_tap(self) -> None:
+        self.parent.tty = False
+        self.parent.reply = f'GO stop {NOW}\n'.encode('ascii')
         with self.assertRaises(RuntimeError):
-            self.run_dashboard()
+            self.run_dashboard('stop')
         self.assertEqual(self.phone.taps, [])
-        self.assertEqual(self.parent.replies, ['start'])
+        self.assertEqual(self.parent.replies, ['stop'])
         self.assertEqual(len(self.parent.getvalue().splitlines()), 1)
 
     def test_guarded_start_requires_state_and_name_after_tap(self) -> None:
@@ -738,32 +743,101 @@ class DashboardTests(unittest.TestCase):
                     self.parent.truncate(0)
                     self.parent.replies.clear()
 
-    def test_guarded_cli_ready_accepts_alias_without_go(self) -> None:
+    def test_guarded_cli_stop_reads_bound_cues_without_extra_queries(
+        self,
+    ) -> None:
+        self.parent.tty = False
         self.phone.window = HOME_WINDOW.replace('.MainActivity',
                                                 '.ui.home.MainActivity')
-        with patch('sys.argv', [
-            'sink_ui.py', SERIAL, str(PID), 'Fake Mirax', 'ready',
-            '--dashboard-window', 'abc42',
-        ]):
+        self.phone.observe_error = AssertionError
+        with (
+            patch.object(self.phone, 'dump_hierarchy',
+                         wraps=self.phone.dump_hierarchy) as dump,
+            patch.object(self.phone, 'window_size',
+                         wraps=self.phone.window_size) as size,
+            patch('sys.argv', [
+                'sink_ui.py', SERIAL, str(PID), 'Fake Mirax', 'stop',
+                '--dashboard-window', 'abc42',
+            ]),
+        ):
             runpy.run_path(sink_ui.__file__, run_name='__main__')
-        row, = self.parent.receipts
+        row, _, verified = self.parent.receipts
         self.assertEqual(row['window'], self.phone.window)
-        self.assertEqual(row['serial'], SERIAL)
-        self.assertEqual(row['sinkName'], 'Fake Mirax')
-        self.assertIs(row['listening'], True)
-        self.assertEqual(self.phone.taps, [])
-        self.assertEqual(self.parent.replies, [])
+        self.assertEqual(row['pid'], PID)
+        self.assertEqual(row.get('serial'), SERIAL)
+        self.assertEqual(row.get('sinkName'), 'Fake Mirax')
+        for field in ('waiting', 'winK', 'listening'):
+            self.assertIs(row.get(field), True, field)
+        self.assertIs(verified['checked'], False)
+        self.assertEqual(self.phone.taps, [(20, 20)])
+        self.assertEqual(self.parent.replies, ['stop'])
+        self.assertEqual(dump.call_count, 3)
+        self.assertEqual(size.call_count, 6)
 
-    def test_guarded_ready_rechecks_owner(self) -> None:
-        self.phone.window = HOME_WINDOW.replace('abc42', 'bbb33')
-        with self.assertRaises(RuntimeError):
-            self.run_dashboard('ready')
-        self.assert_not_tapped()
-        self.phone.window = HOME_WINDOW
-        self.phone.pid = '43'
-        with self.assertRaises(RuntimeError):
-            self.run_dashboard('ready')
-        self.assert_not_tapped()
+    def test_guarded_stop_rejects_bad_cues_without_blocking_stop(self) -> None:
+        self.parent.tty = False
+        dump = self.phone.dump_hierarchy
+        for field, attr, label in (
+            ('waiting', 'content-desc', MATTER_WAITING),
+            ('winK', 'text', INVITE),
+        ):
+            for fault in ('absent', 'duplicate', 'hidden', 'unknown', 'empty',
+                          'clipped', 'malformed', 'foreign', 'other-window',
+                          'obscured'):
+                with self.subTest(field=field, fault=fault):
+                    self.phone.broadcast = True
+                    self.phone.taps.clear()
+                    self.parent.replies.clear()
+                    self.parent.seek(0)
+                    self.parent.truncate(0)
+                    reads = 0
+
+                    def alter_dump(*, root_in_active: bool) -> str:
+                        nonlocal reads
+                        reads += 1
+                        xml = dump(root_in_active=root_in_active)
+                        if reads != 1:
+                            return xml
+                        hierarchy = fromstring(xml)
+                        root, = hierarchy
+                        cue = next(n for n in root if n.get(attr) == label)
+                        match fault:
+                            case 'absent':
+                                root.remove(cue)
+                            case 'duplicate':
+                                root.append(cue)
+                            case 'hidden':
+                                cue.set('visible-to-user', 'false')
+                            case 'unknown':
+                                del cue.attrib['visible-to-user']
+                            case 'empty':
+                                cue.set('bounds', '[92,8][92,30]')
+                            case 'clipped':
+                                cue.set('bounds', '[90,-1][110,30]')
+                            case 'malformed':
+                                cue.set('bounds', 'unknown')
+                            case 'foreign':
+                                cue.set('package', 'other.app')
+                            case 'other-window' | 'obscured':
+                                other = SubElement(hierarchy, 'node',
+                                                   bounds=cue.attrib['bounds'])
+                                if fault == 'other-window':
+                                    root.remove(cue)
+                                    other.append(cue)
+                        return tostring(hierarchy, encoding='unicode')
+
+                    with patch.object(
+                        self.phone, 'dump_hierarchy', alter_dump,
+                    ):
+                        self.run_dashboard('stop')
+                    row, _, verified = self.parent.receipts
+                    self.assertIs(row.get(field), False)
+                    other = 'winK' if field == 'waiting' else 'waiting'
+                    self.assertIs(row.get(other), True)
+                    self.assertIs(row.get('listening'), False)
+                    self.assertIs(verified['checked'], False)
+                    self.assertEqual(self.phone.taps, [(20, 20)])
+                    self.assertEqual(self.parent.replies, ['stop'])
 
     def test_guarded_first_row_recheck_rejects_pid_or_focus(self) -> None:
         self.before_tap()
@@ -797,8 +871,9 @@ class DashboardTests(unittest.TestCase):
 
     def test_guarded_dashboard_argument_validates_before_action(self) -> None:
         for serial, step, window in (
-            ('', 'ready', 'abc42'), ('-d', 'ready', 'abc42'),
-            (SERIAL, 'ready', 'ABC42'), (SERIAL, 'ready', ''),
+            ('', 'start', 'abc42'), ('-d', 'stop', 'abc42'),
+            (SERIAL, 'start', 'ABC42'), (SERIAL, 'stop', ''),
+            (SERIAL, 'ready', 'abc42'),
             (SERIAL, 'open', 'abc42'), (SERIAL, 'observe-overlay', 'abc42'),
         ):
             with self.subTest(serial=serial, step=step, window=window):
