@@ -2560,7 +2560,7 @@ class MainActivityStandbyIntegrationTest {
         return ownerEdit(owner) == null && nativeEditorOwnerSettled(owner) &&
             !activity.mediaStaging && activity.mediaEdit == null &&
             activity.mediaEditor == null && activity.mediaEditorEdit == null &&
-            activity.mediaOverlay == null && activity.pendingMediaPresentation == null &&
+            activity.mediaOverlay == null && !activity.hasPendingMediaPresentation &&
             !activity.renderingMediaPresentation &&
             !nativeEditorField(driverType, "loading").getBoolean(driver) && nativeEditorField(driverType, "closing").get(driver) == null &&
             nativeEditorField(driverType, "closeFailure").get(driver) == null && candidateGone &&

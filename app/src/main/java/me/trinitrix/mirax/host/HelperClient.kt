@@ -22,13 +22,21 @@ import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
-import java.util.concurrent.Future
-import java.util.concurrent.SynchronousQueue
-import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /**
  * A refused or missing helper endpoint; no command was sent.
@@ -39,12 +47,8 @@ internal class HelperUnavailableException(cause: IOException) : IOException("Hel
 /** Exchanges one newline-delimited command over authenticated root Unix or the shell Binder. */
 object HelperClient {
     private const val TAG = "MiraxHelperClient"
-    private val deadlines = Executors.newSingleThreadScheduledExecutor { task ->
-        Thread(task, "mirax-helper-client-timeouts").apply { isDaemon = true }
-    }
-    private val binderWorkers = ThreadPoolExecutor(0, 8, 30, TimeUnit.SECONDS, SynchronousQueue()) { task ->
-        Thread(task, "mirax-helper-binder").apply { isDaemon = true }
-    }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val helperScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(8))
     private val nonceRandom by lazy { SecureRandom() }
 
     /**
@@ -99,13 +103,20 @@ object HelperClient {
         }
         try {
             val unixMissing = LocalSocket().use { socket ->
-                val watchdog = deadlines.schedule({
-                    try {
-                        socket.close()
-                    } catch (err: IOException) {
-                        Log.w(TAG, "closing timed-out exchange failed", err)
+                val watchdog = helperScope.async {
+                    withTimeout(remaining(deadline, "Unix connect").toLong()) {
+                        awaitCancellation()
                     }
-                }, remaining(deadline, "Unix connect").toLong(), TimeUnit.MILLISECONDS)
+                }
+                watchdog.invokeOnCompletion {
+                    if (it is TimeoutCancellationException) {
+                        try {
+                            socket.close()
+                        } catch (err: IOException) {
+                            Log.w(TAG, "closing timed-out exchange failed", err)
+                        }
+                    }
+                }
                 try {
                     try {
                         socket.connect(LocalSocketAddress(Helper.SOCKET_NAME))
@@ -123,23 +134,26 @@ object HelperClient {
                     socket.outputStream.flush()
                     return readReply(socket.inputStream, uid, label, readAll, maxSingleLineBytes, deadline)
                 } finally {
-                    watchdog.cancel(false)
+                    watchdog.cancel()
                 }
             }
             SocketChannel.open().use { wake ->
                 // Native synchronous Binder calls cannot be interrupted; keep both the caller's
                 // wait and the number of outstanding workers bounded even on a stalled peer.
-                val call = binderWorkers.submit<String> {
+                val call = helperScope.async {
                     exchangeBinder(wake, unixMissing, frame, label, readAll, maxSingleLineBytes, deadline)
                 }
                 try {
                     return call.await(deadline, "Binder exchange")
                 } finally {
-                    call.cancel(true)
+                    call.cancel()
                 }
             }
         } catch (err: HelperUnavailableException) {
             throw err
+        } catch (err: CancellationException) {
+            Thread.currentThread().interrupt()
+            throw IOException("Helper exchange failed or timed out: $label", err)
         } catch (err: Exception) {
             if (err is InterruptedException) Thread.currentThread().interrupt()
             throw IOException("Helper exchange failed or timed out: $label", err)
@@ -243,7 +257,13 @@ object HelperClient {
         return left.toInt()
     }
 
-    private fun <T> Future<T>.await(deadline: Long, step: String): T = try {
+    private fun <T> Deferred<T>.await(deadline: Long, step: String): T = try {
+        runBlocking { withTimeout(remaining(deadline, step).toLong()) { await() } }
+    } catch (err: TimeoutCancellationException) {
+        throw SocketTimeoutException("$step deadline").apply { initCause(err) }
+    }
+
+    private fun <T> CompletableFuture<T>.await(deadline: Long, step: String): T = try {
         get(remaining(deadline, step).toLong(), TimeUnit.MILLISECONDS)
     } catch (err: ExecutionException) {
         throw err.cause ?: err

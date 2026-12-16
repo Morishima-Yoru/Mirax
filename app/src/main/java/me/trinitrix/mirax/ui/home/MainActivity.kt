@@ -253,7 +253,7 @@ class MainActivity : AppCompatActivity() {
     internal val mediaEditor: StandbyFramingEditorView? get() = standby.mediaEditor
     internal val mediaOverlay: FrameLayout? get() = standby.mediaOverlay
     internal val mediaStaging: Boolean get() = standby.mediaStaging
-    internal val pendingMediaPresentation: Any? get() = if (standby.hasPendingMediaPresentation) Any() else null
+    internal val hasPendingMediaPresentation: Boolean get() = standby.hasPendingMediaPresentation
     internal val renderingMediaPresentation: Boolean get() = standby.renderingMediaPresentation
     internal val standbyRuntime: StandbyRuntimeHost get() = standby.standbyRuntime
     internal var languageReady: Boolean

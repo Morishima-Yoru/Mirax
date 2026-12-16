@@ -43,7 +43,7 @@ Mirax prefers authorized **Shizuku**, then a **root-started helper** (UID 0), th
 | **Rooted** | Magisk / KernelSU / `su`. Mirax starts the helper entry as UID 0 so the sink beacon runs with full WFD permission. |
 | **Manual ADB helper** | No Shizuku or root. On compatible devices, sideload the APK and start its embedded helper from a connected PC over ADB. |
 
-Check which helper transport your APK uses. On `HA1CSQTM` (Android 14, SELinux enforcing), SELinux blocked the `@mirax-helper` Unix socket in `aa4a143` even though the helper started. Development build `971b8db` also uses that socket. Prefer authorized Shizuku on this setup. The separate [#136 candidate](https://github.com/Morishima-Yoru/Mirax/issues/136) (`3b0500c`) verified commands and replies over authenticated Binder with the helper from the installed APK. Loopback only wakes that helper. This result covers the command channel, not real Windows projection or other builds.
+Mirax tries the root Unix socket first and falls back to authenticated Binder rendezvous for the shell helper. On `HA1CSQTM` (Android 14, SELinux enforcing), SELinux blocked the `@mirax-helper` Unix socket in `aa4a143` even though the helper started, so the shell helper there always uses Binder. Prefer authorized Shizuku on this setup. The separate [#136 candidate](https://github.com/Morishima-Yoru/Mirax/issues/136) (`3b0500c`) verified commands and replies over authenticated Binder with the helper from the installed APK.
 
 Prerequisites: Mirax APK installed, USB debugging on, and one authorized device listed by `adb devices`. No local build or `adb push` needed. Run from PowerShell 7.3+ on the PC:
 
