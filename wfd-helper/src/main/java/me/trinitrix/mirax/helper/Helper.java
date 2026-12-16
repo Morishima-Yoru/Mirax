@@ -11,10 +11,13 @@ import android.util.Log;
 import me.trinitrix.mirax.shell.ShellContext;
 import me.trinitrix.mirax.wfd.PrimarySinkBeacon;
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -32,13 +35,14 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 
 /**
- * Privileged helper process. Listens on the abstract {@code mirax-helper} socket
- * for WFD, wm-size, and fixed activity launch commands. Never starts Shizuku.
+ * Privileged helper process for WFD, wm-size, and fixed activity launch commands.
+ * Root serves the abstract Unix socket; shell accepts wake nonces for Binder commands.
  *
  * Typical start on a rooted device (from Mirax via {@code su}):
  * {@code CLASSPATH=<installed-apk> app_process /system/bin me.trinitrix.mirax.helper.Helper}
@@ -47,6 +51,7 @@ import java.util.function.Supplier;
 public final class Helper {
     public static final String SOCKET_NAME = "mirax-helper";
     public static final int COMMAND_TIMEOUT_MS = 5000;
+    public static final int MAX_COMMAND_BYTES = 4096;
     private static final String TAG = "MiraxHelper";
     private static final String MIRAX_PACKAGE = "me.trinitrix.mirax";
     private static final ScheduledExecutorService TIMEOUTS = Executors.newSingleThreadScheduledExecutor(
@@ -85,7 +90,12 @@ public final class Helper {
     private Helper() {}
 
     public static void main(String[] args) {
-        Log.i(TAG, "starting uid=" + android.os.Process.myUid());
+        int uid = android.os.Process.myUid();
+        Log.i(TAG, "starting uid=" + uid);
+        if (!HelperCommandChannel.isPublisherUid(uid)) {
+            Log.e(TAG, "helper requires UID 0 or 2000");
+            return;
+        }
         try {
             Looper.prepareMainLooper();
         } catch (Exception ignored) {
@@ -99,25 +109,37 @@ public final class Helper {
         }
         beacon = new PrimarySinkBeacon(Looper.getMainLooper());
         // Context is ready before authorization; UID probes still precede WFD initialization.
-        final LocalServerSocket server;
+        final Closeable listener;
         try {
-            server = new LocalServerSocket(SOCKET_NAME);
-        } catch (Exception err) {
-            Log.e(TAG, "bind " + SOCKET_NAME + " failed", err);
+            if (uid == 0) {
+                LocalServerSocket server = new LocalServerSocket(SOCKET_NAME);
+                listener = server;
+                startAccept(server, server::accept, client -> handleAccepted(client, context), SOCKET_NAME);
+            } else {
+                ServerSocketChannel channel = ServerSocketChannel.open();
+                try {
+                    channel.bind(HelperCommandChannel.WAKE_ADDRESS, MAX_CLIENTS);
+                } catch (IOException err) {
+                    channel.close();
+                    throw err;
+                }
+                ServerSocket server = channel.socket();
+                listener = server;
+                startAccept(server, server::accept, client -> HelperCommandChannel.handleWake(client, context),
+                        HelperCommandChannel.WAKE_ADDRESS.toString());
+            }
+        } catch (IOException err) {
+            Log.e(TAG, "bind helper listener failed", err);
             return;
         }
-        Thread accept = new Thread(() -> serve(server, context), "mirax-helper-socket");
-        accept.setDaemon(true);
-        accept.start();
-        Log.i(TAG, "listening on " + SOCKET_NAME);
 
         if (!beacon.initialize(context)) {
             Log.e(TAG, "WFD beacon init failed");
             RUNNING.set(false);
             try {
-                server.close();
+                listener.close();
             } catch (IOException err) {
-                Log.w(TAG, "close helper socket after beacon init failure failed", err);
+                Log.w(TAG, "close helper listener after beacon init failure failed", err);
             }
             return;
         }
@@ -126,6 +148,19 @@ public final class Helper {
             beacon.startAdvertising(args[0]);
         }
         Looper.loop();
+    }
+
+    @FunctionalInterface
+    private interface AcceptClient<C> {
+        C accept() throws IOException;
+    }
+
+    private static <C extends Closeable> void startAccept(Closeable server, AcceptClient<C> accept,
+            Consumer<C> handle, String address) {
+        Thread thread = new Thread(() -> serve(server, accept, handle), "mirax-helper-socket");
+        thread.setDaemon(true);
+        thread.start();
+        Log.i(TAG, "listening on " + address);
     }
 
     /**
@@ -138,20 +173,22 @@ public final class Helper {
      * because {@link PrimarySinkBeacon} posts every mutation to its looper and
      * only shares volatile reads.
      *
-     * @param server bound helper socket
-     * @param context initialized shell-attributed Context for package identity lookup
+     * @param server bound listener
+     * @param accept blocking accept operation for the listener
+     * @param handle worker operation for each accepted client
      */
-    private static void serve(LocalServerSocket server, Context context) {
+    private static <C extends Closeable> void serve(Closeable server, AcceptClient<C> accept,
+            Consumer<C> handle) {
         try (server) {
             while (RUNNING.get()) {
-                LocalSocket accepted;
+                C accepted;
                 try {
-                    accepted = server.accept();
+                    accepted = accept.accept();
                 } catch (IOException err) {
                     if (RUNNING.get()) Log.w(TAG, "accept failed", err);
                     continue;
                 }
-                if (!offerClient(() -> handleAccepted(accepted, context))) {
+                if (!offerClient(() -> handle.accept(accepted))) {
                     try {
                         accepted.close();
                     } catch (IOException closeErr) {
@@ -194,13 +231,7 @@ public final class Helper {
     static void handleAccepted(LocalSocket client, Context context) {
         try (LocalSocket owned = client) {
             owned.setSoTimeout(COMMAND_TIMEOUT_MS);
-            ScheduledFuture<?> deadline = TIMEOUTS.schedule(() -> {
-                try {
-                    owned.close();
-                } catch (IOException err) {
-                    Log.w(TAG, "closing timed-out client failed", err);
-                }
-            }, COMMAND_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            ScheduledFuture<?> deadline = closeOnTimeout(owned);
             try {
                 int peerUid = owned.getPeerCredentials().getUid();
                 if (!isAuthorizedPeer(peerUid,
@@ -215,6 +246,21 @@ public final class Helper {
         } catch (Exception err) {
             Log.w(TAG, "client exchange failed", err);
         }
+    }
+
+    /**
+     * Closes a stalled connection even if a worker is blocked in framework I/O.
+     * @param client owned connection
+     * @return watchdog to cancel when the exchange ends
+     */
+    static ScheduledFuture<?> closeOnTimeout(Closeable client) {
+        return TIMEOUTS.schedule(() -> {
+            try {
+                client.close();
+            } catch (IOException err) {
+                Log.w(TAG, "closing timed-out client failed", err);
+            }
+        }, COMMAND_TIMEOUT_MS, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -252,7 +298,7 @@ public final class Helper {
      * @param peerUid full kernel-reported caller UID
      * @return installed Mirax UID, or -1 if the package or query service is unavailable
      */
-    private static int installedMiraxUid(Context context, int peerUid) {
+    static int installedMiraxUid(Context context, int peerUid) {
         LauncherApps launcher = context.getSystemService(LauncherApps.class);
         if (launcher == null) {
             Log.w(TAG, "launcher query service unavailable");
@@ -285,7 +331,7 @@ public final class Helper {
                 if (line.isEmpty()) throw new IOException("empty helper command");
                 return line;
             }
-            if (frame.size() >= 4096) throw new IOException("helper command too long");
+            if (frame.size() >= MAX_COMMAND_BYTES) throw new IOException("helper command too long");
             frame.write(value);
         }
         throw new IOException("incomplete helper command");
