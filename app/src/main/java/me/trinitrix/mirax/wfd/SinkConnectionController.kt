@@ -118,7 +118,7 @@ object SinkConnectionController {
         val deadline: Long,
         var timeoutReported: Boolean = false,
     )
-    private var rtpSocket: DatagramSocket? = null
+    @Volatile private var rtpSocket: DatagramSocket? = null
     private val audioPlayer = LpcmAudioPlayer()
     private var rtcpChannel: RtcpChannel? = null
     private var appContext: Context? = null
@@ -886,9 +886,11 @@ object SinkConnectionController {
                     if (selected != null && selected != lastSelected) {
                         lastSelected = selected
                         note(runToken, "source selected ${selected.width}x${selected.height}@${selected.refreshHz}")
-                        postRunAction(runToken, SessionAction.SourceSelectedMode(selected))
+                        postRunEffect(currentState) {
+                            eventArbiter.action(runToken, SessionAction.SourceSelectedMode(selected))
+                        }
                         if (offer.touchEnabled) {
-                            postRunEffect(runToken) {
+                            postRunEffect(currentState) {
                                 UibcTouchChannel.setPictureSize(selected.width, selected.height)
                             }
                         }
@@ -900,17 +902,17 @@ object SinkConnectionController {
                     }
                     if (uibcNoted) {
                         val enabled = session.uibcEnabled
-                        postRunEffect(runToken) { UibcTouchChannel.setEnabled(enabled) }
+                        postRunEffect(currentState) { UibcTouchChannel.setEnabled(enabled) }
                         if (session.uibcHidType != lastUibcHidType) {
                             lastUibcHidType = session.uibcHidType
                             val hidType = lastUibcHidType
-                            postRunEffect(runToken) { UibcTouchChannel.setHidType(hidType) }
+                            postRunEffect(currentState) { UibcTouchChannel.setHidType(hidType) }
                         }
                     }
                     val uibcDecision = "UIBC decision: uibcNoted=$uibcNoted " +
                         "uibcPort=${session.uibcPort} uibcEnabled=${session.uibcEnabled} " +
                         "touchEnabled=${offer.touchEnabled}"
-                    postRunEffect(runToken) { Log.d("MiraxUibc", uibcDecision) }
+                    postRunEffect(currentState) { Log.d("MiraxUibc", uibcDecision) }
                     if (!uibcNoted && session.uibcPort > 0 && offer.touchEnabled) {
                         uibcNoted = true
                         val host = (socket.remoteSocketAddress as? java.net.InetSocketAddress)
@@ -922,7 +924,7 @@ object SinkConnectionController {
                             val hidType = session.uibcHidType
                             val enabled = session.uibcEnabled
                             val selectedMode = session.selectedMode
-                            postRunEffect(runToken) {
+                            postRunEffect(currentState) {
                                 UibcTouchChannel.onStatus = { line -> note(runToken, line) }
                                 UibcTouchChannel.open(host, port, hidType, enabled = enabled)
                                 selectedMode?.let {
@@ -932,23 +934,12 @@ object SinkConnectionController {
                         }
                     }
                     if (session.state == "PLAYING" && !reachedPlay) {
+                        if (selected == null || !admitPlayback(currentState, demux, selected)) {
+                            noteWarn(runToken, "PLAY rejected locally: missing mode or media route")
+                            break@loop
+                        }
                         reachedPlay = true
                         note(runToken, "playback started")
-                        val mode = session.selectedMode ?: VideoMode(1920, 1080, 60)
-                        val rtpPort = session.rtpPort()
-                        val rtcpPort = session.rtcpPort()
-                        val remoteRtcpPort = session.rtcpServerPort
-                        postRunEffect(runToken) {
-                            decoder.setFormat(mode.width, mode.height, mode.refreshHz)
-                            if (isCurrentRun(runToken)) {
-                                val rtcp = startRtcp(rtcpPort, remoteRtcpPort, runToken)
-                                if (isCurrentRun(runToken)) {
-                                    startRtp(rtpPort, demux, gen, runToken, rtcp)
-                                    if (isCurrentRun(runToken)) startHardwareCursor(runToken)
-                                }
-                            }
-                        }
-                        postRunAction(runToken, SessionAction.EnteredPlay)
                     }
                     // Latency role switching disabled: interactive M3 advertises
                     // microsoft_latency_management_capability: none.
@@ -1067,58 +1058,86 @@ object SinkConnectionController {
         rtcpChannel = null
     }
 
-    private fun startRtp(
-        port: Int,
-        demux: MpegTsDepacketizer,
-        gen: Int,
-        runToken: SinkRunToken,
-        rtcp: RtcpChannel?,
-    ) {
-        val previousSocket = rtpSocket
-        var socket: DatagramSocket? = null
+    /** Bind on the pump, then let main claim the route before reporting a successful PLAY. */
+    private fun admitPlayback(state: PlayState, demux: MpegTsDepacketizer, mode: VideoMode): Boolean {
+        val token = state.runToken
+        val port = state.session.rtpPort()
+        val socket = DatagramSocket(null)
+        val request = SinkOfferRequest<Boolean>()
+        val ready = CountDownLatch(1)
+        var admitted = false
         try {
-            val opened = DatagramSocket(null)
-            socket = opened
-            opened.reuseAddress = true
-            // Win11 bursts need enough receive buffer to avoid loss-driven ABR stalls.
-            opened.receiveBufferSize = 1024 * 1024
-            opened.bind(InetSocketAddress(port))
-            P2pNetworkBinder.bind(appContext, opened)
-            if (isCurrentRun(runToken) && eventArbiter.run == runToken && rtpSocket === previousSocket) {
-                stopRtp()
-                rtpSocket = opened
-                audioPlayer.start()
-                note(runToken, "RTP listening on $port")
-                startRtpReader(opened, demux, gen, runToken, rtcp)
-            } else {
-                closeQuietly(opened)
+            socket.reuseAddress = true
+            socket.receiveBufferSize = 4 * 1024 * 1024
+            socket.bind(InetSocketAddress(port))
+            if (!P2pNetworkBinder.bind(appContext, socket)) {
+                noteWarn(token, "RTP P2P bind failed on $port")
+                return false
             }
+            note(token, "RTP listening on $port receiveBuffer=${socket.receiveBufferSize}")
+            if (!mainHandler.post {
+                try {
+                    if (!request.start() || !ownsClient(state) || playState.get() !== state ||
+                        !request.beginCommit()
+                    ) return@post
+                    val started = eventArbiter.admitPlay(token) {
+                        val rtcp = startRtcp(state.session.rtcpPort(), state.session.rtcpServerPort, token)
+                        if (!ownsClient(state) || socket.isClosed) return@admitPlay false
+                        decoder.setFormat(mode.width, mode.height, mode.refreshHz)
+                        if (!ownsClient(state)) return@admitPlay false
+                        rtpSocket = socket
+                        audioPlayer.start()
+                        startRtpReader(socket, demux, state, rtcp)
+                        startHardwareCursor(token)
+                        ownsClient(state) && rtpSocket === socket && !socket.isClosed
+                    }
+                    request.complete(started)
+                } catch (err: Exception) {
+                    noteWarn(token, "Media admission failed", err)
+                } finally {
+                    request.fail()
+                    ready.countDown()
+                }
+            }) return false
+            val result = awaitSinkOffer(
+                request, MAIN_CALLBACK_WAIT_MS, GROUP_POLL_MS,
+                waitMs = { ready.await(it, TimeUnit.MILLISECONDS) },
+                isCurrent = { ownsClient(state) },
+                onPendingPoll = {},
+            )
+            admitted = result is SinkOfferDecision.Completed && result.offer
+            return admitted
         } catch (err: Exception) {
-            closeQuietly(socket)
-            if (rtpSocket === previousSocket) stopRtp()
-            noteWarn(runToken, "RTP bind failed on $port", err)
+            noteWarn(token, "RTP startup failed on $port", err)
+            return false
+        } finally {
+            if (!admitted) {
+                request.cancel()
+                closeQuietly(socket)
+            }
         }
     }
 
     private fun startRtpReader(
         socket: DatagramSocket,
         demux: MpegTsDepacketizer,
-        gen: Int,
-        runToken: SinkRunToken,
+        state: PlayState,
         rtcp: RtcpChannel?,
     ) {
+        val runToken = state.runToken
+        fun ownsMedia(): Boolean = rtpSocket === socket && !socket.isClosed && ownsClient(state)
         Thread({
             val buf = ByteArray(64 * 1024)
             var packets = 0L
             var lastRtpElapsed = 0L
             var lastRtpGapLogMs = 0L
             var auSinceGap = 0
-            while (alive(gen) && isCurrentRun(runToken) && !socket.isClosed) {
+            while (ownsMedia()) {
                 try {
                     val packet = DatagramPacket(buf, buf.size)
                     socket.receive(packet)
                     val arrivalNanos = SystemClock.elapsedRealtimeNanos()
-                    if (!isCurrentRun(runToken)) break
+                    if (!ownsMedia()) break
                     rtcp?.onRtp(packet.data, packet.length, packet.address, arrivalNanos)
                     val now = arrivalNanos / 1_000_000L
                     if (++packets == 1L) {
@@ -1130,7 +1149,7 @@ object SinkConnectionController {
                             if (up - lastRtpGapLogMs >= 200L) {
                                 lastRtpGapLogMs = up
                                 val detail = "RTP gap_ms=$gap au_since=$auSinceGap from=${packet.address}"
-                                postRunEffect(runToken) { Log.w(TAG, detail) }
+                                postRunEffect(state) { if (ownsMedia()) Log.w(TAG, detail) }
                                 auSinceGap = 0
                             }
                         }
@@ -1141,17 +1160,20 @@ object SinkConnectionController {
                         val au = demux.poll() ?: break
                         auSinceGap++
                         synchronized(decoder) {
-                            if (isCurrentRun(runToken)) decoder.submitAccessUnit(au)
+                            if (ownsMedia()) decoder.submitAccessUnit(au)
                         }
                     }
                     while (true) {
                         val pcm = demux.pollAudio() ?: break
-                        if (isCurrentRun(runToken) && rtpSocket === socket) audioPlayer.submit(pcm)
+                        synchronized(audioPlayer) {
+                            if (ownsMedia()) audioPlayer.submit(pcm)
+                        }
                     }
-                } catch (_: Exception) {
-                    if (socket.isClosed) {
-                        break
-                    }
+                } catch (err: Exception) {
+                    if (!ownsMedia()) break
+                    noteWarn(runToken, "RTP reader failed", err)
+                    closeQuietly(state.socket)
+                    break
                 }
             }
         }, "mirax-rtp").also {
@@ -1268,15 +1290,10 @@ object SinkConnectionController {
     private fun isCurrentRun(runToken: SinkRunToken): Boolean =
         isCurrentSource(runToken.source) && eventArbiter.isRun(runToken)
 
-    private fun postRunAction(runToken: SinkRunToken, action: SessionAction) {
+    /** Recheck socket ownership at dispatch, including work queued before replacement. */
+    private fun postRunEffect(state: PlayState, effect: () -> Unit) {
         mainHandler.post {
-            if (isCurrentRun(runToken)) eventArbiter.action(runToken, action)
-        }
-    }
-
-    private fun postRunEffect(runToken: SinkRunToken, effect: () -> Unit) {
-        mainHandler.post {
-            if (isCurrentRun(runToken) && eventArbiter.run == runToken) effect()
+            if (playState.get() === state && ownsClient(state)) effect()
         }
     }
 
