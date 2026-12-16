@@ -101,12 +101,21 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
-    internal fun fieldLine(focused: Boolean): LayerDrawable {
+    /**
+     * @param focused Whether the underline shows the focus color and thicker stroke.
+     * @param invalid Whether validation failure overrides the focus treatment with the error color.
+     * @return A bottom-aligned underline drawable.
+     */
+    internal fun fieldLine(focused: Boolean, invalid: Boolean = false): LayerDrawable {
         val line = GradientDrawable().apply {
-            setColor(activity.getColor(if (focused) R.color.mirax_accent else R.color.mirax_field_line))
+            setColor(activity.getColor(when {
+                invalid -> R.color.mirax_bad
+                focused -> R.color.mirax_accent
+                else -> R.color.mirax_field_line
+            }))
         }
         return LayerDrawable(arrayOf(line)).apply {
-            setLayerHeight(0, dp(if (focused) 2 else 1).coerceAtLeast(1))
+            setLayerHeight(0, dp(if (focused || invalid) 2 else 1).coerceAtLeast(1))
             setLayerGravity(0, Gravity.BOTTOM)
         }
     }
@@ -330,7 +339,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             if (detail.isNotEmpty()) {
                 addView(TextView(context).apply {
                     text = detail
-                    textSize = 14f
+                    textSize = 16f
                     setTextColor(activity.getColor(R.color.mirax_hint))
                     gravity = Gravity.END
                     maxLines = 2
@@ -435,15 +444,43 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             setHintTextColor(activity.getColor(R.color.mirax_muted))
             setPadding(dp(12), dp(14), dp(12), dp(14))
             background = rounded(R.color.mirax_chip, 12, R.color.mirax_stroke, 1)
-            setOnFocusChangeListener { field, hasFocus ->
-                field.background = rounded(
-                    R.color.mirax_chip,
-                    12,
-                    if (hasFocus) R.color.mirax_accent else R.color.mirax_stroke,
-                    if (hasFocus) 2 else 1,
-                )
-            }
+            setOnFocusChangeListener { field, _ -> restyleField(field as EditText) }
         }
+    }
+
+    /** @return Whether this editor currently shows a validation failure. */
+    private fun EditText.isFieldInvalid(): Boolean = getTag(R.id.field_invalid) == true
+
+    /**
+     * Redraws an editor border from its focus and validation state without touching its text.
+     *
+     * @param field Editor to restyle.
+     */
+    private fun restyleField(field: EditText) {
+        val invalid = field.isFieldInvalid()
+        field.background = if (field.tag == "name" || field.tag == "max-bitrate") {
+            fieldLine(field.hasFocus(), invalid)
+        } else {
+            rounded(
+                R.color.mirax_chip,
+                12,
+                when {
+                    invalid -> R.color.mirax_bad
+                    field.hasFocus() -> R.color.mirax_accent
+                    else -> R.color.mirax_stroke
+                },
+                if (invalid || field.hasFocus()) 2 else 1,
+            )
+        }
+    }
+
+    /**
+     * @param field Editor to mark.
+     * @param invalid Whether the draft currently fails validation.
+     */
+    private fun markFieldInvalid(field: EditText, invalid: Boolean) {
+        field.setTag(R.id.field_invalid, invalid)
+        restyleField(field)
     }
 
     internal fun labeledField(label: String, field: android.widget.EditText): LinearLayout {
@@ -531,7 +568,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         if (modes.size == 1) {
             return modes[0].format()
         }
-        return activity.getString(R.string.custom_summary_many, modes.size, modes[0].format())
+        return activity.getString(R.string.custom_summary_many, modes[0].format(), modes.size - 1)
     }
 
     internal fun modesSummary(snapshot: SessionSnapshot): String {
@@ -571,12 +608,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
 
     /**
      * @param snapshot Initial broadcast name and idle timeout.
-     * @return The broadcast page with inline name validation.
+     * @return The broadcast page with sanitized name entry.
      */
     internal fun buildBroadcast(snapshot: SessionSnapshot): LinearLayout = column().apply {
         addView(pageTitle(activity.getString(R.string.nav_broadcast)).apply { isAccessibilityHeading = true })
         val label = activity.getString(R.string.section_broadcast_name)
-        val feedback = validationLabel()
         addView(section(label).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO })
         addView(EditText(activity).apply {
             tag = "name"
@@ -597,20 +633,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                     val offset = BroadcastNameRules.sanitize(raw.take(caret)).length
                     setText(cleaned)
                     setSelection(offset.coerceAtMost(cleaned.length))
-                    if (hasFocus()) {
-                        feedback.showValidation(activity.getString(R.string.broadcast_name_cleaned), invalid = true)
-                    }
-                } else if (hasFocus()) {
-                    feedback.showValidation(null)
+                    if (hasFocus()) announceForAccessibility(activity.getString(R.string.broadcast_name_cleaned))
                 }
             }
             setOnFocusChangeListener { _, hasFocus ->
                 background = fieldLine(hasFocus)
-                if (!hasFocus) {
-                    feedback.showValidation(null)
-                    if (!activity.navigation.suppressBroadcastNameCommit) {
-                        activity.navigation.render(persistBroadcastName(this))
-                    }
+                if (!hasFocus && !activity.navigation.suppressBroadcastNameCommit) {
+                    activity.navigation.render(persistBroadcastName(this))
                 }
             }
             setOnEditorActionListener { view, actionId, _ ->
@@ -621,7 +650,6 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 true
             }
         })
-        addView(feedback)
         addView(frameLabel(activity.getString(R.string.broadcast_auto_stop), topDp = 28))
         addView(autoStopRow(snapshot.broadcastAutoStopMinutes))
     }
@@ -970,8 +998,9 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         updateSwitch(column, "touch", snapshot.touchEnabled)
         updateSwitch(column, "orientation-lock", snapshot.orientationLockEnabled)
         val field = column.findViewWithTag<EditText>("max-bitrate") ?: return
+        if (field.hasFocus() || field.isFieldInvalid()) return
         val value = StandardVideoModes.maxBitrateKbps(snapshot.maxVideoBitrateBps).toString()
-        if (!field.hasFocus() && field.text?.toString() != value) field.setText(value)
+        if (field.text?.toString() != value) field.setText(value)
     }
 
     /** Distinguishes child panes, choice overlays, and immediate actions. */
@@ -1000,7 +1029,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             setTextColor(activity.getColor(R.color.mirax_on_surface))
         }
         private val detail = TextView(activity).apply {
-            textSize = 14f
+            textSize = 16f
             gravity = Gravity.END
             setTextColor(activity.getColor(R.color.mirax_hint))
         }
@@ -1089,6 +1118,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         setSingleLine(false)
         ellipsize = null
         gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        setPaddingRelative(dp(6), paddingTop, dp(6), paddingBottom)
         background = settingsRowBackground()
         clipRipple(this)
     }
@@ -1132,10 +1162,9 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
 
     /**
      * @param bps Initial bitrate limit in bits per second.
-     * @return The bitrate editor, unit, and inline validation label.
+     * @return The bitrate editor, unit, and validation border state.
      */
     private fun maxBitrateRow(bps: Long): LinearLayout {
-        val feedback = validationLabel().apply { tag = "max-bitrate-feedback" }
         val label = activity.getString(R.string.max_video_bitrate)
         val field = EditText(activity).apply {
             tag = "max-bitrate"
@@ -1147,9 +1176,9 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             inputType = InputType.TYPE_CLASS_NUMBER
             imeOptions = EditorInfo.IME_ACTION_DONE
             contentDescription = label
-            doAfterTextChanged { feedback.showValidation(null) }
-            setOnFocusChangeListener { _, hasFocus ->
-                background = fieldLine(hasFocus)
+            doAfterTextChanged { markFieldInvalid(this, false) }
+            setOnFocusChangeListener { view, hasFocus ->
+                restyleField(view as EditText)
                 if (!hasFocus && !activity.navigation.suppressMaxBitrateCommit) {
                     activity.navigation.render(persistMaxBitrate(this))
                 }
@@ -1183,29 +1212,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 addView(field, fieldParams)
                 addView(unit, unitParams)
             })
-            addView(feedback)
         }
     }
 
-    /** @return A hidden inline label that announces validation changes. */
-    private fun validationLabel(): TextView = hint("").apply {
-        visibility = View.GONE
-        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        (layoutParams as LinearLayout.LayoutParams).topMargin = dp(6)
-    }
-
     /**
-     * @param message Feedback to show, or null to clear it without leaving a gap.
-     * @param invalid Whether to use the error color instead of the adjustment color.
-     */
-    private fun TextView.showValidation(message: String?, invalid: Boolean = false) {
-        setTextColor(activity.getColor(if (invalid) R.color.mirax_bad else R.color.mirax_hint))
-        visibility = if (message == null) View.GONE else View.VISIBLE
-        text = message.orEmpty()
-    }
-
-    /**
-     * Commits a valid bitrate or restores the previous value with validation feedback.
+     * Commits a valid bitrate; an invalid draft stays marked for correction.
      *
      * @param field Bitrate editor holding the draft in kbps.
      * @return The committed snapshot, or the unchanged snapshot on invalid input.
@@ -1213,7 +1224,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     internal fun persistMaxBitrate(field: EditText): SessionSnapshot {
         val kbps = field.text?.toString()?.trim()?.toIntOrNull()
         val session = MiraxApp.instance.session
-        if (kbps != null) session.handle(SessionAction.SetMaxVideoBitrateBps(StandardVideoModes.maxBitrateBpsFromKbps(kbps)))
+        if (kbps == null) {
+            markFieldInvalid(field, true)
+            field.announceForAccessibility(activity.getString(R.string.max_video_bitrate_invalid))
+            return session.snapshot()
+        }
+        markFieldInvalid(field, false)
+        session.handle(SessionAction.SetMaxVideoBitrateBps(StandardVideoModes.maxBitrateBpsFromKbps(kbps)))
         val snapshot = session.snapshot()
         val applied = StandardVideoModes.maxBitrateKbps(snapshot.maxVideoBitrateBps)
         val shown = applied.toString()
@@ -1221,15 +1238,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             field.setText(shown)
             field.setSelection(shown.length)
         }
-        field.rootView.findViewWithTag<TextView>("max-bitrate-feedback")?.showValidation(
-            when {
-                kbps == null -> activity.getString(R.string.max_video_bitrate_invalid)
-                kbps != applied -> activity.getString(R.string.max_video_bitrate_adjusted, applied)
-                else -> null
-            },
-            invalid = kbps == null,
-        )
-        return if (kbps == null) snapshot else SessionHost.commit(activity)
+        if (kbps != applied) {
+            field.announceForAccessibility(activity.getString(R.string.max_video_bitrate_adjusted, applied))
+        }
+        return SessionHost.commit(activity)
     }
 
     /** @param anchor Scale row to refocus after applying or cancelling the choice. */
@@ -1334,19 +1346,17 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         addView(settingsSwitch(R.string.auto_wm_size, "auto-wm", snapshot.autoAddWmSizeOnConnect) {
             SessionAction.SetAutoAddWmSizeOnConnect(it)
         })
-        val feedback = validationLabel()
         val labels = listOf(R.string.custom_width, R.string.custom_height, R.string.custom_refresh).map(activity::getString)
         val inputs = listOf("w", "h", "hz").zip(labels).map { (focusTag, label) ->
             numberField(label).apply {
                 tag = focusTag
-                doAfterTextChanged { feedback.showValidation(null) }
+                doAfterTextChanged { markFieldInvalid(this, false) }
             }
         }
         addView(customFields(labels, inputs), LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = dp(16) })
-        addView(feedback)
-        addView(linkButton(activity.getString(R.string.custom_add)) { addCustomFrom(inputs, feedback) }.apply {
+        addView(linkButton(activity.getString(R.string.custom_add)) { addCustomFrom(inputs) }.apply {
             tag = "custom-add"
             minWidth = dp(48)
             setPaddingRelative(dp(12), 0, dp(12), 0)
@@ -1430,36 +1440,46 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     }
 
     /**
-     * Validates and corrects the mode before submitting it; rejected drafts stay intact.
+     * Validates and corrects the mode before submitting it; rejected drafts stay intact with a red border.
      *
      * @param inputs Editors in width, height, refresh order.
-     * @param feedback Inline label for rejection or adjustment feedback.
      */
-    private fun addCustomFrom(inputs: List<EditText>, feedback: TextView) {
-        val (width, height, refresh) = inputs.map { it.text?.toString()?.trim()?.toIntOrNull()?.takeIf { value -> value > 0 } }
-        val invalid = activity.getString(R.string.custom_invalid)
+    private fun addCustomFrom(inputs: List<EditText>) {
+        val values = inputs.map { it.text?.toString()?.trim()?.toIntOrNull()?.takeIf { value -> value > 0 } }
+        val (width, height, refresh) = values
         if (width == null || height == null || refresh == null) {
-            feedback.showValidation(invalid, invalid = true)
-            inputs[if (width == null) 0 else if (height == null) 1 else 2].requestFocus()
+            inputs.forEachIndexed { index, field -> markFieldInvalid(field, values[index] == null) }
+            val firstInvalid = inputs[values.indexOfFirst { it == null }]
+            firstInvalid.requestFocus()
+            firstInvalid.announceForAccessibility(activity.getString(R.string.custom_invalid))
             return
         }
         val corrected = PreferredModeCorrection.correct(width, height, refresh)
         val session = MiraxApp.instance.session
-        if (corrected == null || corrected in session.snapshot().customModes) {
-            val message = if (corrected == null) invalid else activity.getString(R.string.custom_duplicate)
-            feedback.showValidation(message, invalid = true)
+        if (corrected == null) {
+            inputs.forEach { markFieldInvalid(it, true) }
+            inputs.first().announceForAccessibility(activity.getString(R.string.custom_invalid))
+            return
+        }
+        if (corrected in session.snapshot().customModes) {
+            inputs.forEach { markFieldInvalid(it, true) }
+            inputs.first().announceForAccessibility(activity.getString(R.string.custom_duplicate))
             return
         }
         session.handle(SessionAction.AddCustomMode(width, height, refresh))
         val snapshot = session.snapshot()
         if (corrected !in snapshot.customModes) {
-            feedback.showValidation(invalid, invalid = true)
+            inputs.forEach { markFieldInvalid(it, true) }
+            inputs.first().announceForAccessibility(activity.getString(R.string.custom_invalid))
             return
         }
         persist(session)
-        inputs.forEach { it.setText("") }
+        inputs.forEach {
+            markFieldInvalid(it, false)
+            it.setText("")
+        }
         if (corrected != VideoMode(width, height, refresh)) {
-            feedback.showValidation(activity.getString(R.string.custom_adjusted, corrected.format()))
+            inputs.first().announceForAccessibility(activity.getString(R.string.custom_adjusted, corrected.format()))
         }
         activity.navigation.render(snapshot)
         inputs.first().requestFocus()
@@ -1830,7 +1850,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 } else {
                     settingsRowBackground()
                 }
-                setPaddingRelative(dp(4), dp(8), dp(4), dp(8))
+                setPaddingRelative(dp(6), dp(8), dp(6), dp(8))
                 clipRipple(this)
                 setOnClickListener {
                     if (modesRatio != label) {
@@ -2451,7 +2471,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 title.textSize = 18f
                 title.setTextColor(activity.getColor(R.color.mirax_on_surface))
                 title.compoundDrawablePadding = dp(6)
-                detail.textSize = 14f
+                detail.textSize = 16f
                 detail.setTextColor(activity.getColor(R.color.mirax_hint))
                 detail.setLineSpacing(0f, 1.4f)
                 detail.setPadding(0, dp(6), 0, 0)

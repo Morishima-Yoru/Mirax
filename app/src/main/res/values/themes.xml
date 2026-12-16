@@ -13,6 +13,11 @@
         <item name="android:textColorPrimary">@color/mirax_on_surface</item>
         <item name="android:textColorSecondary">@color/mirax_hint</item>
         <item name="android:windowLightStatusBar">false</item>
+        <item name="materialAlertDialogTheme">@style/ThemeOverlay.Mirax.MaterialAlertDialog</item>
+    </style>
+
+    <style name="ThemeOverlay.Mirax.MaterialAlertDialog" parent="ThemeOverlay.Material3.MaterialAlertDialog">
+        <item name="colorSurfaceContainerHigh">@color/mirax_surface</item>
     </style>
 
     <style name="Theme.Mirax.Picture" parent="Theme.Mirax">

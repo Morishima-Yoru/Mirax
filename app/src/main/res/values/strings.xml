@@ -185,7 +185,7 @@
     <string name="custom_refresh">Refresh rate (Hz)</string>
     <string name="custom_empty">None added</string>
     <string name="custom_list_empty">No custom resolutions yet.</string>
-    <string name="custom_summary_many">%1$d · %2$s</string>
+    <string name="custom_summary_many">%1$s · + %2$d more</string>
     <string name="custom_order">Offer order</string>
     <string name="custom_drag_handle">Drag to reorder</string>
     <string name="custom_up">Up</string>

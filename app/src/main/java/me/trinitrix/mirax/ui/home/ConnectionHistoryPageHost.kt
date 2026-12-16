@@ -527,6 +527,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = settings.dp(48)
+            setPaddingRelative(settings.dp(6), settings.dp(4), settings.dp(6), settings.dp(4))
             val summary = runSummary(run, heading = false)
             contentDescription = summary.contentDescription
             summary.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -600,7 +601,6 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         addView(facts(run.metadata, selected))
         addView(section(R.string.history_configuration))
         addView(facts(run.configuration, selected))
-        addView(section(R.string.history_log))
         addView(historyLogLink(record))
         detailView = DetailView(record, wide, this)
     }
@@ -632,7 +632,11 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         contentDescription = label
         isFocusable = true
         background = settings.settingsRowBackground()
-        setPadding(0, settings.dp(4), 0, settings.dp(4))
+        setPaddingRelative(settings.dp(6), settings.dp(4), settings.dp(6), settings.dp(4))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = settings.dp(16) }
         settings.clipRipple(this)
         setOnClickListener { onClick() }
         addView(TextView(context).apply {
@@ -724,6 +728,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             isFocusable = true
             setTextColor(activity.getColor(R.color.mirax_muted))
             setLineSpacing(0f, 1.45f)
+            setPaddingRelative(settings.dp(6), 0, settings.dp(6), 0)
             background = settings.settingsRowBackground()
             settings.clipRipple(this)
         }

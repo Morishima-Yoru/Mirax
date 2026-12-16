@@ -183,7 +183,7 @@
     <string name="custom_refresh">更新率（Hz）</string>
     <string name="custom_empty">未新增</string>
     <string name="custom_list_empty">尚無自訂解析度。</string>
-    <string name="custom_summary_many">%1$d 項 · %2$s</string>
+    <string name="custom_summary_many">%1$s · + %2$d 項</string>
     <string name="custom_order">提供順序</string>
     <string name="custom_drag_handle">拖曳以調整順序</string>
     <string name="custom_up">上移</string>
