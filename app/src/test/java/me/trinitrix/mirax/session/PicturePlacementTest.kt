@@ -55,7 +55,7 @@ class PicturePlacementTest {
     }
 
     @Test
-    fun actual_isPictureSize_topLeftAligned() {
+    fun actual_centersUnscaledPictureAcrossBothAxes() {
         val rect = PicturePlacement.place(
             pictureWidth = 1812,
             pictureHeight = 2176,
@@ -63,7 +63,24 @@ class PicturePlacementTest {
             panelHeight = 1812,
             scale = PictureScale.ACTUAL,
         )
-        assertThat(rect).isEqualTo(PicturePlacement.Rect(left = 0, top = 0, width = 1812, height = 2176))
+        assertThat(rect).isEqualTo(PicturePlacement.Rect(left = 182, top = -182, width = 1812, height = 2176))
+    }
+
+    @Test
+    fun appliedRect_hittestVisibleIntersection_mapFullRectToPicturePixels() {
+        val rect = PicturePlacement.place(
+            pictureWidth = 1812,
+            pictureHeight = 2176,
+            panelWidth = 2176,
+            panelHeight = 1812,
+            scale = PictureScale.ACTUAL,
+        )
+        assertThat(PictureTouchMap.panelToPicture(182f, 0f, rect, 2176, 1812, 1812, 2176))
+            .isEqualTo(0 to 182)
+        assertThat(PictureTouchMap.panelToPicture(181f, 0f, rect, 2176, 1812, 1812, 2176)).isNull()
+        assertThat(PictureTouchMap.panelToPicture(1994f, 1994f, rect, 2176, 1812, 1812, 2176)).isNull()
+        assertThat(PictureTouchMap.panelToPicture(1993f, 1811f, rect, 2176, 1812, 1812, 2176))
+            .isEqualTo(1811 to 1993)
     }
 
     @Test
@@ -87,6 +104,23 @@ class PicturePlacementTest {
             PicturePlacement.Rect(left = 333, top = 0, width = 1509, height = 1812),
         )
         assertThat(fromPicture).isNotEqualTo(fromPaddedBuffer)
+    }
+
+    @Test
+    fun appliedPixel_rejectsOutside_and_panelCoordSharesAppliedRect() {
+        val rect = PicturePlacement.place(
+            pictureWidth = 1812,
+            pictureHeight = 2176,
+            panelWidth = 2176,
+            panelHeight = 1812,
+            scale = PictureScale.ACTUAL,
+        )
+        assertThat(PictureTouchMap.appliedPixel(182f, 0f, rect, 1812, 2176)).isEqualTo(0 to 182)
+        assertThat(PictureTouchMap.appliedPixel(181f, 0f, rect, 1812, 2176)).isNull()
+        assertThat(PictureTouchMap.appliedPixel(1994f, 1994f, rect, 1812, 2176)).isNull()
+        val back = PictureTouchMap.panelCoord(0, 182, rect, 1812, 2176)
+        assertThat(back.first).isWithin(0.001f).of(182f)
+        assertThat(back.second).isWithin(0.001f).of(0f)
     }
 
     @Test
