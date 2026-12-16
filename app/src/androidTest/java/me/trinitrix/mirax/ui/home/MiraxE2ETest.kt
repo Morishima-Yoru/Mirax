@@ -43,7 +43,6 @@ import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.UiSelector
-import androidx.test.uiautomator.Until
 import java.io.Closeable
 import java.lang.reflect.Field
 import java.util.concurrent.CountDownLatch
@@ -248,10 +247,17 @@ class MiraxE2ETest {
                 if (hasWaitBudget(startTime, timeout) && it.scroll(direction, 0.6f)) moved = true
             }
             if (!hasWaitBudget(startTime, timeout)) break
-            if (!moved) {
-                direction = if (direction == Direction.DOWN) Direction.UP else Direction.DOWN
+            if (!moved) direction = if (direction == Direction.DOWN) Direction.UP else Direction.DOWN
+            if (scrolls.isEmpty()) {
                 Thread.sleep(100)
+                continue
             }
+            // A settling ScrollView can consume the next tap even when its last scroll returned false.
+            val automation = InstrumentationRegistry.getInstrumentation()
+                .getUiAutomation(Configurator.getInstance().uiAutomationFlags)
+            val remaining = timeout - (SystemClock.elapsedRealtime() - startTime)
+            if (remaining <= 0L) break
+            checkNotNull(automation).waitForIdle(750L, remaining)
         }
         throw AssertionError("Clickable page control not found within ${timeout}ms")
     }
@@ -2844,9 +2850,7 @@ class MiraxE2ETest {
 
         /** Uses the existing drawer controls and proves opening resets confirmation. @param target Destination. @param title Localized card resource. @param origin Home origin. */
         fun drawerRoute(target: StandbyDestination, title: Int, origin: StandbyDestination) {
-            // openDrawer() now dismisses shizuku itself (~6s when the dialog is present),
-            // which would burn the 5s step budget. Open outside the step, then step only
-            // the card click + seal (budget measures product time, not dialog time).
+            // The five-second route budget starts with the drawer already open.
             openDrawer()
             step(target, origin) { start ->
                 val opened = reading(start)
@@ -2855,9 +2859,6 @@ class MiraxE2ETest {
                     opened.drawerVisible && !opened.rootPending && opened.rootSince == null, Matchers.equalTo(true))
                 val label = currentText(title)
                 within(start)
-                // Single 5s card wait: the retry helper's second 5s pass always exceeds
-                // the step budget on a genuine miss, turning "card not found" into a
-                // budget timeout. openDrawer() already cleared the dialog up-front.
                 val card = waitForDrawerCard(label, 5000)
                 within(start)
                 card.click()
@@ -3387,11 +3388,10 @@ class MiraxE2ETest {
     internal fun launchApp() {
         /**
          * Waits for the existing Home handoff on an unlocked device.
-         * @param previousLaunchError Failure from the previous attempt, if any.
          * @return Unspent standby wait budget.
          */
         @Suppress("DEPRECATION")
-        fun awaitPreLaunchQuiescence(previousLaunchError: Throwable?): Long {
+        fun awaitPreLaunchQuiescence(): Long {
             val startTime = SystemClock.elapsedRealtime()
             val keyguard = context.getSystemService(android.app.KeyguardManager::class.java)
             val launcher = device.launcherPackageName
@@ -3447,80 +3447,47 @@ class MiraxE2ETest {
                     "stages=[${stages ?: "not-observed"}] focus=$focus launcher=$launcher " +
                     "keyguardLocked=${keyguardLocked ?: "not-observed"}",
                 mainDeadline,
-            ).apply {
-                previousLaunchError?.let { addSuppressed(it) }
-            }
+            )
         }
 
-        fun start() {
-            dismissShizukuPopup()
-            val intent = Intent(context, MainActivity::class.java).addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK,
-            )
+        val standbyTimeoutMs = awaitPreLaunchQuiescence()
+        requireNoShizukuUi()
+        val intent = Intent(context, MainActivity::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK,
+        )
+        try {
+            InstrumentationRegistry.getInstrumentation().startActivitySync(intent)
+            waitForStandby(standbyTimeoutMs)
+            requireNoShizukuUi()
+        } catch (error: Throwable) {
             try {
-                InstrumentationRegistry.getInstrumentation().startActivitySync(intent)
-            } catch (launchError: RuntimeException) {
-                // Cold launch races the shizuku popup: startActivitySync times out while
-                // the dialog owns the main thread. Dismiss, then launch once more.
-                dismissShizukuPopup()
-                InstrumentationRegistry.getInstrumentation().startActivitySync(intent)
-            }
-        }
-        // With the prod once-flag only the first cold launch in the process can pop the
-        // dialog; retry the whole start+wait cycle 3x so a late popup never kills the test.
-        var lastError: Throwable? = null
-        repeat(3) {
-            val standbyTimeoutMs = awaitPreLaunchQuiescence(lastError)
-            try {
-                start()
-                waitForStandby(standbyTimeoutMs)
-                return
-            } catch (error: Throwable) {
-                lastError?.let { error.addSuppressed(it) }
-                lastError = error
-                device.waitForIdle(10_000)
-                dismissShizukuPopup()
-                // Batch flake: no-resumed-activity with stages STOPPED/DESTROYED.
-                // CLEAR_TASK start cannot revive it. Finish dead activities gracefully
-                // (am force-stop aborts instrumentation with "Process crashed").
                 clearDeadTargetActivities()
-                waitForTargetDestroyed(error)
-                waitForTargetStopped()
+                waitForTargetDestroyed()
+            } catch (cleanup: Throwable) {
+                if (cleanup is InterruptedException) Thread.currentThread().interrupt()
+                if (cleanup !== error) error.addSuppressed(cleanup)
             }
+            throw error
         }
-        throw lastError ?: AssertionError("launchApp failed without an error")
     }
 
-    /**
-     * Dismisses the Shizuku authorization popup without granting.
-     * Cold launch replays onOpenApp, which re-requests Shizuku and stalls the main thread.
-     */
-    private fun dismissShizukuPopup() {
-        try {
-            // Instant check: device.wait() costs 1s when absent and burns step budgets;
-            // periodic callers re-poll, so a slightly-late popup is caught next pass.
-            if (device.findObject(By.pkg("moe.shizuku.privileged.api")) == null) return
-            device.waitForIdle(3_000)
-            for (attempt in 1..3) {
-                if (device.wait(Until.gone(By.pkg("moe.shizuku.privileged.api")), 500L)) return
-                device.findObject(By.pkg("moe.shizuku.privileged.api").text("Deny"))?.click(2_000L)
-                device.waitForIdle(2_000)
-            }
-        } catch (_: StaleObjectException) {
-            // Popup already gone; launch proceeds.
+    /** Permission prompts belong to the attributed setup step, never to navigation tests. */
+    private fun requireNoShizukuUi() {
+        check(!device.hasObject(By.pkg("moe.shizuku.privileged.api"))) {
+            "Unexpected Shizuku UI during Mirax navigation"
         }
     }
 
     /** Opens the native standby handle or the existing inner-page menu. */
     internal fun openDrawer() {
-        dismissShizukuPopup()
+        requireNoShizukuUi()
         var standby: StandbyControls? = null
         InstrumentationRegistry.getInstrumentation().runOnMainSync { standby = inspectStandby() }
         val selector = standby?.let { By.pkg(packageName).desc(it.menuDescription) }
             ?: By.pkg(packageName).res("$packageName:id/menuButton")
         waitForControl(selector, 5000).click()
         waitForObject(By.pkg(packageName).res("$packageName:id/drawerBody"), 5000)
-        dismissShizukuPopup()
+        requireNoShizukuUi()
         device.waitForIdle(500)
     }
 
@@ -3548,7 +3515,8 @@ class MiraxE2ETest {
             val selector = By.pkg(packageName).clazz(RadioButton::class.java.name)
                 .descContains(currentText(option.descriptionRes))
             waitForPageControl(selector).click()
-            waitForPageControl(selector.checked(true))
+            // The panel temporarily restores its prior selection during persistence. Do not scroll it away.
+            waitForControl(selector.checked(true), 5000)
             waitForControl(By.pkg(packageName).res("$packageName:id/startBack"), 5000).click()
         }
 
@@ -3681,11 +3649,8 @@ class MiraxE2ETest {
         }
     }
 
-    /**
-     * Waits for lingering target activities to reach DESTROYED before the next launch.
-     * @param launchError Original failure to retain if cleanup times out.
-     */
-    private fun waitForTargetDestroyed(launchError: Throwable) {
+    /** Waits for the target activities to reach DESTROYED after a failed launch. */
+    private fun waitForTargetDestroyed() {
         val startTime = SystemClock.elapsedRealtime()
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         while (hasWaitBudget(startTime, launchTimeoutMs)) {
@@ -3702,7 +3667,7 @@ class MiraxE2ETest {
             if (!hasWaitBudget(startTime, launchTimeoutMs)) break
             Thread.sleep(100)
         }
-        throw AssertionError("Target MainActivity did not reach DESTROYED within ${launchTimeoutMs}ms", launchError)
+        throw AssertionError("Target MainActivity did not reach DESTROYED within ${launchTimeoutMs}ms")
     }
 
     /** Waits until the target activity has unbound its pending language submission. */
