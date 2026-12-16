@@ -171,7 +171,7 @@
     <string name="section_touch">啟用觸控</string>
     <string name="settings_info">%1$s說明</string>
     <string name="custom_resolution">自訂解析度</string>
-    <string name="custom_help">開啟「優先使用目前螢幕尺寸」且可取得尺寸時，會以此為首選，否則使用自訂清單的第一項。實際模式由 Windows 選擇。</string>
+    <string name="custom_help">開啟「優先使用目前螢幕尺寸」且可取得尺寸時，會以此為首選，否則使用自訂清單的第一項。實際模式由 Windows 選擇。\n\n投放電腦需使用 Windows 11 24H2（26100.9278 起）、25H2（26200.9278 起）、26H1（28000.2804 起）或更新版本。</string>
     <string name="custom_invalid">寬度、高度及更新率須為正整數。</string>
     <string name="custom_duplicate">清單已有相同的解析度與更新率。</string>
     <string name="custom_adjusted">已調整並新增 %1$s。</string>

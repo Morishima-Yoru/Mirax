@@ -21,6 +21,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.children
 import androidx.core.view.doOnPreDraw
 import androidx.core.view.isVisible
 import me.trinitrix.mirax.MiraxApp
@@ -420,15 +421,17 @@ internal class MainNavigationController(private val activity: MainActivity) {
         val snapshot = MiraxApp.instance.session.snapshot()
         render(snapshot)
         activity.standby.syncStandbyForeground(snapshot)
-        // A parked root is outside split, so split isolation cannot hand off its focus.
-        if (rootOwnedFocus && drawerOpen && activity.standby.mediaEditor == null && binding.drawer.isVisible &&
-            binding.drawer.hasWindowFocus()
-        ) {
-            binding.drawerClose.isFocusableInTouchMode = true
-            if (!binding.drawerClose.requestFocus()) {
-                Log.w("MainActivity", "Drawer opening did not accept parked-root focus")
-            }
+        if ((rootOwnedFocus || previousSplitFocus != null) && drawerOpen && binding.drawer.hasWindowFocus()) {
+            focusDrawerItem()
         }
+    }
+
+    /** Give keyboard focus to the active destination, or the first entry for an unlisted page. */
+    private fun focusDrawerItem() {
+        if (!binding.drawer.isVisible || activity.standby.mediaEditor != null) return
+        val items = binding.drawerBody.children.filter { it.isClickable && it.isEnabled }
+        val target = items.firstOrNull { it.isSelected } ?: items.firstOrNull() ?: return
+        if (!target.requestFocusFromTouch()) Log.w("MainActivity", "Drawer item did not accept focus")
     }
 
     internal fun closeDrawer() {
@@ -763,7 +766,7 @@ internal class MainNavigationController(private val activity: MainActivity) {
             // The parking root must not become a focus stop outside the active drawer/editor.
             binding.root.isFocusable = false
             backgroundFocus?.clearFocus()
-            if (backgroundFocus != null && activity.standby.mediaEditor == null) binding.drawerClose.requestFocus()
+            if (backgroundFocus != null) focusDrawerItem()
         } else {
             splitAccessibility?.let { split.importantForAccessibility = it }
             splitDescendantFocus?.let { split.descendantFocusability = it }

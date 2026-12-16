@@ -241,8 +241,9 @@ class PreventGestureExitSettingsDeviceTest {
                     }
                     check(currentSwitch.isShown) { "prevent-gesture-exit switch is not shown after toggle on" }
                     assertThat(currentSwitch.isChecked).isTrue()
-                    assertThat(visibleGestureStatus(activity))
-                        .isEqualTo(activity.getString(R.string.status_prevent_gesture_exit_not_projecting))
+                    assertThat(visibleGestureStatus(activity)).isEmpty()
+                    val help = checkNotNull(activity.window.decorView.findViewWithTag<View>("gesture-help"))
+                    check(help.isShown && help.isClickable) { "Prevent Gesture Exit help must remain available" }
                 }
             }
 
@@ -271,8 +272,7 @@ class PreventGestureExitSettingsDeviceTest {
                     }
                     check(currentSwitch.isShown) { "prevent-gesture-exit switch is not shown after recreate" }
                     assertThat(currentSwitch.isChecked).isTrue()
-                    assertThat(visibleGestureStatus(activity))
-                        .isEqualTo(activity.getString(R.string.status_prevent_gesture_exit_not_projecting))
+                    assertThat(visibleGestureStatus(activity)).isEmpty()
 
                     checkWorkAdmission("Toggle Prevent Gesture Exit off")
                     currentSwitch.performClick()
@@ -403,7 +403,7 @@ class PreventGestureExitSettingsDeviceTest {
         }
     }
 
-    /** @param activity Control page host. @return Visible runtime status, or empty when hidden. */
+    /** @param activity Control page host. @return Status text, or empty when absent or hidden. */
     private fun visibleGestureStatus(activity: MainActivity): String =
         activity.window.decorView.findViewWithTag<TextView>(TAG_PREVENT_GESTURE_EXIT_STATUS)
             ?.takeIf { it.isShown }?.text?.toString().orEmpty()

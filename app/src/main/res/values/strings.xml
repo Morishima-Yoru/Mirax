@@ -173,7 +173,7 @@
     <string name="section_touch">Enable touch</string>
     <string name="settings_info">About %1$s</string>
     <string name="custom_resolution">Custom resolutions</string>
-    <string name="custom_help">When preferred and available, the current screen size is offered first. Otherwise the first custom resolution is preferred. Windows chooses the actual mode.</string>
+    <string name="custom_help">When preferred and available, the current screen size is offered first. Otherwise the first custom resolution is preferred. Windows chooses the actual mode.\n\nThe sending PC needs Windows 11 24H2 (26100.9278+), 25H2 (26200.9278+), 26H1 (28000.2804+), or a later release.</string>
     <string name="custom_invalid">Enter a positive whole number for width, height and refresh rate.</string>
     <string name="custom_duplicate">This resolution and refresh rate are already on the list.</string>
     <string name="custom_adjusted">Adjusted and added %1$s.</string>

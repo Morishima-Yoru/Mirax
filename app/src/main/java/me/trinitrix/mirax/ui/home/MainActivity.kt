@@ -4,6 +4,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
 import android.util.Size
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.widget.EditText
@@ -60,6 +61,18 @@ class MainActivity : AppCompatActivity() {
     internal fun isCurrentInstance(): Boolean = instance === this
     internal fun superDispatchTouchEvent(ev: MotionEvent): Boolean = super.dispatchTouchEvent(ev)
 
+    /**
+     * @param event Hardware key input for the active window.
+     * @return True when Escape dismisses the drawer, otherwise the normal dispatch result.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && navigation.drawerOpen && standby.mediaEditor == null) {
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) navigation.closeDrawer()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (standby.mediaEditor == null && navigation.onDrawerSwipe(ev)) {
             return true
@@ -107,7 +120,6 @@ class MainActivity : AppCompatActivity() {
         binding.menuButton.setOnClickListener { navigation.openDrawer() }
         navigation.onStartBack()
         navigation.onEndBack()
-        binding.drawerClose.setOnClickListener { navigation.closeDrawer() }
         binding.drawerScrim.setOnClickListener { navigation.closeDrawer() }
         onBackPressedDispatcher.addCallback(
             this,

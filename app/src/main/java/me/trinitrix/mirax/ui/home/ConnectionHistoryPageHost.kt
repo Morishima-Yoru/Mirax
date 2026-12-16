@@ -6,6 +6,8 @@ import android.os.Bundle
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.TypefaceSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -238,7 +240,6 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             else -> R.string.history_empty
         }
         column.addView(settings.hint(text(message)).apply {
-            textSize = 14f
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(8)
         })
         val activeKey = resolved?.key
@@ -247,11 +248,10 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
                 val key = runKeys[index]
                 val header = HistoryHeader(run, key, wide, key == activeKey)
                 put(key, header)
-                column.addView(vertical().apply { addView(header) })
-                column.addView(View(activity).apply {
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    setBackgroundColor(activity.getColor(R.color.mirax_stroke))
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, settings.dp(1)))
+                column.addView(compactFrame(4).apply { addView(header) }, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = settings.dp(4) })
             }
         }
         queueRestore(RestoreScope.BOTH)
@@ -273,8 +273,10 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             settings.enclosingScroll(shown.body)?.parent === host
         ) return
         val column = settings.column()
-        column.addView(runSummary(record.run, heading = true))
-        column.addView(buildDetail(record, selected))
+        column.addView(compactFrame().apply {
+            addView(runSummary(record.run, heading = true))
+            addView(buildDetail(record, selected))
+        })
         host.removeAllViews()
         host.addView(settings.scroll(column))
         queueRestore(RestoreScope.DETAIL)
@@ -570,13 +572,12 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         return vertical().apply {
             if (!heading) contentDescription = "$host, $date, $result"
             addView(factText(host).apply {
-                textSize = if (heading) 22f else 16f
+                textSize = if (heading) 22f else 17f
                 typeface = settings.weight(650)
                 setLineSpacing(0f, 1f)
                 isAccessibilityHeading = heading
             })
             addView(factText("", R.color.mirax_hint).apply {
-                textSize = 13f
                 setLineSpacing(0f, 1f)
                 text = SpannableStringBuilder().append(date).append("  ·  ").apply {
                     val start = length
@@ -585,6 +586,8 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
                         ForegroundColorSpan(activity.getColor(if (run.succeeded) R.color.mirax_link else R.color.mirax_bad)),
                         start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
+                    setSpan(TypefaceSpan(settings.weight(700)), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    setSpan(RelativeSizeSpan(13f / 14f), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
             })
         }
@@ -597,17 +600,23 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
      */
     private fun buildDetail(record: ResolvedRun, selected: HistorySelection): LinearLayout = vertical().apply {
         val run = record.run
-        setPadding(0, 0, 0, settings.dp(8))
+        val inset = if (wide) 0 else settings.dp(8)
+        setPaddingRelative(inset, 0, inset, settings.dp(8))
         addView(section(R.string.history_metadata))
         addView(facts(run.metadata, selected))
         addView(section(R.string.history_configuration))
         addView(facts(run.configuration, selected))
-        addView(section(R.string.history_log))
-        addView(settings.hint(text(R.string.history_log_hint)).apply {
-            textSize = 13f
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(4)
-        })
-        addView(historyLogScroller(run.log.ifBlank { text(R.string.fact_none) }))
+        addView(compactFrame().apply {
+            addView(section(R.string.history_log, topDp = 0))
+            addView(settings.hint(text(R.string.history_log_hint)).apply {
+                textSize = 13f
+                (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(4)
+            })
+            addView(historyLogScroller(run.log.ifBlank { text(R.string.fact_none) }))
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = settings.dp(4) })
         detailView = DetailView(record, wide, this)
     }
 
@@ -658,7 +667,8 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             gravity = Gravity.CENTER_VERTICAL
             textSize = 14f
             isFocusable = true
-            setTextColor(activity.getColor(R.color.mirax_link))
+            setTextColor(activity.getColor(R.color.mirax_muted))
+            setLineSpacing(0f, 1.45f)
             background = settings.settingsRowBackground()
             settings.clipRipple(this)
         }
@@ -705,13 +715,20 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         }.apply {
             tag = TERMINAL_TAG
             isNestedScrollingEnabled = true
-            background = settings.rounded(R.color.mirax_surface, 8, R.color.mirax_stroke)
             addView(settings.logText(content).apply {
                 minHeight = settings.dp(48)
                 setHorizontallyScrolling(false)
-                setPaddingRelative(settings.dp(8), settings.dp(6), settings.dp(8), settings.dp(6))
             }, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
+    }
+
+    /**
+     * @param insetDp Padding for the compact history layout.
+     * @return The native Mirax frame surface with compact insets.
+     */
+    private fun compactFrame(insetDp: Int = 8): LinearLayout = settings.framed().apply {
+        val inset = settings.dp(insetDp)
+        setPadding(inset, inset, inset, inset)
     }
 
     /** @return An unframed vertical content group. */
@@ -719,9 +736,10 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
 
     /**
      * @param res Title string resource.
+     * @param topDp Space before the heading in dp.
      * @return Detail section heading with compact margins.
      */
-    private fun section(res: Int): TextView = settings.frameLabel(text(res), topDp = 12).apply {
+    private fun section(res: Int, topDp: Int = 12): TextView = settings.frameLabel(text(res), topDp).apply {
         isAccessibilityHeading = true
         (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(4)
     }
@@ -735,7 +753,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         text = value
         textSize = 14f
         setTextColor(activity.getColor(color))
-        setLineSpacing(0f, 1.25f)
+        setLineSpacing(0f, 1.45f)
     }
 
     /**

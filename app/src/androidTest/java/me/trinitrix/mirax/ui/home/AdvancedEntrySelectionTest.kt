@@ -7,7 +7,11 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.click
-import androidx.test.espresso.matcher.RootMatchers.isPlatformPopup
+import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
+import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.matcher.RootMatchers.isDialog
+import androidx.test.espresso.matcher.ViewMatchers.isChecked
+import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
@@ -40,7 +44,7 @@ class AdvancedEntrySelectionTest {
         }
     }
 
-    /** Choosing either popup option updates the trigger and persists the selection. */
+    /** Verifies the preselected shortcut survives cancellation and either choice persists. */
     @Test
     fun controlEntrySelection_persistsBothOptions() {
         val app = ApplicationProvider.getApplicationContext<MiraxApp>()
@@ -55,14 +59,31 @@ class AdvancedEntrySelectionTest {
                 matches.single { it.contentDescription.toString() == label && it.isClickable }.performClick()
             }
 
-            /** Selects the popup option labeled by [optionRes] and checks its summary and persisted [expected] entry. */
-            fun select(optionRes: Int, expected: ControlPanelEntry) {
+            /**
+             * Opens the shortcut dialog from its settings row.
+             * @param option Entry to locate in the dialog.
+             * @return The localized option label.
+             */
+            fun openDialog(option: ControlPanelEntry): String {
+                val optionRes = when (option) {
+                    ControlPanelEntry.FLOATING_BUTTON -> R.string.control_panel_entry_button
+                    ControlPanelEntry.VOLUME_KEYS -> R.string.control_panel_entry_volume
+                }
                 lateinit var label: String
                 scenario.onActivity { activity ->
                     label = activity.getString(optionRes)
                     assertThat(entryTrigger(activity).performClick()).isTrue()
                 }
-                onView(withText(label)).inRoot(isPlatformPopup()).perform(click())
+                return label
+            }
+
+            /**
+             * Verifies the live selection, saved preference, and visible summary agree.
+             * @param expected Expected shortcut entry.
+             * @param label Localized label of that entry.
+             */
+            fun assertSelection(expected: ControlPanelEntry, label: String) {
+                assertThat(app.session.snapshot().controlPanelEntry).isEqualTo(expected)
                 assertThat(SessionPreferences.load(app).controlPanelEntry).isEqualTo(expected)
                 scenario.onActivity { activity ->
                     val trigger = entryTrigger(activity)
@@ -73,8 +94,18 @@ class AdvancedEntrySelectionTest {
                 }
             }
 
-            select(R.string.control_panel_entry_volume, ControlPanelEntry.VOLUME_KEYS)
-            select(R.string.control_panel_entry_button, ControlPanelEntry.FLOATING_BUTTON)
+            val originalLabel = openDialog(original)
+            onView(withText(originalLabel)).inRoot(isDialog()).check(matches(isChecked()))
+            val cancel = withId(android.R.id.button2)
+            onView(cancel).inRoot(isDialog()).perform(click())
+            onView(cancel).check(doesNotExist())
+            assertSelection(original, originalLabel)
+
+            for (option in ControlPanelEntry.entries.filterNot { it == original } + original) {
+                val label = openDialog(option)
+                onView(withText(label)).inRoot(isDialog()).perform(click())
+                assertSelection(option, label)
+            }
         } finally {
             scenario.close()
             androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().runOnMainSync {
@@ -83,7 +114,7 @@ class AdvancedEntrySelectionTest {
         }
     }
 
-    /** @param activity Control page host. @return The current dropdown trigger. */
+    /** @param activity Control page host. @return The row that opens the shortcut dialog. */
     private fun entryTrigger(activity: MainActivity): View =
         checkNotNull(activity.window.decorView.findViewWithTag<View>("control-panel-entry"))
 }
