@@ -20,6 +20,14 @@ class StandbyNavigationTest {
     }
 
     @Test
+    fun restoringFormerScalePage_keepsThePicturePageAndHome_notASecondScreen() {
+        val restored = StandbyNavigationState.restore("SCALE", "DASHBOARD")
+        assertThat(restored.current).isEqualTo(Page.PICTURE)
+        assertThat(restored.panes(600).end).isNull()
+        assertThat(restored.stepUp()).isEqualTo(StandbyNavigationState().openHome(Page.DASHBOARD))
+    }
+
+    @Test
     fun wideSettingsAndHistory_reserveHalfBeforeOpeningDetails_notHomesOrAbout() {
         for (page in listOf(Page.PICTURE, Page.HISTORY, Page.GENERAL, Page.ADVANCED)) {
             val state = StandbyNavigationState(page)

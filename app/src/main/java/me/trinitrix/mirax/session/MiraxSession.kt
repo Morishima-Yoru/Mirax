@@ -353,6 +353,9 @@ class MiraxSession(
             preferredModeText = caps.preferredMode?.format().orEmpty(),
             canUseThisScreen = canRead,
             standardModes = standardRows,
+            hiddenCheckedModeCount = if (caps.maxVideoBitrateBps == StandardVideoModes.BITRATE_CAP_BPS) 0 else {
+                StandardVideoModes.catalog().count { it in caps.checkedStandardModes } - standardRows.count { it.checked }
+            },
             microsoftModes = MicrosoftVideoModes.catalog().map { mode ->
                 StandardModeRow(mode = mode, checked = mode in caps.checkedStandardModes)
             },

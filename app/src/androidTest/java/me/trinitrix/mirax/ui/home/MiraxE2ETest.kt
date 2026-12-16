@@ -1113,8 +1113,20 @@ class MiraxE2ETest {
             settingsBackTo(StandbyDestination.PICTURE, width)
             nestedRoute(StandbyDestination.MODES, R.string.standard_modes_label)
             settingsBackTo(StandbyDestination.PICTURE)
-            nestedRoute(StandbyDestination.SCALE, R.string.settings_scale_title)
-            settingsBackTo(StandbyDestination.PICTURE)
+            step(StandbyDestination.PICTURE, StandbyDestination.DASHBOARD) { start ->
+                val label = currentText(R.string.settings_scale_title)
+                val option = currentText(R.string.scale_proportional)
+                within(start)
+                val control = waitForPageControl(By.pkg(packageName).descContains(label))
+                within(start)
+                control.click()
+                within(start)
+                waitForObject(By.pkg(packageName).text(option).checkable(true), 5000)
+                within(start)
+                val accepted = device.pressKeyCode(KeyEvent.KEYCODE_BACK)
+                within(start)
+                assertThat("CHECK4_BACK Scale dialog Back injection", accepted, Matchers.equalTo(true))
+            }
             settingsBackTo(StandbyDestination.DASHBOARD)
         }
     }
@@ -2799,16 +2811,11 @@ class MiraxE2ETest {
                     waitForPageText(R.string.settings_language_title)
                 }
                 StandbyDestination.PICTURE -> waitForPageText(R.string.nav_picture)
-                StandbyDestination.CUSTOM -> waitForPageText(R.string.custom_resolution_body)
+                StandbyDestination.CUSTOM -> waitForPageText(R.string.custom_resolution)
                 StandbyDestination.MODES -> {
                     waitForPageTag("modes")
                     within(start)
                     waitForPageText(R.string.standard_modes_label)
-                }
-                StandbyDestination.SCALE -> {
-                    waitForPageTag("scale")
-                    within(start)
-                    waitForPageText(R.string.settings_scale_title)
                 }
                 StandbyDestination.ADVANCED -> waitForPageText(R.string.nav_advanced)
                 StandbyDestination.ABOUT -> waitForPageText(R.string.nav_about)

@@ -82,6 +82,8 @@ internal class MainNavigationController(private val activity: MainActivity) {
     internal var suppressMaxBitrateCommit: Boolean = false
 
     private val pageScroll = Bundle()
+    private val customDraft = Bundle()
+    private var restoredFocus: String? = null
     private var lastWidthDp = 0
 
     /** @param outState Only transient UI anchors, never the settings or log payload. */
@@ -91,6 +93,8 @@ internal class MainNavigationController(private val activity: MainActivity) {
         outState.putString(MainActivity.STATE_PAGE, page.name)
         outState.putString(MainActivity.STATE_HOME, homeOrigin.name)
         outState.putBundle("pageScroll", Bundle(pageScroll))
+        outState.putString("pageFocus", binding.split.findFocus()?.tag as? String)
+        if (page == Page.CUSTOM) outState.putBundle("customDraft", readCustomDraft())
         outState.putString("modesRatio", activity.settings.modesRatio)
         activity.settings.modesSize?.let { (width, height) ->
             outState.putInt("modeWidth", width)
@@ -101,23 +105,16 @@ internal class MainNavigationController(private val activity: MainActivity) {
     /** @param savedInstanceState Previously saved navigation and page positions. */
     internal fun restoreState(savedInstanceState: Bundle?) {
         savedInstanceState?.getBundle("pageScroll")?.let(pageScroll::putAll)
+        restoredFocus = savedInstanceState?.getString("pageFocus")
+        savedInstanceState?.getBundle("customDraft")?.let(customDraft::putAll)
         savedInstanceState?.getString("modesRatio")?.let { activity.settings.modesRatio = it }
         if (savedInstanceState?.containsKey("modeWidth") == true) {
             activity.settings.modesSize = savedInstanceState.getInt("modeWidth") to savedInstanceState.getInt("modeHeight")
         }
-        val restoredPage = savedInstanceState?.getString(MainActivity.STATE_PAGE)?.let { name ->
-            StandbyDestination.entries.firstOrNull { it.name == name }
-        } ?: StandbyDestination.STANDBY
-        val restoredOrigin = savedInstanceState?.getString(MainActivity.STATE_HOME)?.let { name ->
-            StandbyDestination.entries.firstOrNull { it.name == name }
-        }?.takeIf { it == StandbyDestination.STANDBY || it == StandbyDestination.DASHBOARD }
-            ?: if (restoredPage == StandbyDestination.DASHBOARD) StandbyDestination.DASHBOARD else StandbyDestination.STANDBY
-
-        navState = if (restoredPage == StandbyDestination.STANDBY || restoredPage == StandbyDestination.DASHBOARD) {
-            StandbyNavigationState(restoredPage, restoredPage)
-        } else {
-            StandbyNavigationState(restoredPage, restoredOrigin)
-        }
+        navState = StandbyNavigationState.restore(
+            savedInstanceState?.getString(MainActivity.STATE_PAGE),
+            savedInstanceState?.getString(MainActivity.STATE_HOME),
+        )
     }
 
     /**
@@ -432,6 +429,9 @@ internal class MainNavigationController(private val activity: MainActivity) {
         }
         val widthDp = availableWidthDp()
         val (startPage, endPage, reserveEnd) = navState.panes(widthDp)
+        val moving = (shownEnd ?: shownStart) == page && shownStart != startPage
+        val movingFocus = if (moving) binding.split.findFocus()?.tag else restoredFocus
+        if (moving && page == Page.CUSTOM) customDraft.putAll(readCustomDraft())
         val focusedHost = when {
             hostHasFocus(binding.pageStart) -> binding.pageStart
             hostHasFocus(binding.pageEnd) -> binding.pageEnd
@@ -498,6 +498,8 @@ internal class MainNavigationController(private val activity: MainActivity) {
             }
             anchor?.let { restoreFocus(it) }
         }
+        if (movingFocus != null) binding.split.findViewWithTag<View>(movingFocus)?.let(::restoreFocus)
+        restoredFocus = null
         shownStart = startPage
         shownEnd = endPage
         activity.settings.renderDrawer(snapshot)
@@ -590,6 +592,14 @@ internal class MainNavigationController(private val activity: MainActivity) {
                 .setDuration(duration)
                 .setInterpolator(motionInterpolator)
                 .start()
+        }
+    }
+
+    /** @return Unsubmitted resolution fields for a pane move or recreation. */
+    private fun readCustomDraft(): Bundle = Bundle().apply {
+        for (key in listOf("w", "h", "hz")) {
+            val field = binding.split.findViewWithTag<EditText>(key) ?: continue
+            putString(key, field.text.toString())
         }
     }
 
@@ -877,15 +887,15 @@ internal class MainNavigationController(private val activity: MainActivity) {
         return when (target) {
             Page.STANDBY -> "standby"
             Page.DASHBOARD -> "${snapshot.phase}|${snapshot.advertisingEnabled}|${snapshot.connectionRuns.size}"
-            Page.PICTURE -> "${activity.settings.customSummary(snapshot)}|${activity.settings.modesSummary(snapshot)}|${activity.settings.scaleLabel(snapshot.pictureScale)}|${snapshot.touchEnabled}|${snapshot.orientationLockEnabled}|${snapshot.maxVideoBitrateBps}"
-            Page.CUSTOM -> "${snapshot.autoAddWmSizeOnConnect}|${snapshot.customModes.joinToString { it.format() }}"
+            // Keep drafts, IME and focus while the sibling page updates these values.
+            Page.PICTURE, Page.CUSTOM -> target.name
             Page.GENERAL -> "${snapshot.displayNameOverride}|${activity.settings.ballOn(snapshot)}|${snapshot.languagePreference}"
             Page.MODES, Page.RATES -> {
                 val size = activity.settings.modesSize.takeIf { page == Page.RATES }
-                "${activity.settings.modesRatio}|$size|" + (snapshot.standardModes + snapshot.microsoftModes)
+                "${activity.settings.modesRatio}|$size|${snapshot.hiddenCheckedModeCount}|" +
+                    (snapshot.standardModes + snapshot.microsoftModes)
                     .joinToString { "${it.mode.format()}=${it.checked}" }
             }
-            Page.SCALE -> snapshot.pictureScale.name
             Page.LANGUAGE -> snapshot.languagePreference.name
             Page.ADVANCED -> "${snapshot.showDebugMessages}|${snapshot.cameraCutoutAffectsLayout}|${snapshot.broadcastAutoStopMinutes}|${snapshot.controlPanelEntry}|${snapshot.preventGestureExit}|${activity.settings.preventGestureExitStatusSignature(snapshot)}"
             Page.HISTORY -> activity.history.historyRunKey(snapshot)
@@ -913,10 +923,14 @@ internal class MainNavigationController(private val activity: MainActivity) {
             Page.GENERAL -> activity.settings.buildGeneral(snapshot)
             Page.LANGUAGE -> activity.settings.buildLanguage(snapshot)
             Page.PICTURE -> activity.settings.buildPicture(snapshot)
-            Page.CUSTOM -> activity.settings.buildCustom(snapshot)
+            Page.CUSTOM -> activity.settings.buildCustom(snapshot).apply {
+                for (key in customDraft.keySet()) {
+                    findViewWithTag<EditText>(key)?.setText(customDraft.getString(key))
+                }
+                customDraft.clear()
+            }
             Page.MODES -> activity.settings.buildModes(snapshot)
             Page.RATES -> activity.settings.buildRates(snapshot)
-            Page.SCALE -> activity.settings.buildScale(snapshot)
             Page.ADVANCED -> activity.settings.buildAdvanced(snapshot)
             Page.ABOUT -> activity.settings.buildAbout()
         }
@@ -936,7 +950,6 @@ internal class MainNavigationController(private val activity: MainActivity) {
             }
             Page.MODES, Page.RATES -> Unit
             Page.LANGUAGE -> activity.settings.updateLanguage(root, snapshot)
-            Page.SCALE -> activity.settings.updateScale(root, snapshot)
             Page.ADVANCED -> activity.settings.updateAdvanced(root, snapshot)
             Page.HISTORY -> Unit
             Page.ABOUT -> Unit

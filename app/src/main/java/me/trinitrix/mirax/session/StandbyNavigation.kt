@@ -13,7 +13,6 @@ enum class StandbyDestination {
     CUSTOM,
     MODES,
     RATES,
-    SCALE,
     ADVANCED,
     ABOUT,
 }
@@ -41,6 +40,26 @@ data class StandbyNavigationState(
     val current: StandbyDestination = StandbyDestination.STANDBY,
     val homeOrigin: StandbyDestination = StandbyDestination.STANDBY,
 ) {
+    companion object {
+        /**
+         * @param page Destination saved by the last activity, possibly from a previous version.
+         * @param home Saved origin for Back.
+         * @return A valid route without reopening transient dialogs.
+         */
+        fun restore(page: String?, home: String?): StandbyNavigationState {
+            val target = when (page) {
+                "SCALE" -> StandbyDestination.PICTURE
+                else -> StandbyDestination.entries.firstOrNull { it.name == page } ?: StandbyDestination.STANDBY
+            }
+            val origin = if (home == StandbyDestination.DASHBOARD.name) {
+                StandbyDestination.DASHBOARD
+            } else {
+                StandbyDestination.STANDBY
+            }
+            return StandbyNavigationState(homeOrigin = origin).navigateTo(target)
+        }
+    }
+
     /**
      * Switch to another home root. Replaces both current and root origin.
      *
@@ -83,8 +102,7 @@ data class StandbyNavigationState(
             StandbyDestination.ABOUT -> homeOrigin
             StandbyDestination.LANGUAGE -> StandbyDestination.GENERAL
             StandbyDestination.RATES -> StandbyDestination.MODES
-            StandbyDestination.CUSTOM, StandbyDestination.MODES,
-            StandbyDestination.SCALE -> StandbyDestination.PICTURE
+            StandbyDestination.CUSTOM, StandbyDestination.MODES -> StandbyDestination.PICTURE
         }
     }
 

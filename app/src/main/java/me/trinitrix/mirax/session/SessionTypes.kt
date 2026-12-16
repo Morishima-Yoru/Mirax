@@ -545,6 +545,8 @@ data class SessionSnapshot(
     val preventGestureExit: Boolean = false,
     /** Opt-in Microsoft 3:2 rows, separate from the CEA/VESA/HH catalog. */
     val microsoftModes: List<StandardModeRow> = emptyList(),
+    /** Checked standard modes temporarily hidden by the current bitrate limit. */
+    val hiddenCheckedModeCount: Int = 0,
 )
 
 /**

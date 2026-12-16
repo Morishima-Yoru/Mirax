@@ -10,16 +10,19 @@ import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
 import android.text.Editable
 import android.text.InputType
+import android.text.Layout
 import android.text.TextWatcher
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
-import android.view.MotionEvent
-import android.view.ViewConfiguration
 import android.view.inputmethod.EditorInfo
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
@@ -31,7 +34,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.constraintlayout.helper.widget.Flow
 import androidx.constraintlayout.widget.ConstraintLayout
-import androidx.core.view.ViewCompat
+import androidx.core.view.doOnPreDraw
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.checkbox.MaterialCheckBox
@@ -53,12 +57,14 @@ import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.DisplayPreferences
 import me.trinitrix.mirax.session.LanguagePreference
 import me.trinitrix.mirax.session.PictureScale
+import me.trinitrix.mirax.session.PreferredModeCorrection
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.session.StandardModeGroups
 import me.trinitrix.mirax.session.StandardModeRow
 import me.trinitrix.mirax.session.StandardVideoModes
+import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.ui.standby.settings.LanguagePersistenceException
 import me.trinitrix.mirax.ui.standby.settings.StandbySettingsPanelModel
@@ -963,296 +969,575 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         restyleChoices(root, "language", if (languageReady) snapshot.languagePreference.name else "")
     }
 
-    internal fun buildPicture(snapshot: SessionSnapshot): LinearLayout {
-        val column = column()
-        column.addView(pageTitle(activity.getString(R.string.nav_picture)))
-        column.addView(jump(activity.getString(R.string.custom_resolution), customSummary(snapshot), topDp = 8) {
-            activity.navigation.openPage(Page.CUSTOM)
+    /** Builds the two Picture groups from the current settings snapshot. */
+    internal fun buildPicture(snapshot: SessionSnapshot): LinearLayout = column().apply {
+        addView(pageTitle(activity.getString(R.string.nav_picture)).apply { isAccessibilityHeading = true })
+        addView(frameLabel(activity.getString(R.string.picture_resolution_bitrate)).apply {
+            isAccessibilityHeading = true
         })
-        column.addView(jump(activity.getString(R.string.standard_modes_label), modesSummary(snapshot)) {
+        addSettingsRow(SettingLink(R.string.standard_modes_label, "link-MODES", modesSummary(snapshot)) {
             activity.navigation.openPage(Page.MODES)
         })
-        column.addView(jump(activity.getString(R.string.settings_scale_title), scaleLabel(snapshot.pictureScale)) {
-            activity.navigation.openPage(Page.SCALE)
+        addSettingsRow(SettingLink(R.string.custom_resolution, "link-CUSTOM", customSummary(snapshot)) {
+            activity.navigation.openPage(Page.CUSTOM)
         })
-        column.addView(switchRow(activity.getString(R.string.section_touch), snapshot.touchEnabled) { enabled ->
-            val session = MiraxApp.instance.session
-            session.handle(SessionAction.SetTouchEnabled(enabled))
-            persist(session)
-            activity.navigation.render(session.snapshot())
-        }.apply { tag = "touch" })
-        column.addView(switchRow(activity.getString(R.string.control_panel_lock_orientation), snapshot.orientationLockEnabled) { enabled ->
-            val session = MiraxApp.instance.session
-            session.handle(SessionAction.SetOrientationLock(enabled))
-            persist(session)
-            activity.navigation.render(session.snapshot())
-        }.apply { tag = "orientation-lock" })
-        column.addView(section(activity.getString(R.string.max_video_bitrate)).apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
+        addSettingsRow(maxBitrateRow(snapshot.maxVideoBitrateBps))
+        addView(frameLabel(activity.getString(R.string.picture_display_touch), topDp = 28).apply {
+            isAccessibilityHeading = true
         })
-        column.addView(maxBitrateRow(snapshot.maxVideoBitrateBps))
-        column.addView(hint(activity.getString(R.string.max_video_bitrate_hint)).apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
+        addSettingsRow(SettingLink(R.string.settings_scale_title, "link-scale", scaleLabel(snapshot.pictureScale), ::showScaleDialog))
+        addSettingsRow(settingsSwitch(R.string.section_touch, "touch", snapshot.touchEnabled) {
+            SessionAction.SetTouchEnabled(it)
         })
-        return column
+        addSettingsRow(settingsSwitch(R.string.control_panel_lock_orientation, "orientation-lock", snapshot.orientationLockEnabled) {
+            SessionAction.SetOrientationLock(it)
+        })
     }
 
+    /** Refreshes committed values without replacing controls or an active bitrate draft. */
     internal fun updatePicture(root: View, snapshot: SessionSnapshot) {
-        updateSwitch(root, "touch", snapshot.touchEnabled)
-        updateSwitch(root, "orientation-lock", snapshot.orientationLockEnabled)
-        val field = contentColumn(root).findViewWithTag<EditText>("max-bitrate") ?: return
-        if (field.hasFocus()) {
-            return
+        val column = contentColumn(root)
+        column.findViewWithTag<SettingLink>("link-MODES")?.updateDetail(modesSummary(snapshot))
+        column.findViewWithTag<SettingLink>("link-CUSTOM")?.updateDetail(customSummary(snapshot))
+        column.findViewWithTag<SettingLink>("link-scale")?.updateDetail(scaleLabel(snapshot.pictureScale))
+        updateSwitch(column, "touch", snapshot.touchEnabled)
+        updateSwitch(column, "orientation-lock", snapshot.orientationLockEnabled)
+        val field = column.findViewWithTag<EditText>("max-bitrate") ?: return
+        val value = StandardVideoModes.maxBitrateKbps(snapshot.maxVideoBitrateBps).toString()
+        if (!field.hasFocus() && field.text?.toString() != value) field.setText(value)
+    }
+
+    /** A continuous link with the legacy jump's touch target and inset. */
+    private inner class SettingLink(
+        titleRes: Int,
+        focusTag: String,
+        initialDetail: String,
+        onClick: (View) -> Unit,
+    ) : LinearLayout(activity) {
+        private val title = TextView(activity).apply {
+            setText(titleRes)
+            textSize = 17f
+            typeface = weight(650)
+            setTextColor(activity.getColor(R.color.mirax_on_surface))
         }
-        val text = StandardVideoModes.maxBitrateKbps(snapshot.maxVideoBitrateBps).toString()
-        if (field.text?.toString() != text) {
-            field.setText(text)
+        private val detail = TextView(activity).apply {
+            textSize = 14f
+            setTextColor(activity.getColor(R.color.mirax_hint))
+        }
+
+        init {
+            tag = focusTag
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(72)
+            background = settingsRowBackground()
+            setPaddingRelative(dp(18), dp(16), dp(18), dp(16))
+            isFocusable = true
+            setOnClickListener { onClick(it) }
+            clipRipple(this)
+
+            val titleParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            val detailParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(16) }
+            addView(adaptiveRow({ title.textWidth() + detail.textWidth() + dp(16) }) { stacked ->
+                titleParams.width = if (stacked) LayoutParams.MATCH_PARENT else 0
+                titleParams.weight = if (stacked) 0f else 1f
+                detailParams.marginStart = if (stacked) 0 else dp(16)
+            }.apply {
+                gravity = Gravity.CENTER_VERTICAL
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                addView(title, titleParams)
+                addView(detail, detailParams)
+            }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            addView(ImageView(activity).apply {
+                setImageResource(R.drawable.ic_nav_back)
+                imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_hint))
+                rotation = 180f
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LayoutParams(dp(24), dp(24)).apply { marginStart = dp(8) })
+            updateDetail(initialDetail)
+        }
+
+        override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
+
+        fun updateDetail(value: String) {
+            if (detail.text == value) return
+            detail.text = value
+            contentDescription = "${title.text}, $value"
+            requestLayout()
         }
     }
+
+    private fun LinearLayout.addSettingsRow(row: View) {
+        addView(row)
+        addView(settingsDivider())
+    }
+
+    private fun settingsSwitch(
+        titleRes: Int,
+        focusTag: String,
+        checked: Boolean,
+        action: (Boolean) -> SessionAction,
+    ): MaterialSwitch = switchRow(activity.getString(titleRes), checked) { applyResolutionSetting(action(it)) }.apply {
+        tag = focusTag
+        setSingleLine(false)
+        ellipsize = null
+        gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        switchPadding = dp(12)
+        background = settingsRowBackground()
+        setPaddingRelative(dp(18), dp(12), dp(18), dp(12))
+        clipRipple(this)
+    }
+
+    private fun applyResolutionSetting(action: SessionAction) {
+        val session = MiraxApp.instance.session
+        session.handle(action)
+        persist(session)
+        activity.navigation.render(session.snapshot())
+    }
+
+    private fun adaptiveRow(inlineWidth: () -> Int, onStack: (Boolean) -> Unit): LinearLayout =
+        object : LinearLayout(activity) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val available = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                val stacked = MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED && available < inlineWidth()
+                val target = if (stacked) VERTICAL else HORIZONTAL
+                if (orientation != target) {
+                    orientation = target
+                    onStack(stacked)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }
+
+    private fun TextView.textWidth(value: CharSequence = text): Int = kotlin.math.ceil(Layout.getDesiredWidth(value, paint)).toInt()
 
     private fun maxBitrateRow(bps: Long): LinearLayout {
+        val feedback = validationLabel().apply { tag = "max-bitrate-feedback" }
+        val label = activity.getString(R.string.max_video_bitrate)
         val field = EditText(activity).apply {
             tag = "max-bitrate"
             setText(StandardVideoModes.maxBitrateKbps(bps).toString())
             setTextColor(activity.getColor(R.color.mirax_on_surface))
-            setHintTextColor(activity.getColor(R.color.mirax_muted))
             textSize = 20f
             background = fieldLine(false)
             setPadding(0, dp(16), 0, dp(16))
             inputType = InputType.TYPE_CLASS_NUMBER
             imeOptions = EditorInfo.IME_ACTION_DONE
-            contentDescription = activity.getString(R.string.max_video_bitrate)
+            contentDescription = label
+            doAfterTextChanged { feedback.showValidation(null) }
             setOnFocusChangeListener { _, hasFocus ->
                 background = fieldLine(hasFocus)
                 if (!hasFocus && !activity.navigation.suppressMaxBitrateCommit) {
-                    commitMaxBitrate(this)
+                    activity.navigation.render(persistMaxBitrate(this))
                 }
             }
             setOnEditorActionListener { view, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_DONE) {
-                    if (activity.currentFocus === view && activity.navigation.finishEditingBeforeNavigation()) {
-                        activity.navigation.render(MiraxApp.instance.session.snapshot())
-                    }
-                    true
-                } else {
-                    false
+                if (actionId != EditorInfo.IME_ACTION_DONE) return@setOnEditorActionListener false
+                if (activity.currentFocus === view && activity.navigation.finishEditingBeforeNavigation()) {
+                    activity.navigation.render(MiraxApp.instance.session.snapshot())
                 }
+                true
             }
         }
+        val unit = TextView(activity).apply {
+            setText(R.string.max_video_bitrate_unit)
+            textSize = 16f
+            setTextColor(activity.getColor(R.color.mirax_muted))
+        }
+        val fieldParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val unitParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            .apply { marginStart = dp(12) }
         return LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(
-                field,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-            )
+            orientation = LinearLayout.VERTICAL
+            setPaddingRelative(dp(18), dp(16), dp(18), dp(12))
             addView(TextView(context).apply {
-                text = activity.getString(R.string.max_video_bitrate_unit)
-                textSize = 16f
-                setTextColor(activity.getColor(R.color.mirax_muted))
-                setPadding(dp(12), 0, 0, 0)
+                text = label
+                textSize = 17f
+                setTextColor(activity.getColor(R.color.mirax_on_surface))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             })
+            addView(adaptiveRow({ field.textWidth("00000") + unit.textWidth() + dp(12) }) { stacked ->
+                fieldParams.width = if (stacked) LinearLayout.LayoutParams.MATCH_PARENT else 0
+                fieldParams.weight = if (stacked) 0f else 1f
+                unitParams.marginStart = if (stacked) 0 else dp(12)
+            }.apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(field, fieldParams)
+                addView(unit, unitParams)
+            })
+            addView(feedback)
         }
     }
 
+    private fun validationLabel(): TextView = hint("").apply {
+        visibility = View.GONE
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        (layoutParams as LinearLayout.LayoutParams).topMargin = dp(6)
+    }
+
+    private fun TextView.showValidation(message: String?, invalid: Boolean = false) {
+        setTextColor(activity.getColor(if (invalid) R.color.mirax_bad else R.color.mirax_hint))
+        visibility = if (message == null) View.GONE else View.VISIBLE
+        text = message.orEmpty()
+    }
+
+    /** Commits a valid bitrate or keeps the previous value and explains the invalid entry. */
     internal fun persistMaxBitrate(field: EditText): SessionSnapshot {
-        val typed = field.text?.toString()?.trim().orEmpty()
-        val kbps = typed.toIntOrNull()
+        val kbps = field.text?.toString()?.trim()?.toIntOrNull()
         val session = MiraxApp.instance.session
-        val bps = if (kbps == null) {
-            session.snapshot().maxVideoBitrateBps
-        } else {
-            StandardVideoModes.maxBitrateBpsFromKbps(kbps)
-        }
-        session.handle(SessionAction.SetMaxVideoBitrateBps(bps))
-        val applied = session.snapshot().maxVideoBitrateBps
-        val shown = StandardVideoModes.maxBitrateKbps(applied).toString()
+        if (kbps != null) session.handle(SessionAction.SetMaxVideoBitrateBps(StandardVideoModes.maxBitrateBpsFromKbps(kbps)))
+        val snapshot = session.snapshot()
+        val applied = StandardVideoModes.maxBitrateKbps(snapshot.maxVideoBitrateBps)
+        val shown = applied.toString()
         if (field.text?.toString() != shown) {
             field.setText(shown)
             field.setSelection(shown.length)
         }
-        return SessionHost.commit(activity)
+        field.rootView.findViewWithTag<TextView>("max-bitrate-feedback")?.showValidation(
+            when {
+                kbps == null -> activity.getString(R.string.max_video_bitrate_invalid)
+                kbps != applied -> activity.getString(R.string.max_video_bitrate_adjusted, applied)
+                else -> null
+            },
+            invalid = kbps == null,
+        )
+        return if (kbps == null) snapshot else SessionHost.commit(activity)
     }
 
-    private fun commitMaxBitrate(field: EditText) {
-        activity.navigation.render(persistMaxBitrate(field))
+    private fun showScaleDialog(anchor: View) {
+        val choices = PictureScale.entries
+        val session = MiraxApp.instance.session
+        MaterialAlertDialogBuilder(activity).apply {
+            setTitle(R.string.settings_scale_title)
+            setSingleChoiceItems(choices.map(::scaleLabel).toTypedArray(), session.snapshot().pictureScale.ordinal) { dialog, index ->
+                val scale = choices[index]
+                if (scale != session.snapshot().pictureScale) {
+                    activity.navigation.render(SessionHost.setPictureScale(activity, scale))
+                }
+                dialog.dismiss()
+            }
+            setNegativeButton(android.R.string.cancel, null)
+        }.showFrom(anchor)
+    }
+
+    /** Builds a labelled help control whose message does not change the page layout. */
+    internal fun settingsInfoButton(title: String, message: String, focusTag: String): Button = Button(activity).apply {
+        tag = focusTag
+        text = "ⓘ"
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20f)
+        setTextColor(activity.getColor(R.color.mirax_link))
+        contentDescription = activity.getString(R.string.settings_info, title)
+        gravity = Gravity.CENTER
+        minWidth = dp(48)
+        minHeight = dp(48)
+        stateListAnimator = null
+        background = settingsRowBackground()
+        setPadding(0, 0, 0, 0)
+        clipRipple(this)
+        setOnClickListener { anchor ->
+            MaterialAlertDialogBuilder(activity).apply {
+                setTitle(title)
+                setMessage(message)
+                setPositiveButton(R.string.sidebar_close, null)
+            }.showFrom(anchor)
+        }
+    }
+
+    private fun MaterialAlertDialogBuilder.showFrom(anchor: View) {
+        val scrollY = enclosingScroll(anchor)?.scrollY ?: 0
+        val anchorTag = anchor.tag as? String
+        if (activity.currentFocus is EditText) {
+            if (!activity.navigation.finishEditingBeforeNavigation()) return
+            activity.navigation.render(MiraxApp.instance.session.snapshot())
+        }
+        create().apply {
+            setOnKeyListener { dialog, key, event ->
+                if (key != KeyEvent.KEYCODE_ESCAPE) return@setOnKeyListener false
+                if (event.action == KeyEvent.ACTION_UP) dialog.cancel()
+                true
+            }
+            setOnDismissListener {
+                val target = anchor.takeIf { it.isAttachedToWindow }
+                    ?: anchorTag?.let { activity.binding.root.findViewWithTag<View>(it) }
+                target?.doOnPreDraw { view ->
+                    if (!view.isShown) return@doOnPreDraw
+                    view.isFocusableInTouchMode = true
+                    view.requestFocus()
+                    enclosingScroll(view)?.scrollTo(0, scrollY)
+                }
+            }
+            show()
+        }
     }
 
     private var customDragFrom: Int? = null
     internal var modesRatio: String = "16:9"
     internal var modesSize: Pair<Int, Int>? = null
 
-    internal fun buildCustom(snapshot: SessionSnapshot): LinearLayout {
-        val column = column()
-        column.addView(pageTitle(activity.getString(R.string.custom_resolution)))
-        column.addView(hint(activity.getString(R.string.custom_resolution_body)))
-        column.addView(switchRow(activity.getString(R.string.auto_wm_size), snapshot.autoAddWmSizeOnConnect) { enabled ->
-            val session = MiraxApp.instance.session
-            session.handle(SessionAction.SetAutoAddWmSizeOnConnect(enabled))
-            persist(session)
-            activity.navigation.render(session.snapshot())
-        }.apply { tag = "auto-wm" })
-        column.addView(hint(activity.getString(R.string.auto_wm_size_hint)))
-        column.addView(section(activity.getString(R.string.custom_new)))
-        val width = numberField(activity.getString(R.string.custom_width)).apply { tag = "w" }
-        val height = numberField(activity.getString(R.string.custom_height)).apply { tag = "h" }
-        val refresh = numberField(activity.getString(R.string.custom_refresh)).apply { tag = "hz" }
-        val fields = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(labeledField(activity.getString(R.string.custom_width), width), weightedField(endGap = true))
-            addView(labeledField(activity.getString(R.string.custom_height), height), weightedField(endGap = true))
-            addView(labeledField(activity.getString(R.string.custom_refresh), refresh), weightedField(endGap = false))
+    /** Builds the custom resolution form and ordered list without resetting the draft on refresh. */
+    internal fun buildCustom(snapshot: SessionSnapshot): LinearLayout = column().apply {
+        addView(customHeading())
+        addSettingsRow(settingsSwitch(R.string.auto_wm_size, "auto-wm", snapshot.autoAddWmSizeOnConnect) {
+            SessionAction.SetAutoAddWmSizeOnConnect(it)
+        })
+        val feedback = validationLabel()
+        val labels = listOf(R.string.custom_width, R.string.custom_height, R.string.custom_refresh).map(activity::getString)
+        val inputs = listOf("w", "h", "hz").zip(labels).map { (focusTag, label) ->
+            numberField(label).apply {
+                tag = focusTag
+                doAfterTextChanged { feedback.showValidation(null) }
+            }
         }
-        column.addView(fields)
-        column.addView(linkButton(activity.getString(R.string.custom_add)) {
-            addCustomFrom(width, height, refresh)
+        addView(customFields(labels, inputs), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(16) })
+        addView(feedback)
+        addView(linkButton(activity.getString(R.string.custom_add)) { addCustomFrom(inputs, feedback) }.apply {
+            tag = "custom-add"
+            minWidth = dp(48)
+            setPaddingRelative(dp(12), 0, dp(12), 0)
+            background = settingsRowBackground()
+            clipRipple(this)
+            (layoutParams as LinearLayout.LayoutParams).gravity = Gravity.END
         })
-        column.addView(section(activity.getString(R.string.custom_order)).apply { tag = "custom-order" })
-        column.addView(hint(activity.getString(R.string.custom_drag_hint)).apply { tag = "custom-drag-hint" })
-        column.addView(LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            tag = "custom-list"
+        addView(section(activity.getString(R.string.custom_order)).apply {
+            tag = "custom-order"
+            isAccessibilityHeading = true
         })
-        column.addView(hint(activity.getString(R.string.custom_list_empty)).apply {
-            tag = "custom-empty-label"
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(24)
-        })
-        column.addView(disclaimer(
-            activity.getString(R.string.custom_disclaimer_title),
-            activity.getString(R.string.custom_disclaimer_body),
-        ))
-        updateCustomList(column, snapshot)
-        return column
+        addView(choiceStack("custom-list"))
+        addView(hint(activity.getString(R.string.custom_list_empty)).apply { tag = "custom-empty-label" })
+        updateCustomList(this, snapshot)
     }
 
-    private fun addCustomFrom(width: EditText, height: EditText, refresh: EditText) {
-        val w = width.text?.toString()?.trim()?.toIntOrNull()
-        val h = height.text?.toString()?.trim()?.toIntOrNull()
-        val hz = refresh.text?.toString()?.trim()?.toIntOrNull()
-        if (w == null || h == null || hz == null || w <= 0 || h <= 0 || hz <= 0) {
-            return
+    private fun customHeading(): View {
+        val title = activity.getString(R.string.custom_resolution)
+        val heading = pageTitle(title).apply {
+            id = View.generateViewId()
+            isAccessibilityHeading = true
         }
-        val session = MiraxApp.instance.session
-        session.handle(SessionAction.AddCustomMode(w, h, hz))
-        persist(session)
-        width.setText("")
-        height.setText("")
-        refresh.setText("")
-        activity.navigation.render(session.snapshot())
-    }
-
-    internal fun updateCustomList(root: View, snapshot: SessionSnapshot) {
-        val column = contentColumn(root)
-        val list = column.findViewWithTag<LinearLayout>("custom-list") ?: return
-        val hasRows = snapshot.customModes.isNotEmpty()
-        column.findViewWithTag<View>("custom-order")?.visibility = if (hasRows) View.VISIBLE else View.GONE
-        column.findViewWithTag<View>("custom-drag-hint")?.visibility = if (hasRows) View.VISIBLE else View.GONE
-        column.findViewWithTag<View>("custom-empty-label")?.visibility = if (hasRows) View.GONE else View.VISIBLE
-        list.removeAllViews()
-        if (!hasRows) {
-            customDragFrom = null
-            return
+        val info = settingsInfoButton(title, activity.getString(R.string.custom_help), "custom-help").apply {
+            id = View.generateViewId()
         }
-        snapshot.customModes.forEachIndexed { index, mode ->
-            list.addView(customModeRow(list, index, mode.format()) {
-                val session = MiraxApp.instance.session
-                session.handle(SessionAction.RemoveCustomMode(mode))
-                persist(session)
-                activity.navigation.render(session.snapshot())
+        return ConstraintLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { bottomMargin = dp(12) }
+            addView(heading, ConstraintLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                startToStart = ConstraintLayout.LayoutParams.PARENT_ID
+                endToStart = info.id
+                topToTop = ConstraintLayout.LayoutParams.PARENT_ID
+                bottomToBottom = ConstraintLayout.LayoutParams.PARENT_ID
+                constrainedWidth = true
+                horizontalChainStyle = ConstraintLayout.LayoutParams.CHAIN_PACKED
+                horizontalBias = 0f
+            })
+            addView(info, ConstraintLayout.LayoutParams(dp(48), dp(48)).apply {
+                startToEnd = heading.id
+                endToEnd = ConstraintLayout.LayoutParams.PARENT_ID
+                topToTop = ConstraintLayout.LayoutParams.PARENT_ID
+                bottomToBottom = ConstraintLayout.LayoutParams.PARENT_ID
             })
         }
     }
 
-    private fun customModeRow(
-        list: LinearLayout,
-        index: Int,
-        label: String,
-        onRemove: () -> Unit,
-    ): LinearLayout {
-        val row = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(R.color.mirax_chip, 14)
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            minimumHeight = dp(52)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(10) }
+    private fun customFields(labels: List<String>, inputs: List<EditText>): LinearLayout {
+        val fields = labels.zip(inputs).map { (label, input) -> labeledField(label, input) }
+        val minWidth = fields.zip(inputs).maxOf { (field, input) ->
+            val label = field.getChildAt(0) as TextView
+            maxOf(label.textWidth(), input.textWidth("00000") + input.paddingStart + input.paddingEnd)
         }
-        val handle = ImageButton(activity).apply {
-            setImageResource(R.drawable.ic_nav_menu)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            background = rounded(R.color.mirax_chip, 10)
-            contentDescription = activity.getString(R.string.custom_drag_handle)
-            minimumWidth = 0
-            minimumHeight = 0
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        return adaptiveRow({ minWidth * fields.size + dp(10) * (fields.size - 1) }) { stacked ->
+            fields.forEachIndexed { index, field ->
+                val params = field.layoutParams as LinearLayout.LayoutParams
+                params.width = if (stacked) LinearLayout.LayoutParams.MATCH_PARENT else 0
+                params.weight = if (stacked) 0f else 1f
+                params.marginEnd = if (stacked || index == fields.lastIndex) 0 else dp(10)
+                params.topMargin = if (stacked && index != 0) dp(12) else 0
+            }
+        }.apply {
+            fields.forEachIndexed { index, field -> addView(field, weightedField(endGap = index != fields.lastIndex)) }
         }
-        attachCustomDrag(handle, list, index)
-        row.addView(handle)
-        row.addView(TextView(activity).apply {
-            text = label
-            textSize = 16f
-            setTextColor(activity.getColor(R.color.mirax_on_surface))
-            setPadding(dp(10), 0, dp(10), 0)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(TextView(activity).apply {
-            text = activity.getString(R.string.custom_remove)
-            textSize = 14f
-            typeface = weight(700)
-            setTextColor(activity.getColor(R.color.mirax_link))
-            gravity = Gravity.CENTER
-            minHeight = dp(48)
-            minWidth = dp(48)
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { onRemove() }
-        })
-        ViewCompat.addAccessibilityAction(row, activity.getString(R.string.custom_up)) { _, _ ->
-            moveCustom(index, index - 1)
-            true
-        }
-        ViewCompat.addAccessibilityAction(row, activity.getString(R.string.custom_down)) { _, _ ->
-            moveCustom(index, index + 1)
-            true
-        }
-        return row
     }
 
-    private fun attachCustomDrag(handle: View, list: LinearLayout, index: Int) {
+    private fun addCustomFrom(inputs: List<EditText>, feedback: TextView) {
+        val (width, height, refresh) = inputs.map { it.text?.toString()?.trim()?.toIntOrNull()?.takeIf { value -> value > 0 } }
+        val invalid = activity.getString(R.string.custom_invalid)
+        if (width == null || height == null || refresh == null) {
+            feedback.showValidation(invalid, invalid = true)
+            inputs[if (width == null) 0 else if (height == null) 1 else 2].requestFocus()
+            return
+        }
+        val corrected = PreferredModeCorrection.correct(width, height, refresh)
+        val session = MiraxApp.instance.session
+        if (corrected == null || corrected in session.snapshot().customModes) {
+            val message = if (corrected == null) invalid else activity.getString(R.string.custom_duplicate)
+            feedback.showValidation(message, invalid = true)
+            return
+        }
+        session.handle(SessionAction.AddCustomMode(width, height, refresh))
+        val snapshot = session.snapshot()
+        if (corrected !in snapshot.customModes) {
+            feedback.showValidation(invalid, invalid = true)
+            return
+        }
+        persist(session)
+        inputs.forEach { it.setText("") }
+        if (corrected != VideoMode(width, height, refresh)) {
+            feedback.showValidation(activity.getString(R.string.custom_adjusted, corrected.format()))
+        }
+        activity.navigation.render(snapshot)
+        inputs.first().requestFocus()
+    }
+
+    /** Reuses rows by mode identity and reorders only views that need to move. */
+    internal fun updateCustomList(root: View, snapshot: SessionSnapshot) {
+        val column = contentColumn(root)
+        val list = column.findViewWithTag<LinearLayout>("custom-list") ?: return
+        val modes = snapshot.customModes
+        column.findViewWithTag<View>("custom-empty-label")?.visibility = if (modes.isEmpty()) View.VISIBLE else View.GONE
+        val previous = (0 until list.childCount).map { list.getChildAt(it) as CustomModeRow }
+        val focused = list.findFocus()
+        if (previous.map { it.mode } != modes) {
+            customDragFrom = null
+            list.requestDisallowInterceptTouchEvent(false)
+            paintCustomDrag(list, null)
+            val rowsByMode = previous.associateBy { it.mode }
+            previous.filter { it.mode !in modes }.forEach { list.removeView(it) }
+            modes.forEachIndexed { index, mode ->
+                val row = rowsByMode[mode] ?: CustomModeRow(list, mode)
+                val current = list.indexOfChild(row)
+                if (current != index) {
+                    if (current >= 0) list.removeViewAt(current)
+                    list.addView(row, index)
+                }
+            }
+        }
+        modes.indices.forEach { index ->
+            (list.getChildAt(index) as CustomModeRow).updatePosition(index, modes.lastIndex, !snapshot.autoAddWmSizeOnConnect)
+        }
+        focused?.takeIf { it.isAttachedToWindow && it.isEnabled && !it.isFocused }?.requestFocus()
+    }
+
+    /** A movable row with touch drag and explicit keyboard and accessibility actions. */
+    private inner class CustomModeRow(private val list: LinearLayout, val mode: VideoMode) : LinearLayout(activity) {
+        private val name = TextView(activity).apply {
+            textSize = 16f
+            setTextColor(activity.getColor(R.color.mirax_on_surface))
+        }
+        private val preferred = hint(activity.getString(R.string.custom_preferred)).apply { visibility = View.GONE }
+        private val up = orderControl(R.drawable.ic_nav_back, R.string.custom_up, 90f)
+        private val down = orderControl(R.drawable.ic_nav_back, R.string.custom_down, -90f)
+        private val remove = orderControl(R.drawable.ic_nav_close, R.string.custom_remove)
+
+        init {
+            orientation = VERTICAL
+            minimumHeight = dp(52)
+            val handle = orderControl(R.drawable.ic_nav_menu, R.string.custom_drag_handle).apply {
+                isFocusable = false
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            attachCustomDrag(handle, list, this)
+            val label = LinearLayout(activity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(handle)
+                addView(LinearLayout(activity).apply {
+                    orientation = VERTICAL
+                    addView(name)
+                    addView(preferred)
+                }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            }
+            val controls = adaptiveRow({ 3 * dp(48) }) { }.apply {
+                gravity = Gravity.END
+                addView(up)
+                addView(down)
+                addView(remove)
+            }
+            val labelParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            val actionsParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            }
+            addView(adaptiveRow({ 4 * dp(48) + maxOf(name.textWidth(), if (preferred.visibility == View.VISIBLE) preferred.textWidth() else 0) }) { stacked ->
+                labelParams.width = if (stacked) LayoutParams.MATCH_PARENT else 0
+                labelParams.weight = if (stacked) 0f else 1f
+            }.apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(label, labelParams)
+                addView(controls, actionsParams)
+            })
+            addView(settingsDivider())
+            up.setOnClickListener { move(-1, up, down) }
+            down.setOnClickListener { move(1, down, up) }
+            remove.setOnClickListener {
+                val index = list.indexOfChild(this)
+                if (index < 0) return@setOnClickListener
+                val hadFocus = remove.isFocused
+                applyResolutionSetting(SessionAction.RemoveCustomMode(mode))
+                if (hadFocus) {
+                    val neighbor = list.getChildAt(minOf(index, list.childCount - 1)) as? CustomModeRow
+                    val target = neighbor?.remove ?: list.rootView.findViewWithTag<View>("custom-add")
+                    target?.requestFocus()
+                }
+            }
+        }
+
+        fun updatePosition(index: Int, lastIndex: Int, preferFirst: Boolean) {
+            val label = "${index + 1}. ${mode.format()}"
+            val preferredVisibility = if (index == 0 && preferFirst) View.VISIBLE else View.GONE
+            if (name.text != label || preferred.visibility != preferredVisibility) {
+                name.text = label
+                preferred.visibility = preferredVisibility
+                requestLayout()
+            }
+            up.isEnabled = index > 0
+            down.isEnabled = index < lastIndex
+            up.alpha = if (up.isEnabled) 1f else 0.38f
+            down.alpha = if (down.isEnabled) 1f else 0.38f
+        }
+
+        private fun move(delta: Int, control: View, alternate: View) {
+            val index = list.indexOfChild(this)
+            if (index < 0 || index + delta !in 0 until list.childCount) return
+            val hadFocus = control.isFocused
+            applyResolutionSetting(SessionAction.MoveCustomMode(index, index + delta))
+            if (hadFocus) (control.takeIf { it.isEnabled } ?: alternate).requestFocus()
+        }
+
+        private fun orderControl(icon: Int, labelRes: Int, angle: Float = 0f): ImageButton = ImageButton(activity).apply {
+            setImageDrawable(activity.getDrawable(icon)?.mutate()?.apply { isAutoMirrored = false })
+            imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_link))
+            rotation = angle
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            contentDescription = "${activity.getString(labelRes)}, ${mode.format()}"
+            isFocusable = true
+            background = settingsRowBackground()
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            clipRipple(this)
+            layoutParams = LayoutParams(dp(48), dp(48))
+        }
+    }
+
+    private fun attachCustomDrag(handle: View, list: LinearLayout, row: CustomModeRow) {
         handle.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    val index = list.indexOfChild(row)
+                    if (index < 0) return@setOnTouchListener false
                     customDragFrom = index
-                    var parent = view.parent
-                    while (parent != null) {
-                        parent.requestDisallowInterceptTouchEvent(true)
-                        parent = parent.parent
-                    }
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
                     paintCustomDrag(list, index)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val over = rowIndexAt(list, event.rawY)
-                    if (over != null) {
-                        paintCustomDrag(list, over)
-                    }
+                    if (customDragFrom != null) paintCustomDrag(list, rowIndexAt(list, event.rawY))
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     val from = customDragFrom
-                    val over = if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        rowIndexAt(list, event.rawY)
-                    } else {
-                        from
-                    }
+                    val over = if (event.actionMasked == MotionEvent.ACTION_UP) rowIndexAt(list, event.rawY) else null
                     customDragFrom = null
-                    if (event.actionMasked == MotionEvent.ACTION_UP && from != null && over != null && from != over) {
-                        moveCustom(from, over)
-                    } else {
-                        paintCustomDrag(list, null)
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                    paintCustomDrag(list, null)
+                    if (from != null && over != null && from != over) {
+                        applyResolutionSetting(SessionAction.MoveCustomMode(from, over))
                     }
                     true
                 }
@@ -1262,18 +1547,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     }
 
     private fun paintCustomDrag(list: LinearLayout, over: Int?) {
-        val from = customDragFrom
         for (childIndex in 0 until list.childCount) {
-            val row = list.getChildAt(childIndex)
-            val dragging = from == childIndex
-            val targeted = over != null && over == childIndex && !dragging
-            row.alpha = if (dragging) 0.78f else 1f
-            row.background = rounded(
-                if (dragging) R.color.mirax_chip_on else R.color.mirax_chip,
-                14,
-                if (targeted) R.color.mirax_accent else 0,
-                2,
-            )
+            list.getChildAt(childIndex).background = when (childIndex) {
+                customDragFrom -> rounded(R.color.mirax_chip_on, 8)
+                over -> rounded(android.R.color.transparent, 8, R.color.mirax_accent, 2)
+                else -> null
+            }
         }
     }
 
@@ -1287,13 +1566,6 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             }
         }
         return null
-    }
-
-    private fun moveCustom(from: Int, to: Int) {
-        val session = MiraxApp.instance.session
-        session.handle(SessionAction.MoveCustomMode(from, to))
-        persist(session)
-        activity.navigation.render(session.snapshot())
     }
 
     /** @return The standard size list for the current ratio and bitrate cap. */
@@ -1310,10 +1582,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         column.addView(frameLabel(modesSummary(snapshot), topDp = 16).apply {
             isAccessibilityHeading = true
         })
-        val checkedModes = MiraxApp.instance.session.exportSettings().checkedStandardModes
-        val hidden = StandardVideoModes.catalog().count {
-            it in checkedModes && StandardVideoModes.estimatedBitrateBps(it) > snapshot.maxVideoBitrateBps
-        }
+        val hidden = snapshot.hiddenCheckedModeCount
         if (hidden > 0) {
             column.addView(hint(activity.getString(R.string.modes_hidden_count, hidden)).apply {
                 (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(12)
@@ -1327,7 +1596,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                     modesSize = size
                     activity.navigation.openPage(Page.RATES)
                 })
-                column.addView(modeDivider())
+                column.addView(settingsDivider())
             }
         }
         return column
@@ -1398,7 +1667,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 minWidth = dp(48)
                 minHeight = dp(48)
                 background = LayerDrawable(arrayOf<android.graphics.drawable.Drawable>(
-                    modeControlBackground(selected), fieldLine(selected),
+                    settingsRowBackground(selected), fieldLine(selected),
                 ))
                 setPaddingRelative(dp(8), dp(8), dp(8), dp(8))
                 clipRipple(this)
@@ -1446,7 +1715,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             isFocusable = true
             isSelected = current
             contentDescription = "$label, $count"
-            background = modeControlBackground(current)
+            background = settingsRowBackground(current)
             setPaddingRelative(dp(8), dp(10), dp(8), dp(10))
             clipRipple(this)
             setOnClickListener { onClick() }
@@ -1489,7 +1758,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             isFocusable = true
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             minHeight = dp(56)
-            background = modeControlBackground()
+            background = settingsRowBackground()
             setPaddingRelative(dp(8), dp(12), dp(8), dp(12))
             clipRipple(this)
             setOnClickListener {
@@ -1499,10 +1768,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 activity.navigation.render(session.snapshot())
             }
         })
-        addView(modeDivider())
+        addView(settingsDivider())
     }
 
-    private fun modeControlBackground(current: Boolean = false): StateListDrawable {
+    private fun settingsRowBackground(current: Boolean = false): StateListDrawable {
         val fill = if (current) R.color.mirax_chip_on else android.R.color.transparent
         return StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_focused), rounded(fill, 8, R.color.mirax_link, 2))
@@ -1510,39 +1779,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
-    private fun modeDivider(): View = View(activity).apply {
+    private fun settingsDivider(): View = View(activity).apply {
         setBackgroundColor(activity.getColor(R.color.mirax_stroke))
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
-    }
-
-    internal fun buildScale(snapshot: SessionSnapshot): LinearLayout {
-        val column = column()
-        column.addView(pageTitle(activity.getString(R.string.settings_scale_title)))
-        val group = choiceStack("scale")
-        val options = listOf(
-            PictureScale.PROPORTIONAL to activity.getString(R.string.scale_proportional),
-            PictureScale.CENTER_CROP to activity.getString(R.string.scale_center_crop),
-            PictureScale.MATCH_EDGES to activity.getString(R.string.scale_match_edges),
-            PictureScale.ACTUAL to activity.getString(R.string.scale_actual),
-        )
-        for ((scale, label) in options) {
-            group.addView(choiceChip(label, scale.name, scale == snapshot.pictureScale) {
-                if (activity.navigation.updatingControls) {
-                    return@choiceChip
-                }
-                if (scale == MiraxApp.instance.session.snapshot().pictureScale) {
-                    return@choiceChip
-                }
-                activity.navigation.render(SessionHost.setPictureScale(activity, scale))
-            })
-        }
-        column.addView(group)
-        return column
-    }
-
-    internal fun updateScale(root: View, snapshot: SessionSnapshot) {
-        restyleChoices(root, "scale", snapshot.pictureScale.name)
     }
 
     private val isDebuggable: Boolean

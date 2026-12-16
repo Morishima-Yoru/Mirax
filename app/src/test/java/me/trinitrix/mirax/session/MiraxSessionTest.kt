@@ -362,8 +362,8 @@ class MiraxSessionTest {
         assertThat(general?.current).isEqualTo(StandbyDestination.GENERAL)
         assertThat(general?.stepUp()?.current).isEqualTo(StandbyDestination.STANDBY)
 
-        // Subpages: Custom/Modes/Scale -> Picture -> Standby
-        for (sub in listOf(StandbyDestination.CUSTOM, StandbyDestination.MODES, StandbyDestination.SCALE)) {
+        // Subpages: Custom/Modes -> Picture -> Standby
+        for (sub in listOf(StandbyDestination.CUSTOM, StandbyDestination.MODES)) {
             val subState = standby.navigateTo(sub)
             assertThat(subState.parent()).isEqualTo(StandbyDestination.PICTURE)
             val picState = subState.stepUp()
@@ -1380,6 +1380,25 @@ class MiraxSessionTest {
         assertThat(session.snapshot().standardModes).isEmpty()
         assertThat(session.snapshot().nextAdvertisementModes)
             .containsExactly(VideoMode(1920, 1080, 60))
+    }
+
+    @Test
+    fun bitrateFilter_reportsHiddenChecks_andRestoresThemAfterReloadAndBatchEdit() {
+        val fast = VideoMode(1920, 1080, 60)
+        val slow = VideoMode(1920, 1080, 30)
+        val session = MiraxSession(SessionSettings(checkedStandardModes = setOf(fast, slow)), TestConnectionHistory())
+        session.handle(SessionAction.SetMaxVideoBitrateBps(16_000_000L))
+        val filtered = session.snapshot()
+        assertThat(filtered.hiddenCheckedModeCount).isEqualTo(1)
+        assertThat(filtered.standardModes.filter { it.checked }.map { it.mode }).containsExactly(slow)
+        session.handle(SessionAction.SetStandardModesChecked(listOf(slow), checked = false))
+
+        val restored = MiraxSession(session.exportSettings(), TestConnectionHistory())
+        assertThat(restored.snapshot().hiddenCheckedModeCount).isEqualTo(1)
+        restored.handle(SessionAction.SetMaxVideoBitrateBps(StandardVideoModes.BITRATE_CAP_BPS))
+        val visible = restored.snapshot()
+        assertThat(visible.hiddenCheckedModeCount).isEqualTo(0)
+        assertThat(visible.standardModes.filter { it.checked }.map { it.mode }).containsExactly(fast)
     }
 
     @Test
