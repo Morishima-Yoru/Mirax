@@ -794,7 +794,7 @@ class MiraxE2ETest {
 
     /** Verifies Broadcast settings open as a section root and return to Standby. */
     @Test
-    fun testNavigation_toGeneral() {
+    fun testNavigation_toBroadcast() {
         launchApp()
 
         openDrawer()
@@ -882,7 +882,7 @@ class MiraxE2ETest {
 
     /** Verifies Control opens as a section root and its exit help dismisses without leaving Control. */
     @Test
-    fun testNavigation_toAdvanced() {
+    fun testNavigation_toControl() {
         launchApp()
 
         openDrawer()
@@ -964,7 +964,7 @@ class MiraxE2ETest {
 
     /** Verifies native Back from Language to App and then to Standby. */
     @Test
-    fun testNestedNavigation_languageToGeneralToStandby() {
+    fun testNestedNavigation_languageToAppToStandby() {
         launchApp()
 
         openDrawer()

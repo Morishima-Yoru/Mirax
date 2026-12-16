@@ -173,6 +173,7 @@ class AdvancedAutoStopStepperTest {
         }
     }
 
+    /** Checks that auto-stop and cutout omit inline help and the cutout target is at least 48 dp. */
     @Test
     fun autoStopAndCutout_haveNoInlineHelp() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->

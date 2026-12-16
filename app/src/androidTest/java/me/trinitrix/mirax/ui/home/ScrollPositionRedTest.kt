@@ -126,12 +126,12 @@ class ScrollPositionRedTest {
     }
 
     @Test
-    fun advancedStepperPlus_keepsScrollAndRowPosition() {
+    fun broadcastStepperPlus_keepsScrollAndRowPosition() {
         autoStopDelta_keepsScrollAndRowPosition(delta = 1)
     }
 
     @Test
-    fun advancedStepperMinus_keepsScrollAndRowPosition() {
+    fun broadcastStepperMinus_keepsScrollAndRowPosition() {
         autoStopDelta_keepsScrollAndRowPosition(delta = -1)
     }
 
@@ -342,11 +342,13 @@ class ScrollPositionRedTest {
         }
     }
 
+    /** Verifies no fixture row is selected and no detail terminal is attached. */
     private fun assertHistoryClosed(scenario: ActivityScenario<MainActivity>) = onActivity(scenario) { activity ->
         assertTrue(headers(activity).none { it.isSelected })
         assertNull(activity.window.decorView.findViewWithTag<ScrollView>("history-terminal"))
     }
 
+    /** Verifies the fixture row at [index] is the sole selection and shows its own log. */
     private fun assertHistorySelection(scenario: ActivityScenario<MainActivity>, index: Int) =
         onActivity(scenario) { activity ->
             assertEquals(StandbyDestination.HISTORY, activity.page)
@@ -357,6 +359,7 @@ class ScrollPositionRedTest {
             assertTrue("History detail must show the selected run", log.text.contains(marker))
         }
 
+    /** @return The detail container for fixture row [index], inline or in the end pane. */
     private fun historyDetailRoot(activity: MainActivity, index: Int): View =
         if (activity.findViewById<View>(R.id.paneEnd).isShown) {
             activity.findViewById(R.id.pageEnd)
@@ -404,7 +407,10 @@ class ScrollPositionRedTest {
             check(!isBold(refViews.single())) { "Reference label fixture INCOMPLETE: bold <$refLabel>" }
             val toggle = requireNotNull(frame.findViewWithTag<TextView>("history-standard-modes"))
             val modesColumn = toggle.parent as View
+
+            /** @return Visible mode values and the disclosure label in display order. */
             fun visibleModeLines(): List<String> = shownTextViews(modesColumn).flatMap { it.text.toString().lines() }
+
             check(toggle.stateDescription.toString() == collapsed) {
                 "History modes must start collapsed, got ${toggle.stateDescription}"
             }

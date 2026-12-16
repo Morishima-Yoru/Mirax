@@ -127,7 +127,7 @@ class PreventGestureExitSettingsDeviceTest {
      * InputManager, shell commands, hidden privileges, or input injection are used.
      */
     @Test
-    fun advancedPreventGestureExitPreferencePersistsAndSeparatesRequestedState() {
+    fun controlPreventGestureExitPreferencePersistsAndSeparatesRequestedState() {
         check(Looper.myLooper() !== Looper.getMainLooper()) { "Test must run off H MAIN" }
         val initialUid = Process.myUid()
         check(initialUid >= 10_000) { "Process must run under ordinary App UID >= 10000, was $initialUid" }

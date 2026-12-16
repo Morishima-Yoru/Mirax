@@ -42,7 +42,7 @@ class AdvancedEntrySelectionTest {
 
     /** Choosing either popup option updates the trigger and persists the selection. */
     @Test
-    fun advancedEntrySelection_persistsBothOptions() {
+    fun controlEntrySelection_persistsBothOptions() {
         val app = ApplicationProvider.getApplicationContext<MiraxApp>()
         val original = SessionPreferences.load(app).controlPanelEntry
         val scenario = ActivityScenario.launch(MainActivity::class.java)
@@ -55,6 +55,7 @@ class AdvancedEntrySelectionTest {
                 matches.single { it.contentDescription.toString() == label && it.isClickable }.performClick()
             }
 
+            /** Selects the popup option labeled by [optionRes] and checks its summary and persisted [expected] entry. */
             fun select(optionRes: Int, expected: ControlPanelEntry) {
                 lateinit var label: String
                 scenario.onActivity { activity ->
