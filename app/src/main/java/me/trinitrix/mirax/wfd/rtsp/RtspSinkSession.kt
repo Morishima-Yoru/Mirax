@@ -3,6 +3,7 @@ package me.trinitrix.mirax.wfd.rtsp
 import android.os.SystemClock
 import android.util.Log
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.wfd.PlaybackLatencyRole
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 
@@ -77,6 +78,12 @@ class RtspSinkSession(
     private var presentationUrl: String = ""
     private var sessionId: String = ""
     private var playAccepted = false
+    private var sourceQueriedBitrate = false
+    private var bitrateDisabled = false
+    private var requestedBitrateBps = capabilities.advertisedMaxBitrateBps
+    private var lastBitrateFeedback: RtcpReporter.Feedback? = null
+    private var lastBitrateFlushMs: Long? = null
+    private var cleanBitrateIntervals = 0
 
     /**
      * Immutable terminal failure evidence once the session reaches `ERROR`.
@@ -108,12 +115,14 @@ var uibcPort: Int = -1
     var uibcHidType: Int = 3
         private set
 
-    /**
-     * Latest microsoft_latency_management_capability value from the source
-     * (`low` / `normal` / `high`), or empty before the first SET_PARAMETER.
-     */
-    var latencyMode: String = ""
+    /** Applied receiver role, Normal until a selection or a confirmed proposal. */
+    internal var latencyRole: PlaybackLatencyRole = PlaybackLatencyRole.NORMAL
         private set
+    private var pendingLatencyRole: PlaybackLatencyRole? = null
+
+    /** Wire token for the applied receiver role. */
+    val latencyMode: String
+        get() = latencyRole.wireValue
 
     /**
      * Source RTCP UDP port from SETUP Transport `server_port=rtp-rtcp`, or -1
@@ -156,6 +165,7 @@ var uibcPort: Int = -1
             return out
         }
         if (checkExchangeTimeout()) return out
+        releaseDeferredTrigger(out)
         if (start.startsWith("RTSP/1.0")) {
             handleResponse(start, cseq, lines, out)
             return out
@@ -227,23 +237,31 @@ var uibcPort: Int = -1
         return idrRequest()
     }
 
+    /** @return Any deferred source request released by servicing the RTSP deadline. */
+    internal fun tick(): List<String> {
+        if (checkExchangeTimeout() || deferredTrigger == null || outstandingCseq >= 0) return emptyList()
+        return buildList { releaseDeferredTrigger(this) }
+    }
+
     /**
-     * WFD v2.1 section 6.5: exchange expiry terminates the session.
-     * Call on idle or partial reads; [handle] checks complete messages.
+     * Regular exchanges expire as specified by WFD v2.1 section 6.5. A bitrate timeout
+     * only disables bitrate control; [handle] or [tick] releases any deferred trigger.
      *
-     * @return True if this call expired the pending exchange.
+     * @return True only if expiry terminated the session.
      */
     fun checkExchangeTimeout(): Boolean {
-        if (outstandingCseq < 0) {
-            return false
-        }
-        if (outstandingAtMs < 0 || clockMs() - outstandingAtMs < TRANSACTION_TIMEOUT_MS) {
-            return false
-        }
+        if (outstandingCseq < 0) return false
+        val bitrate = outstandingKind == BITRATE_REQUEST
+        val timeoutMs = if (bitrate) BITRATE_TIMEOUT_MS else TRANSACTION_TIMEOUT_MS
+        if (outstandingAtMs < 0 || clockMs() - outstandingAtMs < timeoutMs) return false
         val timedOutMethod = outstandingMethod
         val timedOutCseq = outstandingCseq
         val timedOutAtMs = outstandingAtMs
         clearOutstandingTransaction()
+        if (bitrate) {
+            disableBitrate("response timeout")
+            return false
+        }
         // Evidence only for a genuine pending exchange; state handling is unchanged.
         if (terminalFailure == null && state != "ERROR" &&
             hasGenuinePending(timedOutCseq, timedOutMethod, timedOutAtMs)
@@ -257,25 +275,86 @@ var uibcPort: Int = -1
     }
 
     /**
-     * Ask the source to switch microsoft latency role (`low` / `normal` / `high`).
+     * Offers one successfully sent receiver report to the live RTSP pump.
      *
-     * Windows normally pushes this sink-ward; sending it sink-ward after PLAY is a
-     * best-effort nudge toward interactive encode when UIBC is active.
+     * @param report Committed RR feedback for the current RTCP route.
+     * @param nowNanos Current time on the same monotonic clock as the RR snapshot.
+     * @param send Writes and flushes on the owning pump; true only on successful flush.
+     * @return True only when the flushed decrease needs a separate M13 request.
+     */
+    internal fun offerFeedback(report: RtcpReporter.Feedback, nowNanos: Long, send: (String) -> Boolean): Boolean {
+        if (!canOfferBitrate() || nowNanos - report.snapshotTimeNanos !in 0L..MAX_FEEDBACK_AGE_NANOS) return false
+        val previous = lastBitrateFeedback
+        if (previous != null && (report.sourceEpoch < previous.sourceEpoch ||
+                report.reportOrdinal <= previous.reportOrdinal || report.snapshotTimeNanos < previous.snapshotTimeNanos)
+        ) return false
+        lastBitrateFeedback = report
+        if (previous == null || previous.sourceEpoch != report.sourceEpoch ||
+            report.reportOrdinal - previous.reportOrdinal != 1L || !report.hasCompleteInterval
+        ) cleanBitrateIntervals = 0
+        if (!report.hasCompleteInterval) return false
+
+        val poor = report.fractionLost >= POOR_LOSS || report.jitter90kHz >= POOR_JITTER_TICKS
+        val clean = report.fractionLost <= CLEAN_LOSS && report.jitter90kHz <= CLEAN_JITTER_TICKS
+        cleanBitrateIntervals = if (clean) minOf(cleanBitrateIntervals + 1, CLEAN_INTERVALS_TO_INCREASE) else 0
+        val ceiling = capabilities.advertisedMaxBitrateBps
+        val target = when {
+            poor -> maxOf(requestedBitrateBps - BITRATE_DECREASE_BPS, minOf(capabilities.adaptiveBitrateFloorBps, ceiling))
+            cleanBitrateIntervals == CLEAN_INTERVALS_TO_INCREASE ->
+                requestedBitrateBps + minOf(BITRATE_INCREASE_BPS, ceiling - requestedBitrateBps)
+            else -> return false
+        }
+        if (target == requestedBitrateBps ||
+            lastBitrateFlushMs?.let { clockMs() - it < BITRATE_COOLDOWN_MS } == true ||
+            hasOutstandingTransaction() || !canOfferBitrate()
+        ) return false
+        val message = request(
+            "SET_PARAMETER",
+            presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" },
+            "Session: $sessionId\r\nContent-Type: text/parameters\r\n",
+            "$MAX_BITRATE_PARAMETER: $target\r\n",
+            kind = BITRATE_REQUEST,
+        )
+        var flushed = false
+        try {
+            flushed = send(message)
+        } finally {
+            if (!flushed) clearOutstandingTransaction()
+        }
+        if (!flushed) return false
+        outstandingAtMs = clockMs()
+        lastBitrateFlushMs = outstandingAtMs
+        requestedBitrateBps = target
+        cleanBitrateIntervals = 0
+        return poor
+    }
+
+    private fun canOfferBitrate(): Boolean =
+        state == "PLAYING" && sourceQueriedBitrate && rtcpServerPort > 0 && sessionId.isNotEmpty() && !bitrateDisabled
+
+    private fun disableBitrate(reason: String) {
+        bitrateDisabled = true
+        Log.w(TAG, "Runtime bitrate disabled: $reason")
+    }
+
+    /**
+     * Propose a receiver latency role without changing it before confirmation.
+     *
+     * @param mode Requested wire token: low, normal or high.
+     * @return SET_PARAMETER or empty unless the role is valid and PLAY has a free slot.
      */
     fun requestLatencyMode(mode: String): String {
-        if (state != "PLAYING" || hasOutstandingTransaction()) {
-            return ""
-        }
-        val normalized = mode.trim().lowercase(Locale.US)
-        if (normalized !in setOf("low", "normal", "high")) {
-            return ""
-        }
+        if (state != "PLAYING" || hasOutstandingTransaction()) return ""
+        val role = PlaybackLatencyRole.fromWire(mode) ?: return ""
+        pendingLatencyRole = role
         val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0" }
+        val session = if (sessionId.isEmpty()) "" else "Session: $sessionId\r\n"
         return request(
             "SET_PARAMETER",
             url,
-            "Content-Type: text/parameters\r\n",
-            "microsoft_latency_management_capability: $normalized\r\n",
+            session + "Content-Type: text/parameters\r\n",
+            "microsoft_latency_management_capability: ${role.wireValue}\r\n",
+            kind = LATENCY_ROLE_REQUEST,
         )
     }
 
@@ -310,16 +389,24 @@ var uibcPort: Int = -1
             state = "ERROR"
             return
         }
-        val code = statusCode(start)
-        val method = outstandingMethod
         val kind = outstandingKind
+        val optionalProposal = kind == LATENCY_ROLE_REQUEST || kind == BITRATE_REQUEST
+        val code = if (optionalProposal) {
+            strictStatusCode(start)?.takeIf { it in 200..599 } ?: return
+        } else {
+            statusCode(start)
+        }
+        val method = outstandingMethod
         val pendingAtMs = outstandingAtMs
+        val proposedRole = pendingLatencyRole
         clearOutstandingTransaction()
         if (code !in 200..299 || (method == "PAUSE" && strictStatusCode(start) == null)) {
-            // A rejected sink M15 enable must not kill PLAY; the source simply
-            // declined UIBC and the session keeps streaming without touch.
-            if (kind == "uibc-enable") {
-                Log.i(TAG, "sink M15 enable rejected code=$code")
+            if (kind == "uibc-enable" || optionalProposal) {
+                if (kind == BITRATE_REQUEST) {
+                    disableBitrate("rejected code=$code")
+                } else {
+                    Log.i(TAG, "Optional RTSP $kind rejected code=$code")
+                }
                 releaseDeferredTrigger(out)
                 return
             }
@@ -339,6 +426,7 @@ var uibcPort: Int = -1
             uibcEnabled = true
             Log.i(TAG, "sink M15 enable accepted port=$uibcPort")
         }
+        if (state == "PLAYING" && proposedRole != null) latencyRole = proposedRole
         when (method) {
             "OPTIONS" -> state = "READY"
             "SETUP" -> {
@@ -429,7 +517,10 @@ var uibcPort: Int = -1
                 "wfdx_video_formats" -> askedWfdx = true
                 "wfd2_video_formats" -> askedWfd2 = true
                 "microsoft_custom_video_formats" -> askedCustom = true
-                "microsoft_max_bitrate" -> askedMaxBitrate = true
+                MAX_BITRATE_PARAMETER -> {
+                    askedMaxBitrate = true
+                    if (!playAccepted && outstandingMethod != "PLAY") sourceQueriedBitrate = true
+                }
                 "microsoft_latency_management_capability" -> askedLatency = true
             }
             appendParam(sb, name, capabilities.valueFor(name))
@@ -444,14 +535,13 @@ var uibcPort: Int = -1
                 capabilities.valueFor("microsoft_custom_video_formats"),
             )
         }
-        // Interactive sinks: force bitrate floor + low-latency preference into M3
-        // even when Windows omitted those keys (common on Win11 Miracast).
+        // The interactive M3 offer includes both fields even without an explicit query.
         if (capabilities.interactiveHints) {
             if (!askedMaxBitrate) {
                 appendParam(
                     sb,
-                    "microsoft_max_bitrate",
-                    capabilities.valueFor("microsoft_max_bitrate"),
+                    MAX_BITRATE_PARAMETER,
+                    capabilities.valueFor(MAX_BITRATE_PARAMETER),
                 )
             }
             if (!askedLatency) {
@@ -500,7 +590,11 @@ var uibcPort: Int = -1
                 "wfd_trigger_method" -> trigger = value.trim().uppercase(Locale.US)
                 "wfd_uibc_capability" -> applyUibc(value)
                 "microsoft_latency_management_capability" -> {
-                    latencyMode = value.lowercase(Locale.US).ifEmpty { "supported" }
+                    val role = PlaybackLatencyRole.fromWire(value)
+                    if (role != null) {
+                        latencyRole = role
+                        pendingLatencyRole = null
+                    }
                 }
                 "microsoft_audio_mute",
                 "microsoft_format_change_capability",
@@ -537,19 +631,17 @@ var uibcPort: Int = -1
     }
 
     /**
-     * True while a sink-initiated RTSP request still owns the control slot.
-     *
-     * An expired exchange must not free the slot for another request.
+     * True while another RTSP exchange owns or is next to use the control slot.
      */
-    private fun hasOutstandingTransaction(): Boolean {
-        return checkExchangeTimeout() || outstandingCseq >= 0
-    }
+    private fun hasOutstandingTransaction(): Boolean =
+        checkExchangeTimeout() || outstandingCseq >= 0 || deferredTrigger != null
 
     private fun clearOutstandingTransaction() {
         outstandingCseq = -1
         outstandingMethod = ""
         outstandingKind = ""
         outstandingAtMs = -1L
+        pendingLatencyRole = null
     }
 
     /**
@@ -601,6 +693,19 @@ var uibcPort: Int = -1
 
     companion object {
         private const val TRANSACTION_TIMEOUT_MS = 5_000L
+        private const val LATENCY_ROLE_REQUEST = "latency-role"
+        private const val BITRATE_REQUEST = "runtime-bitrate"
+        private const val BITRATE_TIMEOUT_MS = 500L
+        private const val MAX_BITRATE_PARAMETER = "microsoft_max_bitrate"
+        private const val BITRATE_COOLDOWN_MS = 2_000L
+        private const val MAX_FEEDBACK_AGE_NANOS = 1_000_000_000L
+        private const val POOR_LOSS = 13
+        private const val POOR_JITTER_TICKS = 1_800u
+        private const val CLEAN_LOSS = 2
+        private const val CLEAN_JITTER_TICKS = 720u
+        private const val CLEAN_INTERVALS_TO_INCREASE = 6
+        private const val BITRATE_DECREASE_BPS = 4_000_000L
+        private const val BITRATE_INCREASE_BPS = 1_000_000L
         private val OUTGOING_TRIGGERS = setOf("SETUP", "PLAY", "TEARDOWN", "PAUSE")
         private const val TAG = "MiraxUibc"
         private fun appendParam(sb: StringBuilder, name: String, value: String) {
@@ -711,16 +816,14 @@ var uibcPort: Int = -1
             return ""
         }
 
-        /**
-         * Parse `server_port=rtp-rtcp` (or a lone rtp port) from a Transport header.
-         */
+        /** @return The RTCP port from a valid Transport `server_port=rtp-rtcp` pair, or -1. */
         fun parseServerRtcpPort(transport: String): Int {
             val match = Regex(
-                "server_port=(\\d+)(?:-(\\d+))?",
+                "(?:^|;)\\s*server_port=([0-9]+)-([0-9]+)\\s*(?=;|$)",
                 RegexOption.IGNORE_CASE,
             ).find(transport) ?: return -1
-            val rtcp = match.groupValues[2].ifEmpty { return -1 }
-            return rtcp.toIntOrNull()?.takeIf { it in 1..65535 } ?: -1
+            val rtp = match.groupValues[1].toIntOrNull()?.takeIf { it in 1..65535 } ?: return -1
+            return match.groupValues[2].toIntOrNull()?.takeIf { it in 1..65535 && it != rtp } ?: -1
         }
 
         private fun parameterName(line: String): String {

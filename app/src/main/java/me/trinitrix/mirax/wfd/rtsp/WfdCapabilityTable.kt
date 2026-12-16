@@ -5,6 +5,7 @@ import me.trinitrix.mirax.session.MicrosoftVideoModes
 import me.trinitrix.mirax.session.StandardVideoModes
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
+import me.trinitrix.mirax.wfd.PlaybackLatencyRole
 
 /**
  * Capability answers for one RTSP connection. Built from the advertisement set
@@ -23,8 +24,8 @@ class WfdCapabilityTable(
     private val offer = FrozenAvcOffer.prepare(modes, preferred, touchEnabled)
 
     /**
-     * Interactive (UIBC) sessions: M3 should prefer low-latency encode and always
-     * surface [microsoft_max_bitrate], even when Windows omitted those names.
+     * Interactive (UIBC) sessions include the bitrate and latency fields in M3,
+     * even when the source omitted those names.
      */
     val interactiveHints: Boolean
         get() = touchEnabled
@@ -35,6 +36,9 @@ class WfdCapabilityTable(
     } else {
         maxBitrateBps.coerceAtLeast(1L)
     }
+
+    internal val adaptiveBitrateFloorBps: Long =
+        if (touchEnabled) INTERACTIVE_BITRATE_FLOOR_BPS else StandardVideoModes.BITRATE_FLOOR_BPS
 
     /** Checks M4 against the same modes used by [valueFor]. */
     internal fun selectVideoMode(fields: List<Pair<String, String>>): VideoMode? =
@@ -62,12 +66,7 @@ class WfdCapabilityTable(
             "microsoft_diagnostics_capability",
             "microsoft_rtcp_capability",
             -> "supported"
-            // Interactive: advertise none so Win11 does not pick a buffered
-            // high/normal role that batches ~30 AU then ~550 ms silence on this
-            // Phh link. Mid-session role switches still stall encode — do not
-            // fight after PLAY. Resolution stays Settings-owned.
-            "microsoft_latency_management_capability" ->
-                if (touchEnabled) "none" else "supported"
+            "microsoft_latency_management_capability" -> PlaybackLatencyRole.NORMAL.wireValue
             "microsoft_max_bitrate" -> advertisedMaxBitrateBps.toString()
             "microsoft_audio_mute" -> "supported"
             // MS-WDHCE: "none" or "xor-support x-max y-max port" — not the bare token "supported".

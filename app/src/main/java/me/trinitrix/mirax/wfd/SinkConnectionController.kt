@@ -87,6 +87,9 @@ object SinkConnectionController {
     /** The original pump may close only its own socket after local retirement. */
     private data class LocalEnd(val sequence: Long, val deadlineMs: Long)
 
+    /** Published together so the pump cannot pair this PLAY with a replacement's feedback. */
+    private class MediaRoute(val rtp: DatagramSocket, val rtcp: RtcpChannel?)
+
     /** Only the socket reader mutates the session or writes to its stream. */
     private class PlayState(
         val session: RtspSinkSession,
@@ -97,6 +100,8 @@ object SinkConnectionController {
         val requestedIdr = AtomicLong()
         var flushedIdr = 0L
         var uibcEnableSent = false
+        var lowRoleSent = false
+        @Volatile var media: MediaRoute? = null
         val lastTouchIdleIdrMs = AtomicInteger(0)
         val lastUibcActivityMs = AtomicInteger(0)
         @Volatile var end: LocalEnd? = null
@@ -111,9 +116,7 @@ object SinkConnectionController {
         val deadline: Long,
         var timeoutReported: Boolean = false,
     )
-    @Volatile private var rtpSocket: DatagramSocket? = null
     private val audioPlayer = LpcmAudioPlayer()
-    private var rtcpChannel: RtcpChannel? = null
     private var appContext: Context? = null
     private val eventArbiter = SinkEventArbiter(
         onAction = { action ->
@@ -140,14 +143,11 @@ object SinkConnectionController {
      *
      * Continuous motion must NOT request IDR — Windows IDR RTT (~500ms) plus a
      * backed-up UIBC write queue is what felt like lag then cursor drift.
-     *
-     * Latency: M3 answers `low` and we may send one post-PLAY SET_PARAMETER
-     * when the source still announces `high`. Repeated mid-scroll nudges used
-     * to stall encode; keep that path single-shot per session.
      */
     fun requestIdrForTouch() {
         val state = playState.get() ?: return
-        if (!isCurrentRun(state.runToken)) return
+        val media = state.media ?: return
+        if (!ownsMedia(state, media)) return
         val now = SystemClock.elapsedRealtime()
         val nowInt = now.toInt()
         val previousActivity = state.lastUibcActivityMs.getAndSet(nowInt)
@@ -776,7 +776,7 @@ object SinkConnectionController {
         }
         var reachedPlay = false
         var lastSelected: VideoMode? = null
-        var lastLatencyMode = ""
+        var lastLatencyRole = PlaybackLatencyRole.NORMAL
         val offer = connectionOffer(command, runToken, onGroupDown, onSuperseded) ?: run {
             activeClient.compareAndSet(socket, null)
             closeQuietly(socket)
@@ -875,10 +875,10 @@ object SinkConnectionController {
                             }
                         }
                     }
-                    val latencyMode = session.latencyMode
-                    if (latencyMode.isNotEmpty() && latencyMode != lastLatencyMode) {
-                        lastLatencyMode = latencyMode
-                        note(runToken, "source latency mode $latencyMode")
+                    val role = session.latencyRole
+                    if (role != lastLatencyRole) {
+                        lastLatencyRole = role
+                        note(runToken, "receiver latency role ${role.wireValue}")
                     }
                     if (uibcNoted) {
                         val enabled = session.uibcEnabled
@@ -921,8 +921,6 @@ object SinkConnectionController {
                         reachedPlay = true
                         note(runToken, "playback started")
                     }
-                    // Latency role switching disabled: interactive M3 advertises
-                    // microsoft_latency_management_capability: none.
                     if (session.state == "TEARDOWN" || session.state == "ERROR") {
                         note(runToken, "RTSP session ${session.state}")
                         break@loop
@@ -951,19 +949,46 @@ object SinkConnectionController {
             eventArbiter.run == state.runToken && isCurrentRun(state.runToken) &&
             state.runToken.observation?.let(WfdOwnerBridge::isCurrentGroupOwner) == true
 
+    /** Reject callbacks and pump intents from a retired client or RTP binding. */
+    private fun ownsMedia(state: PlayState, media: MediaRoute): Boolean =
+        playState.get() === state && state.media === media && !media.rtp.isClosed && ownsClient(state)
+
     /** Runs only on the original RTSP pump; a busy request leaves its intent pending. */
     private fun serviceControl(state: PlayState, touchEnabled: Boolean): Boolean {
         val session = state.session
-        if (!ownsClient(state) || session.state == "ERROR" || session.checkExchangeTimeout()) return false
+        if (!ownsClient(state)) return false
+        for (message in session.tick()) {
+            if (!writeRequest(state, message, "deferred ${message.substringBefore(' ')}")) return false
+        }
+        if (session.state == "ERROR" || session.state == "TEARDOWN") return false
+        if (session.state != "PLAYING") return true
+        val media = state.media ?: return false
+        if (!ownsMedia(state, media)) return false
         val requested = state.requestedIdr.get()
         if (requested != state.flushedIdr && writeRequest(state, session.requestIdr(), "IDR refresh")) {
             state.flushedIdr = requested
             synchronized(decoder) {
-                if (ownsClient(state) && playState.get() === state) decoder.markIdrRequested()
+                if (ownsMedia(state, media)) decoder.markIdrRequested()
             }
         }
         if (touchEnabled && !state.uibcEnableSent) {
             state.uibcEnableSent = writeRequest(state, session.requestUibcEnable(), "M15 UIBC enable")
+        }
+        if (touchEnabled && session.uibcEnabled && session.uibcPort > 0 &&
+            !state.lowRoleSent && session.latencyRole == PlaybackLatencyRole.HIGH
+        ) {
+            state.lowRoleSent = writeRequest(state, session.requestLatencyMode("low"), "receiver role low")
+        }
+        val reporter = media.rtcp?.stats
+        val feedback = reporter?.latestFeedback
+        if (reporter != null && feedback != null) {
+            val decreased = session.offerFeedback(feedback, SystemClock.elapsedRealtimeNanos()) { message ->
+                ownsMedia(state, media) && reporter.latestFeedback === feedback &&
+                    writeRequest(state, message, "runtime bitrate cap")
+            }
+            if (decreased && ownsMedia(state, media) && reporter.latestFeedback?.sourceEpoch == feedback.sourceEpoch) {
+                state.requestedIdr.incrementAndGet()
+            }
         }
         return session.state != "ERROR"
     }
@@ -1017,25 +1042,13 @@ object SinkConnectionController {
             note(runToken, "RTCP not negotiated (no server_port pair)")
             return null
         }
-        val previousRtcp = rtcpChannel
         val channel = RtcpChannel()
         if (!channel.start(localPort, remotePort, appContext)) {
             noteWarn(runToken, "RTCP unavailable on $localPort; continuing without feedback")
             return null
         }
-        if (!isCurrentRun(runToken) || eventArbiter.run != runToken || rtcpChannel !== previousRtcp) {
-            channel.stop()
-            return null
-        }
-        stopRtcp()
-        rtcpChannel = channel
         note(runToken, "RTCP RR → source :$remotePort (local $localPort)")
         return channel
-    }
-
-    private fun stopRtcp() {
-        rtcpChannel?.stop()
-        rtcpChannel = null
     }
 
     /** Bind on the pump, then let main claim the route before reporting a successful PLAY. */
@@ -1062,14 +1075,18 @@ object SinkConnectionController {
                     ) return@post
                     val started = eventArbiter.admitPlay(token) {
                         val rtcp = startRtcp(state.session.rtcpPort(), state.session.rtcpServerPort, token)
-                        if (!ownsClient(state) || socket.isClosed) return@admitPlay false
+                        if (!ownsClient(state) || playState.get() !== state || socket.isClosed || state.media != null) {
+                            rtcp?.stop()
+                            return@admitPlay false
+                        }
+                        val media = MediaRoute(socket, rtcp)
+                        state.media = media
                         decoder.setFormat(mode.width, mode.height, mode.refreshHz)
-                        if (!ownsClient(state)) return@admitPlay false
-                        rtpSocket = socket
+                        if (!ownsMedia(state, media)) return@admitPlay false
                         audioPlayer.start()
-                        startRtpReader(socket, mode, state, rtcp)
+                        startRtpReader(media, mode, state)
                         startHardwareCursor(token)
-                        ownsClient(state) && rtpSocket === socket && !socket.isClosed
+                        ownsMedia(state, media)
                     }
                     request.complete(started)
                 } catch (err: Exception) {
@@ -1099,15 +1116,11 @@ object SinkConnectionController {
     }
 
     /** The bound socket and reader share one PLAY. Only the receive thread advances its deadlines. */
-    private fun startRtpReader(
-        socket: DatagramSocket,
-        mode: VideoMode,
-        state: PlayState,
-        rtcp: RtcpChannel?,
-    ) {
+    private fun startRtpReader(media: MediaRoute, mode: VideoMode, state: PlayState) {
         val runToken = state.runToken
-        fun ownsMedia(): Boolean = playState.get() === state && rtpSocket === socket &&
-            !socket.isClosed && ownsClient(state)
+        val socket = media.rtp
+        val rtcp = media.rtcp
+        fun ownsMedia(): Boolean = ownsMedia(state, media)
         var lastRtpElapsed = 0L
         var lastRtpGapLogMs = 0L
         var auSinceGap = 0
@@ -1211,12 +1224,6 @@ object SinkConnectionController {
         }
     }
 
-    private fun stopRtp() {
-        closeQuietly(rtpSocket)
-        rtpSocket = null
-        audioPlayer.stop()
-    }
-
     private fun startHardwareCursor(runToken: SinkRunToken) {
         if (!WfdCapabilityTable.ADVERTISE_HARDWARE_CURSOR) {
             note(runToken, "hardware cursor off (local echo)")
@@ -1233,12 +1240,15 @@ object SinkConnectionController {
     }
 
     private fun resetPlayback() {
-        playState.set(null)
+        val retired = playState.getAndSet(null)
+        val media = retired?.media
+        retired?.media = null
+        closeQuietly(media?.rtp)
+        media?.rtcp?.stop()
         UibcTouchChannel.close()
         UibcTouchChannel.onStatus = null
         stopHardwareCursor()
-        stopRtp()
-        stopRtcp()
+        audioPlayer.stop()
         decoder.reset()
     }
 

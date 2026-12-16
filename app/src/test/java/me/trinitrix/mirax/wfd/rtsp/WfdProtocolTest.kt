@@ -553,7 +553,7 @@ class WfdProtocolTest {
         )
         assertThat(caps.interactiveHints).isTrue()
         assertThat(caps.valueFor("microsoft_latency_management_capability"))
-            .isEqualTo("none")
+            .isEqualTo("normal")
         assertThat(caps.valueFor("microsoft_rtcp_capability")).isEqualTo("supported")
         val session = RtspSinkSession(caps)
         val replies = session.handle(
@@ -563,7 +563,7 @@ class WfdProtocolTest {
         )
         val body = replies.joinToString("\n")
         assertThat(body).contains("microsoft_max_bitrate: 12000000")
-        assertThat(body).contains("microsoft_latency_management_capability: none")
+        assertThat(body).contains("microsoft_latency_management_capability: normal")
         assertThat(body).contains("microsoft_custom_video_formats:")
     }
 
