@@ -139,7 +139,7 @@ _Avoid_: 合成來源, 人工操作清單
 _Avoid_: 直接在 Windows 端產生受測輸入
 
 **接收端除錯配置 (Debug Test Configuration)**:
-測試設施可透過 debug APK 或 Helper 重現指定條件，例如 Windows 仍記得這台手機，但接收端在本次連線不能沿用該來源裝置的配對紀錄。release 不開放這些測試控制；啟用配置本身不能證明配對、重連或投放成功。
+僅供測試設施設定接收端前置條件，release 不開放。#138 要求保留 Windows 端的紀錄，只讓接收端無法沿用指定來源的配對；目前尚無這項單一來源控制，不能以清除所有配對代替。設定前置條件不代表已驗證配對、重連或投放成功。
 _Avoid_: 使用者偏好, 清除 Windows 配對
 
 **PR 前 APK 試玩 (HITL)**:
@@ -178,7 +178,7 @@ The original native dashboard view of Mirax, preserved and maintained alongside 
 _Avoid_: Deprecated home, web simple-view, abandoned dashboard
 
 **Receiver Unavailability**:
-Receiver session or Wi-Fi Direct service is unavailable due to no eligible privileged WFD owner per composeScreenPhase, missing permissions, or hardware denial (ScreenPhase.FROZEN); distinct from ordinary listen startup (ARMING) or active connection offer freeze (ConnectionPhase.OFFER_FROZEN). Broadcasting cannot start, but ambient Big Standby rendering remains active.
+When disconnected and no privileged WFD owner is available, the dashboard shows `ScreenPhase.FROZEN`. Broadcast cannot start, but Big Standby keeps rendering. A beacon failure (`AdvertisingPhase.DENIED`) with an eligible owner returns the idle dashboard to `READY`. Neither state means listen startup (`ARMING`) or a frozen connection offer (`ConnectionPhase.OFFER_FROZEN`).
 _Avoid_: Connection offer frozen, OFFER_FROZEN, frozen screen, frozen animation
 
 **Connection Offer Frozen**:
