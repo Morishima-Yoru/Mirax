@@ -1,6 +1,5 @@
 package me.trinitrix.mirax.ui.home
 
-import android.graphics.Rect
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -15,8 +14,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.google.common.truth.Truth.assertThat
-import com.google.common.truth.Truth.assertWithMessage
-import kotlin.math.abs
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
@@ -34,7 +31,7 @@ class AdvancedAutoStopStepperTest {
         val original = app.session.snapshot().broadcastAutoStopMinutes
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
-            openAdvanced(scenario)
+            openPage(scenario, StandbyDestination.BROADCAST)
             idle()
             scenario.onActivity { activity -> setMinutes(activity, 5) }
             idle()
@@ -112,7 +109,7 @@ class AdvancedAutoStopStepperTest {
         val original = app.session.snapshot().broadcastAutoStopMinutes
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
-            openAdvanced(scenario)
+            openPage(scenario, StandbyDestination.BROADCAST)
             idle()
             scenario.onActivity { activity -> setMinutes(activity, 5) }
             idle()
@@ -177,61 +174,30 @@ class AdvancedAutoStopStepperTest {
     }
 
     @Test
-    fun infoToggles_expandCollapse_onlyOwnHint() {
-        val scenario = ActivityScenario.launch(MainActivity::class.java)
-        try {
-            openAdvanced(scenario)
-            idle()
-            awaitLaidOut(scenario, "cutout") { it.window.decorView.findViewWithTag<View>("cutout") }
-            awaitLaidOut(scenario, "cutout-info") { it.window.decorView.findViewWithTag<View>("cutout-info") }
+    fun autoStopAndCutout_haveNoInlineHelp() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openPage(scenario, StandbyDestination.BROADCAST)
+            awaitStepperLaidOut(scenario, 1)
             scenario.onActivity { activity ->
-                val cutout = checkNotNull(activity.window.decorView.findViewWithTag<View>("cutout"))
-                val cutoutInfo = infoView(activity, "cutout-info")
+                val decor = activity.window.decorView
+                assertThat(decor.findViewWithTag<View>("auto-stop-info")).isNull()
+                assertThat(decor.findViewWithTag<View>("auto-stop-hint")).isNull()
+            }
+
+            openPage(scenario, StandbyDestination.CONTROL)
+            awaitLaidOut(scenario, StandbyDestination.CONTROL, "cutout") {
+                it.window.decorView.findViewWithTag<View>("cutout")
+            }
+            scenario.onActivity { activity ->
+                val decor = activity.window.decorView
+                val cutout = checkNotNull(decor.findViewWithTag<View>("cutout"))
                 verifyLaidOut(cutout)
-                verifyLaidOut(cutoutInfo)
-                val cutoutRect = Rect().also { cutout.getGlobalVisibleRect(it) }
-                val infoRect = Rect().also { cutoutInfo.getGlobalVisibleRect(it) }
-                val gapPx = if (infoRect.left >= cutoutRect.right) {
-                    infoRect.left - cutoutRect.right
-                } else {
-                    cutoutRect.left - infoRect.right
-                }
-                val minGapPx = dpPx(activity, 8)
-                // Visible-rect edges land on physical pixels while dp() truncates;
-                // allow 1px rounding slack below the exact margin.
-                val thresholdPx = minGapPx - 1
-                assertWithMessage(
-                    "cutout-info vs cutout horizontal gap=${gapPx}px, need >=${thresholdPx}px (8dp minus 1px rounding)",
-                ).that(gapPx).isAtLeast(thresholdPx)
-                val overlapPx = minOf(cutoutRect.bottom, infoRect.bottom) - maxOf(cutoutRect.top, infoRect.top)
-                assertThat(overlapPx).isGreaterThan(0)
-                val cutoutCenterY = (cutoutRect.top + cutoutRect.bottom) / 2
-                val infoCenterY = (infoRect.top + infoRect.bottom) / 2
-                assertThat(abs(cutoutCenterY - infoCenterY)).isAtMost(1)
                 val minTargetPx = dpPx(activity, 48)
                 assertThat(cutout.width).isAtLeast(minTargetPx)
                 assertThat(cutout.height).isAtLeast(minTargetPx)
-                assertThat(cutoutInfo.width).isAtLeast(minTargetPx)
-                assertThat(cutoutInfo.height).isAtLeast(minTargetPx)
-                val cutoutHint = hintView(activity, "cutout-hint")
-                val autoHint = hintView(activity, "auto-stop-hint")
-                val autoInfo = infoView(activity, "auto-stop-info")
-                assertThat(cutoutHint.visibility).isEqualTo(View.GONE)
-                assertThat(autoHint.visibility).isEqualTo(View.GONE)
-                cutoutInfo.performClick()
-                assertThat(cutoutHint.visibility).isEqualTo(View.VISIBLE)
-                assertThat(autoHint.visibility).isEqualTo(View.GONE)
-                autoInfo.performClick()
-                assertThat(cutoutHint.visibility).isEqualTo(View.VISIBLE)
-                assertThat(autoHint.visibility).isEqualTo(View.VISIBLE)
-                cutoutInfo.performClick()
-                autoInfo.performClick()
-                assertThat(cutoutHint.visibility).isEqualTo(View.GONE)
-                assertThat(autoHint.visibility).isEqualTo(View.GONE)
+                assertThat(decor.findViewWithTag<View>("cutout-info")).isNull()
+                assertThat(decor.findViewWithTag<View>("cutout-hint")).isNull()
             }
-            idle()
-        } finally {
-            scenario.close()
         }
     }
 
@@ -239,10 +205,10 @@ class AdvancedAutoStopStepperTest {
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
     }
 
-    private fun openAdvanced(scenario: ActivityScenario<MainActivity>) =
-        awaitReady(scenario, "Foreground Main before Advanced") { activity, foreground ->
+    private fun openPage(scenario: ActivityScenario<MainActivity>, page: StandbyDestination) =
+        awaitReady(scenario, "Foreground Main before $page") { activity, foreground ->
             if (!foreground) return@awaitReady "not foreground"
-            activity.openPage(StandbyDestination.ADVANCED)
+            activity.openPage(page)
             null
         }
 
@@ -256,14 +222,7 @@ class AdvancedAutoStopStepperTest {
         checkNotNull(findStepper(activity, delta)) { "Auto-stop stepper missing: delta=$delta" }
 
     private fun findStepper(activity: MainActivity, delta: Int): TextView? =
-        activity.window.decorView.findViewWithTag<LinearLayout>("auto-stop-row")
-            ?.getChildAt(if (delta < 0) 0 else 2) as? TextView
-
-    private fun hintView(activity: MainActivity, tag: String): TextView =
-        checkNotNull(activity.window.decorView.findViewWithTag(tag))
-
-    private fun infoView(activity: MainActivity, tag: String): TextView =
-        checkNotNull(activity.window.decorView.findViewWithTag(tag))
+        activity.window.decorView.findViewWithTag(if (delta < 0) "auto-stop-decrease" else "auto-stop-increase")
 
     private fun autoStopText(activity: MainActivity): String =
         checkNotNull(activity.window.decorView.findViewWithTag<TextView>("auto-stop")).text.toString()
@@ -276,15 +235,16 @@ class AdvancedAutoStopStepperTest {
     }
 
     private fun awaitStepperLaidOut(scenario: ActivityScenario<MainActivity>, delta: Int) =
-        awaitLaidOut(scenario, "auto-stop stepper delta=$delta") { findStepper(it, delta) }
+        awaitLaidOut(scenario, StandbyDestination.BROADCAST, "auto-stop stepper delta=$delta") { findStepper(it, delta) }
 
     private fun awaitLaidOut(
         scenario: ActivityScenario<MainActivity>,
+        page: StandbyDestination,
         target: String,
         find: (MainActivity) -> View?,
-    ) = awaitReady(scenario, "Advanced layout target=$target") { activity, foreground ->
+    ) = awaitReady(scenario, "$page layout target=$target") { activity, foreground ->
         val view = find(activity) ?: return@awaitReady "target missing"
-        if (foreground && activity.page == StandbyDestination.ADVANCED && view.isAttachedToWindow &&
+        if (foreground && activity.page == page && view.isAttachedToWindow &&
             view.isLaidOut && !view.isLayoutRequested && view.width > 0 && view.height > 0
         ) {
             null

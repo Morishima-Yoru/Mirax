@@ -51,6 +51,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.regex.Pattern
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -265,13 +266,15 @@ class MiraxE2ETest {
      */
     private fun waitForDrawerCard(label: String, timeout: Long): UiObject2 {
         val startTime = SystemClock.elapsedRealtime()
+        val cardDescription = Pattern.compile("\\A${Pattern.quote(label)}(?:, .*)?\\z", Pattern.DOTALL)
+        val cardSelector = By.desc(cardDescription).clickable(true)
         var direction = Direction.DOWN
         var lastDrawerChildCount: Int? = null
         while (hasWaitBudget(startTime, timeout)) {
             try {
                 val drawer = device.findObject(By.pkg(packageName).res("$packageName:id/drawerBody"))
                 if (!hasWaitBudget(startTime, timeout)) break
-                val card = drawer?.findObject(By.descContains(label))
+                val card = drawer?.findObject(cardSelector)
                 if (!hasWaitBudget(startTime, timeout)) break
                 var cardBounds = "not-observed"
                 if (card != null && card.isClickable && hasWaitBudget(startTime, timeout) &&
@@ -282,7 +285,7 @@ class MiraxE2ETest {
                 if (!hasWaitBudget(startTime, timeout)) break
                 lastDrawerChildCount = drawer?.childCount
                 if (!hasWaitBudget(startTime, timeout)) break
-                direction = readDrawerScrollDirection(label, startTime, timeout) ?: direction
+                direction = readDrawerScrollDirection(cardDescription, startTime, timeout) ?: direction
                 if (!hasWaitBudget(startTime, timeout)) break
                 // The existing drawer ScrollView directly owns drawerBody, unlike page scrollers.
                 val scroll = device.findObject(By.pkg(packageName).clazz(ScrollView::class.java.name)
@@ -327,12 +330,12 @@ class MiraxE2ETest {
 
     /**
      * Reads a unique native card's position before choosing the next public drawer gesture.
-     * @param label Localized primary card label, not a detail/description substring.
+     * @param cardDescription Anchored pattern for the primary label and optional detail.
      * @param startTime Original drawer-search start.
      * @param timeout Original drawer-search budget.
      * @return Direction toward the card, or null for unknown/already-contained geometry.
      */
-    private fun readDrawerScrollDirection(label: String, startTime: Long, timeout: Long): Direction? =
+    private fun readDrawerScrollDirection(cardDescription: Pattern, startTime: Long, timeout: Long): Direction? =
         readNativeBackOnMain(startTime, timeout) {
             val main = resumedActivity() ?: return@readNativeBackOnMain null
             if (!main.hasWindowFocus()) return@readNativeBackOnMain null
@@ -340,10 +343,9 @@ class MiraxE2ETest {
             val scroll = body.parent as? ScrollView ?: return@readNativeBackOnMain null
             if (!isVisible(scroll) || scroll.isLayoutRequested || body.isLayoutRequested) return@readNativeBackOnMain null
             val target = (0 until body.childCount).mapNotNull { body.getChildAt(it) as? ViewGroup }
-                .filter { card ->
-                    // menuCard builds its primary label first; detail text is not target identity.
-                    card.isClickable && (card.getChildAt(0) as? TextView)?.text?.toString() == label
-                }.singleOrNull() ?: return@readNativeBackOnMain null
+                .singleOrNull { card ->
+                    card.isClickable && card.contentDescription?.let { cardDescription.matcher(it).matches() } == true
+                } ?: return@readNativeBackOnMain null
             if (!target.isAttachedToWindow || !target.isShown || target.isLayoutRequested || target.height <= 0) {
                 return@readNativeBackOnMain null
             }
@@ -784,22 +786,22 @@ class MiraxE2ETest {
         launchApp()
         openDrawer()
         waitForDrawerCard(currentText(R.string.history_title), 5000).click()
-        waitForPageText(R.string.history_body)
+        waitForPageText(R.string.history_title)
+        waitForControl(By.pkg(packageName).res("$packageName:id/menuButton"), 5000)
         device.pressBack()
         waitForStandby()
     }
 
-    /**
-     * Test navigation to General settings and return to standby.
-     */
+    /** Verifies Broadcast settings open as a section root and return to Standby. */
     @Test
     fun testNavigation_toGeneral() {
         launchApp()
 
         openDrawer()
 
-        waitForDrawerCard(currentText(R.string.nav_general), 5000).click()
-        waitForPageText(R.string.nav_general)
+        waitForDrawerCard(currentText(R.string.nav_broadcast), 5000).click()
+        waitForPageText(R.string.nav_broadcast)
+        waitForControl(By.pkg(packageName).res("$packageName:id/menuButton"), 5000)
 
         // Navigate back to standby
         device.pressBack()
@@ -813,7 +815,7 @@ class MiraxE2ETest {
     fun testStandbyColdStartAndOriginReturn() = withLegacyStandby {
         openDrawer()
         waitForDrawerCard(currentText(R.string.history_title), 5000).click()
-        waitForPageText(R.string.history_body)
+        waitForPageText(R.string.history_title)
         device.pressBack()
         assertLegacyStandbyRoot()
     }
@@ -869,6 +871,7 @@ class MiraxE2ETest {
 
         waitForDrawerCard(currentText(R.string.nav_picture), 5000).click()
         waitForPageText(R.string.nav_picture)
+        waitForControl(By.pkg(packageName).res("$packageName:id/menuButton"), 5000)
 
         // Navigate back
         device.pressBack()
@@ -877,22 +880,26 @@ class MiraxE2ETest {
         waitForStandby()
     }
 
-    /**
-     * Test navigation to Advanced settings.
-     */
+    /** Verifies Control opens as a section root and its exit help dismisses without leaving Control. */
     @Test
     fun testNavigation_toAdvanced() {
         launchApp()
 
         openDrawer()
 
-        waitForDrawerCardWithRetry(currentText(R.string.nav_advanced), 5000).click()
-        waitForPageText(R.string.nav_advanced)
+        waitForDrawerCardWithRetry(currentText(R.string.nav_control), 5000).click()
+        waitForPageText(R.string.nav_control)
+        waitForControl(By.pkg(packageName).res("$packageName:id/menuButton"), 5000)
 
-        // Navigate back
+        readNativeBackOnMain(SystemClock.elapsedRealtime()) {
+            val activity = checkNotNull(resumedActivity())
+            val help = checkNotNull(activity.window.decorView.findViewWithTag<View>("gesture-help"))
+            check(help.isShown && help.performClick()) { "Control exit help did not open" }
+        }
+        waitForObject(By.pkg(packageName).text(currentText(R.string.prevent_gesture_exit_hint)), 5000)
         device.pressBack()
-
-        // Verify back to standby
+        waitForPageText(R.string.nav_control)
+        device.pressBack()
         waitForStandby()
     }
 
@@ -930,7 +937,7 @@ class MiraxE2ETest {
 
         openDrawer()
         waitForDrawerCard(currentText(R.string.history_title), 5000).click()
-        waitForPageText(R.string.history_body)
+        waitForPageText(R.string.history_title)
         device.pressBack()
         assertLegacyStandbyRoot()
     }
@@ -955,23 +962,23 @@ class MiraxE2ETest {
         check(hasWaitBudget(startTime, 5000)) { "Removed Legacy shortcut check exceeded budget" }
     }
 
-    /**
-     * Test nested navigation (Language -> General -> Standby).
-     */
+    /** Verifies native Back from Language to App and then to Standby. */
     @Test
     fun testNestedNavigation_languageToGeneralToStandby() {
         launchApp()
 
         openDrawer()
-        waitForDrawerCard(currentText(R.string.nav_general), 5000).click()
-        waitForPageText(R.string.nav_general)
+        waitForDrawerCard(currentText(R.string.nav_app), 5000).click()
+        waitForPageText(R.string.nav_app)
+        waitForControl(By.pkg(packageName).res("$packageName:id/menuButton"), 5000)
         waitForPageControl(By.pkg(packageName).descContains(currentText(R.string.settings_language_title))).click()
         waitForPageTag("language")
         waitForPageText(R.string.settings_language_title)
+        waitForAppBack()
 
         device.pressBack()
         waitForPageTag("language", visible = false)
-        waitForPageText(R.string.nav_general)
+        waitForPageText(R.string.nav_app)
         device.pressBack()
         waitForStandby()
     }
@@ -1014,27 +1021,27 @@ class MiraxE2ETest {
                 MiraxApp.instance.session.snapshot().phase != ScreenPhase.FROZEN,
             )
             openDrawer()
-            waitForDrawerCard(currentText(R.string.nav_general), 5000).click()
-            waitForPageText(R.string.nav_general)
+            waitForDrawerCard(currentText(R.string.nav_app), 5000).click()
+            waitForPageText(R.string.nav_app)
             waitForPageControl(By.pkg(packageName).descContains(currentText(R.string.settings_language_title))).click()
             waitForPageTag("language")
 
-            waitForPageControl(By.pkg(packageName).text(currentText(R.string.language_english))).click()
+            waitForPageControl(languageOption(currentText(R.string.language_english))).click()
             waitForLanguageState("Language", "English")
-            // Dev-style bilingual selected-state check alongside feature state wait.
+            // Keep bilingual coverage alongside the exact localized state wait.
             assertThat(
                 waitForEither(
-                    By.pkg(packageName).text("English"),
-                    By.pkg(packageName).text("英文"),
+                    languageOption("English"),
+                    languageOption("英文"),
                     5000,
-                ).isSelected,
+                ).isChecked,
                 Matchers.`is`(true),
             )
-            waitForPageControl(By.pkg(packageName).text("Traditional Chinese")).click()
+            waitForPageControl(languageOption("Traditional Chinese")).click()
             waitForLanguageState("語言", "繁體中文")
-            waitForPageControl(By.pkg(packageName).text("英文")).click()
+            waitForPageControl(languageOption("英文")).click()
             waitForLanguageState("Language", "English")
-            waitForPageControl(By.pkg(packageName).text("Follow system")).click()
+            waitForPageControl(languageOption("Follow system")).click()
 
             val systemChinese = me.trinitrix.mirax.host.HostEnvironment.isSystemTraditionalChinese(context)
             val systemTitle = if (systemChinese) "語言" else "Language"
@@ -1042,15 +1049,15 @@ class MiraxE2ETest {
             waitForLanguageState(systemTitle, followLabel)
             assertThat(
                 waitForEither(
-                    By.pkg(packageName).text("Follow system"),
-                    By.pkg(packageName).text("跟隨系統"),
+                    languageOption("Follow system"),
+                    languageOption("跟隨系統"),
                     5000,
-                ).isSelected,
+                ).isChecked,
                 Matchers.`is`(true),
             )
-            waitForPageControl(By.pkg(packageName).text(if (systemChinese) "英文" else "English")).click()
+            waitForPageControl(languageOption(if (systemChinese) "英文" else "English")).click()
             waitForLanguageState("Language", "English")
-            waitForPageControl(By.pkg(packageName).text("Follow system")).click()
+            waitForPageControl(languageOption("Follow system")).click()
             waitForLanguageState(systemTitle, followLabel)
         } finally {
             restoreLanguage(original)
@@ -1065,6 +1072,7 @@ class MiraxE2ETest {
         val initialReadStart = SystemClock.elapsedRealtime()
         val initial = readNativeBackOnMain(initialReadStart, launchTimeoutMs) { nativeBackReading() }
         val dashboard = StandbyDestination.DASHBOARD
+        val standby = StandbyDestination.STANDBY
         NativeBackFixture(initial, ::nativeBackReading).observe {
             if (initial.navigation.current != dashboard) {
                 // Dashboard has no drawer card; use its existing route only for fixture setup.
@@ -1073,12 +1081,15 @@ class MiraxE2ETest {
                 }
             }
             rootBack()
-            drawerRoute(StandbyDestination.ADVANCED, R.string.nav_advanced, StandbyDestination.DASHBOARD)
-            backTo(StandbyDestination.DASHBOARD)
-            drawerRoute(StandbyDestination.ABOUT, R.string.nav_about, StandbyDestination.DASHBOARD)
-            backTo(StandbyDestination.DASHBOARD)
-            drawerRoute(StandbyDestination.STANDBY, R.string.nav_standby, StandbyDestination.STANDBY)
+            drawerRoute(StandbyDestination.CONTROL, R.string.nav_control, dashboard)
+            backToHome(dashboard)
+            drawerRoute(standby, R.string.nav_standby, standby)
             rootBack()
+            step(dashboard, dashboard) { start ->
+                readNativeBackOnMain(start) { initial.main.openHome(dashboard) }
+            }
+            drawerRoute(StandbyDestination.ABOUT, R.string.nav_about, dashboard)
+            backToHome(standby)
         }
     }
 
@@ -1103,9 +1114,9 @@ class MiraxE2ETest {
                     readNativeBackOnMain(start) { initial.first.main.openHome(StandbyDestination.DASHBOARD) }
                 }
             }
-            drawerRoute(StandbyDestination.GENERAL, R.string.nav_general, StandbyDestination.DASHBOARD)
+            drawerRoute(StandbyDestination.APP, R.string.nav_app, StandbyDestination.DASHBOARD)
             nestedRoute(StandbyDestination.LANGUAGE, R.string.settings_language_title)
-            settingsBackTo(StandbyDestination.GENERAL)
+            settingsBackTo(StandbyDestination.APP)
             settingsBackTo(StandbyDestination.DASHBOARD)
             drawerRoute(StandbyDestination.PICTURE, R.string.nav_picture, StandbyDestination.DASHBOARD)
             nestedRoute(StandbyDestination.CUSTOM, R.string.custom_resolution)
@@ -1235,7 +1246,9 @@ class MiraxE2ETest {
 
             fixture.observe {
                 Log.i("MiraxCheck4Back", "CHECK4_EXIT locked main=${System.identityHashCode(main)} task=$oldTaskId startupCreated=${startupCreations.get()}")
-                drawerRoute(StandbyDestination.DASHBOARD, R.string.nav_dashboard_legacy, StandbyDestination.DASHBOARD)
+                step(dashboard.current, dashboard.homeOrigin) { start ->
+                    readNativeBackOnMain(start) { main.openHome(dashboard.current) }
+                }
                 drawerRoute(StandbyDestination.STANDBY, R.string.nav_standby, StandbyDestination.STANDBY)
                 val dialogStart = SystemClock.elapsedRealtime()
                 nativeExitClickControl(dialogStart, main, "frozenInfo", R.string.frozen_dialog_title)
@@ -2638,7 +2651,7 @@ class MiraxE2ETest {
         return true
     }
 
-    /** Safety only, not proof of post-key visibility or focus. @param main Locked Main. @param view Predicted or actual child. @return A real semantic Main target (Custom fields or Picture bitrate field, excluding General broadcast name). */
+    /** Safety only, not proof of post-key visibility or focus. @param main Locked Main. @param view Predicted or actual child. @return A real semantic Main target (Custom fields or Picture bitrate field, excluding the broadcast name). */
     private fun nativeFocusTarget(main: MainActivity, view: View?): Boolean {
         val root = main.findViewById<View>(R.id.root)
         if (view == null || !view.isAttachedToWindow || !view.isShown || !view.isEnabled || !view.isFocusable ||
@@ -2804,7 +2817,7 @@ class MiraxE2ETest {
             when (target.current) {
                 StandbyDestination.STANDBY -> waitForStandby()
                 StandbyDestination.DASHBOARD -> waitForPageTag("legacyIdentity")
-                StandbyDestination.GENERAL -> waitForPageText(R.string.nav_general)
+                StandbyDestination.APP -> waitForPageText(R.string.nav_app)
                 StandbyDestination.LANGUAGE -> {
                     waitForPageTag("language")
                     within(start)
@@ -2817,7 +2830,7 @@ class MiraxE2ETest {
                     within(start)
                     waitForPageText(R.string.standard_modes_label)
                 }
-                StandbyDestination.ADVANCED -> waitForPageText(R.string.nav_advanced)
+                StandbyDestination.CONTROL -> waitForPageText(R.string.nav_control)
                 StandbyDestination.ABOUT -> waitForPageText(R.string.nav_about)
                 else -> throw AssertionError("CHECK4_BACK unexpected test destination")
             }
@@ -2908,9 +2921,9 @@ class MiraxE2ETest {
             }
         }
 
-        /** Uses only a real device Back for a parent transition. @param target Expected parent. */
-        fun backTo(target: StandbyDestination) {
-            step(target, StandbyDestination.DASHBOARD) { start ->
+        /** Uses only a real device Back to return to a home root. @param home Expected root and origin. */
+        fun backToHome(home: StandbyDestination) {
+            step(home, home) { start ->
                 val accepted = device.pressKeyCode(KeyEvent.KEYCODE_BACK)
                 within(start)
                 assertThat("CHECK4_BACK native Back injection", accepted, Matchers.equalTo(true))
@@ -3531,6 +3544,15 @@ class MiraxE2ETest {
         device.waitForIdle(500)
     }
 
+    /** @return The toolbar Back action from an App child, in either pane layout. */
+    private fun waitForAppBack(): UiObject2 {
+        val label = readNativeBackOnMain(SystemClock.elapsedRealtime()) {
+            val activity = checkNotNull(resumedActivity())
+            activity.getString(R.string.nav_back_to, activity.getString(R.string.nav_app))
+        }
+        return waitForControl(By.pkg(packageName).desc(label), 5000)
+    }
+
     /**
      * Exercises the real Legacy picker from a modern cold start and restores the exact theme key.
      * @param exercise Assertions to run from the Legacy Standby root.
@@ -3546,17 +3568,22 @@ class MiraxE2ETest {
         val originalTheme = StandbyThemeId.resolveOrDefault(original)
         val modernTheme = if (originalTheme == StandbyThemeId.LEGACY) StandbyThemeId.MATTER else originalTheme
 
-        /** Selects a theme in General, then uses toolbar Back after confirmation. @param theme Theme to select. */
+        /** Selects a theme in Appearance, then returns through App. @param theme Theme to select. */
         fun pickTheme(theme: StandbyThemeId) {
             openDrawer()
-            waitForDrawerCard(currentText(R.string.nav_general), 5000).click()
-            waitForPageText(R.string.nav_general)
+            waitForDrawerCard(currentText(R.string.nav_app), 5000).click()
+            waitForPageText(R.string.nav_app)
+            waitForPageControl(By.pkg(packageName).descContains(currentText(R.string.nav_appearance))).click()
+            waitForPageText(R.string.nav_appearance)
             val option = StandbySettingsPanelView.OPTION_METADATA.single { it.key == theme.name }
             val selector = By.pkg(packageName).clazz(RadioButton::class.java.name)
                 .descContains(currentText(option.descriptionRes))
             waitForPageControl(selector).click()
             waitForPageControl(selector.checked(true))
-            waitForControl(By.pkg(packageName).res("$packageName:id/startBack"), 5000).click()
+            waitForAppBack().click()
+            waitForPageTag("standby-theme-settings", visible = false)
+            waitForPageText(R.string.nav_app)
+            device.pressBack()
         }
 
         Closeable {
@@ -3599,8 +3626,11 @@ class MiraxE2ETest {
             Matchers.equalTo(StandbyNavigationState(StandbyDestination.STANDBY, StandbyDestination.STANDBY)))
     }
 
+    /** @param label Localized text. @return The checkable choice, not the App page's summary. */
+    private fun languageOption(label: String): BySelector = By.pkg(packageName).text(label).checkable(true)
+
     /**
-     * Verifies the localized title and selected option remain on the language page.
+     * Verifies the localized title and checked option remain on the language page.
      *
      * @param title expected localized page title.
      * @param selectedLabel expected localized selected option.
@@ -3609,18 +3639,18 @@ class MiraxE2ETest {
         val startTime = SystemClock.elapsedRealtime()
         waitForPageTag("language")
         if (hasWaitBudget(startTime, 5000)) waitForObject(By.pkg(packageName).text(title), 5000)
-        val selector = By.pkg(packageName).text(selectedLabel)
+        val selector = languageOption(selectedLabel)
         if (hasWaitBudget(startTime, 5000)) waitForPageControl(selector)
         while (hasWaitBudget(startTime, 5000)) {
             val candidates = device.findObjects(selector)
             if (!hasWaitBudget(startTime, 5000)) break
-            val selected = candidates.firstOrNull {
-                hasWaitBudget(startTime, 5000) && it.isSelected && hasWaitBudget(startTime, 5000) &&
+            val checked = candidates.firstOrNull {
+                hasWaitBudget(startTime, 5000) && it.isChecked && hasWaitBudget(startTime, 5000) &&
                     it.isEnabled && hasWaitBudget(startTime, 5000) &&
                     it.isClickable && hasWaitBudget(startTime, 5000) && !it.visibleBounds.isEmpty
             }
             if (!hasWaitBudget(startTime, 5000)) break
-            if (selected != null) {
+            if (checked != null) {
                 waitForPageTag("language")
                 if (acceptWaitResult("language-state", startTime, 5000)) return
                 break

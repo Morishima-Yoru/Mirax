@@ -1,11 +1,14 @@
 package me.trinitrix.mirax.ui.home
 
-import android.view.View
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.content.Context
+import android.view.View
+import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.action.ViewActions.click
+import androidx.test.espresso.matcher.RootMatchers.isPlatformPopup
+import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.MiraxApp
@@ -16,7 +19,7 @@ import me.trinitrix.mirax.session.ControlPanelEntry
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Verifies Advanced's real view actions without depending on unrelated system permission dialogs. */
+/** Verifies the Control shortcut without depending on unrelated system permission dialogs. */
 @RunWith(AndroidJUnit4::class)
 class AdvancedEntrySelectionTest {
     /** Missing or unknown persisted choices do not strand the user without an entry. */
@@ -37,7 +40,7 @@ class AdvancedEntrySelectionTest {
         }
     }
 
-    /** Choosing either entry updates the selected chip and persists it across settings reloads. */
+    /** Choosing either popup option updates the trigger and persists the selection. */
     @Test
     fun advancedEntrySelection_persistsBothOptions() {
         val app = ApplicationProvider.getApplicationContext<MiraxApp>()
@@ -47,29 +50,30 @@ class AdvancedEntrySelectionTest {
             scenario.onActivity { activity ->
                 activity.findViewById<View>(R.id.menuButton).performClick()
                 val matches = ArrayList<View>()
-                val label = activity.getString(R.string.nav_advanced)
+                val label = activity.getString(R.string.nav_control)
                 activity.window.decorView.findViewsWithText(matches, label, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
                 matches.single { it.contentDescription.toString() == label && it.isClickable }.performClick()
-
-                val options = activity.window.decorView.findViewWithTag<LinearLayout>("control-panel-entry")
-                assertThat(options).isNotNull()
-                val button = options.getChildAt(0) as TextView
-                val volume = options.getChildAt(1) as TextView
-                assertThat(button.text.toString()).isEqualTo(activity.getString(R.string.control_panel_entry_button))
-                assertThat(volume.text.toString()).isEqualTo(activity.getString(R.string.control_panel_entry_volume))
-                volume.performClick()
-                assertThat(SessionPreferences.load(app).controlPanelEntry).isEqualTo(ControlPanelEntry.VOLUME_KEYS)
-                val selectedVolume = activity.window.decorView
-                    .findViewWithTag<LinearLayout>("control-panel-entry").getChildAt(1) as TextView
-                assertThat(selectedVolume.currentTextColor).isEqualTo(activity.getColor(R.color.mirax_chip_text))
-                val nextButton = activity.window.decorView
-                    .findViewWithTag<LinearLayout>("control-panel-entry").getChildAt(0) as TextView
-                nextButton.performClick()
-                assertThat(SessionPreferences.load(app).controlPanelEntry).isEqualTo(ControlPanelEntry.FLOATING_BUTTON)
-                val selectedButton = activity.window.decorView
-                    .findViewWithTag<LinearLayout>("control-panel-entry").getChildAt(0) as TextView
-                assertThat(selectedButton.currentTextColor).isEqualTo(activity.getColor(R.color.mirax_chip_text))
             }
+
+            fun select(optionRes: Int, expected: ControlPanelEntry) {
+                lateinit var label: String
+                scenario.onActivity { activity ->
+                    label = activity.getString(optionRes)
+                    assertThat(entryTrigger(activity).performClick()).isTrue()
+                }
+                onView(withText(label)).inRoot(isPlatformPopup()).perform(click())
+                assertThat(SessionPreferences.load(app).controlPanelEntry).isEqualTo(expected)
+                scenario.onActivity { activity ->
+                    val trigger = entryTrigger(activity)
+                    assertThat(
+                        (trigger as? TextView)?.text?.contains(label) == true ||
+                            trigger.contentDescription?.contains(label) == true,
+                    ).isTrue()
+                }
+            }
+
+            select(R.string.control_panel_entry_volume, ControlPanelEntry.VOLUME_KEYS)
+            select(R.string.control_panel_entry_button, ControlPanelEntry.FLOATING_BUTTON)
         } finally {
             scenario.close()
             androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().runOnMainSync {
@@ -77,4 +81,8 @@ class AdvancedEntrySelectionTest {
             }
         }
     }
+
+    /** @param activity Control page host. @return The current dropdown trigger. */
+    private fun entryTrigger(activity: MainActivity): View =
+        checkNotNull(activity.window.decorView.findViewWithTag<View>("control-panel-entry"))
 }

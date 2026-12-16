@@ -20,7 +20,9 @@ import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.session.ConnectionRunFact
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.StandbyDestination
+import me.trinitrix.mirax.session.StandbyNavigationState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -40,16 +42,23 @@ class ScrollPositionRedTest {
                 onActivity(scenario) { openPage(it, StandbyDestination.HISTORY) }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 assertEquals(2, targetHeaderCount(scenario))
-                assertEquals(0, singleOpenCount(scenario))
-                onActivity(scenario) { headers(it)[HEADER_A].performClick() }
-                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-                assertTrue(headerFrameChildCount(scenario, HEADER_A) > 1)
+                assertHistoryClosed(scenario)
                 val before = scrollHeaderToVisible(scenario, HEADER_A, 200)
                 assertTrue("History fixture INCOMPLETE: no nonzero scroll", before.scrollY > 0)
                 assertTrue("History fixture INCOMPLETE: header not visible", before.headerVisible)
                 onActivity(scenario) { headers(it)[HEADER_A].performClick() }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-                assertTrue(headerFrameChildCount(scenario, HEADER_A) == 1)
+                assertHistorySelection(scenario, HEADER_A)
+                onActivity(scenario) { activity ->
+                    if (activity.findViewById<View>(R.id.paneEnd).isShown) {
+                        activity.onBackPressedDispatcher.onBackPressed()
+                    } else {
+                        headers(activity)[HEADER_A].performClick()
+                    }
+                    assertEquals(StandbyDestination.HISTORY, activity.page)
+                }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                assertHistoryClosed(scenario)
                 val after = scrollAndRowY(scenario, HEADER_A)
                 assertTrue("RED: history same-row collapse jumped to top", after.scrollY > 0)
                 assertEquals(before.scrollY, after.scrollY)
@@ -65,20 +74,22 @@ class ScrollPositionRedTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             try {
                 seedHistoryWithFillers()
-                onActivity(scenario) { openPage(it, StandbyDestination.HISTORY) }
+                val fromDashboard = StandbyNavigationState(StandbyDestination.HISTORY, StandbyDestination.DASHBOARD)
+                onActivity(scenario) { activity ->
+                    activity.openHome(StandbyDestination.DASHBOARD)
+                    openPage(activity, StandbyDestination.HISTORY)
+                    assertEquals(fromDashboard, activity.navState)
+                }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 onActivity(scenario) { headers(it)[HEADER_B].performClick() }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-                assertTrue(headerFrameChildCount(scenario, HEADER_B) > 1)
-                assertEquals(1, singleOpenCount(scenario))
+                assertHistorySelection(scenario, HEADER_B)
                 val before = scrollHeaderToVisible(scenario, HEADER_A, 200)
                 assertTrue("History fixture INCOMPLETE: no nonzero scroll", before.scrollY > 0)
                 assertTrue("History fixture INCOMPLETE: header not visible", before.headerVisible)
                 onActivity(scenario) { headers(it)[HEADER_A].performClick() }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-                assertTrue(headerFrameChildCount(scenario, HEADER_A) > 1)
-                assertTrue(headerFrameChildCount(scenario, HEADER_B) == 1)
-                assertEquals(1, singleOpenCount(scenario))
+                assertHistorySelection(scenario, HEADER_A)
                 val terminal = terminalState(scenario, HEADER_A)
                 assertTrue("History terminal height INCOMPLETE: ${terminal.first}", terminal.first in 1..1000)
                 assertTrue("History terminal must scroll internally", terminal.second)
@@ -89,7 +100,25 @@ class ScrollPositionRedTest {
                 assertTrue("History terminal did not retain inner scroll", innerAfter.third > 0)
                 val after = scrollAndRowY(scenario, HEADER_A)
                 assertEquals(before.rowY, after.rowY)
-                assertNestedHandoffToOuter(scenario, HEADER_A)
+                // Only the inline detail shares the history list's outer scroll.
+                if (onActivityValue(scenario) { !it.findViewById<View>(R.id.paneEnd).isShown }) {
+                    assertNestedHandoffToOuter(scenario, HEADER_A)
+                }
+
+                onActivity(scenario) { activity ->
+                    assertEquals(fromDashboard, activity.navState)
+                    activity.onBackPressedDispatcher.onBackPressed()
+                    assertEquals(fromDashboard, activity.navState)
+                }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                assertHistoryClosed(scenario)
+                onActivity(scenario) { activity ->
+                    activity.onBackPressedDispatcher.onBackPressed()
+                    assertEquals(
+                        StandbyNavigationState(StandbyDestination.STANDBY, StandbyDestination.STANDBY),
+                        activity.navState,
+                    )
+                }
             } finally {
                 clearHistorySync()
             }
@@ -98,20 +127,20 @@ class ScrollPositionRedTest {
 
     @Test
     fun advancedStepperPlus_keepsScrollAndRowPosition() {
-        autoStopDelta_keepsScrollAndRowPosition(child = 2, delta = 1)
+        autoStopDelta_keepsScrollAndRowPosition(delta = 1)
     }
 
     @Test
     fun advancedStepperMinus_keepsScrollAndRowPosition() {
-        autoStopDelta_keepsScrollAndRowPosition(child = 0, delta = -1)
+        autoStopDelta_keepsScrollAndRowPosition(delta = -1)
     }
 
-    private fun autoStopDelta_keepsScrollAndRowPosition(child: Int, delta: Int) {
+    private fun autoStopDelta_keepsScrollAndRowPosition(delta: Int) {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val original = snapshotMinutes()
             onActivity(scenario) { activity ->
                 MiraxApp.instance.session.handle(SessionAction.SetBroadcastAutoStopMinutes(90))
-                openPage(activity, StandbyDestination.ADVANCED)
+                openPage(activity, StandbyDestination.BROADCAST)
             }
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             try {
@@ -122,20 +151,20 @@ class ScrollPositionRedTest {
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 val before = scrollAutoStopRowToVisible(scenario)
                 assertTrue(
-                    "Advanced fixture INCOMPLETE: no scroll " +
+                    "Broadcast fixture INCOMPLETE: no scroll " +
                         "(child=${before.childH} view=${before.viewH})",
                     before.scrollY > 0,
                 )
-                assertTrue("Advanced fixture INCOMPLETE: row not visible", before.rowVisible)
+                assertTrue("Broadcast fixture INCOMPLETE: row not visible", before.rowVisible)
                 val scrollId = outerScrollIdentity(scenario)
                 val rowId = autoStopRowIdentity(scenario)
-                onActivity(scenario) { autoStopButton(it, child).performClick() }
+                onActivity(scenario) { autoStopButton(it, delta).performClick() }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 val after = autoStopReading(scenario)
                 assertEquals(before.minutes + delta, after.minutes)
                 assertEquals(scrollId, outerScrollIdentity(scenario))
                 assertEquals(rowId, autoStopRowIdentity(scenario))
-                assertTrue("RED: advanced stepper jumped to top", after.scrollY > 0)
+                assertTrue("RED: Broadcast stepper jumped to top", after.scrollY > 0)
                 assertEquals(before.scrollY, after.scrollY)
                 assertEquals(before.rowY, after.rowY)
             } finally {
@@ -313,15 +342,30 @@ class ScrollPositionRedTest {
         }
     }
 
-    private fun singleOpenCount(scenario: ActivityScenario<MainActivity>): Int =
-        onActivityValue(scenario) { activity ->
-            headers(activity).count { (it.parent as LinearLayout).childCount > 1 }
+    private fun assertHistoryClosed(scenario: ActivityScenario<MainActivity>) = onActivity(scenario) { activity ->
+        assertTrue(headers(activity).none { it.isSelected })
+        assertNull(activity.window.decorView.findViewWithTag<ScrollView>("history-terminal"))
+    }
+
+    private fun assertHistorySelection(scenario: ActivityScenario<MainActivity>, index: Int) =
+        onActivity(scenario) { activity ->
+            assertEquals(StandbyDestination.HISTORY, activity.page)
+            val rows = headers(activity)
+            assertEquals(listOf(rows[index]), rows.filter { it.isSelected })
+            val log = innerScroll(activity, index).getChildAt(0) as TextView
+            val marker = if (index == HEADER_A) "target a log line " else "target b log line "
+            assertTrue("History detail must show the selected run", log.text.contains(marker))
         }
 
-    private fun innerScroll(activity: MainActivity, index: Int): ScrollView {
-        val frame = headers(activity)[index].parent as LinearLayout
-        return requireNotNull(frame.findViewWithTag("history-terminal"))
-    }
+    private fun historyDetailRoot(activity: MainActivity, index: Int): View =
+        if (activity.findViewById<View>(R.id.paneEnd).isShown) {
+            activity.findViewById(R.id.pageEnd)
+        } else {
+            headers(activity)[index].parent as View
+        }
+
+    private fun innerScroll(activity: MainActivity, index: Int): ScrollView =
+        requireNotNull(historyDetailRoot(activity, index).findViewWithTag("history-terminal"))
 
     private data class HistoryUxSetup(val screenHeightDp: Int, val density: Float)
 
@@ -335,11 +379,9 @@ class ScrollPositionRedTest {
             val modes = run.configuration.firstOrNull { it.label == "standard modes" }
                 ?.value.orEmpty().split(", ").filter { it.isNotBlank() }
             check(modes.size > 3) { "History UX fixture INCOMPLETE: standard modes <=3 for $host" }
-            val full = modes.joinToString("\n")
-            val preview = modes.take(3).joinToString("\n")
-            val remainder = modes.size - 3
-            val isZh = activity.resources.configuration.locales[0].language == "zh"
-            val moreExpected = if (isZh) "+ $remainder 組" else "+ $remainder more"
+            val preview = modes.take(3)
+            val more = activity.getString(R.string.history_standard_modes_more, modes.size - preview.size)
+            val less = activity.getString(R.string.history_standard_modes_less)
             val collapsed = activity.getString(R.string.history_collapsed)
             val expanded = activity.getString(R.string.history_expanded)
             val logHint = activity.getString(R.string.history_log_hint)
@@ -348,7 +390,7 @@ class ScrollPositionRedTest {
             fun isBold(view: TextView): Boolean =
                 ((view.typeface?.style ?: android.graphics.Typeface.NORMAL) and android.graphics.Typeface.BOLD) != 0 ||
                     view.paint.isFakeBoldText
-            val frame = headers(activity)[index].parent as LinearLayout
+            val frame = historyDetailRoot(activity, index)
             val labelViews = shownTextViews(frame).filter { it.text.toString() == modesLabel }
             check(labelViews.size == 1) { "Standard modes label count=${labelViews.size}, need 1 <$modesLabel>" }
             check(labelViews.single().currentTextColor == muted) { "Standard modes label must use mirax_muted" }
@@ -361,38 +403,24 @@ class ScrollPositionRedTest {
             }
             check(!isBold(refViews.single())) { "Reference label fixture INCOMPLETE: bold <$refLabel>" }
             val toggle = requireNotNull(frame.findViewWithTag<TextView>("history-standard-modes"))
+            val modesColumn = toggle.parent as View
+            fun visibleModeLines(): List<String> = shownTextViews(modesColumn).flatMap { it.text.toString().lines() }
             check(toggle.stateDescription.toString() == collapsed) {
                 "History modes must start collapsed, got ${toggle.stateDescription}"
             }
-            check(toggle.text.toString() == moreExpected) {
-                "History modes toggle <${toggle.text}> need <$moreExpected>"
-            }
-            check(shownTextViews(frame).count { it.text.toString() == preview } == 1) {
-                "History modes preview missing first 3 <$preview>"
-            }
-            check(shownTextViews(frame).none { it.text.toString() == full }) {
-                "History modes leaked full list while collapsed"
-            }
+            check(visibleModeLines() == preview + more) { "History modes must show only the preview and more control" }
             toggle.performClick()
             check(toggle.stateDescription.toString() == expanded) {
                 "History modes must expand, got ${toggle.stateDescription}"
             }
-            check(shownTextViews(frame).count { it.text.toString() == full } == 1) {
-                "History modes missing exact list after expand"
+            check(visibleModeLines() == preview + less + modes.drop(preview.size)) {
+                "History modes must show the preview, less control and remaining modes in order"
             }
             toggle.performClick()
             check(toggle.stateDescription.toString() == collapsed) {
                 "History modes must re-collapse, got ${toggle.stateDescription}"
             }
-            check(toggle.text.toString() == moreExpected) {
-                "History modes toggle after re-collapse <${toggle.text}> need <$moreExpected>"
-            }
-            check(shownTextViews(frame).count { it.text.toString() == preview } == 1) {
-                "History modes preview missing after re-collapse <$preview>"
-            }
-            check(shownTextViews(frame).none { it.text.toString() == full }) {
-                "History modes leaked full list after re-collapse"
-            }
+            check(visibleModeLines() == preview + more) { "History modes must hide the extra modes again" }
             val terminal = frame.findViewWithTag<ScrollView>("history-terminal")
             val hintViews = shownTextViews(frame).filter { it.text.toString() == logHint }
             check(hintViews.size == 1) { "History log hint count=${hintViews.size}, need 1" }
@@ -440,11 +468,6 @@ class ScrollPositionRedTest {
                 (terminal.getChildAt(0)?.height ?: 0) > terminal.height,
                 terminal.scrollY,
             )
-        }
-
-    private fun headerFrameChildCount(scenario: ActivityScenario<MainActivity>, index: Int): Int =
-        onActivityValue(scenario) { activity ->
-            (headers(activity)[index].parent as LinearLayout).childCount
         }
 
     private data class TerminalGeometry(val bounds: Rect, val innerMax: Int, val outerRoom: Int)
@@ -533,7 +556,8 @@ class ScrollPositionRedTest {
         return requireNotNull(label).parent as LinearLayout
     }
 
-    private fun autoStopButton(activity: MainActivity, child: Int): View = autoStopRow(activity).getChildAt(child)
+    private fun autoStopButton(activity: MainActivity, delta: Int): View =
+        requireNotNull(autoStopRow(activity).findViewWithTag(if (delta < 0) "auto-stop-decrease" else "auto-stop-increase"))
 
     private fun autoStopReading(scenario: ActivityScenario<MainActivity>): AutoStop =
         onActivityValue(scenario) { activity ->
