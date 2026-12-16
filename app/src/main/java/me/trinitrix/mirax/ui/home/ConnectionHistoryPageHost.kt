@@ -2,7 +2,6 @@ package me.trinitrix.mirax.ui.home
 
 import android.content.res.ColorStateList
 import android.graphics.Rect
-import android.graphics.drawable.StateListDrawable
 import android.os.Bundle
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -38,20 +37,48 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
     private val touchExploration get() =
         activity.getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled == true
 
+    /**
+     * @property y Pixel fallback when the anchored row is gone.
+     * @property key Occurrence key of the anchor row.
+     * @property top Row position relative to the viewport.
+     */
     private data class ListAnchor(val y: Int = 0, val key: String? = null, val top: Int = 0)
+
+    /** Focusable locations that have a counterpart after rendering. */
     private enum class FocusTarget { ROW, MODES, LOG, BACK }
+
+    /** Which scrolls can safely move during the pending restore. */
+    private enum class RestoreScope { DETAIL, BOTH }
+
+    /**
+     * @property key Occurrence that owns the control.
+     * @property target Control to focus.
+     * @property accessibility Whether to restore screen reader focus instead of input focus.
+     */
     private data class FocusAnchor(val key: String, val target: FocusTarget, val accessibility: Boolean = false)
-    private data class DetailView(val run: ConnectionRun, val wide: Boolean, val body: LinearLayout)
-    private data class ListContent(
-        val wide: Boolean,
-        val loadState: HistoryLoadState,
-        val keys: List<String>,
-        val selected: String?,
-        val inline: ConnectionRun?,
-    )
+
+    /**
+     * @property key Matched occurrence key.
+     * @property run Record from the same snapshot as [key].
+     */
+    private data class ResolvedRun(val key: String, val run: ConnectionRun)
+
+    /**
+     * @property record Record shown, including its occurrence identity.
+     * @property wide Whether [body] is in the end pane.
+     * @property body Shared detail view.
+     */
+    private data class DetailView(val record: ResolvedRun, val wide: Boolean, val body: LinearLayout)
+
+    /**
+     * @property wide Whether the list uses split layout.
+     * @property loadState Load status shown above the rows.
+     * @property keys Ordered row identities, independent of selection.
+     */
+    private data class ListContent(val wide: Boolean, val loadState: HistoryLoadState, val keys: List<String>)
 
     private var selection: HistorySelection? = null
-    private var resolved: ConnectionRun? = null
+    private var resolved: ResolvedRun? = null
     private var wide = false
     private var preparedRuns = emptyList<ConnectionRun>()
     private var runKeys = emptyList<String>()
@@ -59,7 +86,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
     private var listRevision = 0L
 
     private var listColumn: LinearLayout? = null
-    private var rows = emptyMap<String, View>()
+    private var rows = emptyMap<String, HistoryHeader>()
     private var detailView: DetailView? = null
     private var listAnchor = ListAnchor()
     private var originTop: Int? = null
@@ -68,7 +95,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
     private var terminalY = 0
     private var focusAnchor: FocusAnchor? = null
     private var actionAnchors = false
-    private var needsRestore = false
+    private var restoreScope: RestoreScope? = null
     private var restoreListener: OneShotPreDrawListener? = null
 
     /** True only when the end pane has a uniquely resolved record to show. */
@@ -122,25 +149,28 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         val loaded = snapshot.historyLoadState == HistoryLoadState.LOADED
         val runs = snapshot.connectionRuns
         val runsChanged = runs != preparedRuns
+        if (runsChanged) runKeys = HistorySelection.keys(runs)
         val selected = selection
-        val next = if (runsChanged || selected?.key != resolved?.let { HistorySelection.key(it) }) {
-            selected?.resolve(runs)
+        val previous = resolved
+        val next = if (runsChanged || selected?.key != previous?.key) {
+            selected?.key?.let { key -> runs.getOrNull(runKeys.indexOf(key))?.let { ResolvedRun(key, it) } }
         } else {
-            resolved
+            previous
         }
         val presentationChanged = this.wide != wide || listContent?.loadState != snapshot.historyLoadState
-        if (!actionAnchors && (runsChanged || presentationChanged || resolved != next)) rememberAnchors()
+        if (!actionAnchors && (runsChanged || presentationChanged || previous != next)) rememberAnchors()
         actionAnchors = false
-        if (runsChanged) runKeys = runs.map { HistorySelection.key(it) }
-        if (selected != null && next == null &&
-            (loaded || resolved != null || runKeys.count { it == selected.key } > 1)
-        ) {
+        if (selected != null && next == null && (loaded || previous != null)) {
             if (focusAnchor?.key == selected.key) focusAnchor = null
             clearSelection()
         }
         if (loaded && runs.isEmpty()) {
             listAnchor = ListAnchor()
             focusAnchor = null
+        }
+        if (previous?.key != next?.key) {
+            previous?.key?.let { rows[it]?.showSelection(false) }
+            next?.key?.let { rows[it]?.showSelection(true) }
         }
         this.wide = wide
         resolved = next
@@ -158,7 +188,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         resolved = null
         listContent = null
         actionAnchors = false
-        needsRestore = false
+        restoreScope = null
         restoreListener?.removeListener()
         restoreListener = null
     }
@@ -170,21 +200,17 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         originTop?.let { listAnchor = ListAnchor(listAnchor.y, selected.key, it) }
         focusAnchor = FocusAnchor(selected.key, FocusTarget.ROW, focusAnchor?.accessibility == true)
         clearSelection()
+        queueRestore(RestoreScope.BOTH)
         actionAnchors = true
         return true
     }
 
-    /** @return A render key for the [snapshot] list and its current presentation. */
+    /**
+     * @param snapshot The snapshot passed to [prepare].
+     * @return A render key that stays stable when only the disclosure changes.
+     */
     internal fun historyRunKey(snapshot: SessionSnapshot): String {
-        val runs = snapshot.connectionRuns
-        val keys = if (runs === preparedRuns) runKeys else runs.map { HistorySelection.key(it) }
-        val next = ListContent(
-            wide,
-            snapshot.historyLoadState,
-            keys,
-            selection?.key.takeIf { resolved != null },
-            resolved.takeUnless { wide },
-        )
+        val next = ListContent(wide, snapshot.historyLoadState, runKeys)
         if (listContent != next) {
             listContent = next
             listRevision++
@@ -192,11 +218,14 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         return listRevision.toString()
     }
 
-    /** @return The history column for the navigation controller's start scroll. */
+    /**
+     * @param snapshot The snapshot passed to [prepare].
+     * @return The history column for the navigation controller's start scroll.
+     */
     internal fun buildHistory(snapshot: SessionSnapshot): LinearLayout {
         val column = settings.column()
         listColumn = column
-        if (!wide) detailView = null
+        if (detailView?.wide == false) detachDetail()
         column.addView(settings.pageTitle(text(R.string.history_title)).apply {
             isAccessibilityHeading = true
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(8)
@@ -212,47 +241,62 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             textSize = 14f
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(8)
         })
-        val counts = runs.groupingBy { HistorySelection.key(it) }.eachCount()
-        val active = selection?.takeIf { resolved != null }
+        val activeKey = resolved?.key
         rows = buildMap {
-            runs.forEach { run ->
-                val key = HistorySelection.key(run)
-                val unique = counts[key] == 1
-                val selected = active?.takeIf { unique && it.key == key }
-                val header = historyHeader(run, key, selected != null, unique)
-                if (unique) put(key, header)
-                column.addView(vertical().apply {
-                    addView(header)
-                    if (selected != null && !wide) addView(buildDetail(run, selected))
-                })
+            runs.forEachIndexed { index, run ->
+                val key = runKeys[index]
+                val header = HistoryHeader(run, key, wide, key == activeKey)
+                put(key, header)
+                column.addView(vertical().apply { addView(header) })
                 column.addView(View(activity).apply {
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     setBackgroundColor(activity.getColor(R.color.mirax_stroke))
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, settings.dp(1)))
             }
         }
-        queueRestore()
+        queueRestore(RestoreScope.BOTH)
         return column
     }
 
-    /** Install the selected record in [host] only when its [snapshot] content changed. */
+    /**
+     * Updates only the end pane when the selected occurrence or its content changes.
+     * @param host End pane content container.
+     * @param snapshot Current history snapshot.
+     */
     internal fun renderDetail(host: FrameLayout, snapshot: SessionSnapshot) {
         val selected = selection ?: return
         val runs = snapshot.connectionRuns
-        val run = (if (runs === preparedRuns) resolved else selected.resolve(runs)) ?: return
+        val record = if (runs === preparedRuns) resolved ?: return
+        else ResolvedRun(selected.key, selected.resolve(runs) ?: return)
         val shown = detailView
-        if (shown != null && shown.wide && shown.run == run && settings.enclosingScroll(shown.body)?.parent === host) return
+        if (shown != null && shown.wide && shown.record == record &&
+            settings.enclosingScroll(shown.body)?.parent === host
+        ) return
         val column = settings.column()
-        column.addView(runSummary(run, heading = true))
-        column.addView(buildDetail(run, selected))
+        column.addView(runSummary(record.run, heading = true))
+        column.addView(buildDetail(record, selected))
         host.removeAllViews()
         host.addView(settings.scroll(column))
-        queueRestore()
+        queueRestore(RestoreScope.DETAIL)
     }
 
-    /** Restore the new roots after Android has measured the rows and detail. */
+    /** Swap only the inline detail, leaving the rows and outer scroll attached. */
+    private fun renderInlineDetail() {
+        val selected = selection ?: return
+        val record = resolved ?: return
+        val frame = rows[record.key]?.parent as? LinearLayout ?: return
+        val shown = detailView
+        if (shown != null && !shown.wide && shown.record == record && shown.body.parent === frame) return
+        detachDetail()
+        frame.addView(buildDetail(record, selected))
+        queueRestore(RestoreScope.BOTH)
+    }
+
+    /** Synchronize inline content, then restore anchors after layout. */
     internal fun afterRender() {
-        if (!needsRestore || restoreListener != null) return
+        if (!wide) renderInlineDetail()
+        val scope = restoreScope ?: return
+        if (restoreListener != null) return
         val column = listColumn ?: return
         val list = settings.enclosingScroll(column) ?: return
         restoreListener = list.doOnPreDraw {
@@ -264,9 +308,9 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
                 afterRender()
                 return@doOnPreDraw
             }
-            needsRestore = false
+            restoreScope = null
             val terminal = detail?.body?.findViewWithTag<ScrollView>(TERMINAL_TAG)
-            val anchor = focusAnchor
+            val anchor = focusAnchor?.takeIf { scope == RestoreScope.BOTH || it.target != FocusTarget.ROW }
             val target = anchor?.let { anchorView(it, detail) }?.takeIf {
                 it.isShown && activity.binding.split.descendantFocusability != ViewGroup.FOCUS_BLOCK_DESCENDANTS
             }
@@ -275,10 +319,6 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
                 target.isFocusableInTouchMode = true
                 target.requestFocus()
             }
-            val y = listAnchor.key?.let(rows::get)?.let { row ->
-                val top = listAnchor.top.coerceIn(1 - row.height.coerceAtLeast(1), (list.height - 1).coerceAtLeast(0))
-                list.contentTop(row) - top
-            } ?: listAnchor.y
             val detailY = if (detail != null && detailScroll != null) {
                 detailOffset?.let { detailScroll.contentTop(detail.body) + it }
             } else {
@@ -289,8 +329,14 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
                 FocusTarget.LOG -> terminal.takeIf { target != null }
                 else -> null
             }
-            val inlineY = if (inlinePosition) detailY ?: y else y
-            list.scrollTo(0, if (detailScroll === list) list.reveal(inlineY, detailFocus) else y)
+            if (scope == RestoreScope.BOTH) {
+                val y = listAnchor.key?.let(rows::get)?.let { row ->
+                    val top = listAnchor.top.coerceIn(1 - row.height.coerceAtLeast(1), (list.height - 1).coerceAtLeast(0))
+                    list.contentTop(row) - top
+                } ?: listAnchor.y
+                val inlineY = if (inlinePosition) detailY ?: y else y
+                list.scrollTo(0, if (detailScroll === list) list.reveal(inlineY, detailFocus) else y)
+            }
             if (detailScroll != null && detailScroll !== list) {
                 detailScroll.scrollTo(0, detailScroll.reveal(detailY ?: 0, detailFocus))
             }
@@ -301,18 +347,21 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         }
     }
 
-    private fun queueRestore() {
-        needsRestore = true
+    /** @param scope Viewports to restore; a pending list restore takes priority. */
+    private fun queueRestore(scope: RestoreScope) {
+        if (restoreScope != RestoreScope.BOTH) restoreScope = scope
         restoreListener?.removeListener()
         restoreListener = null
     }
 
+    /** @return The attached detail only if it still shows the selected occurrence. */
     private fun currentDetail(): DetailView? = detailView?.takeIf {
-        it.body.isAttachedToWindow && HistorySelection.key(it.run) == selection?.key
+        it.body.isAttachedToWindow && it.record.key == selection?.key
     }
 
+    /** Capture scroll and focus before changing geometry, unless a restore is pending. */
     private fun rememberAnchors() {
-        if (needsRestore) return
+        if (restoreScope != null) return
         val list = listColumn?.let(settings::enclosingScroll)
             ?.takeIf { it.isAttachedToWindow && it.isLaidOut && rows.isNotEmpty() }
         val detail = currentDetail()
@@ -354,8 +403,13 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param anchor Previously focused location.
+     * @param detail Currently attached detail, if any.
+     * @return The corresponding control for the same occurrence.
+     */
     private fun anchorView(anchor: FocusAnchor, detail: DetailView?): View? {
-        val body = detail?.body.takeIf { anchor.key == selection?.key }
+        val body = detail?.takeIf { it.record.key == anchor.key }?.body
         return when (anchor.target) {
             FocusTarget.ROW -> rows[anchor.key]
             FocusTarget.MODES -> body?.findViewWithTag<View>(MODES_TAG)
@@ -364,21 +418,42 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param view Descendant of this scroll.
+     * @return Top in content coordinates, independent of the current scroll offset.
+     */
     private fun ScrollView.contentTop(view: View): Int = Rect().apply {
         view.getDrawingRect(this)
         offsetDescendantRectToMyCoords(view, this)
     }.top
 
+    /**
+     * @param y Requested scroll position.
+     * @param target Control whose focus is being restored, if any.
+     * @return [y] unless it would leave [target] fully out of view.
+     */
     private fun ScrollView.reveal(y: Int, target: View?): Int {
         if (target == null) return y
         val top = contentTop(target)
         return if (top >= y + height || top + target.height <= y) top else y
     }
 
+    /**
+     * @param runs Records from the latest snapshot.
+     * @return Whether this occurrence exists, reusing keys only for equal lists.
+     */
+    private fun HistorySelection.existsIn(runs: List<ConnectionRun>): Boolean =
+        if (runs == preparedRuns) key in runKeys else resolve(runs) != null
+
+    /**
+     * Resolve a click against the latest snapshot, never against a captured row index.
+     * @param key Occurrence key bound when the header was built.
+     * @param header Origin of the scroll and focus anchors.
+     */
     private fun selectRow(key: String, header: View) {
         val snapshot = MiraxApp.instance.session.snapshot()
         val tapped = HistorySelection(key)
-        if (tapped.resolve(snapshot.connectionRuns) != null) {
+        if (tapped.existsIn(snapshot.connectionRuns)) {
             val scroll = settings.enclosingScroll(header)?.takeIf { header.isLaidOut }
             val top = scroll?.let { it.contentTop(header) - it.scrollY }
             if (key == selection?.key) {
@@ -389,7 +464,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             } else {
                 rememberAnchors()
                 originTop = top
-                if (top != null && scroll != null) listAnchor = ListAnchor(scroll.scrollY, key, top)
+                if (top != null) listAnchor = ListAnchor(scroll.scrollY, key, top)
                 resetDetailAnchors()
                 selection = tapped
                 val accessible = touchExploration && header.createAccessibilityNodeInfo().isAccessibilityFocused
@@ -400,65 +475,93 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         activity.navigation.render(snapshot)
     }
 
+    /** Clear the selection and its position without rebuilding the list. */
     private fun clearSelection() {
         selection = null
         originTop = null
-        detailView = null
+        detachDetail()
         resetDetailAnchors()
     }
 
+    /** Remove inline content and drop the detail reference; navigation owns the end pane. */
+    private fun detachDetail() {
+        val shown = detailView ?: return
+        if (!shown.wide) (shown.body.parent as? ViewGroup)?.removeView(shown.body)
+        detailView = null
+    }
+
+    /** Start a different occurrence at the top of its detail and log. */
     private fun resetDetailAnchors() {
         detailOffset = null
         inlinePosition = false
         terminalY = 0
     }
 
-    private fun historyHeader(run: ConnectionRun, key: String, selected: Boolean, unique: Boolean): LinearLayout {
-        val summary = runSummary(run, heading = false)
-        return object : LinearLayout(activity) {
-            override fun getAccessibilityClassName(): CharSequence =
-                if (isClickable) Button::class.java.name else LinearLayout::class.java.name
-        }.apply {
+    /**
+     * A stable row with a fixed-size selection marker.
+     * @param run Record supplying the summary.
+     * @param key Occurrence key bound to this row's click.
+     * @param split Whether the row opens the end pane.
+     * @param selected Whether this is the current occurrence.
+     */
+    private inner class HistoryHeader(run: ConnectionRun, key: String, split: Boolean, selected: Boolean) :
+        LinearLayout(activity) {
+        private val chevron = ImageView(context).apply {
+            setImageDrawable(activity.getDrawable(R.drawable.ic_nav_back)?.mutate()?.apply { isAutoMirrored = split })
+            imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_hint))
+            if (split) rotation = 180f
+        }
+        private val check = if (split) TextView(context).apply {
+            text = "✓"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+            setTextColor(activity.getColor(R.color.mirax_link))
+            gravity = Gravity.CENTER
+        } else null
+
+        init {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = settings.dp(48)
             setPaddingRelative(settings.dp(8), settings.dp(4), settings.dp(8), settings.dp(4))
+            val summary = runSummary(run, heading = false)
+            contentDescription = summary.contentDescription
+            summary.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             addView(summary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            if (unique) {
-                contentDescription = summary.contentDescription
-                summary.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                isFocusable = true
-                isSelected = selected
-                stateDescription = disclosureState(selected)
-                background = focusBackground(selected)
-                settings.clipRipple(this)
-                setOnClickListener { selectRow(key, this) }
-                val marker = if (wide && selected) {
-                    TextView(context).apply {
-                        text = "✓"
-                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
-                        setTextColor(activity.getColor(R.color.mirax_link))
-                        gravity = Gravity.CENTER
-                    }
-                } else {
-                    ImageView(context).apply {
-                        setImageDrawable(activity.getDrawable(R.drawable.ic_nav_back)?.mutate()?.apply {
-                            isAutoMirrored = wide
-                        })
-                        imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_hint))
-                        rotation = if (wide) 180f else if (selected) 90f else 270f
-                    }
-                }
-                marker.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                addView(marker, LinearLayout.LayoutParams(settings.dp(16), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginStart = settings.dp(8)
-                })
+            val marker = if (check == null) chevron else FrameLayout(context).apply {
+                addView(chevron, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                addView(check, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            }
+            marker.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            addView(marker, LinearLayout.LayoutParams(settings.dp(16), settings.dp(24)).apply {
+                marginStart = settings.dp(8)
+            })
+            isFocusable = true
+            showSelection(selected)
+            settings.clipRipple(this)
+            setOnClickListener { selectRow(key, this) }
+        }
+
+        override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
+
+        /** @param selected Whether to show and announce the selected state without resizing the row. */
+        fun showSelection(selected: Boolean) {
+            isSelected = selected
+            stateDescription = disclosureState(selected)
+            background = settings.settingsRowBackground(selected)
+            if (check == null) {
+                chevron.rotation = if (selected) 90f else 270f
             } else {
-                summary.isScreenReaderFocusable = true
+                chevron.visibility = if (selected) View.INVISIBLE else View.VISIBLE
+                check.visibility = if (selected) View.VISIBLE else View.INVISIBLE
             }
         }
     }
 
+    /**
+     * @param run Record supplying the source, date and outcome.
+     * @param heading Whether this is the end-pane heading instead of a row summary.
+     * @return Summary shared by the list and detail.
+     */
     private fun runSummary(run: ConnectionRun, heading: Boolean): LinearLayout {
         val host = run.remoteHost.ifBlank { text(R.string.history_unknown_host) }
         val date = dateFormat.format(Date(run.startedAtEpochMs))
@@ -486,7 +589,13 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         }
     }
 
-    private fun buildDetail(run: ConnectionRun, selected: HistorySelection): LinearLayout = vertical().apply {
+    /**
+     * @param record Matched occurrence to display.
+     * @param selected Disclosure state for the same occurrence.
+     * @return Shared detail content for either pane mode.
+     */
+    private fun buildDetail(record: ResolvedRun, selected: HistorySelection): LinearLayout = vertical().apply {
+        val run = record.run
         setPadding(0, 0, 0, settings.dp(8))
         addView(section(R.string.history_metadata))
         addView(facts(run.metadata, selected))
@@ -498,9 +607,14 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(4)
         })
         addView(historyLogScroller(run.log.ifBlank { text(R.string.fact_none) }))
-        detailView = DetailView(run, wide, this)
+        detailView = DetailView(record, wide, this)
     }
 
+    /**
+     * @param rows Captured facts in display order.
+     * @param selected Mode disclosure state for the displayed occurrence.
+     * @return Facts that stack at large font sizes or in narrow space.
+     */
     private fun facts(rows: List<ConnectionRunFact>, selected: HistorySelection): LinearLayout = vertical().apply {
         val stack = configuration.fontScale >= 1.45f || (!wide && configuration.screenWidthDp < 300)
         rows.forEach { (label, value) ->
@@ -523,6 +637,11 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param formatted Newline-separated mode names.
+     * @param selected Occurrence owning the disclosure.
+     * @return Preview with a stable toggle when more than three modes are available.
+     */
     private fun modesValue(formatted: String, selected: HistorySelection): View {
         val modes = selected.modes(formatted)
         if (modes.moreCount == 0) return factText(modes.preview)
@@ -538,7 +657,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             textSize = 14f
             isFocusable = true
             setTextColor(activity.getColor(R.color.mirax_link))
-            background = focusBackground()
+            background = settings.settingsRowBackground()
             settings.clipRipple(this)
         }
         fun show(expanded: Boolean) {
@@ -550,7 +669,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         toggle.setOnClickListener {
             val snapshot = MiraxApp.instance.session.snapshot()
             val current = selection?.takeIf { it.key == selected.key }
-            if (current != null && current.resolve(snapshot.connectionRuns) != null) {
+            if (current != null && current.existsIn(snapshot.connectionRuns)) {
                 val next = current.copy(expanded = !current.expanded)
                 selection = next
                 extra.text = next.modes(formatted).extra
@@ -565,6 +684,10 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param content Log text to display verbatim.
+     * @return Bounded nested scroll with selectable text.
+     */
     private fun historyLogScroller(content: String): ScrollView {
         val cap = settings.dp((configuration.screenHeightDp / 2).coerceIn(180, 280))
         return object : ScrollView(activity) {
@@ -589,13 +712,23 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         }
     }
 
+    /** @return An unframed vertical content group. */
     private fun vertical(): LinearLayout = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
 
+    /**
+     * @param res Title string resource.
+     * @return Detail section heading with compact margins.
+     */
     private fun section(res: Int): TextView = settings.frameLabel(text(res), topDp = 12).apply {
         isAccessibilityHeading = true
         (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(4)
     }
 
+    /**
+     * @param value Fact label or content.
+     * @param color Text color resource.
+     * @return Wrapping text for the detail layout.
+     */
     private fun factText(value: String, color: Int = R.color.mirax_on_surface): TextView = TextView(activity).apply {
         text = value
         textSize = 14f
@@ -603,18 +736,22 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         setLineSpacing(0f, 1.25f)
     }
 
-    private fun focusBackground(selected: Boolean = false): StateListDrawable {
-        val fill = if (selected) R.color.mirax_chip_on else android.R.color.transparent
-        return StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused), settings.rounded(fill, 8, R.color.mirax_link, 2))
-            addState(intArrayOf(), settings.rounded(fill, 8))
-        }
-    }
-
+    /**
+     * @param res String resource.
+     * @return Text in the activity's locale.
+     */
     private fun text(res: Int): String = activity.getString(res)
 
+    /**
+     * @param open Whether the record or mode list is disclosed.
+     * @return Localized accessibility state.
+     */
     private fun disclosureState(open: Boolean): String = text(if (open) R.string.history_expanded else R.string.history_collapsed)
 
+    /**
+     * @param label Stored fact name.
+     * @return Localized label for known facts, or the original label.
+     */
     private fun factLabel(label: String): String = when (label) {
         "broadcast name" -> text(R.string.fact_broadcast_name)
         "custom resolutions" -> text(R.string.fact_custom_resolutions)
@@ -625,6 +762,11 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         else -> label
     }
 
+    /**
+     * @param label Stored fact name.
+     * @param value Original captured value.
+     * @return Display text with known values localized and mode lists separated into lines.
+     */
     private fun factValue(label: String, value: String): String = when {
         label == "broadcast name" -> value
         value == "none" -> text(R.string.fact_none)

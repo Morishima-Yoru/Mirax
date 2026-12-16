@@ -8,6 +8,7 @@ import org.junit.Test
 class HistorySelectionTest {
     private val run = ConnectionRun(true, 100, 150, "", emptyList(), emptyList(), "original")
 
+    /** An old single-record anchor must not choose a replacement after a collision. */
     @Test
     fun changedList_resolvesOnlyTheSameUnambiguousAttempt() {
         val other = run.copy(endedAtEpochMs = 151, log = "another attempt")
@@ -18,6 +19,33 @@ class HistorySelectionTest {
         assertThat(selection.resolve(emptyList())).isNull()
     }
 
+    /** Storage preserves exact duplicates, including in a reordered history. */
+    @Test
+    fun duplicateRows_canOpenIndividually_withoutReusingAnOldSelectionAfterRemoval() {
+        val duplicate = run.copy()
+        val differentLog = run.copy(log = "different attempt")
+        val rows = listOf(run, differentLog, duplicate)
+        val keys = HistorySelection.keys(rows)
+        assertThat(keys).containsNoDuplicates()
+        val first = HistorySelection(keys.first())
+        val last = HistorySelection(keys.last(), expanded = true)
+        assertThat(first.resolve(rows)).isSameInstanceAs(run)
+        assertThat(last.resolve(rows)).isSameInstanceAs(duplicate)
+        assertThat(last.resolve(listOf(run.copy(endedAtEpochMs = 200)) + rows)).isSameInstanceAs(duplicate)
+        assertThat(last.resolve(listOf(run, differentLog))).isNull()
+        assertThat(HistorySelection(keys[1]).resolve(rows)).isSameInstanceAs(differentLog)
+    }
+
+    /** Two distinct log entries can have the same JVM hash and identical timestamps. */
+    @Test
+    fun reorderedRows_keepTheSelectedLogWhenTimestampsAndSourceMatch() {
+        val first = run.copy(log = "Aa")
+        val second = run.copy(log = "BB")
+        val selected = HistorySelection(HistorySelection.keys(listOf(first, second)).first())
+        assertThat(selected.resolve(listOf(second, first))?.log).isEqualTo("Aa")
+    }
+
+    /** The additional modes are local to the selected attempt. */
     @Test
     fun standardModes_showThreeThenTheRemainingEntriesOnlyForTheExpandedRun() {
         val modes = "A\nB\nC\nD\nE"

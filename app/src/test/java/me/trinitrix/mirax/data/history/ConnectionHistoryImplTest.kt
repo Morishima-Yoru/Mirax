@@ -33,6 +33,7 @@ class ConnectionHistoryImplTest {
     private val key = stringPreferencesKey("connection_runs")
     private val oldRun = ConnectionRun(true, 1, 2, "old", emptyList(), emptyList(), "")
 
+    /** An empty startup snapshot is provisional until the saved history has loaded. */
     @Test
     fun historyScreen_distinguishesPendingReadFromConfirmedEmptyList() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

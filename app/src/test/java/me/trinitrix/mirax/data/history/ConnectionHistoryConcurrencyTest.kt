@@ -1218,6 +1218,7 @@ class ConnectionHistoryConcurrencyTest {
         }
     }
 
+    /** A malformed store stays untouched and exposes an error to the history screen. */
     @Test(timeout = 30_000L)
     fun unreadableHistory_reportsFailureInsteadOfPermanentLoadingOrEmptySuccess() {
         val store = FakeHistoryStore(initialJson = "[null]")
