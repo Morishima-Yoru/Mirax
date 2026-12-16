@@ -251,7 +251,8 @@
     <string name="history_collapsed">Collapsed</string>
     <string name="fact_none">None</string>
     <string name="modes_checked_count">%1$d selected</string>
-    <string name="modes_rate_count">%1$d/%2$d selected</string>
+    <string name="modes_rate_fraction" translatable="false">%1$d/%2$d</string>
+    <string name="modes_rate_count">%1$d of %2$d refresh rates enabled</string>
     <string name="modes_refresh_title">Refresh rates</string>
     <string name="modes_hidden_count">Selected modes hidden by the bitrate limit: %1$d</string>
     <string name="standby_framing_title">Adjust background framing</string>

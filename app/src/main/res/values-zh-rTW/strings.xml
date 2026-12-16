@@ -249,7 +249,7 @@
     <string name="history_collapsed">已收合</string>
     <string name="fact_none">沒有</string>
     <string name="modes_checked_count">%1$d 項已勾選</string>
-    <string name="modes_rate_count">%1$d/%2$d 已選</string>
+    <string name="modes_rate_count">已啟用 %1$d 種更新率，共 %2$d 種</string>
     <string name="modes_refresh_title">更新率</string>
     <string name="modes_hidden_count">%1$d 項已勾選的模式因位元率上限而未顯示。</string>
     <string name="standby_framing_title">調整背景取景</string>

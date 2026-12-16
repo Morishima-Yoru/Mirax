@@ -228,10 +228,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         val column = settings.column()
         listColumn = column
         if (detailView?.wide == false) detachDetail()
-        column.addView(settings.pageTitle(text(R.string.history_title)).apply {
-            isAccessibilityHeading = true
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(8)
-        })
+        column.addView(settings.pageTitle(text(R.string.history_title)).apply { isAccessibilityHeading = true })
         val runs = snapshot.connectionRuns
         val message = when {
             snapshot.historyLoadState == HistoryLoadState.FAILED -> R.string.history_load_failed
@@ -239,19 +236,20 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             snapshot.historyLoadState == HistoryLoadState.LOADING -> R.string.history_loading
             else -> R.string.history_empty
         }
-        column.addView(settings.hint(text(message)).apply {
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(8)
-        })
+        column.addView(settings.hint(text(message)))
         val activeKey = resolved?.key
         rows = buildMap {
             runs.forEachIndexed { index, run ->
                 val key = runKeys[index]
                 val header = HistoryHeader(run, key, wide, key == activeKey)
                 put(key, header)
-                column.addView(compactFrame(4).apply { addView(header) }, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = settings.dp(4) })
+                column.addView(settings.framed().apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = settings.dp(if (index == 0) 28 else 16) }
+                    addView(header)
+                })
             }
         }
         queueRestore(RestoreScope.BOTH)
@@ -272,11 +270,11 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         if (shown != null && shown.wide && shown.record == record &&
             settings.enclosingScroll(shown.body)?.parent === host
         ) return
-        val column = settings.column()
-        column.addView(compactFrame().apply {
-            addView(runSummary(record.run, heading = true))
-            addView(buildDetail(record, selected))
-        })
+        val column = settings.column().apply {
+            setPaddingRelative(paddingStart, settings.dp(18), paddingEnd, paddingBottom)
+        }
+        column.addView(runSummary(record.run, heading = true))
+        column.addView(buildDetail(record, selected))
         host.removeAllViews()
         host.addView(settings.scroll(column))
         queueRestore(RestoreScope.DETAIL)
@@ -524,7 +522,6 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = settings.dp(48)
-            setPaddingRelative(settings.dp(8), settings.dp(4), settings.dp(8), settings.dp(4))
             val summary = runSummary(run, heading = false)
             contentDescription = summary.contentDescription
             summary.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -538,6 +535,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
                 marginStart = settings.dp(8)
             })
             isFocusable = true
+            background = settings.settingsRowBackground()
             showSelection(selected)
             settings.clipRipple(this)
             setOnClickListener { selectRow(key, this) }
@@ -550,7 +548,6 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         fun showSelection(selected: Boolean) {
             isSelected = selected
             stateDescription = disclosureState(selected)
-            background = settings.settingsRowBackground(selected)
             if (check == null) {
                 chevron.rotation = if (selected) 90f else 270f
             } else {
@@ -579,6 +576,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
             })
             addView(factText("", R.color.mirax_hint).apply {
                 setLineSpacing(0f, 1f)
+                setPadding(0, settings.dp(4), 0, 0)
                 text = SpannableStringBuilder().append(date).append("  ·  ").apply {
                     val start = length
                     append(result)
@@ -600,23 +598,16 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
      */
     private fun buildDetail(record: ResolvedRun, selected: HistorySelection): LinearLayout = vertical().apply {
         val run = record.run
-        val inset = if (wide) 0 else settings.dp(8)
-        setPaddingRelative(inset, 0, inset, settings.dp(8))
         addView(section(R.string.history_metadata))
         addView(facts(run.metadata, selected))
         addView(section(R.string.history_configuration))
         addView(facts(run.configuration, selected))
-        addView(compactFrame().apply {
-            addView(section(R.string.history_log, topDp = 0))
-            addView(settings.hint(text(R.string.history_log_hint)).apply {
-                textSize = 13f
-                (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(4)
-            })
-            addView(historyLogScroller(run.log.ifBlank { text(R.string.fact_none) }))
-        }, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = settings.dp(4) })
+        addView(section(R.string.history_log))
+        addView(settings.hint(text(R.string.history_log_hint)).apply {
+            textSize = 13f
+            setPadding(0, settings.dp(4), 0, settings.dp(8))
+        })
+        addView(historyLogScroller(run.log.ifBlank { text(R.string.fact_none) }))
         detailView = DetailView(record, wide, this)
     }
 
@@ -627,10 +618,10 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
      */
     private fun facts(rows: List<ConnectionRunFact>, selected: HistorySelection): LinearLayout = vertical().apply {
         val stack = configuration.fontScale >= 1.45f || (!wide && configuration.screenWidthDp < 300)
-        rows.forEach { (label, value) ->
+        rows.forEachIndexed { index, (label, value) ->
             addView(LinearLayout(activity).apply {
                 orientation = if (stack) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-                setPadding(0, 0, 0, settings.dp(4))
+                setPadding(0, 0, 0, if (index == rows.lastIndex) 0 else settings.dp(8))
                 val name = factText(factLabel(label), R.color.mirax_muted)
                 val formatted = factValue(label, value)
                 val content = if (label == "standard modes") modesValue(formatted, selected) else factText(formatted)
@@ -639,7 +630,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
                     addView(content)
                 } else {
                     addView(name, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f).apply {
-                        marginEnd = settings.dp(8)
+                        marginEnd = settings.dp(12)
                     })
                     addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 3f))
                 }
@@ -722,26 +713,15 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         }
     }
 
-    /**
-     * @param insetDp Padding for the compact history layout.
-     * @return The native Mirax frame surface with compact insets.
-     */
-    private fun compactFrame(insetDp: Int = 8): LinearLayout = settings.framed().apply {
-        val inset = settings.dp(insetDp)
-        setPadding(inset, inset, inset, inset)
-    }
-
     /** @return An unframed vertical content group. */
     private fun vertical(): LinearLayout = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
 
     /**
      * @param res Title string resource.
-     * @param topDp Space before the heading in dp.
-     * @return Detail section heading with compact margins.
+     * @return Detail heading with the native frame spacing.
      */
-    private fun section(res: Int, topDp: Int = 12): TextView = settings.frameLabel(text(res), topDp).apply {
+    private fun section(res: Int): TextView = settings.frameLabel(text(res), topDp = 16).apply {
         isAccessibilityHeading = true
-        (layoutParams as LinearLayout.LayoutParams).bottomMargin = settings.dp(4)
     }
 
     /**

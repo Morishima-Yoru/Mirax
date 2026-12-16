@@ -129,7 +129,7 @@
             android:layout_height="wrap_content"
             android:accessibilityHeading="true"
             android:gravity="center_vertical"
-            android:minHeight="56dp"
+            android:minHeight="72dp"
             android:paddingHorizontal="24dp"
             android:text="@string/nav_menu"
             android:textColor="@color/mirax_on_surface"
@@ -148,9 +148,9 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
                 android:paddingStart="16dp"
-                android:paddingTop="4dp"
+                android:paddingTop="8dp"
                 android:paddingEnd="16dp"
-                android:paddingBottom="8dp" />
+                android:paddingBottom="40dp" />
         </ScrollView>
     </LinearLayout>
 </FrameLayout>

@@ -681,7 +681,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         addView(pageTitle(activity.getString(R.string.nav_appearance)).apply { isAccessibilityHeading = true })
         val editable = activity.activityStarted && activity.standby.mediaLease != null &&
             !activity.standby.mediaStaging && activity.standby.mediaEdit == null
-        addView(SettingLink(R.string.standby_media_import_title, "standby-media-import", "") {
+        addView(SettingLink(R.string.standby_media_import_title, "standby-media-import", "", kind = SettingLinkKind.CHOOSER) {
             activity.standby.launchMediaPicker()
         }.apply { isEnabled = editable })
         addView(hint(activity.getString(R.string.standby_media_importing)).apply {
@@ -689,7 +689,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             visibility = if (activity.standby.mediaStaging) View.VISIBLE else View.GONE
         })
-        addView(SettingLink(R.string.standby_media_restore_title, "standby-media-restore", "") {
+        addView(SettingLink(R.string.standby_media_restore_title, "standby-media-restore", "", kind = SettingLinkKind.ACTION) {
             activity.standby.mediaLease?.let { MiraxApp.instance.standbyMediaOwner.clearCustomBackground(it) }
         }.apply { isEnabled = editable && MiraxApp.instance.standbyMediaOwner.hasCommittedCustomBackground })
         addView(StandbySettingsPanelView(activity).apply {
@@ -941,7 +941,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         addView(frameLabel(activity.getString(R.string.picture_display_touch), topDp = 28).apply {
             isAccessibilityHeading = true
         })
-        addView(SettingLink(R.string.settings_scale_title, "link-scale", scaleLabel(snapshot.pictureScale), onClick = ::showScaleDialog))
+        addView(SettingLink(
+            R.string.settings_scale_title,
+            "link-scale",
+            scaleLabel(snapshot.pictureScale),
+            kind = SettingLinkKind.CHOOSER,
+            onClick = ::showScaleDialog,
+        ))
         addView(settingsSwitch(R.string.section_touch, "touch", snapshot.touchEnabled) {
             SessionAction.SetTouchEnabled(it)
         })
@@ -968,24 +974,29 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         if (!field.hasFocus() && field.text?.toString() != value) field.setText(value)
     }
 
+    /** Distinguishes child panes, choice overlays, and immediate actions. */
+    private enum class SettingLinkKind { PANE, CHOOSER, ACTION }
+
     /**
-     * A rounded settings link that stacks its labels at narrow widths.
+     * A settings link that stacks its labels at narrow widths.
      *
      * @param titleRes Localized row title.
      * @param focusTag Stable tag for restoring focus.
      * @param initialDetail Initial summary, or empty if absent.
+     * @param kind Determines whether to use a pane card or a flat control.
      * @param onClick Action receiving the clicked row as its anchor.
      */
     private inner class SettingLink(
         titleRes: Int,
         focusTag: String,
         initialDetail: String,
+        kind: SettingLinkKind = SettingLinkKind.PANE,
         onClick: (View) -> Unit,
     ) : LinearLayout(activity) {
         private val title = TextView(activity).apply {
             setText(titleRes)
             textSize = 17f
-            typeface = weight(650)
+            if (kind == SettingLinkKind.PANE) typeface = weight(650)
             setTextColor(activity.getColor(R.color.mirax_on_surface))
         }
         private val detail = TextView(activity).apply {
@@ -999,9 +1010,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(72)
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) }
-            background = focusBackground(R.color.mirax_chip, 16)
-            setPaddingRelative(dp(18), dp(16), dp(18), dp(16))
+            val pane = kind == SettingLinkKind.PANE
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = if (pane) dp(12) else 0
+            }
+            background = if (pane) focusBackground(R.color.mirax_chip, 16) else settingsRowBackground()
+            val inset = if (pane) dp(18) else 0
+            setPaddingRelative(inset, dp(16), inset, dp(16))
             isFocusable = true
             setOnClickListener { onClick(it) }
             clipRipple(this)
@@ -1019,6 +1034,14 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 addView(title, titleParams)
                 addView(detail, detailParams)
             }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            if (kind == SettingLinkKind.CHOOSER) {
+                addView(ImageView(activity).apply {
+                    setImageResource(R.drawable.ic_nav_back)
+                    rotation = 180f
+                    imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_hint))
+                    importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LayoutParams(dp(24), dp(24)).apply { marginStart = dp(8) })
+            }
             updateDetail(initialDetail)
         }
 
@@ -1236,13 +1259,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         tag = focusTag
         text = "ⓘ"
         setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20f)
-        setTextColor(activity.getColor(R.color.mirax_muted))
+        setTextColor(activity.getColor(R.color.mirax_link))
         contentDescription = activity.getString(R.string.settings_info, title)
         gravity = Gravity.CENTER
         minWidth = dp(48)
         minHeight = dp(48)
         stateListAnimator = null
-        background = focusBackground(R.color.mirax_chip, 16)
+        background = settingsRowBackground()
         setPadding(dp(8), dp(8), dp(8), dp(8))
         clipRipple(this)
         setOnClickListener { anchor ->
@@ -1686,11 +1709,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         })
         val frame = framed()
         if (group != null) {
-            frame.addView(ratioTabs(groups, group.label))
+            frame.addView(ratioTabs(groups, group.label), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(16) })
         }
-        frame.addView(frameLabel(modesSummary(snapshot), topDp = 16).apply {
-            isAccessibilityHeading = true
-        })
         val hidden = snapshot.hiddenCheckedModeCount
         if (hidden > 0) {
             frame.addView(hint(activity.getString(R.string.modes_hidden_count, hidden)).apply {
@@ -1852,36 +1874,48 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     ): LinearLayout {
         val label = "${size.first}×${size.second}"
         val checked = rows.count { it.checked }
-        val count = activity.getString(R.string.modes_rate_count, checked, rows.size)
+        val spokenCount = activity.getString(R.string.modes_rate_count, checked, rows.size)
+        val title = TextView(activity).apply {
+            text = label
+            textSize = 16f
+            typeface = weight(650)
+            setTextColor(activity.getColor(R.color.mirax_on_surface))
+        }
+        val fraction = TextView(activity).apply {
+            setText(activity.getString(R.string.modes_rate_fraction, checked, rows.size))
+            textSize = 16f
+            gravity = Gravity.END
+            setTextColor(activity.getColor(R.color.mirax_hint))
+        }
+        val titleParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        val fractionParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { marginStart = dp(16) }
         return object : LinearLayout(activity) {
             override fun getAccessibilityClassName(): CharSequence = android.widget.Button::class.java.name
         }.apply {
             tag = modeSizeTag(size)
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(56)
+            minimumHeight = dp(64)
             isFocusable = true
             isSelected = current
-            contentDescription = "$label, $count"
+            contentDescription = "$label, $spokenCount"
             background = focusBackground(if (checked > 0 || current) R.color.mirax_chip_on else R.color.mirax_chip, 14)
             setPaddingRelative(dp(16), dp(12), dp(16), dp(12))
             clipRipple(this)
             setOnClickListener { onClick() }
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
+            addView(adaptiveRow({ title.textWidth() + fraction.textWidth() + dp(16) }) { stacked ->
+                titleParams.width = if (stacked) ViewGroup.LayoutParams.MATCH_PARENT else 0
+                titleParams.weight = if (stacked) 0f else 1f
+                fractionParams.width = if (stacked) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT
+                fractionParams.marginStart = if (stacked) 0 else dp(16)
+                fractionParams.topMargin = if (stacked) dp(4) else 0
+            }.apply {
+                gravity = Gravity.CENTER_VERTICAL
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                addView(TextView(context).apply {
-                    text = label
-                    textSize = 16f
-                    typeface = weight(650)
-                    setTextColor(activity.getColor(R.color.mirax_on_surface))
-                })
-                addView(TextView(context).apply {
-                    text = count
-                    textSize = 16f
-                    setTextColor(activity.getColor(R.color.mirax_hint))
-                })
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(title, titleParams)
+                addView(fraction, fractionParams)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
     }
 
@@ -1957,6 +1991,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             R.string.control_panel_entry_title,
             "control-panel-entry",
             controlPanelEntryLabel(snapshot.controlPanelEntry),
+            kind = SettingLinkKind.CHOOSER,
             onClick = ::showControlPanelDialog,
         ))
         addView(gestureExitRow(snapshot))
@@ -2319,7 +2354,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         val restyle = previous?.copy(items = signature.items) != signature
         signature.items.forEachIndexed { index, item ->
             if (index == drawer.childCount) {
-                drawer.addView(item.target?.let { DrawerCard(it, if (index == 0) 0 else 4) } ?: drawerLabel())
+                drawer.addView(item.target?.let { DrawerCard(it, if (index == 0) 0 else 12) } ?: drawerLabel())
             }
             when (val view = drawer.getChildAt(index)) {
                 is DrawerCard -> view.bind(item, restyle)
@@ -2329,7 +2364,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                         view.textSize = 13f
                         view.setTextColor(activity.getColor(R.color.mirax_muted))
                         view.setPaddingRelative(dp(8), 0, dp(8), 0)
-                        (view.layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+                        (view.layoutParams as LinearLayout.LayoutParams).topMargin = dp(18)
                         view.requestLayout()
                     }
                 }
@@ -2402,7 +2437,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             }
             if (restyle) {
                 minimumHeight = dp(48)
-                setPaddingRelative(dp(18), dp(6), dp(18), dp(6))
+                setPaddingRelative(dp(18), dp(20), dp(18), dp(20))
                 (layoutParams as LayoutParams).topMargin = dp(topDp)
                 title.textSize = 18f
                 title.setTextColor(activity.getColor(R.color.mirax_on_surface))
