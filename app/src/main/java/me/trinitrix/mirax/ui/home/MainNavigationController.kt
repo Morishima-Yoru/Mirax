@@ -121,8 +121,8 @@ internal class MainNavigationController(private val activity: MainActivity) {
 
     /**
      * The status bar stays visible on the dashboard. Content is padded by the
-     * system bars. The camera cutout only insets the layout when the Advanced
-     * setting asks for it; the window still draws into short-edge cutouts.
+     * system bars. Outside Standby, the camera cutout only insets the layout
+     * when requested in Control; the window still draws into short-edge cutouts.
      */
     internal fun keepDashboardBelowSystemBars() {
         WindowCompat.setDecorFitsSystemWindows(activity.window, false)
@@ -203,10 +203,18 @@ internal class MainNavigationController(private val activity: MainActivity) {
         else activity.resources.configuration.screenWidthDp
     }
 
+    /**
+     * @param target Destination whose route is being followed.
+     * @return Its direct parent or null for a home root.
+     */
     internal fun parentOf(target: Page): Page? {
         return StandbyNavigationState(target, homeOrigin).parent()
     }
 
+    /**
+     * @param destination Destination of the toolbar action.
+     * @return Localized Back label, including the parent when known.
+     */
     private fun backContentDescription(destination: Page?): String {
         val name = when (destination) {
             Page.STANDBY -> activity.getString(R.string.nav_standby)
@@ -309,7 +317,10 @@ internal class MainNavigationController(private val activity: MainActivity) {
         render(MiraxApp.instance.session.snapshot())
     }
 
-    /** Steps to [parentOf]; failed editing preparation consumes the attempt. Returns false only at a root. */
+    /**
+     * Close history details before leaving the list. Failed edit handoff consumes Back.
+     * @return False only at a home root.
+     */
     private fun navigateUp(): Boolean {
         if (page == Page.HISTORY && activity.history.closeDetail()) {
             render(MiraxApp.instance.session.snapshot())
@@ -383,6 +394,7 @@ internal class MainNavigationController(private val activity: MainActivity) {
         }
     }
 
+    /** Bind the start toolbar to its own parent, even if a child occupies the end pane. */
     internal fun onStartBack() {
         binding.startBack.setOnClickListener {
             val start = shownStart
@@ -390,6 +402,7 @@ internal class MainNavigationController(private val activity: MainActivity) {
         }
     }
 
+    /** Close the visible child without skipping its parent. */
     internal fun onEndBack() {
         binding.endBack.setOnClickListener { navigateUp() }
     }
@@ -429,7 +442,9 @@ internal class MainNavigationController(private val activity: MainActivity) {
         activity.standby.syncStandbyForeground(MiraxApp.instance.session.snapshot())
     }
 
-    internal fun render(snapshot: SessionSnapshot) {
+    /** @param incoming Session state before a pane move can commit an active edit. */
+    internal fun render(incoming: SessionSnapshot) {
+        var snapshot = incoming
         if (page == Page.RATES && !activity.settings.hasSelectedSize(snapshot)) {
             navState = navState.navigateTo(Page.MODES)
         }
@@ -451,8 +466,10 @@ internal class MainNavigationController(private val activity: MainActivity) {
         if (focusedHost != null && !keepingDetail &&
             (focusedTarget == null || focusedHost.getChildAt(0)?.tag != focusedTarget)
         ) {
-            // Refuse the whole render before layout changes or either pane operation.
+            val editing = activity.currentFocus is EditText
             if (!finishEditingBeforeNavigation()) return
+            // A resize can remove Picture while committing the bitrate used to build Modes.
+            if (editing) snapshot = MiraxApp.instance.session.snapshot()
             // Replacing a noneditable control does not require a successful editing handoff.
             if (hostHasFocus(focusedHost)) parkNonEditingFocus()
         }
@@ -506,7 +523,7 @@ internal class MainNavigationController(private val activity: MainActivity) {
         if (returning != null && parentOf(returning) == page) {
             val host = if (endPage == null) binding.pageStart else binding.pageEnd
             val anchor = if (returning == Page.RATES) {
-                activity.settings.modesSize?.let { host.findViewWithTag<View>(it) }
+                activity.settings.modesSize?.let { host.findViewWithTag<View>(activity.settings.modeSizeTag(it)) }
             } else {
                 host.findViewWithTag<View>("link-${returning.name}")
             }
@@ -550,12 +567,20 @@ internal class MainNavigationController(private val activity: MainActivity) {
         return PageMotion.FADE
     }
 
+    /**
+     * Update the existing page unless its route or rendered list changed.
+     * @param host Content area in the start or end pane.
+     * @param target Destination displayed in this pane.
+     * @param snapshot Session values after any input commit.
+     * @param motion Transition when replacing a destination.
+     * @param startOfSplit Move this pane's scrollbar to the outside edge.
+     */
     private fun showPage(
         host: android.widget.FrameLayout,
         target: Page,
         snapshot: SessionSnapshot,
         motion: PageMotion,
-        innerEdge: Boolean = false,
+        startOfSplit: Boolean = false,
     ) {
         val signature = pageSignature(target, snapshot)
         val existing = host.getChildAt(0)
@@ -579,7 +604,14 @@ internal class MainNavigationController(private val activity: MainActivity) {
             updatePage(existing, target, snapshot)
             existing
         }
-        if (root is ScrollView) root.isVerticalScrollBarEnabled = !innerEdge
+        if (root is ScrollView) {
+            root.isVerticalScrollBarEnabled = true
+            root.verticalScrollbarPosition = when {
+                !startOfSplit -> View.SCROLLBAR_POSITION_DEFAULT
+                isRtl() -> View.SCROLLBAR_POSITION_RIGHT
+                else -> View.SCROLLBAR_POSITION_LEFT
+            }
+        }
     }
 
     private fun playPageEnter(host: View, view: View, motion: PageMotion) {
@@ -897,6 +929,11 @@ internal class MainNavigationController(private val activity: MainActivity) {
         return binding.root.layoutDirection == View.LAYOUT_DIRECTION_RTL
     }
 
+    /**
+     * @param target Page whose content may need replacement.
+     * @param snapshot Published session values.
+     * @return Cache key for content that cannot be refreshed in place.
+     */
     private fun pageSignature(target: Page, snapshot: SessionSnapshot): String {
         return when (target) {
             Page.STANDBY -> "standby"
@@ -927,6 +964,11 @@ internal class MainNavigationController(private val activity: MainActivity) {
         return false
     }
 
+    /**
+     * @param target Destination being mounted.
+     * @param snapshot Values for the initial render.
+     * @return Tagged root for this destination.
+     */
     private fun buildPage(target: Page, snapshot: SessionSnapshot): View {
         val content = when (target) {
             Page.STANDBY -> return activity.standby.buildBigStandby(snapshot).apply { tag = target }
@@ -951,6 +993,11 @@ internal class MainNavigationController(private val activity: MainActivity) {
         return activity.settings.scroll(content, target == Page.ABOUT).apply { tag = target }
     }
 
+    /**
+     * @param root Mounted page whose controls should not be recreated.
+     * @param target Destination displayed by [root].
+     * @param snapshot Confirmed values to show without invoking user callbacks.
+     */
     private fun updatePage(root: View, target: Page, snapshot: SessionSnapshot) {
         updatingControls = true
         when (target) {

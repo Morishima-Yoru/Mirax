@@ -130,7 +130,7 @@ data class StandbyNavigationState(
     }
 
     /**
-     * Step back to parent destination, preserving home origin.
+     * Step back to the parent. Reaching either home makes it the new origin.
      *
      * @return State navigated to parent, or null if already at a root.
      */

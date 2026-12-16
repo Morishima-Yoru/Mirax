@@ -1383,6 +1383,7 @@ class MiraxSessionTest {
             .containsExactly(VideoMode(1920, 1080, 60))
     }
 
+    /** Batch edits to visible rates must not remove a filtered preference. */
     @Test
     fun bitrateFilter_reportsHiddenChecks_andRestoresThemAfterReloadAndBatchEdit() {
         val fast = VideoMode(1920, 1080, 60)

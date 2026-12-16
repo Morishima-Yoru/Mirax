@@ -255,6 +255,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /** @return A noninteractive drawer section heading. */
     private fun drawerLabel(): TextView = TextView(activity).apply {
         isAccessibilityHeading = true
         typeface = weight(700)
@@ -573,7 +574,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         me.trinitrix.mirax.SessionPreferences.saveResolutionSettings(activity, session.exportSettings())
     }
 
-    /** Builds the broadcast name and idle timeout controls from [snapshot]. */
+    /**
+     * @param snapshot Initial broadcast name and idle timeout.
+     * @return The broadcast page with inline name validation.
+     */
     internal fun buildBroadcast(snapshot: SessionSnapshot): LinearLayout = column().apply {
         addView(pageTitle(activity.getString(R.string.nav_broadcast)).apply { isAccessibilityHeading = true })
         val label = activity.getString(R.string.section_broadcast_name)
@@ -627,13 +631,24 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         addSettingsRow(autoStopRow(snapshot.broadcastAutoStopMinutes))
     }
 
-    /** Refreshes committed broadcast values without replacing the name field or stepper. */
+    /**
+     * Refreshes committed values without overwriting a name draft or interrupting the stepper.
+     *
+     * @param root Existing broadcast page.
+     * @param snapshot Latest broadcast settings.
+     */
     internal fun updateBroadcast(root: View, snapshot: SessionSnapshot) {
         val column = contentColumn(root)
         column.findViewWithTag<EditText>("name")?.takeUnless { it.hasFocus() }?.let { bindBroadcastName(it, snapshot) }
         column.findViewWithTag<TextView>("auto-stop")?.let { bindAutoStopValue(it, snapshot.broadcastAutoStopMinutes) }
     }
 
+    /**
+     * Shows an inherited name as a hint, not as a stored override.
+     *
+     * @param field Name editor with no pending draft to preserve.
+     * @param snapshot Current name and inheritance state.
+     */
     private fun bindBroadcastName(field: EditText, snapshot: SessionSnapshot) {
         val inherited = snapshot.displayNameFollowsDevice
         val hint = if (inherited) snapshot.displayNameFieldHint else activity.getString(R.string.section_broadcast_name)
@@ -642,7 +657,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         if (field.text?.toString() != name) field.setText(name)
     }
 
-    /** Builds the application links in navigation order. */
+    /**
+     * @param snapshot Initial language preference shown in the summary.
+     * @return The application page with appearance and language links.
+     */
     internal fun buildApp(snapshot: SessionSnapshot): LinearLayout = column().apply {
         addView(pageTitle(activity.getString(R.string.nav_app)).apply { isAccessibilityHeading = true })
         addSettingsRow(SettingLink(R.string.nav_appearance, "link-APPEARANCE", "") {
@@ -653,12 +671,17 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         })
     }
 
-    /** Refreshes the language summary without moving focus on the application page. */
+    /**
+     * Refreshes the language summary without replacing the link.
+     *
+     * @param root Existing application page.
+     * @param snapshot Latest language preference.
+     */
     internal fun updateApp(root: View, snapshot: SessionSnapshot) {
         contentColumn(root).findViewWithTag<SettingLink>("link-LANGUAGE")?.updateDetail(languageLabel(snapshot.languagePreference))
     }
 
-    /** Builds appearance controls without taking ownership of the media preview or edit. */
+    /** @return Appearance controls backed by the existing media and theme owners. */
     internal fun buildAppearance(): LinearLayout = column().apply {
         addView(pageTitle(activity.getString(R.string.nav_appearance)).apply { isAccessibilityHeading = true })
         val editable = activity.activityStarted && activity.standby.mediaLease != null &&
@@ -826,11 +849,18 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         renderLanguageChoice(languageSubmission.confirmed)
     }
 
+    /** @param model Confirmed language model from the persistence flow. */
     private fun renderLanguageChoice(model: StandbySettingsPanelModel) {
         val group = languageChoiceGroup ?: return
         bindLanguageRows(group, model.language.toSessionPreference())
     }
 
+    /**
+     * Rebinds native radio state without invoking the language write path.
+     *
+     * @param group Existing language options.
+     * @param selected Confirmed language preference.
+     */
     private fun bindLanguageRows(group: LinearLayout, selected: LanguagePreference) {
         for (index in 0 until group.childCount) {
             val option = group.getChildAt(index) as? RadioButton ?: continue
@@ -846,7 +876,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         null -> LanguagePreference.FOLLOW_SYSTEM
     }
 
-    /** Builds the language choices while keeping the existing persistence and locale handoff. */
+    /**
+     * @param snapshot Initial language preference.
+     * @return The language choices wired to persistence and locale handoff.
+     */
     internal fun buildLanguage(snapshot: SessionSnapshot): LinearLayout = column().apply {
         addView(pageTitle(activity.getString(R.string.settings_language_title)).apply { isAccessibilityHeading = true })
         val group = RadioGroup(activity).apply {
@@ -890,12 +923,20 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         addView(group)
     }
 
-    /** Rebinds the confirmed selection without replacing the focused choice. */
+    /**
+     * Rebinds the confirmed selection without replacing the focused choice.
+     *
+     * @param root Existing language page.
+     * @param snapshot Latest language preference.
+     */
     internal fun updateLanguage(root: View, snapshot: SessionSnapshot) {
         contentColumn(root).findViewWithTag<LinearLayout>("language")?.let { bindLanguageRows(it, snapshot.languagePreference) }
     }
 
-    /** Builds the two Picture groups from the current settings snapshot. */
+    /**
+     * @param snapshot Initial picture settings and mode selections.
+     * @return The resolution and bitrate group followed by display and touch controls.
+     */
     internal fun buildPicture(snapshot: SessionSnapshot): LinearLayout = column().apply {
         addView(pageTitle(activity.getString(R.string.nav_picture)).apply { isAccessibilityHeading = true })
         addView(frameLabel(activity.getString(R.string.picture_resolution_bitrate)).apply {
@@ -920,7 +961,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         })
     }
 
-    /** Refreshes committed values without replacing controls or an active bitrate draft. */
+    /**
+     * Refreshes committed values without replacing controls or an active bitrate draft.
+     *
+     * @param root Existing picture page.
+     * @param snapshot Latest picture settings.
+     */
     internal fun updatePicture(root: View, snapshot: SessionSnapshot) {
         val column = contentColumn(root)
         column.findViewWithTag<SettingLink>("link-MODES")?.updateDetail(modesSummary(snapshot))
@@ -933,7 +979,15 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         if (!field.hasFocus() && field.text?.toString() != value) field.setText(value)
     }
 
-    /** A continuous link with the legacy jump's touch target and inset. */
+    /**
+     * A continuous link that stacks its labels at narrow widths.
+     *
+     * @param titleRes Localized row title.
+     * @param focusTag Stable tag for restoring focus.
+     * @param initialDetail Initial summary, or empty if absent.
+     * @param chevronRotation Indicator rotation in degrees, or null to omit it.
+     * @param onClick Action receiving the clicked row as its anchor.
+     */
     private inner class SettingLink(
         titleRes: Int,
         focusTag: String,
@@ -988,13 +1042,16 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             updateDetail(initialDetail)
         }
 
+        /** @return Button semantics for this composite row. */
         override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
 
+        /** @param enabled Whether the row is interactive; disabled rows are dimmed. */
         override fun setEnabled(enabled: Boolean) {
             super.setEnabled(enabled)
             alpha = if (enabled) 1f else 0.55f
         }
 
+        /** @param value New visible and spoken summary, or empty to hide it. */
         fun updateDetail(value: String) {
             val description = if (value.isEmpty()) title.text else "${title.text}, $value"
             if (contentDescription == description && detail.text == value) return
@@ -1005,11 +1062,19 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /** @param row Settings control to append before its decorative divider. */
     private fun LinearLayout.addSettingsRow(row: View) {
         addView(row)
         addView(settingsDivider())
     }
 
+    /**
+     * @param titleRes Localized switch label.
+     * @param focusTag Stable tag for restoring focus.
+     * @param checked Initial committed value.
+     * @param action Translates a user toggle into its session action.
+     * @return A styled settings switch that persists user changes.
+     */
     private fun settingsSwitch(
         titleRes: Int,
         focusTag: String,
@@ -1018,6 +1083,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     ): MaterialSwitch = switchRow(activity.getString(titleRes), checked) { applyResolutionSetting(action(it)) }
         .styleSettingsSwitch(focusTag)
 
+    /**
+     * @param focusTag Stable tag for restoring focus.
+     * @return The same switch styled to wrap its label without truncation.
+     */
     private fun MaterialSwitch.styleSettingsSwitch(focusTag: String): MaterialSwitch = apply {
         tag = focusTag
         setSingleLine(false)
@@ -1029,6 +1098,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         clipRipple(this)
     }
 
+    /** @param action Settings action to apply, persist and render in that order. */
     private fun applyResolutionSetting(action: SessionAction) {
         val session = MiraxApp.instance.session
         session.handle(action)
@@ -1036,8 +1106,17 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         activity.navigation.render(session.snapshot())
     }
 
+    /**
+     * @param inlineWidth Required horizontal width in pixels at the current text size.
+     * @param onStack Updates the existing children's layout parameters on orientation changes.
+     * @return A row that stacks without replacing children or losing their edit state.
+     */
     private fun adaptiveRow(inlineWidth: () -> Int, onStack: (Boolean) -> Unit): LinearLayout =
         object : LinearLayout(activity) {
+            /**
+             * @param widthMeasureSpec Parent width constraint used to choose orientation.
+             * @param heightMeasureSpec Parent height constraint passed through unchanged.
+             */
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val available = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
                 val stacked = MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED && available < inlineWidth()
@@ -1050,8 +1129,16 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             }
         }
 
+    /**
+     * @param value Text to measure, defaulting to the current label.
+     * @return Unwrapped text width in pixels, excluding padding.
+     */
     private fun TextView.textWidth(value: CharSequence = text): Int = kotlin.math.ceil(Layout.getDesiredWidth(value, paint)).toInt()
 
+    /**
+     * @param bps Initial bitrate limit in bits per second.
+     * @return The bitrate editor, unit, and inline validation label.
+     */
     private fun maxBitrateRow(bps: Long): LinearLayout {
         val feedback = validationLabel().apply { tag = "max-bitrate-feedback" }
         val label = activity.getString(R.string.max_video_bitrate)
@@ -1090,7 +1177,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             .apply { marginStart = dp(12) }
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPaddingRelative(dp(18), dp(16), dp(18), dp(12))
+            setPaddingRelative(0, dp(16), 0, dp(12))
             addView(TextView(context).apply {
                 text = label
                 textSize = 17f
@@ -1110,19 +1197,29 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /** @return A hidden inline label that announces validation changes. */
     private fun validationLabel(): TextView = hint("").apply {
         visibility = View.GONE
         accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         (layoutParams as LinearLayout.LayoutParams).topMargin = dp(6)
     }
 
+    /**
+     * @param message Feedback to show, or null to clear it without leaving a gap.
+     * @param invalid Whether to use the error color instead of the adjustment color.
+     */
     private fun TextView.showValidation(message: String?, invalid: Boolean = false) {
         setTextColor(activity.getColor(if (invalid) R.color.mirax_bad else R.color.mirax_hint))
         visibility = if (message == null) View.GONE else View.VISIBLE
         text = message.orEmpty()
     }
 
-    /** Commits a valid bitrate or keeps the previous value and explains the invalid entry. */
+    /**
+     * Commits a valid bitrate or restores the previous value with validation feedback.
+     *
+     * @param field Bitrate editor holding the draft in kbps.
+     * @return The committed snapshot, or the unchanged snapshot on invalid input.
+     */
     internal fun persistMaxBitrate(field: EditText): SessionSnapshot {
         val kbps = field.text?.toString()?.trim()?.toIntOrNull()
         val session = MiraxApp.instance.session
@@ -1145,6 +1242,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return if (kbps == null) snapshot else SessionHost.commit(activity)
     }
 
+    /** @param anchor Scale row to refocus after applying or cancelling the choice. */
     private fun showScaleDialog(anchor: View) {
         val choices = PictureScale.entries
         val session = MiraxApp.instance.session
@@ -1161,7 +1259,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }.showFrom(anchor)
     }
 
-    /** Builds a labelled help control whose message does not change the page layout. */
+    /**
+     * @param title Localized heading used to name the help control and dialog.
+     * @param message Dialog body.
+     * @param focusTag Stable tag for restoring focus after dismissal.
+     * @return A help button that opens a dialog without shifting the page layout.
+     */
     internal fun settingsInfoButton(title: String, message: String, focusTag: String): Button = Button(activity).apply {
         tag = focusTag
         text = "ⓘ"
@@ -1184,6 +1287,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * Finishes inline editing before showing the dialog and restores focus on dismissal.
+     *
+     * @param anchor Control that opened the dialog.
+     */
     private fun MaterialAlertDialogBuilder.showFrom(anchor: View) {
         val scrollY = enclosingScroll(anchor)?.scrollY ?: 0
         if (activity.currentFocus is EditText) {
@@ -1201,6 +1309,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * Restores the control after layout, even if a pane rebuild replaced its view.
+     *
+     * @param anchor Original control whose stable tag identifies its replacement.
+     * @param scrollY Pane scroll position before opening the overlay, in pixels.
+     */
     private fun restoreSettingFocus(anchor: View, scrollY: Int) {
         val target = anchor.takeIf { it.isAttachedToWindow }
             ?: (anchor.tag as? String)?.let { activity.binding.root.findViewWithTag<View>(it) }
@@ -1216,7 +1330,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     internal var modesRatio: String = "16:9"
     internal var modesSize: Pair<Int, Int>? = null
 
-    /** Builds the custom resolution form and ordered list without resetting the draft on refresh. */
+    /**
+     * @param snapshot Initial custom modes and current-screen preference.
+     * @return The custom resolution form and editable offer order.
+     */
     internal fun buildCustom(snapshot: SessionSnapshot): LinearLayout = column().apply {
         addView(customHeading())
         addSettingsRow(settingsSwitch(R.string.auto_wm_size, "auto-wm", snapshot.autoAddWmSizeOnConnect) {
@@ -1251,6 +1368,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         updateCustomList(this, snapshot)
     }
 
+    /** @return The custom resolution heading with its adjacent help button. */
     private fun customHeading(): View = labelWithInfo(
         pageTitle(activity.getString(R.string.custom_resolution)).apply { isAccessibilityHeading = true },
         R.string.custom_help,
@@ -1260,6 +1378,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             .apply { bottomMargin = dp(12) }
     }
 
+    /**
+     * @param label Setting label allowed to wrap before the help button shrinks.
+     * @param messageRes Localized help body.
+     * @param focusTag Stable tag for the help button.
+     * @return A title and help button that stay adjacent without truncating the title.
+     */
     private fun labelWithInfo(label: TextView, messageRes: Int, focusTag: String): ConstraintLayout {
         label.id = View.generateViewId()
         val info = settingsInfoButton(label.text.toString(), activity.getString(messageRes), focusTag).apply {
@@ -1284,6 +1408,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param labels Localized labels in width, height, refresh order.
+     * @param inputs Corresponding numeric editors.
+     * @return Equal-width columns that stack before labels or digits lose space.
+     */
     private fun customFields(labels: List<String>, inputs: List<EditText>): LinearLayout {
         val fields = labels.zip(inputs).map { (label, input) -> labeledField(label, input) }
         val minWidth = fields.zip(inputs).maxOf { (field, input) ->
@@ -1303,6 +1432,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * Validates and corrects the mode before submitting it; rejected drafts stay intact.
+     *
+     * @param inputs Editors in width, height, refresh order.
+     * @param feedback Inline label for rejection or adjustment feedback.
+     */
     private fun addCustomFrom(inputs: List<EditText>, feedback: TextView) {
         val (width, height, refresh) = inputs.map { it.text?.toString()?.trim()?.toIntOrNull()?.takeIf { value -> value > 0 } }
         val invalid = activity.getString(R.string.custom_invalid)
@@ -1333,7 +1468,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         inputs.first().requestFocus()
     }
 
-    /** Reuses rows by mode identity and reorders only views that need to move. */
+    /**
+     * Reuses rows by mode identity so unchanged controls keep focus.
+     *
+     * @param root Existing custom resolution page.
+     * @param snapshot Latest offer order and current-screen preference.
+     */
     internal fun updateCustomList(root: View, snapshot: SessionSnapshot) {
         val column = contentColumn(root)
         val list = column.findViewWithTag<LinearLayout>("custom-list") ?: return
@@ -1362,16 +1502,21 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         focused?.takeIf { it.isAttachedToWindow && it.isEnabled && !it.isFocused }?.requestFocus()
     }
 
-    /** A movable row with touch drag and explicit keyboard and accessibility actions. */
+    /**
+     * A movable row with touch drag and explicit keyboard actions.
+     *
+     * @param list Container holding the current offer order.
+     * @param mode Stable resolution and refresh identity, independent of position.
+     */
     private inner class CustomModeRow(private val list: LinearLayout, val mode: VideoMode) : LinearLayout(activity) {
         private val name = TextView(activity).apply {
             textSize = 16f
             setTextColor(activity.getColor(R.color.mirax_on_surface))
         }
         private val preferred = hint(activity.getString(R.string.custom_preferred)).apply { visibility = View.GONE }
-        private val up = orderControl(R.drawable.ic_nav_back, R.string.custom_up, 90f)
-        private val down = orderControl(R.drawable.ic_nav_back, R.string.custom_down, -90f)
-        private val remove = orderControl(R.drawable.ic_nav_close, R.string.custom_remove)
+        private val up = orderControl(R.drawable.ic_nav_back, R.string.custom_up, "up", 90f)
+        private val down = orderControl(R.drawable.ic_nav_back, R.string.custom_down, "down", -90f)
+        private val remove = orderControl(R.drawable.ic_nav_close, R.string.custom_remove, "remove")
 
         init {
             orientation = VERTICAL
@@ -1424,6 +1569,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             }
         }
 
+        /**
+         * @param index Zero-based position in the offer order.
+         * @param lastIndex Last position, used to disable downward movement at the end.
+         * @param preferFirst Whether the first row is marked as preferred.
+         */
         fun updatePosition(index: Int, lastIndex: Int, preferFirst: Boolean) {
             val label = "${index + 1}. ${mode.format()}"
             val preferredVisibility = if (index == 0 && preferFirst) View.VISIBLE else View.GONE
@@ -1438,6 +1588,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             down.alpha = if (down.isEnabled) 1f else 0.38f
         }
 
+        /**
+         * @param delta Offset from the row's current index.
+         * @param control Activating control whose focus is preserved when possible.
+         * @param alternate Focus fallback when the move reaches an endpoint.
+         */
         private fun move(delta: Int, control: View, alternate: View) {
             val index = list.indexOfChild(this)
             if (index < 0 || index + delta !in 0 until list.childCount) return
@@ -1446,7 +1601,15 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             if (hadFocus) (control.takeIf { it.isEnabled } ?: alternate).requestFocus()
         }
 
-        private fun orderControl(icon: Int, labelRes: Int, angle: Float = 0f): ImageButton = ImageButton(activity).apply {
+        /**
+         * @param icon Drawable for the control.
+         * @param labelRes Localized action name for accessibility.
+         * @param actionId Stable focus suffix, or null for the touch-only drag handle.
+         * @param angle Icon rotation in degrees.
+         * @return The control, keyed by mode rather than list position.
+         */
+        private fun orderControl(icon: Int, labelRes: Int, actionId: String? = null, angle: Float = 0f): ImageButton = ImageButton(activity).apply {
+            tag = actionId?.let { "custom-mode-${mode.format()}-$it" }
             setImageDrawable(activity.getDrawable(icon)?.mutate()?.apply { isAutoMirrored = false })
             imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_link))
             rotation = angle
@@ -1460,6 +1623,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * Commits reorder only on release over a valid row; cancellation clears the preview.
+     *
+     * @param handle Touch-only drag control.
+     * @param list Container used to resolve the drop target.
+     * @param row Row whose current index is captured on press.
+     */
     private fun attachCustomDrag(handle: View, list: LinearLayout, row: CustomModeRow) {
         handle.setOnTouchListener { view, event ->
             when (event.actionMasked) {
@@ -1491,6 +1661,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param list Ordered custom rows to decorate.
+     * @param over Current drop target index, or null outside the list.
+     */
     private fun paintCustomDrag(list: LinearLayout, over: Int?) {
         for (childIndex in 0 until list.childCount) {
             list.getChildAt(childIndex).background = when (childIndex) {
@@ -1501,6 +1675,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param list Rows to hit-test during dragging.
+     * @param rawY Touch position in screen pixels.
+     * @return Index under the touch position, or null outside the rows.
+     */
     private fun rowIndexAt(list: LinearLayout, rawY: Float): Int? {
         for (childIndex in 0 until list.childCount) {
             val child = list.getChildAt(childIndex)
@@ -1513,7 +1692,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return null
     }
 
-    /** @return The standard size list for the current ratio and bitrate cap. */
+    /**
+     * @param snapshot Filtered standard modes, including any hidden selection count.
+     * @return Sizes for the current ratio, each linked to its available rates.
+     */
     internal fun buildModes(snapshot: SessionSnapshot): LinearLayout {
         val groups = modeGroups(snapshot)
         val group = groups.firstOrNull { it.label == modesRatio } ?: groups.firstOrNull()
@@ -1547,10 +1729,16 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return column
     }
 
-    /** @return Whether the stored size still has a visible rate in the selected ratio. */
+    /**
+     * @param snapshot Modes available under the current bitrate cap.
+     * @return Whether the stored size still has a visible rate in the selected ratio.
+     */
     internal fun hasSelectedSize(snapshot: SessionSnapshot): Boolean = selectedRates(snapshot).isNotEmpty()
 
-    /** @return The refresh rate checklist for the selected standard size. */
+    /**
+     * @param snapshot Available modes and their committed check state.
+     * @return The selected size's rate checklist, or an empty column for a stale selection.
+     */
     internal fun buildRates(snapshot: SessionSnapshot): LinearLayout {
         val column = column()
         val (width, height) = modesSize ?: return column
@@ -1579,6 +1767,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return column
     }
 
+    /**
+     * @param snapshot Currently available standard and Microsoft modes.
+     * @return Standard ratio groups with the Microsoft 3:2 group appended when available.
+     */
     private fun modeGroups(snapshot: SessionSnapshot): List<StandardModeGroups.Group> {
         val standard = StandardModeGroups.groups(snapshot.standardModes)
         val microsoft = snapshot.microsoftModes.sortedWith(
@@ -1587,12 +1779,21 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return if (microsoft.isEmpty()) standard else standard + StandardModeGroups.Group("3:2", microsoft)
     }
 
+    /**
+     * @param snapshot Currently available modes.
+     * @return Visible rates matching both the stored size and ratio, or an empty list.
+     */
     private fun selectedRates(snapshot: SessionSnapshot): List<StandardModeRow> {
         val (width, height) = modesSize ?: return emptyList()
         return modeGroups(snapshot).firstOrNull { it.label == modesRatio }?.rows.orEmpty()
             .filter { it.mode.width == width && it.mode.height == height }
     }
 
+    /**
+     * @param groups Available ratio groups in display order.
+     * @param selectedRatio Ratio currently shown in the size list.
+     * @return Wrapping radio tabs that clear the stored size when switching ratios.
+     */
     private fun ratioTabs(groups: List<StandardModeGroups.Group>, selectedRatio: String): ConstraintLayout {
         val tabs = ConstraintLayout(activity).apply { tag = "mode-tabs" }
         val ids = groups.map { group ->
@@ -1642,6 +1843,19 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return tabs
     }
 
+    /**
+     * @param size Resolution width and height.
+     * @return The same focus tag for this size across view creation and locales.
+     */
+    internal fun modeSizeTag(size: Pair<Int, Int>): String = "mode-size-${size.first}x${size.second}"
+
+    /**
+     * @param size Resolution width and height.
+     * @param rows Rates used to calculate the visible selected count.
+     * @param current Whether the row's rates are open.
+     * @param onClick Opens the rate checklist.
+     * @return A focusable size row with its stable focus tag.
+     */
     private fun modeSizeRow(
         size: Pair<Int, Int>,
         rows: List<StandardModeRow>,
@@ -1653,7 +1867,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return object : LinearLayout(activity) {
             override fun getAccessibilityClassName(): CharSequence = android.widget.Button::class.java.name
         }.apply {
-            tag = size
+            tag = modeSizeTag(size)
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(64)
@@ -1688,6 +1902,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param label Visible and spoken label for the rate or batch action.
+     * @param focusTag Stable tag for restoring focus after a checklist refresh.
+     * @param state Initial Material checkbox state, including mixed for a batch.
+     * @param action Translates the new checked value into its session action.
+     */
     private fun LinearLayout.addRateRow(
         label: String,
         focusTag: String,
@@ -1706,17 +1926,16 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             background = settingsRowBackground()
             setPaddingRelative(dp(8), dp(12), dp(8), dp(12))
             clipRipple(this)
-            setOnClickListener {
-                val session = MiraxApp.instance.session
-                session.handle(action(isChecked))
-                persist(session)
-                activity.navigation.render(session.snapshot())
-            }
+            setOnClickListener { applyResolutionSetting(action(isChecked)) }
         })
         addView(settingsDivider())
     }
 
-    private fun settingsRowBackground(current: Boolean = false): StateListDrawable {
+    /**
+     * @param current Whether the row represents the active selection.
+     * @return A fresh settings row background with a keyboard focus outline.
+     */
+    internal fun settingsRowBackground(current: Boolean = false): StateListDrawable {
         val fill = if (current) R.color.mirax_chip_on else android.R.color.transparent
         return StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_focused), rounded(fill, 8, R.color.mirax_link, 2))
@@ -1724,13 +1943,17 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /** @return A decorative divider excluded from accessibility traversal. */
     private fun settingsDivider(): View = View(activity).apply {
         setBackgroundColor(activity.getColor(R.color.mirax_stroke))
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
     }
 
-    /** Builds the controls page without changing permission or projection ownership. */
+    /**
+     * @param snapshot Initial shortcut, protection, overlay, and cutout settings.
+     * @return The controls page without changing permission or projection ownership.
+     */
     internal fun buildControl(snapshot: SessionSnapshot): LinearLayout = column().apply {
         addView(pageTitle(activity.getString(R.string.nav_control)).apply { isAccessibilityHeading = true })
         addSettingsRow(SettingLink(
@@ -1749,7 +1972,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }.styleSettingsSwitch("cutout"))
     }
 
-    /** Updates controls in place; a refresh never selects an option or requests permission. */
+    /**
+     * Rebinds the controls without submitting an action or requesting permission.
+     *
+     * @param root Existing controls page.
+     * @param snapshot Latest committed control settings.
+     */
     internal fun updateControl(root: View, snapshot: SessionSnapshot) {
         val column = contentColumn(root)
         column.findViewWithTag<SettingLink>("control-panel-entry")?.updateDetail(controlPanelEntryLabel(snapshot.controlPanelEntry))
@@ -1759,11 +1987,20 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         column.findViewWithTag<TextView>("prevent-gesture-exit-status")?.let { bindProtectionStatus(it, snapshot) }
     }
 
+    /**
+     * @param entry Shortcut option to describe.
+     * @return The same localized label used in the row and its popup.
+     */
     private fun controlPanelEntryLabel(entry: ControlPanelEntry): String = activity.getString(when (entry) {
         ControlPanelEntry.FLOATING_BUTTON -> R.string.control_panel_entry_button
         ControlPanelEntry.VOLUME_KEYS -> R.string.control_panel_entry_volume
     })
 
+    /**
+     * Opens a native choice list; marking the current option does not commit it.
+     *
+     * @param anchor Shortcut row used for placement and focus restoration.
+     */
     private fun showControlPanelEntries(anchor: View) {
         val entries = ControlPanelEntry.entries
         val session = MiraxApp.instance.session
@@ -1772,6 +2009,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         val adapter = object : ArrayAdapter<String>(
             activity, android.R.layout.simple_list_item_single_choice, entries.map(::controlPanelEntryLabel),
         ) {
+            /**
+             * @param position Choice to bind.
+             * @param convertView Recycled option row, if available.
+             * @param parent Native popup list.
+             * @return A native option that grows with wrapped text instead of using the theme's fixed height.
+             */
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
                 (super.getView(position, convertView, parent) as TextView).apply {
                     setSingleLine(false)
@@ -1810,6 +2053,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         popup.setSelection(selected)
     }
 
+    /**
+     * @param snapshot Initial protection preference and fallback state.
+     * @return The toggle with exit instructions and a separate runtime status.
+     */
     private fun gestureExitRow(snapshot: SessionSnapshot): LinearLayout {
         val title = activity.getString(R.string.prevent_gesture_exit)
         val label = TextView(activity).apply {
@@ -1843,6 +2090,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param minutes Initial timeout, with zero representing Off.
+     * @return The timeout value flanked by repeatable step controls.
+     */
     private fun autoStopRow(minutes: Int): LinearLayout {
         return LinearLayout(activity).apply {
             tag = "auto-stop-row"
@@ -1866,6 +2117,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param label Visible plus or minus glyph.
+     * @param focusTag Stable tag for restoring focus.
+     * @param labelRes Localized action name for accessibility.
+     * @param onClick Single-step action used by touch and keyboard activation.
+     * @return A step button that grows vertically with its text.
+     */
     private fun stepButton(label: String, focusTag: String, labelRes: Int, onClick: () -> Unit): TextView {
         return Button(activity).apply {
             tag = focusTag
@@ -1910,6 +2168,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * @param label Existing stepper value to update visually and for accessibility.
+     * @param minutes Committed timeout, with zero representing Off.
+     */
     private fun bindAutoStopValue(label: TextView, minutes: Int) {
         val value = formatAutoStop(minutes)
         if (label.text == value) return
@@ -2018,7 +2280,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return column
     }
 
-    /** A drawer heading or destination with its resolved copy and current-route state. */
+    /**
+     * @param target Destination, or null for a section heading.
+     * @param title Localized primary label.
+     * @param detail Optional summary below the title.
+     * @param selected Whether this is the active destination or its containing section.
+     */
     private data class DrawerItem(
         val target: Page?,
         val title: String,
@@ -2026,7 +2293,16 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         val selected: Boolean = false,
     )
 
-    /** The same resolved items drive comparison and binding; style changes also refresh in place. */
+    /**
+     * Inputs shared by change detection and in-place drawer binding.
+     *
+     * @param items Resolved headings and destinations in display order.
+     * @param configuration Copied configuration, not live resources.
+     * @param density Current display density.
+     * @param direction Drawer layout direction.
+     * @param palette Resolved colors used by headings and cards.
+     * @param rippleStyle Resolved attributes affecting interaction feedback.
+     */
     private data class DrawerSignature(
         val items: List<DrawerItem>,
         val configuration: Configuration,
@@ -2036,9 +2312,20 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         val rippleStyle: List<DrawerStyleValue>,
     )
 
-    /** Resolved theme values, without identity comparisons on mutable drawables or themes. */
+    /**
+     * Captures a theme attribute without comparing mutable theme or drawable identities.
+     *
+     * @param resolved Whether the theme supplied a value.
+     * @param type Resolved [TypedValue.type].
+     * @param resourceId Resolved resource ID, or zero for a literal.
+     * @param data Raw resolved value.
+     */
     private data class DrawerStyleValue(val resolved: Boolean, val type: Int, val resourceId: Int, val data: Int)
 
+    /**
+     * @param snapshot Current receiver status and persisted settings used by drawer summaries.
+     * @return The complete drawer content and style inputs for this render.
+     */
     private fun drawerSignature(snapshot: SessionSnapshot): DrawerSignature {
         fun card(page: Page, titleRes: Int, detail: String = "") =
             DrawerItem(page, activity.getString(titleRes), detail, menuSelected(page))
@@ -2071,7 +2358,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         )
     }
 
-    /** Refreshes the drawer from [snapshot] without replacing focused cards. */
+    /**
+     * Refreshes the drawer without replacing focused cards.
+     *
+     * @param snapshot Current session state for localized summaries.
+     */
     internal fun renderDrawer(snapshot: SessionSnapshot) {
         val drawer = activity.binding.drawerBody
         val signature = drawerSignature(snapshot)
@@ -2099,6 +2390,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         drawer.setTag(R.id.page_signature, signature)
     }
 
+    /**
+     * @param target Drawer destination to evaluate.
+     * @return Whether the active route belongs to this destination. Standby matches only itself.
+     */
     private fun menuSelected(target: Page): Boolean {
         if (target == Page.STANDBY) return activity.navigation.page == target
         var cursor: Page? = activity.navigation.page
@@ -2109,7 +2404,12 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return false
     }
 
-    /** Compact card that keeps the same input and accessibility targets when its summary changes. */
+    /**
+     * Retains the same focus and accessibility target when its summary changes.
+     *
+     * @param target Destination opened by this card.
+     * @param topDp Gap above the card in dp.
+     */
     private inner class DrawerCard(target: Page, private val topDp: Int) : LinearLayout(activity) {
         private val title = TextView(activity).apply {
             typeface = weight(650)
@@ -2132,8 +2432,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             addView(detail)
         }
 
+        /** @return Button semantics for the whole drawer card. */
         override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
 
+        /**
+         * @param item Localized content and active-route state for this destination.
+         * @param restyle Whether the resolved configuration or theme inputs changed.
+         */
         fun bind(item: DrawerItem, restyle: Boolean) {
             if (title.text != item.title) title.text = item.title
             if (detail.text != item.detail) detail.text = item.detail
@@ -2163,6 +2468,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             }
         }
 
+        /** @return A decorative check mark that leaves the localized title text unchanged. */
         private fun currentMark(): ShapeDrawable {
             val path = Path().apply {
                 moveTo(3f, 12f)
@@ -2181,7 +2487,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
-    /** Reads actual runtime protection state or falls back to preference state when not projecting. */
+    /**
+     * @param snapshot Preference used when no projection host can report runtime state.
+     * @return Actual runtime protection state, or Off or Paused when not projecting.
+     */
     private fun currentGestureProtectionState(snapshot: SessionSnapshot): PictureGestureProtection.ProductState {
         return PictureActivity.current()?.gestureProtectionState()
             ?: if (snapshot.preventGestureExit) {
@@ -2193,6 +2502,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             }
     }
 
+    /**
+     * @param view Runtime status label, hidden when protection is Off.
+     * @param snapshot Current protection preference used as a fallback.
+     */
     private fun bindProtectionStatus(view: TextView, snapshot: SessionSnapshot) {
         val state = currentGestureProtectionState(snapshot)
         val status = if (state is PictureGestureProtection.ProductState.Off) "" else activity.getString(protectionStatusStringRes(state))

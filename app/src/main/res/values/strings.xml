@@ -192,7 +192,7 @@
     <string name="custom_down">Down</string>
     <string name="custom_remove">Remove</string>
     <string name="camera_cutout_affects_layout">Keep layout clear of the camera cutout</string>
-    <string name="prevent_gesture_exit">Prevent gesture exit</string>
+    <string name="prevent_gesture_exit">Prevent Gesture Exit</string>
     <string name="prevent_gesture_exit_hint">To exit projection, open the control panel using the selected shortcut, then end the connection.</string>
     <string name="status_prevent_gesture_exit_active">Active</string>
     <string name="status_prevent_gesture_exit_starting">Preparing…</string>

@@ -6,6 +6,7 @@ import org.junit.Test
 
 /** User-visible page pairs and Back destinations on either side of the breakpoint. */
 class StandbyNavigationTest {
+    /** A third navigation level moves Modes into the start pane, not beside Picture. */
     @Test
     fun rates_showOnlyTheirImmediateParent_andReturnToTheModeList() {
         val picture = StandbyNavigationState().navigateTo(Page.PICTURE)
@@ -19,6 +20,7 @@ class StandbyNavigationTest {
         assertThat(modes.stepUp()).isEqualTo(picture)
     }
 
+    /** Restoring an obsolete route must not reopen the transient scale dialog. */
     @Test
     fun restoringFormerScalePage_keepsThePicturePageAndHome_notASecondScreen() {
         val restored = StandbyNavigationState.restore("SCALE", "DASHBOARD")
@@ -27,6 +29,7 @@ class StandbyNavigationTest {
         assertThat(restored.stepUp()).isEqualTo(StandbyNavigationState().openHome(Page.DASHBOARD))
     }
 
+    /** Only settings return to their origin; standalone pages return to Standby. */
     @Test
     fun appChildren_returnToTheSectionMenu_whileAboutAndHistoryLeaveToStandby() {
         val dashboard = StandbyNavigationState().openHome(Page.DASHBOARD)
@@ -47,6 +50,7 @@ class StandbyNavigationTest {
         }
     }
 
+    /** Opening a child must not resize the start pane at the breakpoint. */
     @Test
     fun wideSettingsAndHistory_reserveHalfBeforeOpeningDetails_notHomesOrAbout() {
         for (page in listOf(Page.PICTURE, Page.HISTORY, Page.BROADCAST, Page.CONTROL, Page.APP)) {

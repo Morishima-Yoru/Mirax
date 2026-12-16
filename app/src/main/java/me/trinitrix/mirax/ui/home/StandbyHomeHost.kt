@@ -975,7 +975,10 @@ internal class StandbyHomeHost(private val activity: MainActivity) {
         }
     }
 
-    /** @return Current receiver status for both the standby screen and drawer. */
+    /**
+     * @param snapshot Latest published receiver state.
+     * @return Localized status for both the standby screen and drawer.
+     */
     internal fun standbyStatusText(snapshot: SessionSnapshot): String {
         return when (snapshot.phase) {
             ScreenPhase.FROZEN -> activity.getString(R.string.standby_phase_frozen)
