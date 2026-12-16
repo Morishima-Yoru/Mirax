@@ -1,5 +1,6 @@
 package me.trinitrix.mirax.wfd.rtsp
 
+import android.os.SystemClock
 import android.util.Log
 import me.trinitrix.mirax.session.VideoMode
 import java.nio.charset.StandardCharsets
@@ -58,17 +59,21 @@ sealed interface RtspFailure {
  *
  * Host-testable protocol state machine. Does not touch frozen/tile/handle UI.
  * Parses the source UIBC port when touch was offered. Does not open the socket.
+ * The RTSP owner serializes calls and writes the returned messages in order.
+ *
+ * @param clockMs Monotonic elapsed time in milliseconds.
  */
 class RtspSinkSession(
     private val capabilities: WfdCapabilityTable,
     private val rtpPort: Int = WfdVideoFormatCodec.RTP_PORT,
-    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val clockMs: () -> Long = SystemClock::elapsedRealtime,
 ) {
     private var localCseq: Int = 1
     private var outstandingCseq: Int = -1
     private var outstandingMethod: String = ""
     private var outstandingAtMs: Long = -1L
     private var outstandingKind: String = ""
+    private var deferredTrigger: String? = null
     private var presentationUrl: String = ""
     private var sessionId: String = ""
     /**
@@ -126,9 +131,9 @@ var uibcPort: Int = -1
     fun sessionId(): String = sessionId
 
     /** Messages to write, in order, after receiving one complete RTSP message. */
-fun handle(message: String?): List<String> {
+    fun handle(message: String?): List<String> {
         val out = ArrayList<String>()
-        if (message == null) {
+        if (message == null || state == "ERROR" || (state == "TEARDOWN" && outstandingCseq < 0)) {
             return out
         }
         val normalized = message.replace("\r\n", "\n")
@@ -136,21 +141,24 @@ fun handle(message: String?): List<String> {
         val head = if (split >= 0) normalized.substring(0, split) else normalized
         val body = if (split >= 0) normalized.substring(split + 2) else ""
         val lines = head.split("\n")
-        if (lines.isEmpty() || lines[0].isEmpty()) {
-            return out
-        }
-        val start = lines[0].trim()
+        val start = lines.first().trim()
         val cseq = headerInt(lines, "CSeq")
-        if (start.startsWith("RTSP/1.0")) {
-            handleResponse(start, lines, out)
-            return out
-        }
         val sp1 = start.indexOf(' ')
         val sp2 = if (sp1 < 0) -1 else start.indexOf(' ', sp1 + 1)
-        if (sp1 < 0 || sp2 < 0) {
+        val method = if (sp2 < 0) "" else start.substring(0, sp1)
+        if (method == "TEARDOWN") {
+            out.add(response(cseq, "", ""))
+            clearOutstandingTransaction()
+            cancelDeferredTrigger("source TEARDOWN")
+            state = "TEARDOWN"
             return out
         }
-        val method = start.substring(0, sp1)
+        if (checkExchangeTimeout()) return out
+        if (start.startsWith("RTSP/1.0")) {
+            handleResponse(start, cseq, lines, out)
+            return out
+        }
+        if (method.isEmpty() || state == "TEARDOWN") return out
         when (method) {
             "OPTIONS" -> {
                 out.add(
@@ -160,8 +168,8 @@ fun handle(message: String?): List<String> {
                         "",
                     ),
                 )
-                out.add(request("OPTIONS", "*", "Require: org.wfa.wfd1.0\r\n", ""))
-                state = "WAIT_M2"
+                val options = requestOptionsPoke()
+                if (options.isNotEmpty()) out.add(options)
             }
             "GET_PARAMETER" -> {
                 out.add(response(cseq, "Content-Type: text/parameters\r\n", getParameterBody(body)))
@@ -172,39 +180,42 @@ fun handle(message: String?): List<String> {
             "SET_PARAMETER" -> {
                 val trigger = applyParameters(body)
                 out.add(response(cseq, "", ""))
-                when (trigger) {
-                    "SETUP" -> {
-                        val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
-                        val transport = "Transport: RTP/AVP/UDP;unicast;client_port=" +
-                            "$activeRtpPort-${activeRtpPort + 1}\r\n"
-                        out.add(request("SETUP", url, transport, ""))
-                        state = "SETUP"
+                when {
+                    trigger !in OUTGOING_TRIGGERS -> {
+                        if (state != "PLAYING" && formatChosen) state = "CONFIGURED"
                     }
-                    "PLAY" -> out.add(playRequest())
-                    "TEARDOWN" -> {
-                        out.add(teardownRequest())
-                        state = "TEARDOWN"
-                    }
-                    "PAUSE" -> {
-                        val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
-                        val extra = if (sessionId.isEmpty()) "" else "Session: $sessionId\r\n"
-                        out.add(request("PAUSE", url, extra, ""))
-                        state = "PAUSED"
-                    }
-                    else -> {
-                        if (state != "PLAYING" && formatChosen) {
-                            state = "CONFIGURED"
-                        }
-                    }
+                    outstandingCseq < 0 -> dispatchTrigger(trigger, out)
+                    deferredTrigger == null -> deferredTrigger = trigger
+                    else -> Log.w(TAG, "RTSP trigger dropped, deferral slot busy: $trigger")
                 }
-            }
-            "TEARDOWN" -> {
-                out.add(response(cseq, "", ""))
-                state = "TEARDOWN"
             }
             else -> out.add(response(cseq, "", ""))
         }
         return out
+    }
+
+    /**
+     * Start the OPTIONS exchange when the source is silent or has sent its first OPTIONS.
+     *
+     * @return OPTIONS message, or empty unless the session is initial and the slot is free.
+     */
+    fun requestOptionsPoke(): String {
+        if (state != "INIT" || outstandingCseq >= 0) return ""
+        state = "WAIT_M2"
+        return request("OPTIONS", "*", "Require: org.wfa.wfd1.0\r\n", "")
+    }
+
+    /**
+     * End an idle PLAY session locally; the owner writes once and closes without waiting.
+     *
+     * @return TEARDOWN message, or empty when not PLAYING, missing a Session, or busy.
+     */
+    fun requestLocalTeardown(): String {
+        if (state != "PLAYING" || sessionId.isEmpty() || hasOutstandingTransaction()) return ""
+        val teardown = teardownRequest()
+        clearOutstandingTransaction()
+        state = "TEARDOWN"
+        return teardown
     }
 
     fun requestIdr(): String {
@@ -214,7 +225,12 @@ fun handle(message: String?): List<String> {
         return idrRequest()
     }
 
-    /** WFD v2.1 section 6.5: exchange expiry terminates the session. */
+    /**
+     * WFD v2.1 section 6.5: exchange expiry terminates the session.
+     * Call on idle or partial reads; [handle] checks complete messages.
+     *
+     * @return True if this call expired the pending exchange.
+     */
     fun checkExchangeTimeout(): Boolean {
         if (outstandingCseq < 0) {
             return false
@@ -225,16 +241,14 @@ fun handle(message: String?): List<String> {
         val timedOutMethod = outstandingMethod
         val timedOutCseq = outstandingCseq
         val timedOutAtMs = outstandingAtMs
-        outstandingCseq = -1
-        outstandingMethod = ""
-        outstandingKind = ""
-        outstandingAtMs = -1L
+        clearOutstandingTransaction()
         // Evidence only for a genuine pending exchange; state handling is unchanged.
         if (terminalFailure == null && state != "ERROR" &&
             hasGenuinePending(timedOutCseq, timedOutMethod, timedOutAtMs)
         ) {
             terminalFailure = RtspFailure.Timeout(timedOutMethod, timedOutCseq)
         }
+        cancelDeferredTrigger("exchange timeout")
         state = "ERROR"
         Log.w(TAG, "RTSP exchange timeout")
         return true
@@ -287,54 +301,35 @@ fun handle(message: String?): List<String> {
         )
     }
 
-    private fun handleResponse(start: String, lines: List<String>, out: MutableList<String>) {
-        val code = statusCode(start)
-        val cseq = headerInt(lines, "CSeq")
-        if (cseq != outstandingCseq) {
-            return
-        }
-        if (clockMs() - outstandingAtMs >= TRANSACTION_TIMEOUT_MS) {
-            // WFD 6.5: late matching response — abort exchange, treat as timeout.
-            val timedOutMethod = outstandingMethod
-            val timedOutCseq = outstandingCseq
-            val timedOutAtMs = outstandingAtMs
-            outstandingCseq = -1
-            outstandingMethod = ""
-            outstandingKind = ""
-            outstandingAtMs = -1L
-            // Record evidence only for a genuine pending exchange.
-            if (terminalFailure == null && state != "ERROR" &&
-                hasGenuinePending(timedOutCseq, timedOutMethod, timedOutAtMs)
-            ) {
-                terminalFailure = RtspFailure.Timeout(timedOutMethod, timedOutCseq)
-            }
+    private fun handleResponse(start: String, cseq: Int, lines: List<String>, out: MutableList<String>) {
+        if (cseq != outstandingCseq) return
+        if (outstandingCseq < 0) {
+            // The target treats a missing CSeq with no pending exchange as an error without evidence.
             state = "ERROR"
-            Log.w(TAG, "RTSP late response timeout")
             return
         }
-        outstandingCseq = -1
+        val code = statusCode(start)
         val method = outstandingMethod
         val kind = outstandingKind
-        val methodCseq = cseq
         val pendingAtMs = outstandingAtMs
-        outstandingMethod = ""
-        outstandingKind = ""
-        outstandingAtMs = -1L
-        if (code < 200 || code >= 300) {
+        clearOutstandingTransaction()
+        if (code !in 200..299 || (method == "PAUSE" && strictStatusCode(start) == null)) {
             // A rejected sink M15 enable must not kill PLAY; the source simply
             // declined UIBC and the session keeps streaming without touch.
             if (kind == "uibc-enable") {
                 Log.i(TAG, "sink M15 enable rejected code=$code")
+                releaseDeferredTrigger(out)
                 return
             }
             // Evidence only for a genuine pending exchange with a strict
             // definitive status line; state handling is unchanged.
-            val definitiveCode = strictDefinitiveCode(start)
+            val definitiveCode = strictStatusCode(start)?.takeIf { it in 300..599 }
             if (definitiveCode != null && terminalFailure == null && state != "ERROR" &&
-                hasGenuinePending(methodCseq, method, pendingAtMs)
+                hasGenuinePending(cseq, method, pendingAtMs)
             ) {
-                terminalFailure = RtspFailure.Rejected(method, methodCseq, definitiveCode)
+                terminalFailure = RtspFailure.Rejected(method, cseq, definitiveCode)
             }
+            cancelDeferredTrigger("rejected reply code=$code")
             state = "ERROR"
             return
         }
@@ -355,7 +350,44 @@ fun handle(message: String?): List<String> {
                 out.add(idrRequest())
             }
             "TEARDOWN" -> state = "TEARDOWN"
+            "PAUSE" -> state = "PAUSED"
         }
+        releaseDeferredTrigger(out)
+    }
+
+    private fun dispatchTrigger(trigger: String, out: MutableList<String>) {
+        when (trigger) {
+            "SETUP" -> {
+                val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
+                val transport = "Transport: RTP/AVP/UDP;unicast;client_port=" +
+                    "$activeRtpPort-${activeRtpPort + 1}\r\n"
+                out.add(request("SETUP", url, transport, ""))
+                state = "SETUP"
+            }
+            "PLAY" -> out.add(playRequest())
+            "TEARDOWN" -> {
+                out.add(teardownRequest())
+                state = "TEARDOWN"
+            }
+            "PAUSE" -> {
+                val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
+                val extra = if (sessionId.isEmpty()) "" else "Session: $sessionId\r\n"
+                out.add(request("PAUSE", url, extra, ""))
+            }
+        }
+    }
+
+    private fun releaseDeferredTrigger(out: MutableList<String>) {
+        if (outstandingCseq >= 0 || state == "TEARDOWN") return
+        val trigger = deferredTrigger ?: return
+        deferredTrigger = null
+        dispatchTrigger(trigger, out)
+    }
+
+    private fun cancelDeferredTrigger(reason: String) {
+        val trigger = deferredTrigger ?: return
+        deferredTrigger = null
+        Log.w(TAG, "RTSP deferred trigger cancelled ($reason): $trigger")
     }
 
     private fun playRequest(): String {
@@ -529,6 +561,13 @@ fun handle(message: String?): List<String> {
         return checkExchangeTimeout() || outstandingCseq >= 0
     }
 
+    private fun clearOutstandingTransaction() {
+        outstandingCseq = -1
+        outstandingMethod = ""
+        outstandingKind = ""
+        outstandingAtMs = -1L
+    }
+
     /**
      * True only for a genuine pending sink exchange.
      *
@@ -578,6 +617,7 @@ fun handle(message: String?): List<String> {
 
     companion object {
         private const val TRANSACTION_TIMEOUT_MS = 5_000L
+        private val OUTGOING_TRIGGERS = setOf("SETUP", "PLAY", "TEARDOWN", "PAUSE")
         private const val TAG = "MiraxUibc"
         private fun appendParam(sb: StringBuilder, name: String, value: String) {
             sb.append(name).append(": ").append(value).append("\r\n")
@@ -633,16 +673,12 @@ fun handle(message: String?): List<String> {
         }
 
         /**
-         * Strict definitive status code for failure evidence only.
-         *
-         * Requires an exact `RTSP/1.0` version token and an exactly
-         * three-ASCII-digit code in 300..599. Returns null for anything else.
-         * Parsing and state handling keep using [statusCode].
+         * Strict status code for terminal evidence and PAUSE confirmation.
          *
          * @param start Response status line.
-         * @return Definitive code, or null when the line is not strict.
+         * @return Three-ASCII-digit code for exactly `RTSP/1.0`, or null.
          */
-        private fun strictDefinitiveCode(start: String): Int? {
+        private fun strictStatusCode(start: String): Int? {
             val parts = start.split(Regex("\\s+"))
             if (parts.size < 2 || parts[0] != "RTSP/1.0") {
                 return null
@@ -651,8 +687,7 @@ fun handle(message: String?): List<String> {
             if (token.length != 3 || !token.all { it in '0'..'9' }) {
                 return null
             }
-            val code = token.toIntOrNull() ?: return null
-            return if (code in 300..599) code else null
+            return token.toIntOrNull()
         }
 
         private fun headerInt(lines: List<String>, name: String): Int {

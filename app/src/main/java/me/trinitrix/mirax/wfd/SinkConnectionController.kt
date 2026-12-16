@@ -6,6 +6,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.session.SessionAction
@@ -85,15 +89,25 @@ object SinkConnectionController {
     private val sourceBinding = AtomicReference<SinkSourceBinding?>(null)
     private val provenDownBinding = AtomicReference<SinkSourceBinding?>(null)
     private val registeredBinding = AtomicReference<SinkSourceBinding?>(null)
-    private val rtspIdrLock = Any()
-    private data class PlayState(
+    private const val LOCAL_CLOSE_MS = 250L
+
+    /** The original pump may close only its own socket after local retirement. */
+    private data class LocalEnd(val sequence: Long, val deadlineMs: Long)
+
+    /** Only the socket reader mutates the session or writes to its stream. */
+    private class PlayState(
         val session: RtspSinkSession,
         val output: OutputStream,
         val runToken: SinkRunToken,
-        val idrNeeded: AtomicBoolean = AtomicBoolean(false),
-        val lastTouchIdleIdrMs: AtomicInteger = AtomicInteger(0),
-        val lastUibcActivityMs: AtomicInteger = AtomicInteger(0),
-    )
+        val socket: Socket,
+    ) {
+        val requestedIdr = AtomicLong()
+        var flushedIdr = 0L
+        var uibcEnableSent = false
+        val lastTouchIdleIdrMs = AtomicInteger(0)
+        val lastUibcActivityMs = AtomicInteger(0)
+        @Volatile var end: LocalEnd? = null
+    }
     private val playState = AtomicReference<PlayState?>(null)
     private data class PendingSourceRegistration(
         val source: SinkAttemptSource,
@@ -123,7 +137,7 @@ object SinkConnectionController {
     )
 
     init {
-        decoder.onNeedKeyframe = { playState.get()?.idrNeeded?.set(true) }
+        decoder.onNeedKeyframe = { playState.get()?.requestedIdr?.incrementAndGet() }
     }
 
     /**
@@ -160,8 +174,7 @@ object SinkConnectionController {
         if (!state.lastTouchIdleIdrMs.compareAndSet(previousIdr, nowInt)) {
             return
         }
-        state.idrNeeded.set(true)
-        writeIdrIfNeeded(state)
+        state.requestedIdr.incrementAndGet()
     }
 
     /**
@@ -197,13 +210,13 @@ object SinkConnectionController {
     fun dropActiveConnection() {
         check(Looper.getMainLooper()?.isCurrentThread == true)
         stopSequence.incrementAndGet()
+        retireClient("user disconnect", graceful = true)
         automaticEnd.clear()
         val observed = sourceBinding.getAndSet(null)
         val registered = registeredBinding.getAndSet(null)
         val observation = selectSinkEndObservation(eventArbiter.source, registered, observed)
         endedByUser.begin(observation, WfdOwnerBridge::submitEndSession)
         eventArbiter.retireSource()
-        closeQuietly(activeClient.getAndSet(null))
         resetPlayback()
         SessionHost.onSinkStopped()
     }
@@ -806,7 +819,7 @@ object SinkConnectionController {
         var sawData = false
         var poked = false
         var uibcNoted = false
-        var uibcEnableSent = false
+        var pump: PlayState? = null
         var lastUibcHidType = 0
         val groupWatch = SinkLiveGroupReader.watch(GROUP_POLL_MS)
         fun groupChanged(): Boolean {
@@ -831,45 +844,27 @@ object SinkConnectionController {
             socket.soTimeout = READ_TIMEOUT_MS
             val input = socket.getInputStream()
             val output = socket.getOutputStream()
-            val currentState = PlayState(session, output, runToken)
+            val currentState = PlayState(session, output, runToken, socket)
+            pump = currentState
             mainHandler.post {
-                if (isCurrentRun(runToken) && activeClient.get() === socket) {
-                    playState.set(currentState)
-                }
+                if (ownsClient(currentState)) playState.set(currentState)
             }
-            loop@ while (isCurrentRun(runToken) && !socket.isClosed) {
+            loop@ while (ownsClient(currentState)) {
                 if (groupChanged()) break@loop
                 val n = try {
                     input.read(chunk)
                 } catch (_: SocketTimeoutException) {
+                    0
+                }
+                if (!ownsClient(currentState)) break@loop
+                if (n == 0) {
                     if (!sawData && !poked && SystemClock.elapsedRealtime() - connectedAt >= POKE_AFTER_MS) {
                         poked = true
-                        output.write(OPTIONS_POKE.toByteArray(StandardCharsets.US_ASCII))
-                        output.flush()
-                        note(runToken, "RTSP poke OPTIONS")
+                        writeRequest(currentState, session.requestOptionsPoke(), "OPTIONS")
                     }
-                    if (!isCurrentRun(runToken)) break@loop
-                    if (session.state == "ERROR" || session.checkExchangeTimeout()) {
-                        note(runToken, "RTSP session ERROR")
-                        break@loop
-                    }
-                    writeIdrIfNeeded(currentState)
-                    if (!uibcEnableSent) {
-                        val m15 = session.requestUibcEnable()
-                        if (m15.isNotEmpty()) {
-                            try {
-                                output.write(m15.toByteArray(StandardCharsets.US_ASCII))
-                                output.flush()
-                                uibcEnableSent = true
-                                note(runToken, "RTSP >> M15 wfd_uibc_setting: enable")
-                            } catch (err: Exception) {
-                                noteWarn(runToken, "M15 UIBC enable failed", err)
-                            }
-                        }
-                    }
+                    if (!serviceControl(currentState, offer.touchEnabled)) break@loop
                     continue@loop
                 }
-                if (!isCurrentRun(runToken)) break@loop
                 if (n < 0) {
                     note(runToken, "RTSP closed by source")
                     break
@@ -877,15 +872,16 @@ object SinkConnectionController {
                 sawData = true
                 buffer.append(chunk, n)
                 while (true) {
-                    if (!isCurrentRun(runToken) || groupChanged()) break@loop
+                    if (!ownsClient(currentState) || groupChanged()) break@loop
                     val message = buffer.next() ?: break
                     noteExchange(runToken, incoming = true, message, offer.preferred)
                     for (reply in session.handle(message)) {
+                        if (!ownsClient(currentState)) break@loop
                         noteExchange(runToken, incoming = false, reply, offer.preferred)
                         output.write(reply.toByteArray(StandardCharsets.US_ASCII))
                     }
                     output.flush()
-                    if (!isCurrentRun(runToken)) break@loop
+                    if (!ownsClient(currentState)) break@loop
                     val selected = session.selectedMode
                     if (selected != null && selected != lastSelected) {
                         lastSelected = selected
@@ -961,13 +957,15 @@ object SinkConnectionController {
                         break@loop
                     }
                 }
-                writeIdrIfNeeded(currentState)
+                // A partial frame and a busy peer must not starve the same control slot.
+                if (!serviceControl(currentState, offer.touchEnabled)) break@loop
             }
         } catch (err: Exception) {
             if (alive(gen)) {
                 noteWarn(runToken, "RTSP session ended", err)
             }
         } finally {
+            if (reachedPlay) pump?.let(::sendLocalEnd)
             mainHandler.post {
                 if (activeClient.compareAndSet(socket, null)) resetPlayback()
             }
@@ -976,23 +974,70 @@ object SinkConnectionController {
         return ServeResult(reachedPlay, lastSelected, offer.touchEnabled, terminalFailureToForward(session, reachedPlay))
     }
 
-    private fun writeIdrIfNeeded(state: PlayState) {
-        synchronized(rtspIdrLock) {
-            val runToken = state.runToken
-            if (!state.idrNeeded.get() || playState.get() !== state || !isCurrentRun(runToken)) return
-            val request = state.session.requestIdr()
-            if (request.isEmpty()) return
-            try {
-                state.output.write(request.toByteArray(StandardCharsets.US_ASCII))
-                state.output.flush()
-                state.idrNeeded.set(false)
-                synchronized(decoder) {
-                    if (playState.get() === state && isCurrentRun(runToken)) decoder.markIdrRequested()
-                }
-                note(runToken, "RTSP >> IDR refresh")
-            } catch (err: Exception) {
-                noteWarn(runToken, "IDR refresh failed", err)
+    /** A finished token can still deliver terminal evidence, but cannot write or operate media. */
+    private fun ownsClient(state: PlayState): Boolean =
+        state.end == null && activeClient.get() === state.socket && !state.socket.isClosed &&
+            eventArbiter.run == state.runToken && isCurrentRun(state.runToken) &&
+            state.runToken.observation?.let(WfdOwnerBridge::isCurrentGroupOwner) == true
+
+    /** Runs only on the original RTSP pump; a busy request leaves its intent pending. */
+    private fun serviceControl(state: PlayState, touchEnabled: Boolean): Boolean {
+        val session = state.session
+        if (!ownsClient(state) || session.state == "ERROR" || session.checkExchangeTimeout()) return false
+        val requested = state.requestedIdr.get()
+        if (requested != state.flushedIdr && writeRequest(state, session.requestIdr(), "IDR refresh")) {
+            state.flushedIdr = requested
+            synchronized(decoder) {
+                if (ownsClient(state) && playState.get() === state) decoder.markIdrRequested()
             }
+        }
+        if (touchEnabled && !state.uibcEnableSent) {
+            state.uibcEnableSent = writeRequest(state, session.requestUibcEnable(), "M15 UIBC enable")
+        }
+        return session.state != "ERROR"
+    }
+
+    /** @return True only after the current socket accepted the whole request. */
+    private fun writeRequest(state: PlayState, message: String, label: String): Boolean {
+        if (message.isEmpty() || !ownsClient(state)) return false
+        state.output.write(message.toByteArray(StandardCharsets.US_ASCII))
+        state.output.flush()
+        note(state.runToken, "RTSP >> $label")
+        return true
+    }
+
+    /** Revoke normal writes on main. A blocked writer must not depend on a read timeout. */
+    private fun retireClient(reason: String, graceful: Boolean) {
+        eventArbiter.run?.let { eventArbiter.log(it, "I/MiraxSink: disconnect: $reason") }
+        val socket = activeClient.get() ?: return
+        val state = playState.get()
+        if (graceful && state != null && state.socket === socket && ownsClient(state)) {
+            state.end = LocalEnd(stopSequence.get(), SystemClock.elapsedRealtime() + LOCAL_CLOSE_MS)
+            CoroutineScope(Dispatchers.IO).launch {
+                delay(LOCAL_CLOSE_MS)
+                closeQuietly(socket)
+            }
+        } else {
+            closeQuietly(socket)
+        }
+        activeClient.compareAndSet(socket, null)
+    }
+
+    /** The retiring pump gets one best-effort TEARDOWN, never a reply wait. */
+    private fun sendLocalEnd(state: PlayState) {
+        val end = state.end ?: return
+        if (state.socket.isClosed || stopSequence.get() != end.sequence ||
+            SystemClock.elapsedRealtime() >= end.deadlineMs ||
+            activeClient.get()?.let { it !== state.socket } == true ||
+            state.runToken.observation?.let(WfdOwnerBridge::isCurrentGroupOwner) != true
+        ) return
+        val message = state.session.requestLocalTeardown()
+        if (message.isEmpty()) return
+        try {
+            state.output.write(message.toByteArray(StandardCharsets.US_ASCII))
+            state.output.flush()
+        } catch (err: Exception) {
+            Log.w(TAG, "Best-effort local TEARDOWN failed", err)
         }
     }
 
@@ -1149,13 +1194,13 @@ object SinkConnectionController {
     private fun stop(reason: String): Int {
         Log.i(TAG, "stop ($reason)")
         stopSequence.incrementAndGet()
+        retireClient(reason, graceful = reason == "advertise off")
         automaticEnd.clear()
         val stoppedGeneration = generation.incrementAndGet()
         running.set(false)
         sourceBinding.set(null)
         registeredBinding.set(null)
         eventArbiter.stop()
-        closeQuietly(activeClient.getAndSet(null))
         resetPlayback()
         SessionHost.onSinkStopped()
         if (generation.get() == stoppedGeneration && !running.get()) {
@@ -1461,8 +1506,6 @@ object SinkConnectionController {
         val flat = message.trimEnd().replace("\r\n", " | ")
         return if (flat.length > LOG_LIMIT) flat.substring(0, LOG_LIMIT) + "…" else flat
     }
-
-    private const val OPTIONS_POKE = "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n"
 
     private val MICROSOFT_MAX_BITRATE_LINE =
         Regex("microsoft_max_bitrate:\\s*(\\d+)", RegexOption.IGNORE_CASE)

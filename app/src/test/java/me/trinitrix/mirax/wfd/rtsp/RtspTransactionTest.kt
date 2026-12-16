@@ -1,0 +1,243 @@
+package me.trinitrix.mirax.wfd.rtsp
+
+import com.google.common.truth.Truth.assertThat
+import me.trinitrix.mirax.session.VideoMode
+import org.junit.Test
+
+/** RTSP slot ownership observed through messages, requests, and an injected clock. */
+class RtspTransactionTest {
+    @Test
+    fun peerOptionsDoesNotReplacePendingOptions() {
+        val session = newSession()
+        val initial = session.handle(options(31))
+        assertThat(initial).hasSize(2)
+        assertThat(initial[0]).contains("CSeq: 31\r\n")
+        assertThat(initial[1]).startsWith("OPTIONS * RTSP/1.0\r\n")
+
+        val duplicate = session.handle(options(47))
+        assertThat(duplicate).hasSize(1)
+        assertThat(duplicate.single()).startsWith("RTSP/1.0 200 OK\r\nCSeq: 47\r\n")
+        assertThat(session.handle(reply(initial[1]))).isEmpty()
+        assertThat(session.state).isEqualTo("READY")
+    }
+
+    @Test
+    fun busyOptionsRetainsOnlyFirstDeferredTrigger() {
+        val session = newSession()
+        val options = session.handle(options(31)).last()
+
+        assertThat(session.handle(trigger("SETUP", 48))).containsExactly(ack(48))
+        assertThat(session.handle(trigger("TEARDOWN", 49))).containsExactly(ack(49))
+
+        val setup = session.handle(reply(options)).single()
+        assertThat(setup).startsWith("SETUP rtsp://localhost/wfd1.0/streamid=0 RTSP/1.0\r\n")
+        val play = session.handle(reply(setup, headers = "Session: mirax-session;timeout=30\r\n")).single()
+        assertThat(play).startsWith("PLAY ")
+        val startupIdr = session.handle(reply(play)).single()
+        assertThat(startupIdr).endsWith("wfd_idr_request\r\n")
+        assertThat(session.handle(reply(startupIdr))).isEmpty()
+        assertThat(session.state).isEqualTo("PLAYING")
+    }
+
+    @Test
+    fun pauseWaitsThroughStartupIdrForTimelyMatchingSuccess() {
+        var now = 0L
+        val session = newSession { now }
+        val play = startPlay(session)
+        assertThat(session.handle(trigger("PAUSE", 51))).containsExactly(ack(51))
+
+        val startupIdr = session.handle(reply(play)).single()
+        assertThat(startupIdr).endsWith("wfd_idr_request\r\n")
+        assertThat(session.requestIdr()).isEmpty()
+        assertThat(session.requestUibcEnable()).isEmpty()
+
+        val pause = session.handle(reply(startupIdr)).single()
+        assertThat(pause).startsWith("PAUSE rtsp://source.invalid/wfd1.0/streamid=0 RTSP/1.0\r\n")
+        assertThat(pause).contains("Session: mirax-session\r\n")
+        assertThat(session.state).isEqualTo("PLAYING")
+        assertThat(session.handle(ack(51))).isEmpty()
+        assertThat(session.state).isEqualTo("PLAYING")
+
+        now = 4_999L
+        assertThat(session.handle(reply(pause))).isEmpty()
+        assertThat(session.state).isEqualTo("PAUSED")
+        assertThat(session.terminalFailure).isNull()
+    }
+
+    @Test
+    fun rejectedM15ReleasesDeferredPauseWithoutEnablingTouch() {
+        val session = newSession()
+        val startupIdr = session.handle(reply(startPlay(session))).single()
+        session.handle(reply(startupIdr))
+        val refresh = session.requestIdr()
+        assertThat(refresh).endsWith("wfd_idr_request\r\n")
+        assertThat(session.requestUibcEnable()).isEmpty()
+        assertThat(session.handle(reply(refresh))).isEmpty()
+
+        val enable = session.requestUibcEnable()
+        assertThat(enable).endsWith("wfd_uibc_setting: enable\r\n")
+        assertThat(session.requestIdr()).isEmpty()
+        assertThat(session.handle(trigger("PAUSE", 51))).containsExactly(ack(51))
+
+        val released = session.handle(reply(enable, "403 Forbidden"))
+        assertThat(released).hasSize(1)
+        val pause = released.single()
+        assertThat(pause).startsWith("PAUSE ")
+        assertThat(pause).contains("CSeq: 7\r\n")
+        assertThat(session.state).isEqualTo("PLAYING")
+        assertThat(session.uibcEnabled).isFalse()
+        assertThat(session.terminalFailure).isNull()
+
+        assertThat(session.handle(reply(pause, "455 Method Not Valid in This State"))).isEmpty()
+        assertThat(session.state).isEqualTo("ERROR")
+        assertThat(session.terminalFailure).isEqualTo(RtspFailure.Rejected("PAUSE", 7, 455))
+    }
+
+    @Test
+    fun sourceTeardownAcknowledgesAndCancelsEvenAtDeadline() {
+        var now = 0L
+        val session = newSession { now }
+        val startupIdr = session.handle(reply(startPlay(session))).single()
+        session.handle(reply(startupIdr))
+        val enable = session.requestUibcEnable()
+        assertThat(enable).isNotEmpty()
+        assertThat(session.handle(trigger("PAUSE", 51))).containsExactly(ack(51))
+
+        now = 5_000L
+        val teardown = "TEARDOWN rtsp://source.invalid/wfd1.0/streamid=0 RTSP/1.0\r\n" +
+            "CSeq: 52\r\nSession: mirax-session\r\n\r\n"
+        assertThat(session.handle(teardown)).containsExactly(ack(52))
+        assertThat(session.checkExchangeTimeout()).isFalse()
+        assertThat(session.handle(reply(enable))).isEmpty()
+        assertThat(session.handle(trigger("PLAY", 53))).isEmpty()
+        assertThat(session.state).isEqualTo("TEARDOWN")
+        assertThat(session.uibcEnabled).isFalse()
+        assertThat(session.terminalFailure).isNull()
+    }
+
+    @Test
+    fun unmatchedTrafficCannotExtendDeadlineOrReviveSession() {
+        var now = 0L
+        val session = newSession { now }
+        val options = session.handle(options(31)).last()
+        assertThat(session.handle(trigger("SETUP", 48))).containsExactly(ack(48))
+
+        for (elapsed in listOf(1_000L, 2_000L, 3_000L, 4_000L, 4_999L)) {
+            now = elapsed
+            assertThat(session.handle(ack(51))).isEmpty()
+            assertThat(session.state).isEqualTo("WAIT_M2")
+            assertThat(session.terminalFailure).isNull()
+        }
+
+        now = 5_000L
+        assertThat(session.handle(ack(51))).isEmpty()
+        assertThat(session.state).isEqualTo("ERROR")
+        assertThat(session.terminalFailure).isEqualTo(RtspFailure.Timeout("OPTIONS", 1))
+        assertThat(session.handle(reply(options))).isEmpty()
+        assertThat(session.handle(trigger("SETUP", 49))).isEmpty()
+        assertThat(session.state).isEqualTo("ERROR")
+        assertThat(session.terminalFailure).isEqualTo(RtspFailure.Timeout("OPTIONS", 1))
+        assertThat(session.checkExchangeTimeout()).isFalse()
+    }
+
+    @Test
+    fun emptyFramedMessageStillChecksDeadline() {
+        var now = 0L
+        val session = newSession { now }
+        session.handle(options(31))
+
+        now = 4_999L
+        assertThat(session.handle("\r\n\r\n")).isEmpty()
+        assertThat(session.state).isEqualTo("WAIT_M2")
+
+        now = 5_000L
+        assertThat(session.handle("\r\n\r\n")).isEmpty()
+        assertThat(session.state).isEqualTo("ERROR")
+        assertThat(session.terminalFailure).isEqualTo(RtspFailure.Timeout("OPTIONS", 1))
+    }
+
+    @Test
+    fun localTeardownWritesOnceOnlyWhenPlayingAndIdle() {
+        var now = 0L
+        val session = newSession { now }
+        assertThat(session.requestLocalTeardown()).isEmpty()
+        val startupIdr = session.handle(reply(startPlay(session))).single()
+        assertThat(session.requestLocalTeardown()).isEmpty()
+        session.handle(reply(startupIdr))
+
+        val teardown = session.requestLocalTeardown()
+        assertThat(teardown).isEqualTo(
+            "TEARDOWN rtsp://source.invalid/wfd1.0/streamid=0 RTSP/1.0\r\n" +
+                "CSeq: 5\r\nSession: mirax-session\r\n\r\n",
+        )
+        assertThat(session.requestLocalTeardown()).isEmpty()
+        assertThat(session.state).isEqualTo("TEARDOWN")
+        now = 5_000L
+        assertThat(session.checkExchangeTimeout()).isFalse()
+        assertThat(session.handle(reply(teardown))).isEmpty()
+        assertThat(session.terminalFailure).isNull()
+
+        val noSessionId = newSession()
+        val idrWithoutSession = noSessionId.handle(reply(startPlay(noSessionId, setupHeaders = ""))).single()
+        noSessionId.handle(reply(idrWithoutSession))
+        assertThat(noSessionId.state).isEqualTo("PLAYING")
+        assertThat(noSessionId.requestLocalTeardown()).isEmpty()
+    }
+
+    @Test
+    fun initialOptionsPokeOwnsSlotAndSharesPeerOptionsHandshake() {
+        val session = newSession()
+        val poke = session.requestOptionsPoke()
+        assertThat(poke).isEqualTo("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
+        assertThat(session.state).isEqualTo("WAIT_M2")
+        assertThat(session.requestOptionsPoke()).isEmpty()
+
+        val peerReply = session.handle(options(31)).single()
+        assertThat(peerReply).startsWith("RTSP/1.0 200 OK\r\nCSeq: 31\r\n")
+        assertThat(session.handle(trigger("SETUP", 48))).containsExactly(ack(48))
+        assertThat(session.handle(ack(31))).isEmpty()
+        assertThat(session.state).isEqualTo("WAIT_M2")
+
+        val setup = session.handle(reply(poke)).single()
+        assertThat(setup).startsWith("SETUP rtsp://localhost/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\n")
+        assertThat(session.requestOptionsPoke()).isEmpty()
+    }
+
+    private fun startPlay(
+        session: RtspSinkSession,
+        setupHeaders: String = "Session: mirax-session;timeout=30\r\n",
+    ): String {
+        val options = session.handle(options(31)).last()
+        session.handle(reply(options))
+        val setup = session.handle(
+            trigger(
+                "SETUP",
+                48,
+                "wfd_presentation_URL: rtsp://source.invalid/wfd1.0/streamid=0 none\r\n" +
+                    "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=MultiTouch/USB; port=50010\r\n",
+            ),
+        ).last()
+        return session.handle(reply(setup, headers = setupHeaders)).single()
+    }
+
+    private fun newSession(clockMs: () -> Long = { 0L }): RtspSinkSession {
+        val mode = VideoMode(1280, 720, 60)
+        return RtspSinkSession(
+            WfdCapabilityTable(setOf(mode), mode, "Mirax", touchEnabled = true),
+            clockMs = clockMs,
+        )
+    }
+
+    private fun options(cseq: Int): String = "OPTIONS * RTSP/1.0\r\nCSeq: $cseq\r\n\r\n"
+
+    private fun ack(cseq: Int): String = "RTSP/1.0 200 OK\r\nCSeq: $cseq\r\n\r\n"
+
+    private fun trigger(method: String, cseq: Int, parameters: String = ""): String =
+        "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: $cseq\r\n\r\n" +
+            parameters + "wfd_trigger_method: $method\r\n"
+
+    private fun reply(request: String, status: String = "200 OK", headers: String = ""): String {
+        val cseqHeader = request.lineSequence().single { it.startsWith("CSeq: ") }
+        return "RTSP/1.0 $status\r\n$cseqHeader\r\n$headers\r\n"
+    }
+}
