@@ -1003,7 +1003,10 @@ object SinkConnectionController {
         }
         val previousRtcp = rtcpChannel
         val channel = RtcpChannel()
-        channel.start(localPort, remotePort, appContext)
+        if (!channel.start(localPort, remotePort, appContext)) {
+            noteWarn(runToken, "RTCP unavailable on $localPort; continuing without feedback")
+            return null
+        }
         if (!isCurrentRun(runToken) || eventArbiter.run != runToken || rtcpChannel !== previousRtcp) {
             channel.stop()
             return null
@@ -1069,8 +1072,10 @@ object SinkConnectionController {
                 try {
                     val packet = DatagramPacket(buf, buf.size)
                     socket.receive(packet)
+                    val arrivalNanos = SystemClock.elapsedRealtimeNanos()
                     if (!isCurrentRun(runToken)) break
-                    val now = SystemClock.elapsedRealtime()
+                    rtcp?.onRtp(packet.data, packet.length, packet.address, arrivalNanos)
+                    val now = arrivalNanos / 1_000_000L
                     if (++packets == 1L) {
                         note(runToken, "first RTP packet from ${packet.address}")
                     } else {
@@ -1086,7 +1091,6 @@ object SinkConnectionController {
                         }
                     }
                     lastRtpElapsed = now
-                    rtcp?.onRtp(packet.data, packet.length, packet.address)
                     demux.pushRtp(packet.data, packet.length)
                     while (true) {
                         val au = demux.poll() ?: break
