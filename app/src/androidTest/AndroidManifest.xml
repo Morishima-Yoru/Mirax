@@ -4,7 +4,10 @@
     <queries>
         <provider android:authorities="me.trinitrix.mirax.helper.rendezvous" />
     </queries>
-    <!-- AGP configures the AndroidJUnitRunner instrumentation from the DSL. -->
+    <!-- Keep the explicit runner entry: it merges with the DSL-injected one and retains the custom entry below. -->
+    <instrumentation
+        android:name="androidx.test.runner.AndroidJUnitRunner"
+        android:targetPackage="me.trinitrix.mirax" />
     <instrumentation
         android:name="me.trinitrix.mirax.helper.HelperCommandOtherApp"
         android:targetPackage="me.trinitrix.mirax.test" />
