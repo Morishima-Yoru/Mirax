@@ -505,3 +505,117 @@ if ($captureFailures.Count) {
 '4/4 capture caller controls'
 '31/31 PNG header byte/file controls'
 '3/3 bounded pinned probe controls'
+
+# Replace only the process launch; exercise the actual clock batch with a fixture pipe and lease.
+& {
+    $definition = (Get-Command Measure-MiraxClock).ScriptBlock.Ast.Parent.Extent.Text
+    $launch = '[Diagnostics.Process]::Start($info)'
+    if (!$definition.Contains($launch)) { throw 'Missing offline clock fixture boundary' }
+    . ([scriptblock]::Create($definition.Replace($launch, '(Start-FixtureClock $info)')))
+    function Start-FixtureClock($Info) {
+        if ($Info.FileName -cne 'adb' -or ($Info.ArgumentList[0..3] -join ' ') -cne '-s FIXTURE shell -T' -or
+            !$Info.ArgumentList[4].StartsWith('for i in 1 2 3 4 5; do read -r query')) { throw 'Unexpected clock worker' }
+        $spawns.Add($Info)
+        $worker
+    }
+    function New-ClockFixtureTask([string]$Phase) {
+        $task = [pscustomobject]@{Phase=$Phase}
+        $task | Add-Member ScriptMethod WaitAsync {
+            param([TimeSpan]$timeout)
+            $waits[$this.Phase].Add([int]$timeout.TotalMilliseconds)
+            if (($this.Phase -ceq 'read' -and $case -cin 'mono-read','unreaped','kill-error') -or
+                ($this.Phase -ceq 'write' -and $case -ceq 'late-write')) { $budget.Clock.ElapsedMilliseconds = 1000L }
+            if ($this.Phase -ceq 'read') { return [Threading.Tasks.Task]::FromResult('123.45') }
+            [Threading.Tasks.Task]::CompletedTask
+        }
+        $task
+    }
+    $identityFailures = [Collections.Generic.List[string]]::new()
+    $started = [DateTime]::new(2026,12,12,10,20,0,[DateTimeKind]::Utc)
+    foreach ($case in 'mono-read','utc-exit','no-mono','no-utc','late-write','unreaped','kill-error','guarded','unguarded') {
+        $budget = @{Restoring=$false;EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3);Clock=@{ElapsedMilliseconds=0L};BudgetMs=180000L}
+        if ($case -cin 'mono-read','late-write','unreaped','kill-error') { $budget.BudgetMs = 48000L }
+        if ($case -ceq 'no-mono') { $budget.BudgetMs = 47000L }
+        if ($case -ceq 'no-utc') { $budget.EndUtc = [DateTimeOffset]::UtcNow.AddSeconds(46) }
+        if ($case -ceq 'utc-exit') { $budget.EndUtc = [DateTimeOffset]::UtcNow.AddSeconds(49) }
+        if ($case -ceq 'unguarded') { $budget = $null }
+        $waits = @{}
+        foreach ($phase in 'write','flush','read','exit','reap') { $waits[$phase] = [Collections.Generic.List[int]]::new() }
+        $spawns = [Collections.Generic.List[object]]::new()
+        $rows = [Collections.Generic.List[object]]::new()
+        $stdin = [pscustomobject]@{BaseStream=[IO.MemoryStream]::new();Sync=0;Writes=[Collections.Generic.List[string]]::new()}
+        $stdin | Add-Member ScriptMethod WriteLine { param($text) $this.Sync++; $this.Writes.Add($text) }
+        $stdin | Add-Member ScriptMethod Flush { $this.Sync++ }
+        $stdin | Add-Member ScriptMethod Close { $this.Sync++; $this.BaseStream.Dispose() }
+        $stdin | Add-Member ScriptMethod WriteLineAsync { param($text) $this.Writes.Add($text); New-ClockFixtureTask write }
+        $stdin | Add-Member ScriptMethod FlushAsync { New-ClockFixtureTask flush }
+        $stdout = [pscustomobject]@{Disposed=$false}
+        $stdout | Add-Member ScriptMethod ReadLineAsync { New-ClockFixtureTask read }
+        $stdout | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+        $worker = [pscustomobject]@{StandardInput=$stdin;StandardOutput=$stdout;HasExited=$false;ExitCode=0;Kills=0;Disposed=$false;
+            Id=4321;StartTime=$started}
+        if ($case -ceq 'kill-error') {
+            $worker | Add-Member ScriptProperty StartTime { throw 'fixture clock creation time unavailable' } -Force
+        }
+        $worker | Add-Member ScriptMethod Kill {
+            $this.Kills++
+            if ($case -ceq 'kill-error') { throw 'fixture clock kill failed' }
+        }
+        $worker | Add-Member ScriptMethod WaitForExit {
+            param($ms)
+            if ($this.Kills) { $waits.reap.Add($ms); $this.HasExited = $case -cne 'unreaped' }
+            else {
+                $waits.exit.Add($ms)
+                if ($case -ceq 'utc-exit') { $budget.EndUtc = [DateTimeOffset]::UtcNow.AddSeconds(46) }
+                $this.HasExited = $true
+            }
+            $this.HasExited
+        }
+        $worker | Add-Member ScriptMethod Dispose { $this.Disposed=$true; $this.Id=0 }
+        $failure = $null
+        try { Measure-MiraxClock FIXTURE fixture $budget | ForEach-Object { $rows.Add($_) } }
+        catch { $failure = $_.Exception }
+        if ($null -ne $budget -and $case -cnotin 'unreaped','kill-error' -and $budget.ContainsKey('UnreapedClock')) {
+            throw "Unexpected unreaped clock signal: $case"
+        }
+        if ($case -cin 'no-mono','no-utc') {
+            if ($failure -isnot [TimeoutException] -or $spawns.Count -or $rows.Count) { throw "Clock $case started without reap reserve" }
+            continue
+        }
+        if ($case -cin 'guarded','unguarded') {
+            if ($failure -or $rows.Count -ne 5 -or @($rows | Where-Object { $_.Tag -cne 'fixture' -or $_.Uptime -cne '123.45' }).Count -or
+                ($stdin.Writes -join ',') -cne 'sample,sample,sample,sample,sample') { throw "Clock $case did not return a five-sample batch: $failure" }
+        } elseif (!$failure -or $rows.Count) { throw "Clock $case accepted $($rows.Count) samples; read waits=$($waits.read -join ',')" }
+        if ($spawns.Count -ne 1 -or !$worker.Disposed -or @($waits.Values | ForEach-Object { $_ } | Where-Object { $_ -notin 0..4000 }).Count) {
+            throw "Unbounded clock worker: $case"
+        }
+        $sync = if ($case -ceq 'unguarded') { 11 } else { 0 }
+        if ($stdin.Sync -ne $sync) { throw "Unexpected blocking stdin on $case" }
+        if ($case -cin 'mono-read','late-write','unreaped','kill-error') {
+            if ($waits.write.Count -ne 1 -or $waits.write[0] -notin 1..1000 -or $worker.Kills -ne 1) { throw "Monotonic clock budget lost: $case" }
+            if ($case -ceq 'late-write') {
+                if ($waits.flush.Count -or $waits.read.Count) { throw 'Continued I/O after write expiry' }
+            } elseif ($waits.read.Count -ne 1 -or $waits.read[0] -notin 1..1000) { throw "Monotonic clock read budget lost: $case" }
+            if ($case -cne 'kill-error' -and ($waits.reap.Count -ne 1 -or $waits.reap[0] -notin 1..2000)) { throw "Unbounded clock reap: $case" }
+        }
+        if ($case -ceq 'utc-exit' -and ($waits.exit.Count -ne 1 -or $waits.exit[0] -notin 1..2000 -or !$stdout.Disposed)) { throw 'UTC clock exit bound lost' }
+        if ($case -ceq 'unguarded' -and ($waits.exit[0] -ne 4000 -or ($waits.read -join ',') -cne '4000,4000,4000,4000,4000')) { throw 'Legacy clock waits changed' }
+        if ($case -cin 'unreaped','kill-error') {
+            if ($failure -isnot [AggregateException] -or $failure.InnerExceptions[0].GetBaseException() -isnot [TimeoutException] -or
+                $failure.InnerExceptions[1].GetBaseException().Message -notmatch 'retirement unconfirmed|fixture clock kill failed') {
+                throw "Clock retirement masked the read failure: $case $failure"
+            }
+            $identity = $budget['UnreapedClock']
+            $expectedStart = if ($case -ceq 'unreaped') { $started.ToString('o') } else { $null }
+            if ($identity -isnot [hashtable] -or $identity.Pid -ne 4321 -or $identity.StartUtc -cne $expectedStart -or
+                !$identity.ContainsKey('StartUtc') -or $identity.Count -ne 2) {
+                $identityFailures.Add("Clock ${case}: missing or invalid unreaped worker identity")
+            }
+            if ($failure.Message -cnotlike 'ADB clock worker retirement unconfirmed*') {
+                $identityFailures.Add("Clock ${case}: unconfirmed exit not distinguished")
+            }
+        }
+    }
+    if ($identityFailures.Count) { throw ($identityFailures -join '; ') }
+}
+'9/9 clock-batch controls, including unreaped and kill-error identities'

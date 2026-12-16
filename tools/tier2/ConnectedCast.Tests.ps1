@@ -77,6 +77,27 @@ foreach ($change in @{ ControlCenterHandle = [long] 11; InputSiteHandle = [long]
 }
 Write-Host 'PASS: 14 offline idle picker binding decisions'
 
+# Exercise the final pre-dispatch block without loading the native shortcut.
+& {
+    $body = (Get-Command Close-MiraxIdlePicker).ScriptBlock.ToString()
+    $end = $body.IndexOf('[MiraxCastShortcut]::Open()', [StringComparison]::Ordinal)
+    $begin = $body.LastIndexOf('Assert-MiraxCastBookingCurrent $booking', $end, [StringComparison]::Ordinal)
+    $dispatch = [scriptblock]::Create($body.Substring($begin, $end - $begin) + '$result.Sent++')
+    function Assert-MiraxCastBookingCurrent {
+        if ($delay -eq 'monotonic') { $RetirementGuard.Clock.ElapsedMilliseconds = 32000L }
+        if ($delay -eq 'utc') { $RetirementGuard.EndUtc = [DateTimeOffset]::UtcNow.AddSeconds(45) }
+    }
+    foreach ($delay in 'monotonic','utc','none') {
+        $result = @{Sent=0;DispatchBeginUtc=$null}
+        $RetirementGuard = @{Clock=@{ElapsedMilliseconds=0L};EndUtc=[DateTimeOffset]::UtcNow.AddSeconds(77);
+            BudgetMs=77000L;Restoring=$false;RetirementObservation=$true}
+        if ($delay -eq 'none') { & $dispatch }
+        else { Assert-Rejected $dispatch 'Retirement: no picker time' }
+        Assert-Fixture ($result.Sent -eq [int]($delay -eq 'none')) 'Expired picker shortcut dispatched.'
+    }
+}
+Write-Host 'PASS: delayed idle picker dispatch checks both clocks before Win+K'
+
 $consentBooking = $booking + @{ Start = [DateTimeOffset]::UnixEpoch; End = [DateTimeOffset]::UnixEpoch.AddMinutes(1) }
 $consentInspection = & {
     $inspection = $connection.PSObject.Copy()

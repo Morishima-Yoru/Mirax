@@ -253,7 +253,7 @@ function Get-MiraxInputScreen([string[]]$Topology, [string]$Screen, $Previous = 
 }
 
 # Only the original Off repair may spend the last 45 seconds of the leg.
-function Get-MiraxInputWait($Guard, [ValidateSet('8000','14000')][int]$CapMs = 8000) {
+function Get-MiraxInputWait($Guard, [ValidateSet('8000','14000','18000')][int]$CapMs = 8000) {
     $wall = ($Guard.EndUtc - [DateTimeOffset]::UtcNow).TotalMilliseconds
     $remaining = [Math]::Min($wall, [double]($Guard.BudgetMs - $Guard.Clock.ElapsedMilliseconds))
     if (!$Guard.Restoring) { $remaining -= 45000 }
@@ -429,7 +429,7 @@ function Confirm-ProjectionFlow($Sample, $Origin, [DateTimeOffset]$Start, $Bound
 }
 
 # Reuse one read-only ADB transport per batch so process startup is not part of every clock bound.
-function Measure-MiraxClock([ValidatePattern('^[A-Za-z0-9]+$')][string]$Serial, [string]$Tag) {
+function Measure-MiraxClock([ValidatePattern('^[A-Za-z0-9]+$')][string]$Serial, [string]$Tag, $Guard = $null) {
     $info = [Diagnostics.ProcessStartInfo]::new('adb')
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $true
@@ -439,22 +439,94 @@ function Measure-MiraxClock([ValidatePattern('^[A-Za-z0-9]+$')][string]$Serial, 
     foreach ($arg in '-s',$Serial,'shell','-T','for i in 1 2 3 4 5; do read -r query || exit 1; read -r up rest < /proc/uptime || exit 1; echo "$up"; done') {
         $info.ArgumentList.Add($arg)
     }
+    function ClockWork($Window = $null) {
+        $left = [long](Get-MiraxInputWait $Guard) - 2000L
+        if ($null -ne $Window) { $left = [Math]::Min($left, 4000L - $Window.ElapsedMilliseconds) }
+        if ($left -le 0) { throw [TimeoutException]::new('ADB clock query exceeded its work budget') }
+        return [int][Math]::Min(4000L, $left)
+    }
+    function Wait-ClockPipe([scriptblock]$Begin) {
+        $null = ClockWork $window
+        $task = & $Begin
+        $task.WaitAsync([TimeSpan]::FromMilliseconds((ClockWork $window))).GetAwaiter().GetResult()
+    }
+    $stdin = $stdout = $failure = $workerIdentity = $null
+    $exitConfirmed = $false
+    if ($null -ne $Guard) {
+        $samples = [Collections.Generic.List[object]]::new()
+        $null = ClockWork
+    }
     $reader = [Diagnostics.Process]::Start($info)
     try {
+        if ($null -ne $Guard) {
+            $workerIdentity = @{Pid=$reader.Id;StartUtc=$null}
+            try { $workerIdentity.StartUtc = $reader.StartTime.ToUniversalTime().ToString('o') }
+            catch { Write-Warning 'ADB clock worker creation time unavailable; retaining only the PID.' -WarningAction Continue }
+            $stdin = $reader.StandardInput
+            $stdout = $reader.StandardOutput
+        }
         for ($n = 0; $n -lt 5; $n++) {
             $start = [DateTimeOffset]::UtcNow
-            $reader.StandardInput.WriteLine('sample')
-            $reader.StandardInput.Flush()
-            $line = $reader.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(4)).GetAwaiter().GetResult()
+            if ($null -eq $Guard) {
+                $reader.StandardInput.WriteLine('sample')
+                $reader.StandardInput.Flush()
+                $line = $reader.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(4)).GetAwaiter().GetResult()
+            } else {
+                # The send, flush and read share the original four-second sample window.
+                $window = [Diagnostics.Stopwatch]::StartNew()
+                $null = Wait-ClockPipe { $stdin.WriteLineAsync('sample') }
+                $null = Wait-ClockPipe { $stdin.FlushAsync() }
+                $line = Wait-ClockPipe { $stdout.ReadLineAsync() }
+            }
             $stop = [DateTimeOffset]::UtcNow
+            if ($null -ne $Guard) { $null = ClockWork $window }
             if ($line -notmatch '^\d+\.\d{2}$') { throw 'Invalid sink clock' }
-            [ordered]@{Tag=$Tag;Before=$start.ToString('o');Uptime=$line;After=$stop.ToString('o')}
+            $sample = [ordered]@{Tag=$Tag;Before=$start.ToString('o');Uptime=$line;After=$stop.ToString('o')}
+            if ($null -eq $Guard) { $sample } else { $samples.Add($sample) }
         }
-        $reader.StandardInput.Close()
-        if (!$reader.WaitForExit(4000) -or $reader.ExitCode) { throw 'ADB clock query did not complete' }
+        if ($null -eq $Guard) {
+            $reader.StandardInput.Close()
+            if (!$reader.WaitForExit(4000) -or $reader.ExitCode) { throw 'ADB clock query did not complete' }
+        } else {
+            $window = [Diagnostics.Stopwatch]::StartNew()
+            $exitConfirmed = $reader.WaitForExit((ClockWork $window))
+            $null = ClockWork $window
+            if (!$exitConfirmed -or $reader.ExitCode) { throw 'ADB clock query did not complete' }
+        }
+    } catch {
+        $failure = $_.Exception
+        throw
     } finally {
-        if (!$reader.HasExited) { $reader.Kill() }
-        $reader.Dispose()
+        if ($null -eq $Guard) {
+            if (!$reader.HasExited) { $reader.Kill() }
+            $reader.Dispose()
+        } else {
+            try {
+                try {
+                    if (!$exitConfirmed -and !$reader.HasExited) {
+                        $reap = [Diagnostics.Stopwatch]::StartNew()
+                        try { $reader.Kill() } catch { if (!$reader.HasExited) { throw } }
+                        $ms = [int][Math]::Max(0L, [Math]::Min(2000L - $reap.ElapsedMilliseconds, [long](Get-MiraxInputWait $Guard)))
+                        if (!$reader.WaitForExit($ms)) { throw 'ADB clock worker retirement unconfirmed' }
+                    }
+                    $exitConfirmed = $true
+                    # Close the pipes only after exit, without flushing the StreamWriter.
+                    try { if ($null -ne $stdin) { $stdin.BaseStream.Dispose() } }
+                    finally { if ($null -ne $stdout) { $stdout.Dispose() } }
+                } finally {
+                    if (!$exitConfirmed) { $Guard['UnreapedClock'] = $workerIdentity }
+                    $reader.Dispose()
+                }
+            } catch {
+                if ($null -eq $failure) { throw }
+                $message = if ($exitConfirmed) { 'ADB clock query and worker cleanup failed' } else { 'ADB clock worker retirement unconfirmed' }
+                throw [AggregateException]::new($message, [Exception[]]@($failure,$_.Exception))
+            }
+        }
+    }
+    if ($null -ne $Guard) {
+        $null = ClockWork
+        $samples
     }
 }
 

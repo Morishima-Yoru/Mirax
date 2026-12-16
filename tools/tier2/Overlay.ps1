@@ -42,12 +42,12 @@ function Assert-MiraxOverlayWindow($Guard) {
 }
 
 # Charge each UI exchange or screenshot, including startup and reap, to one observation window.
-function Get-MiraxOverlayWait($Guard, $Cycle, [int]$Reserve = 2000, [ValidateSet('8000','14000')][int]$CapMs = 8000) {
+function Get-MiraxOverlayWait($Guard, $Cycle, [int]$Reserve = 2000, [ValidateSet('8000','14000','18000')][int]$CapMs = 8000) {
     $left = [Math]::Min([long](Get-MiraxInputWait $Guard -CapMs $CapMs), [long]$CapMs - $Cycle.ElapsedMilliseconds)
     return [int][Math]::Max(0L, $left - $Reserve)
 }
 
-function Close-MiraxOverlayWorker($Guard, $Cycle, $Worker, [Threading.Tasks.Task[]]$Drains, [switch]$Tree, [ValidateSet('8000','14000')][int]$CapMs = 8000) {
+function Close-MiraxOverlayWorker($Guard, $Cycle, $Worker, [Threading.Tasks.Task[]]$Drains, [switch]$Tree, [ValidateSet('8000','14000','18000')][int]$CapMs = 8000) {
     $reap = [Diagnostics.Stopwatch]::StartNew()
     function ReapTime {
         return [int][Math]::Max(0L, [Math]::Min(2000L - $reap.ElapsedMilliseconds, [long](Get-MiraxOverlayWait $Guard $Cycle 0 -CapMs $CapMs)))

@@ -278,3 +278,110 @@ Write-Host 'Receiver: production switch wait restarts cycle, 6000ms healthy, und
     if ((& $wait) -ne 0) { throw 'Lost wall-clock withdrawal reserve' }
 }
 Write-Host 'Receiver: delayed status, short grant, reap and both withdrawal clocks verified'
+
+# Execute the real protocol with only the stopwatch and worker creation supplied by the fixture.
+& {
+    . "$PSScriptRoot/Retained.ps1"
+    . "$PSScriptRoot/InputObserver.ps1"
+    . "$PSScriptRoot/Overlay.ps1"
+    $body = (Get-Command Invoke-MiraxDashboardStep).ScriptBlock.ToString()
+    foreach ($setup in '$cycle = [Diagnostics.Stopwatch]::StartNew()', '$ui = [Diagnostics.Process]::Start($info)') {
+        if (!$body.Contains($setup)) { throw "Missing dashboard fixture boundary: $setup" }
+        $body = $body.Replace($setup, '')
+    }
+    $protocol = [scriptblock]::Create($body)
+    function New-StepRow([hashtable]$Data, [int]$Delay) {
+        $row = [pscustomobject]@{Text=($Data | ConvertTo-Json -Compress);Delay=$Delay;WaitMs=-1}
+        $row | Add-Member ScriptMethod Wait {
+            param($ms)
+            $this.WaitMs = $ms
+            $elapsed = [Math]::Min($ms,$this.Delay)
+            $cycle.ElapsedMilliseconds += $elapsed
+            $lease.Clock.ElapsedMilliseconds += $elapsed
+            if ($case -ceq 'expired') { $lease.EndUtc = [DateTimeOffset]::UtcNow }
+            return $this.Delay -le $ms
+        }
+        $row | Add-Member ScriptMethod GetAwaiter { [Threading.Tasks.Task]::FromResult($this.Text).GetAwaiter() }
+        $row
+    }
+    function Get-MiraxRotationSample {
+        $fresh = $lease.Dashboard.Clone()
+        if ($case -ceq 'owner-changed') { $fresh.Window = 'cd34' }
+        $fresh
+    }
+    function Invoke-MiraxInputRead {
+        $lease.OwnerCheckedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        'idle'
+    }
+    $dir = [IO.Directory]::CreateTempSubdirectory('mirax-dashboard-')
+    try {
+        foreach ($case in 'start','late-first','ready','stop','expired','short-grant','owner-changed','late-dispatch','late-verified') {
+            $step = if ($case -cin 'ready','stop') { $case } else { 'start' }
+            $name = 'Fake Mirax'
+            $lease = @{Serial='Fixture123';Frame=@{AppPid=42};Clock=@{ElapsedMilliseconds=40000L};BudgetMs=180000L;
+                Job=@{HasExited=$false};Stderr=@{Length=0};Stdout=@{Length=700};AckBytes=700;Restoring=($step -ceq 'stop');
+                EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(3);Dir=$dir.CreateSubdirectory($case).FullName;Lost=$false;
+                Dashboard=@{Activity='Main';Session='a1';Window='ab12';Record='abc:t12';Mode='free';Angle='1'};
+                DashboardIdle='test idle';OwnerCheckedAt=0L}
+            $cycle = [pscustomobject]@{ElapsedMilliseconds=0L;Restarts=0}
+            $cycle | Add-Member ScriptMethod Restart {
+                $this.ElapsedMilliseconds = 0L
+                if (++$this.Restarts -eq 2 -and $case -ceq 'short-grant') { $lease.Clock.ElapsedMilliseconds = 130000L }
+            }
+            $window = 'mCurrentFocus=Window{ab12 u0 me.trinitrix.mirax/.MainActivity}'
+            $rows = @(
+                New-StepRow @{step=$step;pid=42;window=$window;serial=$lease.Serial;sinkName=$name;listening=$true;
+                    node=@{packageName='me.trinitrix.mirax';className='android.widget.Switch';checked=($step -cne 'start')}} $(if ($case -ceq 'late-first') { 16001 } else { 13000 })
+                New-StepRow @{dispatched=$step} $(if ($case -ceq 'late-dispatch') { 6001 } else { 0 })
+                New-StepRow @{verified=$step;window=$window;checked=$true} $(if ($case -ceq 'late-verified') { 13000 } else { 0 })
+            )
+            $stdin = [pscustomobject]@{NewLine='';Closed=$false;Grants=[Collections.Generic.List[string]]::new();GrantAt=0L}
+            $stdin | Add-Member ScriptMethod WriteLineAsync {
+                param($line)
+                $this.GrantAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                $this.Grants.Add($line)
+                [Threading.Tasks.Task]::CompletedTask
+            }
+            $stdin | Add-Member ScriptMethod Close { $this.Closed=$true }
+            $stdout = [pscustomobject]@{Index=0}
+            $stdout | Add-Member ScriptMethod ReadLineAsync { $rows[$this.Index++] }
+            $stdout | Add-Member ScriptMethod ReadToEndAsync { [Threading.Tasks.Task]::FromResult('') }
+            $ui = [pscustomobject]@{StandardInput=$stdin;StandardOutput=$stdout;StandardError=[IO.StringReader]::new('');
+                HasExited=$false;ExitCode=0;Killed=$false;Disposed=$false;ReapMs=-1;ExitMs=-1}
+            $ui | Add-Member ScriptMethod Kill { param($tree) $this.HasExited=$this.Killed=$tree }
+            $ui | Add-Member ScriptMethod WaitForExit {
+                param($ms)
+                if ($this.HasExited) { $this.ReapMs=$ms } else { $this.ExitMs=$ms; $this.HasExited=$this.StandardInput.Closed }
+                $this.HasExited
+            }
+            $ui | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+            $expected = switch ($case) {
+                'start' { '' }
+                'expired' { 'Receiver: dashboard start first read timed out after 13000ms' }
+                'late-first' { 'Receiver: dashboard start first read timed out after 16000ms' }
+                'short-grant' { 'Receiver: no switch time' }
+                'owner-changed' { 'Receiver: dashboard Window changed' }
+                'late-dispatch' { 'Receiver: dashboard start step read timed out after 6000ms' }
+                'late-verified' { 'Receiver: dashboard start verified read timed out after 12000ms' }
+                default { "Receiver: dashboard $step first read timed out after 12000ms" }
+            }
+            $failure = ''
+            try { $null = & $protocol $lease $name $step }
+            catch { $failure = $_.Exception.Message; if ($failure -cne $expected) { throw } }
+            if ($failure -cne $expected) { throw "Dashboard $case did not fail closed: $expected" }
+            $granted = $case -cin 'start','late-dispatch','late-verified'
+            if ($stdin.Grants.Count -ne [int]$granted) { throw "Dashboard $case unexpected GO count" }
+            if ($granted -and ($stdin.Grants[0] -cnotmatch '\AGO start ([0-9]+)\z' -or !$lease.OwnerCheckedAt -or
+                ([long]$Matches[1] - 4000L) -lt $lease.OwnerCheckedAt -or
+                ([long]$Matches[1] - 4000L) -gt $stdin.GrantAt)) { throw 'Unbound four-second dashboard grant' }
+            if ($rows[0].WaitMs -ne $(if ($step -ceq 'start') { 16000 } else { 12000 }) -or
+                $rows[1].WaitMs -ne $(if ($granted) { 6000 } else { -1 }) -or
+                $rows[2].WaitMs -ne $(if ($case -cin 'start','late-verified') { 12000 } else { -1 }) -or
+                ($case -ceq 'start' -and $ui.ExitMs -ne 6000)) { throw "Unexpected dashboard work budget: $case" }
+            if (!$ui.Disposed -or !$ui.HasExited -or $lease.Lost -or $ui.Killed -ne [bool]$expected -or
+                ($case -ceq 'expired' -and $ui.ReapMs -ne 0) -or
+                ($case -cne 'expired' -and $ui.ReapMs -notin 1..2000)) { throw "Unsafe dashboard worker retirement: $case" }
+        }
+    } finally { $dir.Delete($true) }
+}
+Write-Host 'Receiver: only start first gets 16s work + 2s reap; fresh owner gets one 4s GO; other caps unchanged'

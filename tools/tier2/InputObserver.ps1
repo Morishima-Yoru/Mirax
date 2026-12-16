@@ -107,8 +107,14 @@ function Remove-MiraxInputObserver($Guard, [scriptblock]$Remaining) {
 
 function Stop-MiraxInputObserver($Guard) {
     if ($null -eq $Guard.Observer) { return }
-    try { Remove-MiraxInputObserver $Guard { 2000 } }
-    catch { throw [InvalidOperationException]::new('Input: observer final reap was not confirmed.') }
+    try {
+        Remove-MiraxInputObserver $Guard {
+            if ($Guard['RetirementObservation']) { Get-MiraxInputWait $Guard } else { 2000 }
+        }
+    } catch {
+        $cause = if ($Guard['RetirementObservation']) { $_.Exception }
+        throw [InvalidOperationException]::new('Input: observer final reap was not confirmed.', $cause)
+    }
 }
 
 # The parent owns the guard, calls serially and validates the returned sensor records.
@@ -120,10 +126,11 @@ function Invoke-MiraxInputObservation($Guard, [string]$Sensor) {
         throw [InvalidOperationException]::new("Input: $Sensor observation has a pending request or unconfirmed reap.")
     }
     $observationClock = [Diagnostics.Stopwatch]::StartNew()
-    $observationLimit = Get-MiraxInputWait $Guard
+    $capMs = if ($Guard['RetirementObservation'] -and $Sensor -cin 'Link','Topology') { 14000 } else { 8000 }
+    $observationLimit = Get-MiraxInputWait $Guard -CapMs $capMs
     $remaining = {
         param([int]$Reserve = 2000)
-        $left = [Math]::Min([long](Get-MiraxInputWait $Guard), $observationLimit - $observationClock.ElapsedMilliseconds)
+        $left = [Math]::Min([long](Get-MiraxInputWait $Guard -CapMs $capMs), $observationLimit - $observationClock.ElapsedMilliseconds)
         return [int][Math]::Max(0L, $left - $Reserve)
     }
     if (!(& $remaining)) { throw [TimeoutException]::new("Input: $Sensor observation budget exhausted before request.") }
@@ -176,7 +183,10 @@ function Invoke-MiraxInputObservation($Guard, [string]$Sensor) {
         $failure = $_.Exception
         $message = "Input: $Sensor observation failed during $phase"
         try { Remove-MiraxInputObserver $Guard $remaining }
-        catch { throw [InvalidOperationException]::new("$message; worker reap unconfirmed.") }
+        catch {
+            $causes = [AggregateException]::new([Exception[]]@($failure, $_.Exception))
+            throw [InvalidOperationException]::new("$message; worker reap unconfirmed.", $causes)
+        }
         if ($failure -is [TimeoutException]) { throw [TimeoutException]::new("$message (deadline expired).") }
         if ($phase -cin 'binding','identity') { throw [InvalidOperationException]::new("$message (identity invalid).") }
         throw [IO.IOException]::new("$message (unavailable).")

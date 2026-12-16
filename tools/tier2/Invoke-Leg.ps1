@@ -20,10 +20,10 @@ $Pattern = "$PSScriptRoot/Show-Tier2Pattern.ps1"
 . "$PSScriptRoot/ConnectedCast.ps1"
 . "$PSScriptRoot/Retained.ps1"
 . "$PSScriptRoot/RotationOwner.ps1"
+. "$PSScriptRoot/InputObserver.ps1"
 if ($InspectInput -and ($AudioProbe -or $EndPath -ne 'Panel')) { throw 'InspectInput requires the first leg without audio' }
 if ($ObserveOverlay) {
     if ($EndPath -ne 'Windows' -or $AudioProbe -or $ObserveGroup -or $InspectInput) { throw 'Unexpected overlay profile' }
-    . "$PSScriptRoot/InputObserver.ps1"
     . "$PSScriptRoot/Overlay.ps1"
     Initialize-MiraxOverlayWindow
 }
@@ -59,10 +59,14 @@ function Ui($Step, $Capture = $Step) {
 function Topology($Step, $Budget = $null) {
     if ($Budget) {
         $lines = Invoke-MiraxInputObservation $Budget Topology
+    } elseif ($Step -ceq 'before-end') {
+        # Compare physical bounds in the same DPI context as the retirement worker.
+        $lines = pwsh -NoProfile -NonInteractive -STA -File $Pattern -ReadTopology
     } else {
         $lines = pwsh -NoProfile -NonInteractive -File $Pattern -Inspect
     }
-    $lines > "$dir/$Step-topology.log"
+    if ($Step -clike 'settle-*') { $lines | Out-File -NoClobber -LiteralPath "$dir/$Step-topology.log" }
+    else { $lines > "$dir/$Step-topology.log" }
     if ((!$Budget -and $LASTEXITCODE -notin 0,2) -or !($lines -match '^TOPO ') -or !($lines -match '^VERDICT ')) {
         throw [IO.IOException]::new('Missing topology')
     }
@@ -78,9 +82,8 @@ function DeviceState($Budget = $null) {
     if (($raw -split "`n")[0] -cne [string]$AppPid) { throw 'Application process changed' }
     return $raw
 }
-function Measure-LegGroup($Step, $OwnerIp = $null) {
+function Measure-LegGroup($Step, $OwnerIp = $null, $Budget = $rotationBudget) {
     Assert-MiraxCastBookingCurrent $booking
-    $budget = @{EndUtc=$booking.End;Clock=$legClock;BudgetMs=($booking.End - $start).TotalMilliseconds;Restoring=$false}
     try {
         $groupSamples[$Step.ToLowerInvariant()] = Get-MiraxGroupSnapshot -Guard $budget -Step $Step `
             -Serial $Serial -AppPid $AppPid -Nonce $nonce -SourceHost $SourceHost -Origin $OwnerIp
@@ -88,15 +91,27 @@ function Measure-LegGroup($Step, $OwnerIp = $null) {
         "utc=$(Utc) step=$Step type=$($_.Exception.GetType().Name)" >> "$dir/group-error.log"
     }
 }
-function MarkClock($Tag) {
-    $batch = @(Measure-MiraxClock $Serial $Tag)
-    $batch | ForEach-Object { $_ | ConvertTo-Json -Compress >> "$dir/clock.jsonl" }
+function MarkClock($Tag, $Budget = $null) {
+    try {
+        $batch = @(Measure-MiraxClock $Serial $Tag $Budget)
+        $batch | ForEach-Object { $_ | ConvertTo-Json -Compress >> "$dir/clock.jsonl" }
+    } catch {
+        if ($null -eq $Budget) { throw }
+        $_ | Out-String >> "$dir/clock-error.log"
+        if ($Budget['UnreapedClock']) {
+            $Budget.UnreapedClock | ConvertTo-Json | Out-File -NoClobber "$dir/clock-unreaped.json"
+            throw
+        }
+    }
+}
+function Write-MiraxLegLink($Tag, $Sample) {
+    [pscustomobject]@{Step=$Tag;Sample=$Sample} | ConvertTo-Json -Depth 6 -Compress >> "$dir/links.jsonl"
 }
 function Snapshot($Tag, $Budget = $null) {
     $sample = if ($Budget) {
         Invoke-MiraxInputObservation $Budget Link | ConvertFrom-Json -DateKind String
     } else { Get-MiraxLink -Peer $peer }
-    [pscustomobject]@{Step=$Tag;Sample=$sample} | ConvertTo-Json -Depth 6 -Compress >> "$dir/links.jsonl"
+    Write-MiraxLegLink $Tag $sample
     return $sample
 }
 $script:bound = $null
@@ -111,6 +126,7 @@ $check = {
     $null = Get-MiraxDisplay $live
     $sample = Snapshot $script:phase $Budget
     $script:bound = Confirm-ProjectionFlow $sample $origin $dispatch $script:bound
+    if ($script:phase -ceq 'before-end') { $script:retirementBefore = @{Link=$sample;Phone=$live} }
     if ($Budget.Overlay) {
         $focus = @($live -split "`n" -cmatch 'mCurrentFocus=Window\{')
         if ($focus.Count -ne 1 -or $focus[0].Trim() -cne $Budget.Window) { throw 'Overlay: phone ownership changed' }
@@ -124,8 +140,8 @@ $legFailed = $false
 $rotationBudget = @{EndUtc=$booking.End;Clock=$legClock;BudgetMs=($booking.End - $start).TotalMilliseconds;Restoring=$false}
 $turn = @{
     Turned=$false
-    Read={
-        $sample = Get-MiraxRotationSample $rotationBudget $Serial $AppPid
+    Read={ param($Budget = $rotationBudget)
+        $sample = Get-MiraxRotationSample $Budget $Serial $AppPid
         [ordered]@{Utc=(Utc);Sample=$sample} | ConvertTo-Json -Compress >> "$dir/rotation.jsonl"
         $sample
     }
@@ -149,7 +165,6 @@ try {
     if ($InspectInput) {
         . "$PSScriptRoot/PointerRoute.ps1"
         . "$PSScriptRoot/PointerSession.ps1"
-        . "$PSScriptRoot/InputObserver.ps1"
         $beforeRoutes = @(Get-MiraxPointerRoutes)
         [ordered]@{Utc=(Utc);Routes=$beforeRoutes} | ConvertTo-Json -Depth 5 > "$dir/input-disconnected.json"
     }
@@ -483,8 +498,11 @@ try {
     }
     $script:phase = 'before-end'
     & $check
-    $present = Topology before-end
-    if (!($present -match ('^VERDICT result=CONFIRMED .* screen=' + [regex]::Escape($expectedScreen) + ' primary=false '))) { throw 'Projection changed before end' }
+    $assigned = Get-MiraxRetirementTopology $top $expectedScreen
+    $present = Get-MiraxRetirementTopology (Topology before-end) $expectedScreen
+    if (!$assigned.Path -or $present.Path -cne $assigned.Path -or $present.Wired -cne $assigned.Wired) {
+        throw 'Projection changed before end'
+    }
     if ($EndPath -eq 'Panel') {
         Ui open
         & $check
@@ -500,21 +518,18 @@ try {
         Invoke-MiraxConnectedCast @castArgs -CheckLink $check -Action Disconnect | ConvertTo-Json -Depth 4 | Tee-Object -FilePath "$dir/disconnect.json"
     }
     $script:phase = 'after-end'
-    # Missing timing blocks the next leg but must not suppress post-action snapshots or owned cleanup.
-    try { MarkClock after-action } catch { $_ | Out-String > "$dir/clock-error.log" }
-    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(32)
-    do {
-        $null = Snapshot 'after-action'
-        $after = DeviceState
-        if ($after.Contains('mGroup null') -and $after.Contains('groupFormed: false') -and $after.Contains('MainActivity}')) { break }
-        Start-Sleep -Milliseconds 400
-    } while ([DateTimeOffset]::UtcNow -lt $deadline)
-    $post = Topology after-end
-    $null = Snapshot 'pre-cleanup'
-    if (!($post -match '^VERDICT result=FAIL reason=no-miracast-path ') -or !$after.Contains('mGroup null') -or !$after.Contains('MainActivity}')) { throw 'Projection retirement not confirmed' }
-    try { MarkClock after-end } catch { $_ | Out-String >> "$dir/clock-error.log" }
-    if ($ObserveGroup) { Measure-LegGroup After }
-    Close-MiraxIdlePicker @castArgs -Connection $inspection | ConvertTo-Json > "$dir/picker-retired.json"
+    $retirementGuard = New-MiraxRetirementGuard $rotationBudget $peer
+    # Missing timing permits diagnostics; an unreaped worker stops automatic cleanup.
+    MarkClock after-action $retirementGuard
+    $settled = Wait-MiraxRetirement $retirementGuard $script:retirementBefore.Link $present $expectedScreen $AppPid $script:retirementBefore.Phone
+    MarkClock after-end $retirementGuard
+    if ($ObserveGroup) { Measure-LegGroup After -Budget $retirementGuard }
+    Assert-MiraxReturnedMain $turn.Original (& $turn.Read $retirementGuard) $turn.Landscape
+    if (!(Get-MiraxInputWait $retirementGuard)) { throw 'Retirement: ownership observation expired' }
+    $settled.Topology | Out-File -NoClobber -LiteralPath "$dir/after-end-topology.log"
+    Write-MiraxLegLink 'after-action' $settled.AfterAction
+    Write-MiraxLegLink 'pre-cleanup' $settled.PreCleanup
+    Close-MiraxIdlePicker @castArgs -Connection $inspection -RetirementGuard $retirementGuard | ConvertTo-Json > "$dir/picker-retired.json"
     if (Test-Path -LiteralPath "$dir/clock-error.log") { throw 'Incomplete post-action clock capture' }
     "observed_return=$(Utc) path=$EndPath"
 } catch {

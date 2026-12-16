@@ -50,8 +50,8 @@ function Invoke-MiraxDashboardStep($Lease, $Name, [ValidateSet('start','ready','
         "$PSScriptRoot/sink_ui.py",$serial,$appPid,$Name,$Step,'--dashboard-window',$window) { $info.ArgumentList.Add($arg) }
     $cycle = [Diagnostics.Stopwatch]::StartNew()
     $wait = { Get-MiraxOverlayWait $Lease $cycle }
-    $observe = { Get-MiraxOverlayWait $Lease $cycle -CapMs 14000 }
-    $capMs = 14000
+    $capMs = if ($Step -ceq 'start') { 18000 } else { 14000 }
+    $observe = { Get-MiraxOverlayWait $Lease $cycle -CapMs $capMs }
     $errors = $null
     $ui = [Diagnostics.Process]::Start($info)
     try {

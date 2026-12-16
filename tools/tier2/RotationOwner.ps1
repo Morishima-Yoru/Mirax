@@ -1,3 +1,13 @@
+# Rotation can replace Main's window, not the activity record, task or process session.
+function Assert-MiraxReturnedMain($Original, $Current, [string]$Landscape) {
+    if ($Original.Activity -cne 'Main' -or $Current.Activity -cne 'Main' -or
+        !$Original.Record -or $Current.Record -cne $Original.Record -or
+        !$Original.Session -or $Current.Session -cne $Original.Session -or
+        $Current.Mode -cne $Landscape -or $Landscape -cne "lock $($Current.Angle)") {
+        throw 'Retirement: original Main no longer owns the display'
+    }
+}
+
 # Read one bounded sample. The caller owns all rotation writes and continuity checks.
 function Get-MiraxRotationSample($Guard, [string]$Serial, [int]$AppPid) {
     $ErrorActionPreference = 'Stop'

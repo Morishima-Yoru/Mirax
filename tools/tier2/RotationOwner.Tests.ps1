@@ -48,6 +48,22 @@ if ($script:reads -ne 1 -or $sample.Count -ne 1 -or
     $sample[0].Activity -cne 'Main' -or $sample[0].Record -cne 'f6eafa3:t9993' -or
     $sample[0].Window -cne 'e766a8a' -or $sample[0].Session -cne '835c7b1') { throw 'Expected one bound Main sample and string angle' }
 
+# A rotation may recreate the window, but must not replace the task or session.
+$original = $sample[0]
+$returned = $original.PSObject.Copy()
+$returned.Window = 'abc123'
+$returned.Mode = 'lock 1'
+$returned.Angle = '1'
+Assert-MiraxReturnedMain $original $returned 'lock 1'
+foreach ($field in 'Record','Session','Mode','Angle','Activity') {
+    $foreign = $returned.PSObject.Copy()
+    $foreign.$field = 'changed'
+    try { Assert-MiraxReturnedMain $original $foreign 'lock 1' }
+    catch { if ($_.Exception.Message -like 'Retirement: *') { continue }; throw }
+    throw "Unowned Main accepted: $field"
+}
+'Original Main required before retirement publication; window recreation allowed'
+
 $picture = $main.Replace('ui.home.', '').Replace('.MainActivity', '.ui.projection.PictureActivity').
     Replace('Display: mDisplayId=0', "Display: mDisplayId=1`nmCurrentFocus=null`nDisplay: mDisplayId=0").
     Replace('rootTaskId=1', 'taskId=9993').Replace('mode free', 'mode lock 1').Replace('angle 2', 'angle 1').Replace('auto 1', 'auto 0')

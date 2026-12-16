@@ -507,7 +507,8 @@ function Close-MiraxIdlePicker {
         [Parameter(Mandatory)] [object] $Reservation,
         [Parameter(Mandatory)] [string] $ActualSerial,
         [Parameter(Mandatory)] [string] $TargetName,
-        [Parameter(Mandatory)] [object] $Connection
+        [Parameter(Mandatory)] [object] $Connection,
+        [Parameter(Mandatory)] [hashtable] $RetirementGuard
     )
 
     $ErrorActionPreference = 'Stop'
@@ -524,6 +525,7 @@ function Close-MiraxIdlePicker {
     if ($null -eq $native) {
         if ([MiraxCastWindows]::IsWindowVisible($handle)) { throw 'The known Cast pane is missing from the visible window inventory.' }
         Assert-MiraxCastBookingCurrent $booking
+        if (!(Get-MiraxInputWait $RetirementGuard)) { throw 'Retirement: no picker time' }
         $result.ObservedClosedUtc = [DateTimeOffset]::UtcNow
         return $result
     }
@@ -559,22 +561,24 @@ function Close-MiraxIdlePicker {
         throw 'The idle Cast picker lost foreground before dismissal.'
     }
     Assert-MiraxCastBookingCurrent $booking
+    if (!(Get-MiraxInputWait $RetirementGuard)) { throw 'Retirement: no picker time' }
     $result.DispatchBeginUtc = [DateTimeOffset]::UtcNow
     [MiraxCastShortcut]::Open()
 
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds(4)
-    while ([DateTimeOffset]::UtcNow -lt $deadline) {
+    while ([DateTimeOffset]::UtcNow -lt $deadline -and (Get-MiraxInputWait $RetirementGuard)) {
         Assert-MiraxCastBookingCurrent $booking
         if (-not [MiraxCastWindows]::IsWindowVisible($handle)) {
             if ([MiraxCastWindows]::VisibleWindows([IntPtr]::Zero, 'ControlCenterWindow').Length -ne 0) {
                 throw 'Another Control Center is visible after Cast dismissal.'
             }
             Assert-MiraxCastBookingCurrent $booking
+            if (!(Get-MiraxInputWait $RetirementGuard)) { throw 'Retirement: no picker time' }
             $result.ObservedClosedUtc = [DateTimeOffset]::UtcNow
             $result.Status = 'Closed'
             return $result
         }
-        Start-Sleep -Milliseconds 150
+        Start-Sleep -Milliseconds ([Math]::Min(150, (Get-MiraxInputWait $RetirementGuard)))
     }
     throw 'The Cast picker did not close before the dismissal deadline.'
 }

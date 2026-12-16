@@ -18,6 +18,7 @@ function Get-CimInstance {
 }
 
 . "$PSScriptRoot/Measure-Link.ps1"
+. "$PSScriptRoot/Retained.ps1"
 
 function Assert-Fact($Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -207,6 +208,201 @@ Test-Fixture 'UIBC is selected only by the supplied negotiation port' {
     $baseline.Connections = @($uibc)
     $result = Compare-MiraxLink -Before $baseline -After (New-Sample @($uibc)) -UibcPort 50020
     Assert-Fact ($result.Uibc.PriorEstablished.Count -eq 0 -and -not $result.Uibc.PriorFlowBound) 'A sole same-peer TCP flow does not imply the UIBC port.'
+}
+
+# Reduced frames from proj-80212254-{tcl-overlay,ha1-media}/real/panel. Keep the
+# two original TCP rows, the TCL QDC lag and the HA1 no-path reply independent.
+$screen = '\\.\DISPLAY31'
+$physical = @(
+    'PATH idx=0 srcLuid=45468:0 srcId=0 srcModeIdx=1 srcStatus=1 tgtLuid=45468:0 tgtId=206371 tgtModeIdx=0 tech=5 techName=HDMI avail=true rotation=1 scaling=1 flags=1 tgtStatus=1'
+    'SRC idx=0 gdi=\\.\DISPLAY1 status=ok'
+    'SCREEN name=\\.\DISPLAY1 primary=true bounds=0,0,2560,1080 work=0,0,2560,1032 bits=32'
+)
+$tcl = @('TOPO utc=2026-12-15T23:16:37.9246460Z qdc=QDC_ONLY_ACTIVE_PATHS count=2 rawPc=2 rawMc=4 clone=no') + $physical + @(
+    'PATH idx=1 srcLuid=427283317:0 srcId=0 srcModeIdx=3 srcStatus=1 tgtLuid=427283317:0 tgtId=256 tgtModeIdx=2 tech=15 techName=MIRACAST avail=true rotation=1 scaling=1 flags=1 tgtStatus=1'
+    "SRC idx=1 gdi=$screen status=ok"
+    "SCREEN name=$screen primary=false bounds=4480,0,1280,720 work=4480,0,1280,672 bits=32"
+    "VERDICT result=CONFIRMED reason=ok miracastIdx=1 gdi=$screen screen=$screen primary=false count=2 clone=no"
+)
+$gone = @('TOPO utc=2026-12-15T23:16:44.7103280Z qdc=QDC_ONLY_ACTIVE_PATHS count=1 rawPc=1 rawMc=2 clone=no') + $physical +
+    'VERDICT result=FAIL reason=no-miracast-path miracastIdx=none gdi=none screen=none primary=none count=1 clone=no'
+$idle = @'
+20373
+  Display: mDisplayId=0 (organized)
+  mCurrentFocus=Window{422a729 u0 me.trinitrix.mirax/me.trinitrix.mirax.MainActivity}
+curState=InactiveState
+mWifiP2pInfo groupFormed: false isGroupOwner: false groupOwnerIpAddress: none
+mGroup null
+'@
+$releasing = @"
+20373
+  Display: mDisplayId=0 (organized)
+  mCurrentFocus=Window{1718f1d u0 me.trinitrix.mirax/me.trinitrix.mirax.ui.projection.PictureActivity}
+curState=OngoingGroupRemovalState
+mWifiP2pInfo groupFormed: true isGroupOwner: false groupOwnerIpAddress: 192.0.2.1
+17: p2p0    inet $peer/24
+"@
+$liveLink = New-Sample @($rtsp,$uibc)
+$quietLink = New-Sample
+
+function Invoke-RetirementFixture($Links, $Topologies, $Phones, [string]$ExpireOn = '', [switch]$CannotReap) {
+    $fixture = @{Links=$Links;Topologies=$Topologies;Phones=$Phones;Reads=0;Top=0;Phone=0;Stops=0;
+        Tags=[Collections.Generic.List[string]]::new();ExpireOn=$ExpireOn;CannotReap=$CannotReap}
+    $retirementGuard = New-MiraxRetirementGuard @{
+        Clock=@{ElapsedMilliseconds=5000L};BudgetMs=360000L;EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(5);Restoring=$false
+    } $peer
+    function Start-Sleep { param($Milliseconds) }
+    function Snapshot($Tag, $Budget) {
+        Assert-Fact ([object]::ReferenceEquals($Budget,$retirementGuard) -and $Budget.Peer -ceq $peer) 'Link guard changed.'
+        Assert-Fact ($fixture.Reads -lt $fixture.Links.Count) 'Unexpected link read.'
+        $Budget.Observer = 'fixture worker'
+        $fixture.Tags.Add($Tag)
+        $sample = $fixture.Links[$fixture.Reads++].PSObject.Copy()
+        $sample.StartedUtc = $Budget.BeginUtc.AddMilliseconds(10 * $fixture.Reads).ToString('o')
+        $sample.FinishedUtc = $Budget.BeginUtc.AddMilliseconds(10 * $fixture.Reads + 1).ToString('o')
+        if ($fixture.ExpireOn -ceq $Tag) { $Budget.Clock.ElapsedMilliseconds = $Budget.BudgetMs - 45000 }
+        $sample
+    }
+    function DeviceState($Budget) {
+        Assert-Fact ([object]::ReferenceEquals($Budget,$retirementGuard) -and $fixture.Phone -lt $fixture.Phones.Count) 'Unexpected phone read.'
+        $fixture.Phones[$fixture.Phone++] -replace '\r\n', "`n"
+    }
+    function Topology($Step, $Budget) {
+        Assert-Fact ([object]::ReferenceEquals($Budget,$retirementGuard) -and $fixture.Top -lt $fixture.Topologies.Count) 'Unexpected topology read.'
+        $fixture.Tags.Add($Step)
+        $fixture.Topologies[$fixture.Top++]
+    }
+    function Stop-MiraxInputObserver($Budget) {
+        Assert-Fact ([object]::ReferenceEquals($Budget,$retirementGuard)) 'The wrong worker was stopped.'
+        $fixture.Stops++
+        if ($fixture.CannotReap) { throw [InvalidOperationException]::new('Input: observer final reap was not confirmed.') }
+        $Budget.Observer = $null
+    }
+    $result = $failure = $null
+    try {
+        $assigned = Get-MiraxRetirementTopology $tcl $screen
+        $result = Wait-MiraxRetirement $retirementGuard $before $assigned $screen 20373 $releasing
+    } catch { $failure = $_.Exception }
+    [pscustomobject]@{Result=$result;Failure=$failure.Message;Exception=$failure;Fixture=$fixture;Guard=$retirementGuard}
+}
+
+foreach ($scenario in 'TCL','HA1','in-flight group') {
+    Test-Fixture "${scenario}: original release is diagnostic; only a distinct terminal pair is returned" {
+        $firstTopology = if ($scenario -ceq 'HA1') { ,$gone } else { ,$tcl }
+        $firstPhone = if ($scenario -ceq 'in-flight group') { $releasing } else { $idle }
+        $run = Invoke-RetirementFixture @($liveLink,$quietLink,$quietLink,$quietLink) @($firstTopology,$gone,$gone) @($firstPhone,$idle,$idle)
+        Assert-Fact ($null -eq $run.Failure) $run.Failure
+        Assert-Fact ($run.Result.AfterAction.Connections.Count -eq 0 -and $run.Result.PreCleanup.Connections.Count -eq 0 -and
+            [DateTimeOffset]$run.Result.AfterAction.FinishedUtc -lt [DateTimeOffset]$run.Result.PreCleanup.StartedUtc) 'The terminal pair is stale or not terminal.'
+        Assert-Fact (($run.Result.Topology -join "`n") -ceq ($gone -join "`n")) 'The final topology is not the no-path reply.'
+        Assert-Fact (($run.Fixture.Tags -join ',') -ceq 'settle-link-1,settle-topology-1,settle-link-2,settle-topology-2,settle-after-action,settle-final,settle-pre-cleanup') 'Lost, reordered or mislabeled diagnostic evidence.'
+        Assert-Fact ($run.Fixture.Stops -eq 1 -and $null -eq $run.Guard.Observer) 'The worker must be reaped before the pair is returned.'
+    }
+}
+
+Test-Fixture 'a changed or returning flow cannot be discarded' {
+    $replacement = New-Sample @($rtsp, (New-SocketRow $uibcPort 54439 -Owner 1700))
+    $changed = Invoke-RetirementFixture @( $replacement ) @() @()
+    Assert-Fact (!$changed.Result -and $changed.Failure -like '*flow identity*' -and !$changed.Guard.Observer) 'Accepted a replacement UIBC flow or leaked the worker.'
+    $returning = Invoke-RetirementFixture @($quietLink,$liveLink) @(,$tcl) @($idle)
+    Assert-Fact (!$returning.Result -and $returning.Failure -like '*flow returned*' -and !$returning.Guard.Observer) 'Accepted a returning original flow or leaked the worker.'
+}
+
+Test-Fixture 'native DeleteTcb is terminal and survives in the evidence' {
+    $raw = [Net.NetworkInformation.TcpState]::DeleteTcb.ToString()
+    $nativeTerminal = New-Sample @((New-SocketRow 7236 59931 $raw))
+    $run = Invoke-RetirementFixture @($nativeTerminal,$nativeTerminal,$quietLink) @($gone,$gone) @($idle,$idle)
+    Assert-Fact ($null -eq $run.Failure) "Native terminal state was rejected: $($run.Failure)"
+    Assert-Fact ($run.Result.AfterAction.Connections[0].State -ceq $raw) 'The native terminal spelling was rewritten.'
+}
+
+Test-Fixture 'a terminal TCP row cannot return after absence' {
+    $terminalLink = New-Sample @((New-SocketRow 7236 59931 TimeWait))
+    $run = Invoke-RetirementFixture @($quietLink,$terminalLink,$quietLink,$quietLink) @($tcl,$gone,$gone) @($idle,$idle,$idle)
+    Assert-Fact (!$run.Result -and $run.Failure -like '*flow returned*' -and $run.Fixture.Reads -eq 2 -and
+        !$run.Guard.Observer) 'Accepted or retried a terminal row that returned after absence.'
+}
+
+Test-Fixture 'a changed Miracast path or a returning path fails closed' {
+    $other = $tcl -creplace 'tgtLuid=427283317:0', 'tgtLuid=427283318:0'
+    $wrong = Invoke-RetirementFixture @($liveLink) @(,$other) @($idle)
+    Assert-Fact (!$wrong.Result -and $wrong.Failure -like '*topology changed*' -and !$wrong.Guard.Observer) 'Accepted a path with a different target LUID.'
+    $returning = Invoke-RetirementFixture @($liveLink,$quietLink) @($gone,$tcl) @($idle,$idle)
+    Assert-Fact (!$returning.Result -and $returning.Failure -like '*topology returned*' -and !$returning.Guard.Observer) 'Accepted a returning QDC path.'
+}
+
+Test-Fixture 'wired GDI, bounds and primary cannot change behind the same QDC PATH' {
+    $renamed = $gone -creplace '\bDISPLAY1\b', 'DISPLAY2'
+    $moved = $gone -creplace 'bounds=0,0,2560,1080', 'bounds=0,0,1920,1080'
+    $primary = $gone -creplace 'primary=true', 'primary=false'
+    foreach ($changed in @($renamed,$moved,$primary)) {
+        $run = Invoke-RetirementFixture @($liveLink,$quietLink,$quietLink,$quietLink) @($tcl,$changed,$gone) @($idle,$idle,$idle)
+        Assert-Fact (!$run.Result -and $run.Failure -like '*topology changed*' -and $run.Fixture.Top -eq 2 -and
+            !$run.Guard.Observer) 'Accepted or retried a changed wired display.'
+    }
+    $work = $gone -creplace 'work=0,0,2560,1032', 'work=0,0,2560,1024'
+    $run = Invoke-RetirementFixture @($quietLink,$quietLink,$quietLink) @($work,$gone) @($idle,$idle)
+    Assert-Fact ($null -eq $run.Failure) 'A work-area change must not change wired layout identity.'
+}
+
+Test-Fixture 'two active paths cannot map to the same screen' {
+    $duplicate = $tcl -creplace '^SRC idx=0 .+$', "SRC idx=0 gdi=$screen status=ok"
+    $run = Invoke-RetirementFixture @($liveLink) @(,$duplicate) @($idle)
+    Assert-Fact (!$run.Result -and $run.Failure -like '*unclear topology*' -and $run.Fixture.Top -eq 1 -and
+        !$run.Guard.Observer) 'Accepted or retried an ambiguous source-to-screen mapping.'
+}
+
+Test-Fixture 'a cached WinForms screen on QDC removal blocks retirement without retry' {
+    $stale = $gone[0..($gone.Count - 2)] + @($tcl -cmatch '^SCREEN .* primary=false ') +
+        $gone[-1].Replace('reason=no-miracast-path', 'reason=source-layout-changed')
+    $run = Invoke-RetirementFixture @($liveLink,$quietLink) @($tcl,$stale,$gone) @($idle,$idle)
+    Assert-Fact (!$run.Result -and $run.Failure -like '*unclear topology*' -and $run.Fixture.Top -eq 2 -and
+        $run.Fixture.Stops -eq 1 -and !$run.Guard.Observer) 'Accepted or retried a cached screen mismatch.'
+}
+
+Test-Fixture 'the assigned phone foreground and one-way P2P release are required' {
+    foreach ($wrong in ($idle -replace '^20373','20374'), ($idle -replace 'me\.trinitrix\.mirax/','another.app/')) {
+        $run = Invoke-RetirementFixture @($liveLink) @() @($wrong)
+        Assert-Fact (!$run.Result -and $run.Failure -like '*phone ownership*' -and !$run.Guard.Observer) 'Accepted a foreign process or foreground.'
+    }
+    $changed = Invoke-RetirementFixture @($liveLink) @() @($releasing.Replace('192.0.2.1', '192.0.2.2'))
+    Assert-Fact (!$changed.Result -and $changed.Failure -like '*group changed*' -and !$changed.Guard.Observer) 'Accepted a different group.'
+    $returning = Invoke-RetirementFixture @($liveLink,$quietLink) @(,$tcl) @($idle,$releasing)
+    Assert-Fact (!$returning.Result -and $returning.Failure -like '*group returned*' -and !$returning.Guard.Observer) 'Accepted a group that returned after idle.'
+}
+
+Test-Fixture 'the total deadline is clamped on both clocks, leaving recovery time' {
+    $leg = @{Clock=@{ElapsedMilliseconds=5000L};BudgetMs=360000L;EndUtc=[DateTimeOffset]::UtcNow.AddMinutes(5);Restoring=$false}
+    $budget = New-MiraxRetirementGuard $leg $peer
+    Assert-Fact ($budget.BudgetMs -eq 82000L -and $budget.EndUtc -eq $budget.BeginUtc.AddSeconds(77)) 'Did not cap the single window at 32 seconds plus the existing reserve.'
+    $leg.BudgetMs = 50700L
+    $leg.EndUtc = [DateTimeOffset]::UtcNow.AddSeconds(46)
+    $budget = New-MiraxRetirementGuard $leg $peer
+    Assert-Fact ($budget.BudgetMs -eq $leg.BudgetMs -and $budget.EndUtc -eq $leg.EndUtc -and (Get-MiraxInputWait $budget) -le 700) 'Used the leg recovery reserve or extended its UTC deadline.'
+    $budget.EndUtc = [DateTimeOffset]::UtcNow.AddSeconds(44)
+    Assert-Fact (!(Get-MiraxInputWait $budget)) 'UTC expiry was ignored.'
+    $budget.Clock.ElapsedMilliseconds = 5700L
+    Assert-Fact (!(Get-MiraxInputWait (New-MiraxRetirementGuard $leg $peer))) 'Monotonic expiry was ignored.'
+}
+
+Test-Fixture 'late terminal samples and unreaped workers do not return evidence' {
+    $links = @($quietLink,$quietLink,$quietLink)
+    $topologies = @($gone,$gone)
+    $run = Invoke-RetirementFixture $links $topologies @($idle) -ExpireOn settle-pre-cleanup
+    Assert-Fact (!$run.Result -and $run.Failure -like '*deadline*' -and $run.Fixture.Stops -eq 1 -and !$run.Guard.Observer) 'Credited a late sample or leaked the worker.'
+    $run = Invoke-RetirementFixture $links $topologies @($idle,$idle) -CannotReap
+    Assert-Fact (!$run.Result -and $run.Failure -like '*reap*' -and $run.Fixture.Stops -eq 1 -and $run.Guard.Observer) 'An unreaped worker must block credit without losing its identity.'
+}
+
+Test-Fixture 'an observation error remains visible alongside an unreaped worker' {
+    $replacement = New-Sample @((New-SocketRow 7236 59931 -Owner 1700))
+    $run = Invoke-RetirementFixture @($replacement) @() @() -CannotReap
+    Assert-Fact (!$run.Result -and $run.Failure -like '*flow identity changed*' -and
+        $run.Failure -like '*reap was not confirmed*' -and $run.Fixture.Stops -eq 1 -and $run.Guard.Observer) `
+        "The original observation diagnosis was lost: $($run.Failure)"
+    Assert-Fact ($run.Exception -is [AggregateException] -and $run.Exception.InnerExceptions.Count -eq 2 -and
+        $run.Exception.InnerExceptions[0].Message -ceq 'Retirement: flow identity changed' -and
+        $run.Exception.InnerExceptions[1] -is [InvalidOperationException]) 'The original errors were not chained.'
 }
 
 if ($script:failures) { exit 1 }

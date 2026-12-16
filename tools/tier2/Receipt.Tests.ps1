@@ -197,3 +197,45 @@ try {
     if ($null -ne (Get-MiraxEnd $dir $trace 42).ProjectionStopped) { throw 'Missing link samples credited' }
 } finally { $temp.Delete($true) }
 '2/2 incomplete post-action controls'
+
+# Exercise the leg's clock boundary without loading the live driver or starting adb.
+& {
+    $tokens = $errors = $null
+    $leg = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/Invoke-Leg.ps1", [ref]$tokens, [ref]$errors)
+    $clock = $leg.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'MarkClock' }, $true)
+    if ($errors -or !$clock) { throw 'Missing leg clock boundary' }
+    . ([scriptblock]::Create($clock.Extent.Text))
+    $body = $leg.Extent.Text
+    $begin = $body.IndexOf('MarkClock after-action', [StringComparison]::Ordinal)
+    $end = $body.IndexOf('if (Test-Path -LiteralPath "$dir/clock-error.log")', $begin, [StringComparison]::Ordinal)
+    $retire = [scriptblock]::Create($body.Substring($begin, $end - $begin))
+    function Measure-MiraxClock($Serial, $Tag, $Budget) {
+        $calls.Add($Tag)
+        if ($Tag -cne $step) { return }
+        $Budget.UnreapedClock = @{Pid=42}
+        throw 'Fixture lost clock worker'
+    }
+    function Wait-MiraxRetirement { $calls.Add('wait'); @{Topology='fixture'} }
+    function Assert-MiraxReturnedMain { $calls.Add('main') }
+    function Write-MiraxLegLink { $calls.Add('publish') }
+    function Close-MiraxIdlePicker { $calls.Add('picker') }
+    function Get-MiraxInputWait { 8000 }
+    $turn = @{Read={}}
+    $castArgs = @{}
+    foreach ($step in 'after-action','after-end') {
+        $temp = [IO.Directory]::CreateTempSubdirectory('mirax-clock-')
+        try {
+            $dir = $temp.FullName
+            $calls = [Collections.Generic.List[string]]::new()
+            $retirementGuard = @{}
+            try { & $retire; throw 'Retirement continued with a lost worker' }
+            catch { if ($_.Exception.Message -cne 'Fixture lost clock worker') { throw } }
+            $expected = if ($step -ceq 'after-action') { 'after-action' } else { 'after-action,wait,after-end' }
+            if (($calls -join ',') -cne $expected -or (Test-Path "$dir/after-end-topology.log")) { throw "Retirement continued at $step" }
+            if (!(Test-Path "$dir/clock-unreaped.json") -or (Get-Content "$dir/clock-unreaped.json" -Raw | ConvertFrom-Json).Pid -ne 42) {
+                throw "Lost clock identity at $step"
+            }
+        } finally { $temp.Delete($true) }
+    }
+}
+'2/2 unconfirmed clock workers retained and stopped dispatch'
