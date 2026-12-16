@@ -16,13 +16,13 @@ import me.trinitrix.mirax.session.FrozenAvcOffer
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.session.WfdAdvertiseCommand
-import me.trinitrix.mirax.wfd.rtsp.MpegTsDepacketizer
 import me.trinitrix.mirax.wfd.rtsp.RtcpChannel
 import me.trinitrix.mirax.wfd.rtsp.RtspMessageBuffer
 import me.trinitrix.mirax.wfd.rtsp.RtspFailure
 import me.trinitrix.mirax.wfd.rtsp.RtspSinkSession
 import me.trinitrix.mirax.wfd.rtsp.terminalFailureToForward
 import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
+import me.trinitrix.mirax.wfd.rtsp.WfdRtpReader
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -793,7 +793,6 @@ object SinkConnectionController {
             )
         }
         val session = RtspSinkSession(capabilities)
-        val demux = MpegTsDepacketizer()
         val buffer = RtspMessageBuffer()
         val chunk = ByteArray(8192)
         val connectedAt = SystemClock.elapsedRealtime()
@@ -915,7 +914,7 @@ object SinkConnectionController {
                         }
                     }
                     if (session.state == "PLAYING" && !reachedPlay) {
-                        if (selected == null || !admitPlayback(currentState, demux, selected)) {
+                        if (selected == null || !admitPlayback(currentState, selected)) {
                             noteWarn(runToken, "PLAY rejected locally: missing mode or media route")
                             break@loop
                         }
@@ -1040,7 +1039,7 @@ object SinkConnectionController {
     }
 
     /** Bind on the pump, then let main claim the route before reporting a successful PLAY. */
-    private fun admitPlayback(state: PlayState, demux: MpegTsDepacketizer, mode: VideoMode): Boolean {
+    private fun admitPlayback(state: PlayState, mode: VideoMode): Boolean {
         val token = state.runToken
         val port = state.session.rtpPort()
         val socket = DatagramSocket(null)
@@ -1068,7 +1067,7 @@ object SinkConnectionController {
                         if (!ownsClient(state)) return@admitPlay false
                         rtpSocket = socket
                         audioPlayer.start()
-                        startRtpReader(socket, demux, state, rtcp)
+                        startRtpReader(socket, mode, state, rtcp)
                         startHardwareCursor(token)
                         ownsClient(state) && rtpSocket === socket && !socket.isClosed
                     }
@@ -1099,62 +1098,111 @@ object SinkConnectionController {
         }
     }
 
+    /** The bound socket and reader share one PLAY. Only the receive thread advances its deadlines. */
     private fun startRtpReader(
         socket: DatagramSocket,
-        demux: MpegTsDepacketizer,
+        mode: VideoMode,
         state: PlayState,
         rtcp: RtcpChannel?,
     ) {
         val runToken = state.runToken
-        fun ownsMedia(): Boolean = rtpSocket === socket && !socket.isClosed && ownsClient(state)
-        Thread({
-            val buf = ByteArray(64 * 1024)
-            var packets = 0L
-            var lastRtpElapsed = 0L
-            var lastRtpGapLogMs = 0L
-            var auSinceGap = 0
-            while (ownsMedia()) {
-                try {
-                    val packet = DatagramPacket(buf, buf.size)
-                    socket.receive(packet)
-                    val arrivalNanos = SystemClock.elapsedRealtimeNanos()
-                    if (!ownsMedia()) break
-                    rtcp?.onRtp(packet.data, packet.length, packet.address, arrivalNanos)
+        fun ownsMedia(): Boolean = playState.get() === state && rtpSocket === socket &&
+            !socket.isClosed && ownsClient(state)
+        var lastRtpElapsed = 0L
+        var lastRtpGapLogMs = 0L
+        var auSinceGap = 0
+        var videoEvictions = 0L
+        var audioEvictions = 0L
+        val reader = WfdRtpReader(
+            videoRefreshHz = mode.refreshHz,
+            activeVideoRefreshHz = { decoder.inputFps },
+            latestFeedback = { rtcp?.stats?.latestFeedback },
+            onArrival = { data, length, from, arrivalNanos ->
+                if (ownsMedia()) {
+                    rtcp?.onRtp(data, length, from, arrivalNanos)
                     val now = arrivalNanos / 1_000_000L
-                    if (++packets == 1L) {
-                        note(runToken, "first RTP packet from ${packet.address}")
-                    } else {
-                        val gap = now - lastRtpElapsed
-                        if (gap >= 80L) {
-                            val up = SystemClock.uptimeMillis()
-                            if (up - lastRtpGapLogMs >= 200L) {
-                                lastRtpGapLogMs = up
-                                val detail = "RTP gap_ms=$gap au_since=$auSinceGap from=${packet.address}"
-                                postRunEffect(state) { if (ownsMedia()) Log.w(TAG, detail) }
-                                auSinceGap = 0
-                            }
-                        }
+                    val gap = now - lastRtpElapsed
+                    if (lastRtpElapsed == 0L) {
+                        note(runToken, "first RTP packet from $from")
+                    } else if (gap >= 80L && now - lastRtpGapLogMs >= 200L) {
+                        lastRtpGapLogMs = now
+                        val detail = "RTP gap_ms=$gap au_since=$auSinceGap from=$from"
+                        postRunEffect(state) { if (ownsMedia()) Log.w(TAG, detail) }
+                        auSinceGap = 0
                     }
                     lastRtpElapsed = now
-                    demux.pushRtp(packet.data, packet.length)
-                    while (true) {
-                        val au = demux.poll() ?: break
+                }
+            },
+            onVideo = { sample ->
+                synchronized(decoder) {
+                    if (ownsMedia()) {
                         auSinceGap++
-                        synchronized(decoder) {
-                            if (ownsMedia()) decoder.submitAccessUnit(au)
+                        decoder.submitAccessUnit(sample.bytes)
+                    }
+                }
+            },
+            onAudio = { sample ->
+                synchronized(audioPlayer) {
+                    if (ownsMedia()) audioPlayer.submit(sample.bytes)
+                }
+            },
+            onEvent = { event ->
+                if (event == WfdRtpReader.Event.VIDEO_EVICTED) videoEvictions++
+                if (event == WfdRtpReader.Event.AUDIO_EVICTED) audioEvictions++
+                if (event == WfdRtpReader.Event.SOURCE_CHANGED) {
+                    synchronized(decoder) {
+                        if (ownsMedia()) {
+                            decoder.reset()
+                            decoder.setFormat(mode.width, mode.height, mode.refreshHz)
                         }
                     }
-                    while (true) {
-                        val pcm = demux.pollAudio() ?: break
-                        synchronized(audioPlayer) {
-                            if (ownsMedia()) audioPlayer.submit(pcm)
-                        }
+                    synchronized(audioPlayer) {
+                        if (ownsMedia()) audioPlayer.start()
                     }
-                } catch (err: Exception) {
+                } else if (event != WfdRtpReader.Event.AUDIO_DAMAGE && event != WfdRtpReader.Event.AUDIO_EVICTED &&
+                    ownsMedia()
+                ) {
+                    state.requestedIdr.incrementAndGet()
+                }
+            },
+        )
+        Thread({
+            val buf = ByteArray(64 * 1024)
+            val packet = DatagramPacket(buf, buf.size)
+            var timeoutMs = 0
+            try {
+                while (ownsMedia()) {
+                    val deadline = reader.nextDeadlineNanos()
+                    val remaining = if (deadline == null) 0L else deadline - SystemClock.elapsedRealtimeNanos()
+                    if (deadline != null && remaining <= 0) {
+                        reader.onIdle(SystemClock.elapsedRealtimeNanos())
+                        continue
+                    }
+                    // A zero socket timeout means no pending work, not an immediate wake.
+                    val waitMs = ((remaining + 999_999L) / 1_000_000L).toInt()
+                    if (waitMs != timeoutMs) {
+                        socket.soTimeout = waitMs
+                        timeoutMs = waitMs
+                    }
+                    packet.length = buf.size
+                    try {
+                        socket.receive(packet)
+                    } catch (_: SocketTimeoutException) {
+                        if (ownsMedia()) reader.onIdle(SystemClock.elapsedRealtimeNanos())
+                        continue
+                    }
+                    val arrivalNanos = SystemClock.elapsedRealtimeNanos()
                     if (!ownsMedia()) break
+                    reader.receive(buf, packet.length, packet.address, arrivalNanos)
+                }
+            } catch (err: Exception) {
+                if (ownsMedia()) {
                     noteWarn(runToken, "RTP reader failed", err)
                     closeQuietly(state.socket)
-                    break
+                }
+            } finally {
+                if (videoEvictions != 0L || audioEvictions != 0L) {
+                    Log.w(TAG, "Playout evictions video=$videoEvictions audio=$audioEvictions")
                 }
             }
         }, "mirax-rtp").also {
