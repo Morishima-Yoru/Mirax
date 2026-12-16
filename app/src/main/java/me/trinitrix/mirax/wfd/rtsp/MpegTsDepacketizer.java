@@ -20,6 +20,11 @@ public final class MpegTsDepacketizer {
         void onCompleteAvc(int epoch, byte[] accessUnit);
     }
 
+    static final int MAX_AVC_OBSERVATION_BYTES = 262_144;
+    private static final int MAX_PES_HEADER_STUFFING_BYTES = 32;
+    private static final int INVALID_PES_HEADER = -1;
+    private static final int NO_WITNESS_STREAM_ID = -1;
+
     private int videoPid = -1;
     private int audioPid = -1;
     private int pmtPid = -1;
@@ -112,6 +117,12 @@ public final class MpegTsDepacketizer {
         return audioUnits.poll();
     }
 
+    /**
+     * Processes one TS packet in the received RTP payload.
+     *
+     * @param packet RTP datagram bytes
+     * @param offset start of the TS packet in the datagram
+     */
     private void pushTs(byte[] packet, int offset) {
         if ((packet[offset] & 0xFF) != 0x47) {
             rejectObservedPacket();
@@ -168,30 +179,32 @@ public final class MpegTsDepacketizer {
             return;
         }
         if (pusi) {
-            finishPes();
-            if (payload + 6 > packetEnd) {
-                return;
-            }
-            if ((packet[payload] & 0xFF) != 0 || (packet[payload + 1] & 0xFF) != 0
-                    || (packet[payload + 2] & 0xFF) != 1) {
+            if (payload + 9 > packetEnd || packet[payload] != 0 || packet[payload + 1] != 0
+                    || packet[payload + 2] != 1) {
+                finishPes(NO_WITNESS_STREAM_ID);
                 return;
             }
             int pesLen = readUnsignedShort(packet, payload + 4);
             int headerStart = payload + 6;
-            if (headerStart + 3 > packetEnd) {
-                return;
-            }
             int headerLen = packet[headerStart + 2] & 0xFF;
             int data = headerStart + 3 + headerLen;
+            int declaredPayloadBytes = pesLen - 3 - headerLen;
+            int stuffingBytes = INVALID_PES_HEADER;
+            if (attributable && pid == observation.avcPid && data <= packetEnd
+                    && (pesLen == 0 || (declaredPayloadBytes > 0 && declaredPayloadBytes >= packetEnd - data))) {
+                stuffingBytes = videoPesHeaderStuffingBytes(packet, headerStart, data);
+            }
+            boolean intactHeader = stuffingBytes != INVALID_PES_HEADER;
+            // Apply the stuffing limit to unbounded attribution without changing bounded observation.
+            int witnessStreamId = intactHeader && stuffingBytes <= MAX_PES_HEADER_STUFFING_BYTES
+                    ? packet[payload + 3] & 0xFF : NO_WITNESS_STREAM_ID;
+            finishPes(witnessStreamId);
             pes.reset();
             pesOpen = true;
-            pesNeed = pesLen == 0 ? 0 : pesLen - 3 - headerLen;
-            if (pesNeed < 0) {
-                pesNeed = 0;
-            }
-            if (attributable && pid == observation.avcPid && pesNeed > 0 && data <= packetEnd
-                    && intactVideoPesHeader(packet, headerStart, data)) {
-                observation.pesEpoch = observation.epoch;
+            pesNeed = Math.max(declaredPayloadBytes, 0);
+            if (avc != null && intactHeader && (pesLen != 0 || witnessStreamId != NO_WITNESS_STREAM_ID)) {
+                avc.pesEpoch = avc.epoch;
+                avc.pesStreamId = witnessStreamId;
             }
             appendPes(packet, data, packetEnd);
             return;
@@ -201,10 +214,17 @@ public final class MpegTsDepacketizer {
         }
     }
 
+    /**
+     * Appends video payload bytes and finishes a bounded PES once its declared payload is present.
+     *
+     * @param packet RTP datagram bytes
+     * @param from start of the video payload to append
+     * @param to exclusive end of the TS packet
+     */
     private void appendPes(byte[] packet, int from, int to) {
         if (from >= to) {
             if (pesNeed > 0 && pes.size() >= pesNeed) {
-                finishPes();
+                finishPes(NO_WITNESS_STREAM_ID);
             }
             return;
         }
@@ -212,7 +232,7 @@ public final class MpegTsDepacketizer {
         if (pesNeed > 0) {
             int remain = pesNeed - pes.size();
             if (remain <= 0) {
-                finishPes();
+                finishPes(NO_WITNESS_STREAM_ID);
                 return;
             }
             if (take > remain) {
@@ -225,11 +245,16 @@ public final class MpegTsDepacketizer {
         }
         pes.write(packet, from, take);
         if (pesNeed > 0 && pes.size() >= pesNeed) {
-            finishPes();
+            finishPes(NO_WITNESS_STREAM_ID);
         }
     }
 
-    private void finishPes() {
+    /**
+     * Queues the open video PES for playback and reports it only if attributable and complete.
+     *
+     * @param nextStreamId stream ID of a qualifying next header, or {@link #NO_WITNESS_STREAM_ID} if none
+     */
+    private void finishPes(int nextStreamId) {
         if (!pesOpen) {
             return;
         }
@@ -244,7 +269,10 @@ public final class MpegTsDepacketizer {
         if (avc != null) {
             int epoch = avc.pesEpoch;
             avc.pesEpoch = 0;
-            if (epoch > 0 && au.length == expected) {
+            boolean complete = expected > 0 ? au.length == expected
+                    : nextStreamId != NO_WITNESS_STREAM_ID && nextStreamId == avc.pesStreamId
+                            && au.length >= 65_536 && au.length <= MAX_AVC_OBSERVATION_BYTES;
+            if (epoch > 0 && complete) {
                 try {
                     avc.observer.onCompleteAvc(epoch, au);
                 } catch (Exception ignored) {
@@ -409,19 +437,29 @@ public final class MpegTsDepacketizer {
         return pos <= end && isStuffing(packet, pos, end);
     }
 
-    private static boolean intactVideoPesHeader(byte[] packet, int header, int data) {
+    /**
+     * Validates the supported video PES header and counts its stuffing separately from timestamps.
+     *
+     * @param packet RTP bytes containing the PES header
+     * @param header offset of the PES flags after the packet length field
+     * @param data start of the media payload, already checked against the TS packet end
+     * @return stuffing byte count, or {@link #INVALID_PES_HEADER} on validation failure
+     */
+    private static int videoPesHeaderStuffingBytes(byte[] packet, int header, int data) {
         int flags = packet[header + 1] & 0xFF;
         int ptsDts = flags >> 6;
         int timestamps = header + 3;
         int timestampBytes = ptsDts == 3 ? 10 : (ptsDts == 2 ? 5 : 0);
+        int stuffingStart = timestamps + timestampBytes;
         // shortcut: Only PTS/DTS optional fields are attributed; extend if a source needs others.
         if ((packet[header - 3] & 0xF0) != 0xE0 || (packet[header] & 0xF0) != 0x80
-                || (flags & 0x3F) != 0 || ptsDts == 1 || timestamps + timestampBytes > data) {
-            return false;
+                || (flags & 0x3F) != 0 || ptsDts == 1 || stuffingStart > data) {
+            return INVALID_PES_HEADER;
         }
-        return (ptsDts == 0 || intactTimestamp(packet, timestamps, ptsDts))
+        boolean intact = (ptsDts == 0 || intactTimestamp(packet, timestamps, ptsDts))
                 && (ptsDts != 3 || intactTimestamp(packet, timestamps + 5, 1))
-                && isStuffing(packet, timestamps + timestampBytes, data);
+                && isStuffing(packet, stuffingStart, data);
+        return intact ? data - stuffingStart : INVALID_PES_HEADER;
     }
 
     private static boolean intactTimestamp(byte[] packet, int start, int prefix) {
@@ -490,6 +528,7 @@ public final class MpegTsDepacketizer {
         int pmtCrc;
         int videoCounter = -1;
         int pesEpoch;
+        int pesStreamId;
 
         AvcObservation(AvcObserver observer) {
             this.observer = observer;

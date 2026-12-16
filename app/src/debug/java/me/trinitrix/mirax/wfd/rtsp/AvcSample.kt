@@ -52,7 +52,7 @@ internal data class AvcSample(
          * @return The observed sample, or null when no sample can be attributed.
          */
         fun parse(accessUnit: ByteArray): AvcSample? {
-            if (accessUnit.size > 0xffff) return null // A bounded PES has a 16-bit length.
+            if (accessUnit.size > MpegTsDepacketizer.MAX_AVC_OBSERVATION_BYTES) return null
             return try {
                 val spsById = mutableMapOf<Int, Pair<SpsSize, BitReader>?>()
                 val ppsById = mutableMapOf<Int, Pair<Int, BitReader>?>()
