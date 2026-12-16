@@ -187,9 +187,9 @@ class WfdProtocolTest {
         }
     }
 
-    /** Verifies high custom Hz does not remove the existing interactive 30 Hz preference. */
+    /** Verifies the explicit high refresh drives EDID even when an interactive alternate is offered. */
     @Test
-    fun interactiveHighRefreshOffer_retains30HzEdidPreference() {
+    fun interactiveHighRefreshOffer_usesExplicitEdidPreference() {
         val modes = setOf(VideoMode(1280, 720, 120), VideoMode(1280, 720, 240))
         val session = RtspSinkSession(WfdCapabilityTable(modes, modes.first(), "Mirax", touchEnabled = true))
         val response = session.handle(
@@ -199,8 +199,8 @@ class WfdProtocolTest {
         assertThat(response).contains("microsoft_custom_video_formats: 0500 02D0 0078, 0500 02D0 00F0\r\n")
         val edid = response.lineSequence().first { it.startsWith("wfd_display_edid:") }
             .substringAfter("0001 ").trim().chunked(2).map { it.toInt(16) }
-        // 1440 x 772 total timing at 30 Hz rounds to a 3335 x 10 kHz pixel clock.
-        assertThat(edid[54] or (edid[55] shl 8)).isEqualTo(3335)
+        // 1440 x 772 total timing at the explicit 120 Hz rounds to 13340 x 10 kHz.
+        assertThat(edid[54] or (edid[55] shl 8)).isEqualTo(13340)
     }
 
     /** Verifies the Fold custom offer retains its calibrated low-latency alternative. */
@@ -218,7 +218,8 @@ class WfdProtocolTest {
         assertThat(response).contains("0880 0714 001E")
         val edid = response.lineSequence().first { it.startsWith("wfd_display_edid:") }
             .substringAfter("0001 ").trim().chunked(2).map { it.toInt(16) }
-        assertThat(edid[54] or (edid[55] shl 8)).isEqualTo(13063)
+        // The 30 Hz fallback remains selectable; the explicit 60 Hz drives EDID.
+        assertThat(edid[54] or (edid[55] shl 8)).isEqualTo(26126)
     }
 
     /** Verifies a valid Microsoft M4 selection outranks standard formats in either order. */

@@ -53,6 +53,8 @@ class MiraxSession(
     /** Invalidates pending display calibration when the user edits the preferred mode. */
     internal var preferredModeGeneration: Long = 0L
         private set
+    // Keep the automatic instance distinct from a manual commit of the same geometry.
+    private var provisionedPreferredMode: VideoMode? = null
     private var miraxDisplayId: Int = 0
     private var pictureRotationDegrees: Int = 0
     private var overlayGranted: Boolean = false
@@ -179,6 +181,7 @@ class MiraxSession(
                 endConnectionState(emitDrop = false)
             }
             is SessionAction.BeginConnectionRun -> {
+                if (activeConnection.frozenOffer != null) activeConnection = ActiveConnectionState()
                 sourceDeviceName = action.sourceDeviceName?.trim()?.ifEmpty { null }
                 activeConnection.onPrePlayProgress(caps.resolveNextAdvertisementModes())
                 diagnostics.beginRun(action.remoteHost, configurationBackup())
@@ -549,18 +552,12 @@ class MiraxSession(
         } else {
             null
         }
-        val finalOfferedModes = if (caps.autoAddWmSizeOnConnect && injectedMode != null) {
-            savedModes + injectedMode
-        } else {
-            savedModes
-        }
-        val preferredMode = injectedMode ?: caps.customModes.firstOrNull() ?: caps.preferredMode
-        activeConnection.freezeOffer(
-            offeredModes = finalOfferedModes,
-            preferredMode = preferredMode,
-            touchEnabled = display.touchEnabled,
-            rotationDegrees = pictureRotationDegrees,
-        )
+        val offeredModes = savedModes + listOfNotNull(injectedMode)
+        val savedPreference = caps.preferredMode
+        val explicitPreference = savedPreference?.takeUnless { it === provisionedPreferredMode }
+        val preferredMode = (listOfNotNull(explicitPreference, injectedMode) + caps.customModes +
+            listOfNotNull(savedPreference)).firstOrNull { it in offeredModes && FrozenAvcOffer.isOfferable(it) }
+        activeConnection.freezeOffer(offeredModes, preferredMode, display.touchEnabled)
     }
 
     private fun modeFromWmSize(reading: WmSizeReading?, touchEnabled: Boolean, pictureRotationDegrees: Int): VideoMode? {
@@ -596,6 +593,7 @@ class MiraxSession(
     private fun applyProvisioningWmSize(reading: WmSizeReading) {
         if (resolveOwner(privilege) == WfdOwner.NONE) return
         if (caps.applyProvisioningWmSize(reading, pictureRotationDegrees)) {
+            provisionedPreferredMode = caps.preferredMode
             pendingEffects = pendingEffects.filterNot {
                 it is SessionEffect.ReadPlainWmSizeForProvisioning
             }

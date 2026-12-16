@@ -1,8 +1,8 @@
 package me.trinitrix.mirax.wfd.rtsp
 
-import android.util.Log
+import me.trinitrix.mirax.session.FrozenAvcOffer
 import me.trinitrix.mirax.session.MicrosoftVideoModes
-import me.trinitrix.mirax.session.PreferredModeCorrection
+import me.trinitrix.mirax.session.StandardVideoModes
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
 
@@ -18,34 +18,9 @@ class WfdCapabilityTable(
     preferred: VideoMode?,
     private val friendlyName: String,
     private val touchEnabled: Boolean = false,
-    private val maxBitrateBps: Long = 40_000_000L,
+    maxBitrateBps: Long = StandardVideoModes.BITRATE_CAP_BPS,
 ) {
-    private val modes = (modes + if (touchEnabled) modes.map(::remappedInteractiveRefresh) else emptyList())
-        .filter { !MicrosoftVideoModes.contains(it) || it in MicrosoftVideoModes.catalog() }
-        .toSet()
-    private val preferred = if (touchEnabled) preferred?.let(::remappedInteractiveRefresh) else preferred
-
-    /**
-     * Preserves size while preparing the existing low-latency refresh alternative.
-     *
-     * @param mode settings-owned mode to prepare
-     * @return the original mode or a Level 5.1 compliant interactive alternative
-     */
-    private fun remappedInteractiveRefresh(mode: VideoMode): VideoMode {
-        val remapped = if (mode.refreshHz <= INTERACTIVE_MAX_FPS) {
-            mode
-        } else {
-            VideoMode(mode.width, mode.height, INTERACTIVE_MAX_FPS)
-        }
-        // Fixed Microsoft bits must never add an unchecked sibling refresh.
-        if (MicrosoftVideoModes.contains(mode) || MicrosoftVideoModes.contains(remapped)) return mode
-        // Do not turn a standard fallback into an unrequested custom/EDID preference.
-        if (WfdVideoFormatCodec.isStandardMode(mode) && !WfdVideoFormatCodec.isStandardMode(remapped)) return mode
-        return PreferredModeCorrection.correct(remapped.width, remapped.height, remapped.refreshHz) ?: run {
-            Log.w("WfdCapabilityTable", "interactive remap ${mode.format()} exceeds Level 5.1, keeping original")
-            mode
-        }
-    }
+    private val offer = FrozenAvcOffer.prepare(modes, preferred, touchEnabled)
 
     /**
      * Interactive (UIBC) sessions: M3 should prefer low-latency encode and always
@@ -54,35 +29,36 @@ class WfdCapabilityTable(
     val interactiveHints: Boolean
         get() = touchEnabled
 
-    /**
-     * Validates a Microsoft selection against this connection's offer.
-     *
-     * @param value M4 bitmap value
-     * @return the supported offered mode, or null when the source did not select one
-     */
-    fun microsoftModeFor(value: String): VideoMode? =
-        MicrosoftVideoModes.decodeSelection(value)?.takeIf { it in modes }
+    /** Advertised encoder ceiling, not a measured or guaranteed throughput. */
+    val advertisedMaxBitrateBps: Long = if (touchEnabled) {
+        maxBitrateBps.coerceIn(INTERACTIVE_BITRATE_FLOOR_BPS, StandardVideoModes.BITRATE_CAP_BPS)
+    } else {
+        maxBitrateBps.coerceAtLeast(1L)
+    }
+
+    /** Checks M4 against the same modes used by [valueFor]. */
+    internal fun selectVideoMode(fields: List<Pair<String, String>>): VideoMode? =
+        WfdVideoFormatCodec.selectM4(fields, offer)
 
     fun valueFor(name: String): String {
         return when (name) {
-            "wfd_video_formats" -> WfdVideoFormatCodec.wfdVideoFormats(modes, preferred)
-            "wfdx_video_formats", "wfd2_video_formats" ->
-                WfdVideoFormatCodec.wfdxVideoFormats(modes, preferred)
-            "microsoft_custom_video_formats" -> WfdVideoFormatCodec.encodeCustomFormats(modes)
-            "microsoft_video_formats" -> MicrosoftVideoModes.encode(modes)
+            "wfd_video_formats" -> WfdVideoFormatCodec.wfdVideoFormats(offer, offer.preferredMode)
+            "wfdx_video_formats" -> WfdVideoFormatCodec.wfdxVideoFormats(offer, offer.preferredMode)
+            "wfd2_video_formats" -> WfdVideoFormatCodec.wfd2VideoFormats(offer)
+            "microsoft_custom_video_formats" -> WfdVideoFormatCodec.encodeCustomFormats(offer)
+            "microsoft_video_formats" -> MicrosoftVideoModes.encode(offer)
             "wfd_audio_codecs", "wfd2_audio_codecs" -> WfdVideoFormatCodec.audioCodecs()
             "wfd_client_rtp_ports" -> WfdVideoFormatCodec.clientRtpPorts()
             "wfd_display_edid" -> {
-                val edidMode = preferred?.takeIf { it in modes }
-                    ?: modes.firstOrNull { WfdVideoFormatCodec.isCustomMode(it) }
-                    ?: modes.maxByOrNull { it.width.toLong() * it.height }
-                    ?: VideoMode(1920, 1080, 60)
+                val edidMode = offer.preferredMode
+                    ?: offer.firstOrNull { WfdVideoFormatCodec.isCustomMode(it) }
+                    ?: offer.maxByOrNull { it.width.toLong() * it.height }
+                    ?: return "none"
                 WfdEdid.parameterValue(edidMode, friendlyName.take(13).ifEmpty { "Mirax" })
             }
             "wfd_connector_type" -> "07"
             "wfd_uibc_capability" -> if (touchEnabled) UIBC_HIDC else "none"
             "wfd_idr_request_capability" -> "1"
-            "microsoft_format_change_capability",
             "microsoft_diagnostics_capability",
             "microsoft_rtcp_capability",
             -> "supported"
@@ -92,7 +68,7 @@ class WfdCapabilityTable(
             // fight after PLAY. Resolution stays Settings-owned.
             "microsoft_latency_management_capability" ->
                 if (touchEnabled) "none" else "supported"
-            "microsoft_max_bitrate" -> maxBitrateBps.coerceAtLeast(1L).toString()
+            "microsoft_max_bitrate" -> advertisedMaxBitrateBps.toString()
             "microsoft_audio_mute" -> "supported"
             // MS-WDHCE: "none" or "xor-support x-max y-max port" — not the bare token "supported".
             "microsoft_cursor" ->
@@ -110,6 +86,7 @@ class WfdCapabilityTable(
             "wfd_content_protection",
             "wfd_3d_video_formats",
             "wfd_presentation_URL",
+            "microsoft_format_change_capability",
             "microsoft_color_space_conversion",
             "microsoft_multiscreen_projection",
             "wfd2_rotation_capability",
@@ -120,7 +97,7 @@ class WfdCapabilityTable(
     }
 
     companion object {
-        private const val INTERACTIVE_MAX_FPS = 30
+        private const val INTERACTIVE_BITRATE_FLOOR_BPS = 12_000_000L
 
         /**
          * When true, advertise [MS-WDHCE] hardware cursor so Windows stops burning

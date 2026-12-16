@@ -12,6 +12,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.SessionHost
+import me.trinitrix.mirax.session.FrozenAvcOffer
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.session.WfdAdvertiseCommand
@@ -56,14 +57,6 @@ object SinkConnectionController {
     // Short so RTSP keepalives / IDR flushes are not stuck behind a full second.
     private const val READ_TIMEOUT_MS = 50
     private const val POKE_AFTER_MS = 2_000L
-    /**
-     * Interactive sessions need enough microsoft_max_bitrate that Windows keeps
-     * encoding during motion. A user floor of 1 Mbps made the source go sparse
-     * (few frames/sec) even when UIBC was active; 8 Mbps still measured ~2 Mbps
-     * on device, so the interactive floor/cap sit higher.
-     */
-    private const val INTERACTIVE_BITRATE_FLOOR_BPS = 12_000_000L
-    private const val INTERACTIVE_BITRATE_CAP_BPS = 20_000_000L
     /**
      * Gap since the previous UIBC input before a touch may request one IDR.
      * Idle-only: mid-gesture IDR was ~500ms Windows RTT and caused cursor drift
@@ -789,29 +782,17 @@ object SinkConnectionController {
             closeQuietly(socket)
             return ServeResult(false, null, null)
         }
-        val advertiseBitrate = if (offer.touchEnabled) {
-            maxOf(offer.maxVideoBitrateBps, INTERACTIVE_BITRATE_FLOOR_BPS)
-                .coerceAtMost(INTERACTIVE_BITRATE_CAP_BPS)
-        } else {
-            offer.maxVideoBitrateBps
-        }
+        val capabilities = WfdCapabilityTable(
+            offer.modes, offer.preferred, offer.broadcastName, offer.touchEnabled, offer.maxVideoBitrateBps,
+        )
         if (offer.touchEnabled) {
             note(
                 runToken,
-                "interactive offer bitrate=${advertiseBitrate / 1_000}kbps " +
-                    "microsoft_max_bitrate=$advertiseBitrate " +
+                "interactive offer microsoft_max_bitrate=${capabilities.advertisedMaxBitrateBps} " +
                     "preferred=${offer.preferred?.format() ?: "none"} modes=${offer.modes.size}",
             )
         }
-        val session = RtspSinkSession(
-            WfdCapabilityTable(
-                offer.modes,
-                offer.preferred,
-                offer.broadcastName,
-                offer.touchEnabled,
-                advertiseBitrate,
-            ),
-        )
+        val session = RtspSinkSession(capabilities)
         val demux = MpegTsDepacketizer()
         val buffer = RtspMessageBuffer()
         val chunk = ByteArray(8192)
@@ -1398,13 +1379,14 @@ object SinkConnectionController {
                                 WfdOwnerBridge.isCurrentGroupOwner(observation)
                         },
                     ) ?: return@post
+                    val frozen = snap.connectionOfferModes as? FrozenAvcOffer ?: return@post
                     if (!request.isActive() || !isCurrentRun(runToken) ||
                         !eventArbiter.offerFrozen(runToken, snap.touchEnabled)
                     ) return@post
                     request.complete(
                         ConnectionOffer(
-                            modes = snap.connectionOfferModes ?: fallback.modes,
-                            preferred = snap.connectionPreferredMode,
+                            modes = frozen,
+                            preferred = frozen.preferredMode,
                             broadcastName = snap.effectiveBroadcastName.ifEmpty { fallback.broadcastName },
                             touchEnabled = snap.touchEnabled,
                             maxVideoBitrateBps = snap.maxVideoBitrateBps,

@@ -2,6 +2,8 @@ package me.trinitrix.mirax.session
 
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.data.history.TestConnectionHistory
+import me.trinitrix.mirax.wfd.rtsp.RtspSinkSession
+import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
 import org.junit.Before
 import org.junit.Test
 
@@ -12,9 +14,8 @@ import org.junit.Test
  * actions, picture rotation, and connection events; assert phase, WFD owner,
  * tile/widget state, next advertisement set, preferred mode (including
  * visible-picture axes), selected mode, picture scale, the WFD advertise
- * command, Back panel dismissal, and bottom-handle outputs. RTSP encode/decode stays
- * behind this seam and is not asserted here. The picture activity is not a
- * second seam. Placement rectangles are covered by [PicturePlacementTest].
+ * command, Back panel dismissal, and bottom-handle outputs. The frozen offer is
+ * also exercised through its RTSP consumer. Placement is covered by [PicturePlacementTest].
  */
 class MiraxSessionTest {
     @Before
@@ -949,6 +950,67 @@ class MiraxSessionTest {
         session.handle(SessionAction.FreezeConnectionOffer(reading))
         assertThat(session.snapshot().connectionOfferModes).containsExactly(selected, sibling)
         assertThat(session.snapshot().connectionPreferredMode).isEqualTo(sibling)
+    }
+
+    @Test
+    fun frozenConnectionOfferMatchesM3AndCannotBeWidenedByM4OrSettings() {
+        val preferred = VideoMode(2176, 1812, 60)
+        val fallback = VideoMode(2176, 1812, 30)
+        val injected = VideoMode(720, 1280, 30)
+        val standard = VideoMode(640, 480, 60)
+        val microsoft = VideoMode(2160, 1440, 60)
+        val uncheckedSibling = VideoMode(2160, 1440, 30)
+        val session = sessionWithBroadcast(SessionSettings(
+            advertisingEnabled = true,
+            preferredMode = preferred,
+            checkedStandardModes = setOf(standard, microsoft),
+            touchEnabled = true,
+        ))
+        session.handle(SessionAction.BeginConnectionRun("192.0.2.1"))
+        session.handle(SessionAction.FreezeConnectionOffer(WmSizeReading(720, 1280)))
+
+        val frozen = session.snapshot()
+        assertThat(frozen.connectionPreferredMode).isEqualTo(preferred)
+        assertThat(frozen.selectedMode).isNull()
+        val expectedOffer = setOf(preferred, fallback, injected, standard, microsoft)
+        assertThat(frozen.connectionOfferModes).containsExactlyElementsIn(expectedOffer)
+        assertThat(frozen.nextAdvertisementModes).containsNoneOf(fallback, injected, uncheckedSibling)
+        val rtsp = RtspSinkSession(WfdCapabilityTable(
+            requireNotNull(frozen.connectionOfferModes), frozen.connectionPreferredMode, "Mirax", frozen.touchEnabled,
+            frozen.maxVideoBitrateBps,
+        ))
+        val reply = rtsp.handle(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\n\r\n" +
+                "wfd_video_formats\r\nmicrosoft_video_formats\r\nmicrosoft_custom_video_formats\r\n",
+        ).single()
+        assertThat(reply).contains("microsoft_custom_video_formats: 0880 0714 003C, 02D0 0500 001E, 0880 0714 001E\r\n")
+        assertThat(reply).contains("microsoft_video_formats: 000000000010\r\n")
+        rtsp.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
+                "microsoft_custom_video_formats: 0880 0714 001E\r\n",
+        )
+        assertThat(rtsp.selectedMode).isEqualTo(fallback)
+        session.handle(SessionAction.SourceSelectedMode(requireNotNull(rtsp.selectedMode)))
+
+        session.handle(SessionAction.SetStandardModeChecked(uncheckedSibling, checked = true))
+        session.handle(SessionAction.FreezeConnectionOffer(null))
+        rtsp.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n\r\n" +
+                "microsoft_video_formats: 000000000008\r\n",
+        )
+        assertThat(rtsp.selectedMode).isEqualTo(fallback)
+        session.handle(SessionAction.SourceSelectedMode(uncheckedSibling))
+        session.handle(SessionAction.EnteredPlay)
+        val active = session.snapshot()
+        assertThat(active.selectedMode).isEqualTo(fallback)
+        assertThat(active.connectionOfferModes).containsExactlyElementsIn(expectedOffer)
+        assertThat(active.nextAdvertisementModes).contains(uncheckedSibling)
+
+        session.handle(SessionAction.BeginConnectionRun("192.0.2.2"))
+        session.handle(SessionAction.FreezeConnectionOffer(null))
+        assertThat(session.snapshot().connectionOfferModes).contains(uncheckedSibling)
+        assertThat(session.snapshot().connectionOfferModes).doesNotContain(injected)
+        assertThat(session.snapshot().selectedMode).isNull()
     }
 
     /** Verifies setting changes preserve the frozen offer and active source selection. */
@@ -2048,6 +2110,26 @@ class MiraxSessionTest {
         assertThat(snap.preferredMode).isNull()
         assertThat(snap.customModes).isEmpty()
         assertThat(snap.nextAdvertisementModes).doesNotContain(VideoMode(720, 1280, 30))
+    }
+
+    @Test
+    fun provisioningDoesNotOverrideInteractiveWmPreferenceUntilExplicitCommit() {
+        val session = sessionWithBroadcast()
+        val reading = WmSizeReading(720, 1280)
+        val provisioned = VideoMode(720, 1280, 60)
+        val interactive = VideoMode(720, 1280, 30)
+        session.handle(SessionAction.ApplyProvisioningWmSize(reading))
+        assertThat(session.snapshot().preferredMode).isEqualTo(provisioned)
+
+        session.handle(SessionAction.FreezeConnectionOffer(reading))
+        assertThat(session.snapshot().connectionPreferredMode).isEqualTo(interactive)
+        assertThat(session.snapshot().connectionOfferModes).containsAtLeast(provisioned, interactive)
+
+        session.handle(SessionAction.ConnectionEnded)
+        session.handle(SessionAction.CommitPreferredModeText("720×1280@60"))
+        session.handle(SessionAction.FreezeConnectionOffer(reading))
+        assertThat(session.snapshot().connectionPreferredMode).isEqualTo(provisioned)
+        assertThat(session.snapshot().connectionOfferModes).containsAtLeast(provisioned, interactive)
     }
 
     @Test

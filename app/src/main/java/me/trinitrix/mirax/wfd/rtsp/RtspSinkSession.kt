@@ -76,6 +76,8 @@ class RtspSinkSession(
     private var deferredTrigger: String? = null
     private var presentationUrl: String = ""
     private var sessionId: String = ""
+    private var playAccepted = false
+
     /**
      * Immutable terminal failure evidence once the session reaches `ERROR`.
      *
@@ -182,7 +184,7 @@ var uibcPort: Int = -1
                 out.add(response(cseq, "", ""))
                 when {
                     trigger !in OUTGOING_TRIGGERS -> {
-                        if (state != "PLAYING" && formatChosen) state = "CONFIGURED"
+                        if (!playAccepted && formatChosen) state = "CONFIGURED"
                     }
                     outstandingCseq < 0 -> dispatchTrigger(trigger, out)
                     deferredTrigger == null -> deferredTrigger = trigger
@@ -346,6 +348,7 @@ var uibcPort: Int = -1
                 out.add(playRequest())
             }
             "PLAY" -> {
+                playAccepted = true
                 state = "PLAYING"
                 out.add(idrRequest())
             }
@@ -464,8 +467,7 @@ var uibcPort: Int = -1
 
     private fun applyParameters(body: String): String {
         var trigger = ""
-        var customSelected = false
-        var microsoftSelected = false
+        val videoFields = mutableListOf<Pair<String, String>>()
         for (raw in body.split("\n")) {
             val line = raw.trim()
             if (line.isEmpty()) {
@@ -475,34 +477,7 @@ var uibcPort: Int = -1
             val name = if (colon < 0) line else line.substring(0, colon).trim()
             val value = if (colon < 0) "" else line.substring(colon + 1).trim()
             when (name) {
-                "microsoft_custom_video_formats" -> {
-                    val mode = WfdVideoFormatCodec.parseCustomResolution(value)
-                    if (mode != null) {
-                        selectedMode = mode
-                        formatChosen = true
-                        customSelected = true
-                    }
-                }
-                "microsoft_video_formats" -> {
-                    val mode = capabilities.microsoftModeFor(value)
-                    if (mode == null) {
-                        Log.w(TAG, "Ignoring invalid or unoffered microsoft_video_formats: $value")
-                    } else if (!customSelected) {
-                        selectedMode = mode
-                        formatChosen = true
-                        microsoftSelected = true
-                        Log.i(TAG, "microsoft_video_formats selected ${mode.format()}")
-                    }
-                }
-                "wfd_video_formats", "wfd2_video_formats", "wfdx_video_formats" -> {
-                    if (!customSelected && !microsoftSelected) {
-                        val mode = WfdVideoFormatCodec.fromBitmapValue(value)
-                        if (mode != null) {
-                            selectedMode = mode
-                            formatChosen = true
-                        }
-                    }
-                }
+                in WfdVideoFormatCodec.videoSelectionFields -> videoFields.add(name to value)
                 "wfd_presentation_URL" -> {
                     val tokens = value.split(Regex("\\s+"))
                     if (tokens.isNotEmpty() && tokens[0].startsWith("rtsp://")) {
@@ -532,6 +507,15 @@ var uibcPort: Int = -1
                 -> {
                     // Accepted; does not change picture size.
                 }
+            }
+        }
+        if (!playAccepted && videoFields.isNotEmpty()) {
+            val mode = capabilities.selectVideoMode(videoFields)
+            if (mode == null) {
+                Log.w(TAG, "Ignoring invalid, conflicting or unoffered M4 video selection")
+            } else {
+                selectedMode = mode
+                formatChosen = true
             }
         }
         return trigger
