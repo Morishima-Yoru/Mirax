@@ -3,13 +3,12 @@ package me.trinitrix.mirax.wfd
 
 
 import android.media.MediaCodec
-import android.media.MediaFormat
-import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
-import java.nio.ByteBuffer
 import java.util.ArrayDeque
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 
 
@@ -20,28 +19,48 @@ import java.util.ArrayDeque
  * Output is drained on a dedicated thread so sparse RTP (static desktop) cannot
  * leave decoded frames stuck undequeued for seconds.
  */
-class H264SurfaceDecoder {
-    private val pending = ArrayDeque<ByteArray>()
-    private var codec: MediaCodec? = null
-    private var surface: Surface? = null
-    private var videoW: Int = 0
-    private var videoH: Int = 0
-    private var videoFps: Int = 60
-    private var awaitingKeyframe: Boolean = true
-    private var frames: Long = 0
+class H264SurfaceDecoder internal constructor(
+    private val codecs: AvcCodecFactory,
+    private val startOutput: (Thread) -> Unit = Thread::start,
+    private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
+    private val uptimeMillis: () -> Long = SystemClock::uptimeMillis,
+) {
+    constructor() : this(AndroidAvcCodecFactory)
+
+    private class PendingPicture(val picture: AvcParameters.Picture, var retriedConfig: Boolean = false)
+
+    private enum class QueueResult { ACCEPTED, STARVED, FAILED }
+
+    private class CodecLease(val native: AvcCodec, surface: AvcSurface) {
+        val outputLock = ReentrantLock()
+        val outputInfo = AvcOutputInfo()
+        @Volatile var outputSurface: AvcSurface? = surface
+        @Volatile var retiring = false
+        @Volatile var outputFailed = false
+        @Volatile var lastPicturePtsUs = 0L
+    }
+
+    private data class OutputSlot(val index: Int, val ptsUs: Long, val picture: Boolean)
+    private data class ReleasedPicture(val ptsUs: Long, val atMs: Long, val rendered: Boolean)
+    private data class OutputBatch(val surface: AvcSurface, val pictures: List<ReleasedPicture>, val ready: Int)
+
+    private val parameters = AvcParameters()
+    private val pending = ArrayDeque<PendingPicture>()
+    private var configured: AvcParameters.Binding? = null
+    @Volatile private var codec: CodecLease? = null
+    private var surface: AvcSurface? = null
+    @Volatile private var videoW = 0
+    @Volatile private var videoH = 0
+    @Volatile private var videoFps = 60
+    @Volatile private var awaitingKeyframe = true
+    @Volatile private var frames = 0L
     private var submitted: Long = 0
     private var lastKeyframeRequestMs: Long = 0
     private var lastStatsMs: Long = 0
     private var lastTouchLagLogMs: Long = 0
     private var lastSubmitLagLogMs: Long = 0
     private var lastPresentGapLogMs: Long = 0
-    private var drainThread: Thread? = null
-    private val submitTimesMs = ArrayDeque<Long>()
-
-
-
-    @Volatile
-    private var drainAlive: Boolean = false
+    private val submitTimesMs = LinkedHashMap<Long, Long>()
 
 
 
@@ -68,12 +87,12 @@ class H264SurfaceDecoder {
 
 
     // Public getters for debug overlay
-    val decoderName: String get() = codec?.name ?: "none"
+    val decoderName: String get() = codec?.takeUnless { it.retiring || it.outputFailed }?.native?.name ?: "none"
     val inputWidth: Int get() = videoW
     val inputHeight: Int get() = videoH
     val inputFps: Int get() = videoFps
     val framesDecoded: Long get() = frames
-    val pendingFrames: Int get() = pending.size
+    val pendingFrames: Int get() = synchronized(this) { pending.size }
     val isAwaitingKeyframe: Boolean get() = awaitingKeyframe
 
 
@@ -87,7 +106,7 @@ class H264SurfaceDecoder {
     fun markIdrRequested() {
         // Keep the earliest outstanding request so RTT is not reset by retries.
         if (lastIdrRequestElapsedMs == 0L) {
-            lastIdrRequestElapsedMs = SystemClock.elapsedRealtime()
+            lastIdrRequestElapsedMs = elapsedRealtime()
         }
     }
 
@@ -161,7 +180,7 @@ class H264SurfaceDecoder {
 
     /** Caller must hold the decoder monitor. */
     private fun refreshRateWindowLocked() {
-        val now = SystemClock.elapsedRealtime()
+        val now = elapsedRealtime()
         if (rateWindowStartMs == 0L) {
             rateWindowStartMs = now
             return
@@ -200,11 +219,15 @@ class H264SurfaceDecoder {
 
 
 
-    fun attachSurface(surface: Surface?) {
+    fun attachSurface(surface: Surface?) = replaceSurface(surface?.let(::AndroidAvcSurface))
+
+    internal fun attachSurface(surface: AvcSurface) = replaceSurface(surface)
+
+    private fun replaceSurface(surface: AvcSurface?) {
         synchronized(this) {
             val previous = this.surface
-            val ready = surface != null && surface.isValid
-            if (!ready) {
+            val next = surface?.takeIf { it.isValid }
+            if (next == null) {
                 this.surface = null
                 stopCodec()
                 if (videoW > 0) {
@@ -213,22 +236,35 @@ class H264SurfaceDecoder {
                 }
                 return
             }
-            val next = surface
             this.surface = next
-            if (next === previous && codec != null) {
+            if (next == previous && codec != null) {
                 drainPending()
                 return
             }
-            if (codec != null) {
-                try {
-                    codec?.setOutputSurface(next)
-                    awaitingKeyframe = false
+            val active = codec
+            if (active != null) {
+                // Fence the parked pass before waiting to change the native surface.
+                active.outputSurface = null
+                val swapped = active.outputLock.withLock {
+                    if (active.retiring || active.outputFailed) {
+                        false
+                    } else {
+                        try {
+                            active.native.setOutputSurface(next)
+                            active.outputSurface = next
+                            true
+                        } catch (err: Exception) {
+                            Log.e(TAG, "setOutputSurface failed", err)
+                            false
+                        }
+                    }
+                }
+                if (swapped) {
+                    lastFrameElapsedRealtimeMs = 0L
                     Log.i(TAG, "output surface replaced")
                     return
-                } catch (err: Exception) {
-                    Log.e(TAG, "setOutputSurface failed", err)
-                    stopCodec()
                 }
+                stopCodec()
             }
             if (videoW > 0) {
                 awaitingKeyframe = true
@@ -260,47 +296,21 @@ class H264SurfaceDecoder {
 
     fun submitAccessUnit(au: ByteArray) {
         synchronized(this) {
-            val isIdr = hasNal(au, 5)
-            if (awaitingKeyframe && !isIdr) {
-                // Need an IDR before any later P/B frame is decodable.
-                requestKeyframeSoon()
-                maybeLogStats("await-idr")
+            val picture = parameters.inspect(au)
+            if (picture == null || (awaitingKeyframe && !picture.idr && pending.none { it.picture.idr })) {
+                if (awaitingKeyframe) requestKeyframeSoon()
                 return
             }
-            if (isIdr) {
-                // IDR is a clean catch-up point: drop backlog without a freeze-wait.
-                pending.clear()
-                submitTimesMs.clear()
-                awaitingKeyframe = false
-                val idrAt = lastIdrRequestElapsedMs
-                if (idrAt > 0L) {
-                    val rtt = SystemClock.elapsedRealtime() - idrAt
-                    lastIdrRequestElapsedMs = 0L
-                    Log.i(TAG, "keyframe queued ${au.size} idr_to_keyframe_ms=$rtt")
-                } else {
-                    Log.i(TAG, "keyframe queued ${au.size}")
-                }
-                pending.addLast(au)
-                drainPending()
-                return
-            }
-            // Soft backlog: ask Windows for an IDR soon, but keep decoding.
-            // Hard backlog: freeze for resync. Do NOT treat sparse Miracast
-            // (static desktop often <5 fps) as an output stall - that path was
-            // flooding wfd_idr_request every ~1s and inflating encode lag.
             if (pending.size >= HARD_PENDING_FRAMES) {
                 pending.clear()
-                submitTimesMs.clear()
                 awaitingKeyframe = true
                 Log.w(TAG, "hard backlog; wait for IDR")
-                requestKeyframeSoon(force = true)
-                drainPending()
-                return
+                if (!picture.idr) {
+                    requestKeyframeSoon(force = true)
+                    return
+                }
             }
-            // Soft backlog alone must not request IDR: at 60 fps a brief spike
-            // to SOFT_PENDING_FRAMES is normal and was flooding Windows every
-            // KEYFRAME_REQUEST_MIN_MS. Soft-stall covers true output freezes.
-            pending.addLast(au)
+            pending.addLast(PendingPicture(picture))
             drainPending()
             maybeLogStats("submit")
         }
@@ -311,6 +321,7 @@ class H264SurfaceDecoder {
     fun reset() {
         synchronized(this) {
             pending.clear()
+            parameters.clear()
             stopCodec()
             videoW = 0
             videoH = 0
@@ -332,81 +343,93 @@ class H264SurfaceDecoder {
             return
         }
         ensureCodec()
-        val active = codec ?: return
         while (true) {
-            val au = pending.pollFirst() ?: break
-            if (awaitingKeyframe && !hasNal(au, 5) && !hasNal(au, 7) && !hasNal(au, 8)) {
+            val active = codec?.takeUnless { it.retiring || it.outputFailed } ?: return
+            val next = pending.peekFirst() ?: break
+            val picture = next.picture
+            if (awaitingKeyframe && !picture.idr) {
+                pending.removeFirst()
                 continue
             }
-            if (hasNal(au, 5)) {
-                awaitingKeyframe = false
+            val binding = picture.binding
+            if (!picture.hasInlineConfig && configured != binding) {
+                when (queue(active, binding.sps + binding.pps, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)) {
+                    QueueResult.STARVED -> break
+                    QueueResult.FAILED -> {
+                        val retainIdr = picture.idr && !next.retriedConfig
+                        next.retriedConfig = true
+                        rebuildInput(active, retainIdr)
+                        continue
+                    }
+                    QueueResult.ACCEPTED -> configured = binding
+                }
             }
-            if (!queue(active, au)) {
-                // Input full: put the AU back and stop; do not skip mid-GOP.
-                pending.addFirst(au)
-                break
+            val flags = if (picture.idr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            when (queue(active, picture.bytes, flags)) {
+                QueueResult.STARVED -> break
+                QueueResult.FAILED -> {
+                    rebuildInput(active, retainIdr = false)
+                    break
+                }
+                QueueResult.ACCEPTED -> {
+                    pending.removeFirst()
+                    configured = binding
+                    if (picture.idr) acceptIdr(picture.bytes.size)
+                }
             }
-            releaseOutput(active)
         }
-        releaseOutput(active)
+    }
+
+    private fun rebuildInput(active: CodecLease, retainIdr: Boolean) {
+        awaitingKeyframe = true
+        if (!retainIdr) {
+            pending.clear()
+            requestKeyframeSoon()
+        }
+        active.retiring = true
+        // The output worker finishes retirement if native dequeue still owns this lease.
+        if (active.outputLock.tryLock()) {
+            try {
+                closeCodecLocked(active)
+            } finally {
+                active.outputLock.unlock()
+            }
+            ensureCodec()
+        }
+    }
+
+    private fun acceptIdr(size: Int) {
+        awaitingKeyframe = false
+        val idrAt = lastIdrRequestElapsedMs
+        lastIdrRequestElapsedMs = 0L
+        if (idrAt > 0L) {
+            Log.i(TAG, "keyframe queued $size idr_to_keyframe_ms=${elapsedRealtime() - idrAt}")
+        } else {
+            Log.i(TAG, "keyframe queued $size")
+        }
     }
 
 
 
     private fun ensureCodec() {
         val output = surface
-        if (codec != null || output == null) {
+        if (codec != null || output?.isValid != true || videoW <= 0 || videoH <= 0) return
+        var created = try {
+            createCodec()
+        } catch (err: Exception) {
+            Log.e(TAG, "AVC decoder creation failed", err)
             return
         }
+        val selectedName = created.name
         var phase = H264LowLatencyConfigurePolicy.initialPhase()
         while (true) {
-            var created: MediaCodec? = null
             try {
-                val format = MediaFormat.createVideoFormat(
-                    MediaFormat.MIMETYPE_VIDEO_AVC,
-                    videoW,
-                    videoH,
-                )
-                // Cap near the MTK default; 6_000_000 is rejected and logged as unused.
-                format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2_000_000)
-                if (H264LowLatencyConfigurePolicy.usesAndroidLowLatency(phase)) {
-                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                }
-                if (H264LowLatencyConfigurePolicy.usesVendorLowLatency(phase)) {
-                    format.setInteger(H264LowLatencyConfigurePolicy.VENDOR_LOW_LATENCY_KEY, 1)
-                }
-                // Realtime priority (Moonlight). OPERATING_RATE is unsupported on this MTK.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                }
-                format.setInteger(MediaFormat.KEY_FRAME_RATE, videoFps)
-                created = try {
-                    MediaCodec.createByCodecName(PREFERRED_MTK_AVC)
-                } catch (err: Exception) {
-                    Log.w(TAG, "preferred decoder unavailable; falling back", err)
-                    MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                }
-                created.configure(format, output, null, 0)
+                created.configure(output, videoW, videoH, videoFps, phase)
                 created.start()
-                codec = created
-                frames = 0
-                submitted = 0
-                startDrainThread()
-                Log.i(
-                    TAG,
-                    "decoder started ${created.name} ${videoW}x${videoH}@$videoFps " +
-                        "lowLatency=${H264LowLatencyConfigurePolicy.lowLatencyLabel(phase)} " +
-                        "priority=realtime",
-                )
-                return
+                break
             } catch (err: Exception) {
                 try {
-                    created?.stop()
-                } catch (stopErr: Exception) {
-                    Log.w(TAG, "failed to stop decoder after configure failure", stopErr)
-                }
-                try {
-                    created?.release()
+                    created.release()
                 } catch (releaseErr: Exception) {
                     Log.w(TAG, "failed to release decoder after configure failure", releaseErr)
                 }
@@ -416,156 +439,177 @@ class H264SurfaceDecoder {
                     isCodecException = codecErr != null,
                     errorCode = codecErr?.errorCode,
                 )
-                val reason = H264LowLatencyConfigurePolicy.retryReason(phase)
-                if (next != null && reason != null) {
-                    Log.w(TAG, reason, err)
-                    phase = next
-                    continue
+                if (next == null) {
+                    Log.e(TAG, "decoder configure failed", err)
+                    return
                 }
-                Log.e(TAG, "decoder configure failed", err)
-                stopCodec()
-                return
+                Log.w(TAG, H264LowLatencyConfigurePolicy.retryReason(phase), err)
+                phase = next
+                created = try {
+                    codecs.createByName(selectedName)
+                } catch (createErr: Exception) {
+                    Log.e(TAG, "failed to recreate $selectedName for configure retry", createErr)
+                    return
+                }
             }
         }
-    }
-
-
-
-    /**
-     * @return false when the codec has no free input buffer; caller must keep [au].
-     */
-    private fun queue(codec: MediaCodec, au: ByteArray): Boolean {
+        val active = CodecLease(created, output)
+        codec = active
+        frames = 0
+        submitted = 0
         try {
-            var index = codec.dequeueInputBuffer(0)
-            if (index < 0) {
-                releaseOutput(codec)
-                // Brief wait only; a long block stalls RTP and grows socket latency.
-                index = codec.dequeueInputBuffer(2_000)
-            }
-            if (index < 0) {
-                return false
-            }
-            val buffer: ByteBuffer = codec.getInputBuffer(index) ?: return false
-            buffer.clear()
-            buffer.put(au)
-            val flags = if (isKeyframe(au)) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            // Tight PTS spacing (1 ms/frame). Wall-clock PTS and PTS=0 both
-            // correlated with MTK WAIT-timeout stalls on this device.
-            val ptsUs = frames * 1_000L
-            codec.queueInputBuffer(index, 0, au.size, ptsUs, flags)
-            submitted++
-            rateWindowBytes += au.size.toLong()
-            submitTimesMs.addLast(SystemClock.elapsedRealtime())
-            while (submitTimesMs.size > 120) {
-                submitTimesMs.removeFirst()
-            }
-            return true
+            startDrainThread(active)
         } catch (err: Exception) {
-            Log.e(TAG, "queue failed", err)
+            Log.e(TAG, "failed to start decoder output worker", err)
             stopCodec()
-            awaitingKeyframe = true
-            requestKeyframeSoon()
-            return false
-        }
-    }
-
-
-
-    private fun releaseOutput(codec: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
-        // Gather every ready output first. MTK often dumps a burst in one go;
-        // rendering only the last of a large burst made visual FPS swing
-        // (e.g. one present / many decoded) even while content kept changing.
-        val indices = ArrayList<Int>(8)
-        while (true) {
-            val index = try {
-                codec.dequeueOutputBuffer(info, 0)
-            } catch (err: Exception) {
-                Log.e(TAG, "dequeue output failed", err)
-                releaseGathered(codec, indices)
-                stopCodec()
-                awaitingKeyframe = true
-                requestKeyframeSoon()
-                return
-            }
-            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                continue
-            }
-            if (index < 0) {
-                break
-            }
-            indices.add(index)
-        }
-        if (indices.isEmpty()) {
             return
         }
-        val canShow = surface?.isValid == true
-        // Always show the newest ready buffer — never queue decoded frames for
-        // smoothness; that traded the 1s hitch for constant hundreds of ms lag.
-        val renderFrom = indices.size - 1
-        for (i in indices.indices) {
-            val show = canShow && i >= renderFrom
-            try {
-                codec.releaseOutputBuffer(indices[i], show)
-            } catch (err: Exception) {
-                Log.e(TAG, "release output failed", err)
-                for (j in (i + 1) until indices.size) {
-                    try {
-                        codec.releaseOutputBuffer(indices[j], false)
-                    } catch (releaseErr: Exception) {
-                        Log.w(TAG, "failed to release pending output buffer", releaseErr)
+        Log.i(
+            TAG,
+            "decoder started $selectedName ${videoW}x${videoH}@$videoFps " +
+                "lowLatency=${H264LowLatencyConfigurePolicy.lowLatencyLabel(phase)} priority=realtime",
+        )
+    }
+
+    private fun createCodec(): AvcCodec {
+        try {
+            for (candidate in codecs.candidates()) {
+                if (!candidate.isHardwareAccelerated) continue
+                try {
+                    if (candidate.supports(videoW, videoH, videoFps)) {
+                        return codecs.createByName(candidate.name)
                     }
+                } catch (err: Exception) {
+                    Log.w(TAG, "AVC candidate unavailable: ${candidate.name}", err)
                 }
-                stopCodec()
-                awaitingKeyframe = true
-                requestKeyframeSoon()
+            }
+        } catch (err: Exception) {
+            Log.w(TAG, "AVC decoder discovery failed", err)
+        }
+        Log.i(TAG, "no verified hardware decoder created; using MIME fallback")
+        return codecs.createByMime()
+    }
+
+
+
+    private fun queue(active: CodecLease, au: ByteArray, flags: Int): QueueResult {
+        val codec = active.native
+        try {
+            val index = codec.dequeueInputBuffer(0)
+            if (index < 0) return QueueResult.STARVED
+            val buffer = codec.getInputBuffer(index)
+            if (buffer == null || au.size > buffer.capacity()) {
+                Log.e(TAG, "decoder input too small: size=${au.size} capacity=${buffer?.capacity()} flags=$flags")
+                return QueueResult.FAILED
+            }
+            buffer.clear()
+            buffer.put(au)
+            val isConfig = flags == MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+            // Publish codec-local picture identity before the native queue can produce output.
+            val ptsUs = if (isConfig) 0L else (submitted + 1) * CODEC_PTS_STEP_US
+            val queuedAt = if (isConfig) 0L else elapsedRealtime()
+            if (!isConfig) active.lastPicturePtsUs = ptsUs
+            codec.queueInputBuffer(index, au.size, ptsUs, flags)
+            rateWindowBytes += au.size.toLong()
+            if (!isConfig) {
+                submitted++
+                submitTimesMs[ptsUs] = queuedAt
+                if (submitTimesMs.size > MAX_SUBMIT_TIMES) {
+                    submitTimesMs.remove(submitTimesMs.keys.first())
+                }
+            }
+            return QueueResult.ACCEPTED
+        } catch (err: Exception) {
+            Log.e(TAG, "queue failed", err)
+            return QueueResult.FAILED
+        }
+    }
+
+
+
+    /** Called with only this lease's output lock held. Never publish decoder state here. */
+    private fun drainOutputLocked(active: CodecLease): OutputBatch? {
+        if (active.retiring || active.outputFailed) return null
+        val target = active.outputSurface ?: return null
+        val info = active.outputInfo
+        var slots: ArrayList<OutputSlot>? = null
+        for (attempt in 0 until MAX_OUTPUT_EVENTS) {
+            if (active.retiring || active.outputSurface !== target) break
+            val index = try {
+                active.native.dequeueOutputBuffer(info, if (attempt == 0) OUTPUT_DEQUEUE_US else 0)
+            } catch (err: Exception) {
+                Log.e(TAG, "dequeue output failed", err)
+                active.outputFailed = true
+                break
+            }
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || index == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
+                continue
+            }
+            if (index < 0) break
+            val pts = info.presentationTimeUs
+            val picture = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 &&
+                pts in 1..active.lastPicturePtsUs && pts % CODEC_PTS_STEP_US == 0L
+            val slot = OutputSlot(index, pts, picture)
+            val ready = slots ?: ArrayList<OutputSlot>(4).also { slots = it }
+            ready.add(slot)
+        }
+        val ready = slots ?: return null
+        val pictures = ArrayList<ReleasedPicture>(ready.size)
+        fun release(slot: OutputSlot, render: Boolean) {
+            try {
+                active.native.releaseOutputBuffer(slot.index, render)
+            } catch (err: Exception) {
+                Log.e(TAG, "release output failed: index=${slot.index}", err)
+                active.outputFailed = true
                 return
             }
+            if (slot.picture) pictures.add(ReleasedPicture(slot.ptsUs, elapsedRealtime(), render))
+        }
+        val newest = ready.lastOrNull { it.picture }
+        for (slot in ready) {
+            if (slot !== newest) release(slot, false)
+        }
+        if (newest != null) {
+            val show = !active.outputFailed && !active.retiring && active.outputSurface === target && target.isValid
+            release(newest, show)
+        }
+        return OutputBatch(target, pictures, ready.size)
+    }
+
+    private fun publishOutput(batch: OutputBatch, currentSurface: AvcSurface?) {
+        for (picture in batch.pictures) {
             frames++
-            if (show) {
-                val nowElapsed = SystemClock.elapsedRealtime()
-                val gap = if (lastFrameElapsedRealtimeMs > 0L) {
-                    nowElapsed - lastFrameElapsedRealtimeMs
-                } else {
-                    0L
-                }
+            if (batch.surface !== currentSurface) {
+                submitTimesMs.remove(picture.ptsUs)
+                continue
+            }
+            if (picture.rendered) {
+                val previous = lastFrameElapsedRealtimeMs
+                val gap = if (previous > 0L) picture.atMs - previous else 0L
                 rateWindowFrames++
-                lastFrameElapsedRealtimeMs = nowElapsed
+                lastFrameElapsedRealtimeMs = picture.atMs
                 if (gap >= PRESENT_HITCH_MS) {
-                    val nowUp = SystemClock.uptimeMillis()
-                    if (nowUp - lastPresentGapLogMs >= 200L) {
-                        lastPresentGapLogMs = nowUp
+                    val now = uptimeMillis()
+                    if (now - lastPresentGapLogMs >= 200L) {
+                        lastPresentGapLogMs = now
                         Log.w(
                             TAG,
-                            "present hitch gap_ms=$gap ready=${indices.size} " +
+                            "present hitch gap_ms=$gap ready=${batch.ready} " +
                                 "pending=${pending.size} in=$submitted out=$frames",
                         )
                     }
                 }
                 maybeLogTouchToFrameLag()
             }
-            maybeLogSubmitToFrameLag()
+            maybeLogSubmitToFrameLag(picture)
         }
     }
 
-    /** Release any already-dequeued indices without rendering (error path). */
-    private fun releaseGathered(codec: MediaCodec, indices: List<Int>) {
-        for (index in indices) {
-            try {
-                codec.releaseOutputBuffer(index, false)
-            } catch (err: Exception) {
-                Log.w(TAG, "failed to release gathered output buffer", err)
-            }
-        }
-    }
-
-
-
-    private fun maybeLogSubmitToFrameLag() {
-        val submittedAt = submitTimesMs.pollFirst() ?: return
-        val lagMs = SystemClock.elapsedRealtime() - submittedAt
+    private fun maybeLogSubmitToFrameLag(picture: ReleasedPicture) {
+        val submittedAt = submitTimesMs.remove(picture.ptsUs) ?: return
+        val lagMs = (picture.atMs - submittedAt).coerceAtLeast(0L)
         lastSubmitToFrameMs = lagMs
-        val now = SystemClock.uptimeMillis()
+        val now = uptimeMillis()
         if (now - lastSubmitLagLogMs < SUBMIT_LAG_LOG_INTERVAL_MS) {
             return
         }
@@ -580,7 +624,7 @@ class H264SurfaceDecoder {
         if (touchAt <= 0L) {
             return
         }
-        val lagMs = SystemClock.elapsedRealtime() - touchAt
+        val lagMs = elapsedRealtime() - touchAt
         // Stale stamps from gaps between gestures (adb / finger lift) are not
         // interaction latency. Keep the stamp so a fresher touch can overwrite.
         if (lagMs < 0L || lagMs > 250L) {
@@ -589,7 +633,7 @@ class H264SurfaceDecoder {
             }
             return
         }
-        val now = SystemClock.uptimeMillis()
+        val now = uptimeMillis()
         if (now - lastTouchLagLogMs < TOUCH_LAG_LOG_INTERVAL_MS) {
             return
         }
@@ -600,50 +644,41 @@ class H264SurfaceDecoder {
 
 
 
-    private fun startDrainThread() {
-        if (drainAlive) {
-            return
-        }
-        drainAlive = true
-        drainThread = Thread({
-            while (drainAlive) {
-                synchronized(this@H264SurfaceDecoder) {
-                    val active = codec
-                    if (active != null) {
-                        releaseOutput(active)
-                        // Sparse Windows encode can leave AUs parked in pending while
-                        // input buffers are full; keep trying to feed after each drain.
+    private fun startDrainThread(active: CodecLease) {
+        val worker = Thread(drain@{
+            while (true) {
+                val batch = active.outputLock.withLock { drainOutputLocked(active) }
+                // The only nested lock order is decoder monitor -> lease output lock.
+                synchronized(this) {
+                    if (codec !== active) return@drain
+                    if (active.retiring) {
+                        stopCodec()
                         drainPending()
-                        maybeNudgeStalledPipeline()
-                        maybeLogStats("drain")
+                        return@drain
                     }
-                }
-                try {
-                    Thread.sleep(DRAIN_SLEEP_MS)
-                } catch (_: InterruptedException) {
-                    break
+                    if (active.outputFailed) {
+                        stopCodec()
+                        pending.clear()
+                        awaitingKeyframe = true
+                        requestKeyframeSoon()
+                        return@drain
+                    }
+                    if (batch != null) publishOutput(batch, active.outputSurface)
+                    // Input starvation can resolve even when no new RTP or output arrives.
+                    drainPending()
+                    if (codec !== active) return@drain
+                    maybeNudgeStalledPipeline()
+                    maybeLogStats("drain")
                 }
             }
-        }, "mirax-h264-out").also {
-            it.isDaemon = true
-            it.start()
-        }
-    }
-
-
-
-    private fun stopDrainThread() {
-        // Never join here: callers hold the decoder monitor and the drain thread
-        // needs that same monitor to finish its current releaseOutput pass.
-        drainAlive = false
-        drainThread?.interrupt()
-        drainThread = null
+        }, "mirax-h264-out").apply { isDaemon = true }
+        startOutput(worker)
     }
 
 
 
     private fun maybeLogStats(where: String) {
-        val now = SystemClock.uptimeMillis()
+        val now = uptimeMillis()
         if (now - lastStatsMs < STATS_INTERVAL_MS) {
             return
         }
@@ -678,7 +713,7 @@ class H264SurfaceDecoder {
         if (lastFrame <= 0L) {
             return
         }
-        val idleMs = SystemClock.elapsedRealtime() - lastFrame
+        val idleMs = elapsedRealtime() - lastFrame
         if (idleMs < OUTPUT_SOFT_STALL_MS) {
             return
         }
@@ -723,7 +758,7 @@ class H264SurfaceDecoder {
         if (videoW <= 0) {
             return
         }
-        val now = SystemClock.uptimeMillis()
+        val now = uptimeMillis()
         val minIntervalMs = if (force) 500L else KEYFRAME_REQUEST_MIN_MS
         if (now - lastKeyframeRequestMs < minIntervalMs) {
             return
@@ -735,29 +770,34 @@ class H264SurfaceDecoder {
 
 
     private fun stopCodec() {
-        stopDrainThread()
+        val active = codec ?: return
+        active.retiring = true
+        active.outputLock.withLock { closeCodecLocked(active) }
+    }
+
+    /** Caller holds the decoder monitor and the current lease's output lock. */
+    private fun closeCodecLocked(active: CodecLease) {
+        codec = null
+        configured = null
+        submitTimesMs.clear()
+        lastFrameElapsedRealtimeMs = 0L
+        lastSubmitToFrameMs = 0L
         try {
-            codec?.stop()
+            active.native.stop()
         } catch (err: Exception) {
             Log.w(TAG, "decoder stop failed", err)
         }
         try {
-            codec?.release()
+            active.native.release()
         } catch (err: Exception) {
             Log.w(TAG, "decoder release failed", err)
         }
-        codec = null
     }
 
 
 
     companion object {
         private const val TAG = "MiraxH264"
-        /** Soft catch-up nudge (~200 ms at 60 fps) without freezing decode. */
-        private const val SOFT_PENDING_FRAMES = 12
-
-
-
         /** Freeze for IDR when backlog is ~400 ms at 60 fps / ~800 ms at 30. */
         private const val HARD_PENDING_FRAMES = 24
 
@@ -777,7 +817,10 @@ class H264SurfaceDecoder {
         private const val OUTPUT_HARD_STALL_MS = 3_000L
         /** In-flight AUs that count as a codec wedge (not sparse-park). */
         private const val OUTPUT_WEDGE_IN_FLIGHT = 6
-        private const val DRAIN_SLEEP_MS = 2L
+        private const val OUTPUT_DEQUEUE_US = 10_000L
+        private const val MAX_OUTPUT_EVENTS = 16
+        private const val CODEC_PTS_STEP_US = 1_000L
+        private const val MAX_SUBMIT_TIMES = 120
         private const val STATS_INTERVAL_MS = 1_000L
         private const val TOUCH_LAG_LOG_INTERVAL_MS = 500L
         private const val SUBMIT_LAG_LOG_INTERVAL_MS = 500L
@@ -785,35 +828,6 @@ class H264SurfaceDecoder {
         private const val RATE_EMA_ALPHA = 0.2f
         /** Hold last non-zero overlay rate across brief gaps (not multi-second stalls). */
         private const val RATE_HOLD_MS = 1500L
-        private const val PREFERRED_MTK_AVC = "OMX.MTK.VIDEO.DECODER.AVC"
-
-
-
-        private fun isKeyframe(au: ByteArray): Boolean = hasNal(au, 5) || hasNal(au, 7)
-
-
-
-        private fun hasNal(au: ByteArray, type: Int): Boolean {
-            var i = 0
-            while (i + 4 < au.size) {
-                val start = when {
-                    au[i] == 0.toByte() && au[i + 1] == 0.toByte() && au[i + 2] == 1.toByte() -> i + 3
-                    i + 4 < au.size &&
-                        au[i] == 0.toByte() && au[i + 1] == 0.toByte() &&
-                        au[i + 2] == 0.toByte() && au[i + 3] == 1.toByte() -> i + 4
-                    else -> -1
-                }
-                if (start < 0) {
-                    i++
-                    continue
-                }
-                if ((au[start].toInt() and 0x1F) == type) {
-                    return true
-                }
-                i = start + 1
-            }
-            return false
-        }
     }
 }
 
