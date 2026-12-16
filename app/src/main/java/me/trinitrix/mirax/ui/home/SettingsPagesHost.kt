@@ -1,17 +1,16 @@
 package me.trinitrix.mirax.ui.home
 
-import android.content.Intent
-import android.content.pm.ApplicationInfo
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.StateListDrawable
-import android.text.Editable
+import android.graphics.drawable.shapes.PathShape
 import android.text.InputType
 import android.text.Layout
-import android.text.TextWatcher
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -22,16 +21,21 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.inputmethod.EditorInfo
+import android.widget.AbsListView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.widget.ListPopupWindow
 import androidx.constraintlayout.helper.widget.Flow
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.view.doOnPreDraw
@@ -58,7 +62,6 @@ import me.trinitrix.mirax.session.DisplayPreferences
 import me.trinitrix.mirax.session.LanguagePreference
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.PreferredModeCorrection
-import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.session.StandardModeGroups
@@ -252,18 +255,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
-    internal fun drawerLabel(text: String): TextView {
-        return TextView(activity).apply {
-            this.text = text
-            textSize = 13f
-            typeface = weight(700)
-            setTextColor(activity.getColor(R.color.mirax_muted))
-            setPadding(dp(8), 0, dp(8), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(18) }
-        }
+    private fun drawerLabel(): TextView = TextView(activity).apply {
+        isAccessibilityHeading = true
+        typeface = weight(700)
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
     }
 
     internal fun frameLabel(text: String, topDp: Int = 0): TextView {
@@ -435,44 +430,6 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
-    internal fun choiceChip(
-        label: String,
-        value: String,
-        selected: Boolean,
-        onClick: () -> Unit,
-    ): TextView {
-        return TextView(activity).apply {
-            text = label
-            tag = value
-            textSize = 16f
-            minHeight = dp(52)
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            isClickable = true
-            isFocusable = true
-            styleChip(this, selected)
-            setOnClickListener { onClick() }
-            clipRipple(this)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(8) }
-        }
-    }
-
-    internal fun restyleChoices(root: View, groupTag: String, selected: String) {
-        val group = contentColumn(root).findViewWithTag<LinearLayout>(groupTag) ?: return
-        for (index in 0 until group.childCount) {
-            val chip = group.getChildAt(index) as? TextView ?: continue
-            styleChip(chip, chip.tag == selected)
-        }
-    }
-
-    internal fun styleChip(view: TextView, selected: Boolean) {
-        view.setTextColor(activity.getColor(if (selected) R.color.mirax_chip_text else R.color.mirax_on_surface))
-        view.background = rounded(if (selected) R.color.mirax_chip_on else R.color.mirax_chip, 14)
-        view.isSelected = selected
-    }
     internal fun numberField(label: String): android.widget.EditText {
         return android.widget.EditText(activity).apply {
             contentDescription = label
@@ -570,48 +527,6 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
-    internal fun disclaimer(title: String, bodyText: String): LinearLayout {
-        return LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(R.color.mirax_frame, 14, R.color.mirax_stroke, 1)
-            setPadding(dp(18), dp(16), dp(18), dp(16))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(32) }
-            addView(TextView(context).apply {
-                text = title
-                textSize = 13f
-                typeface = weight(700)
-                letterSpacing = 0.04f
-                setTextColor(activity.getColor(R.color.mirax_muted))
-            })
-            addView(TextView(context).apply {
-                text = bodyText
-                textSize = 14f
-                setTextColor(activity.getColor(R.color.mirax_hint))
-                setLineSpacing(0f, 1.55f)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(8) }
-            })
-        }
-    }
-
-    internal fun pictureDetail(snapshot: SessionSnapshot): String {
-        val labels = snapshot.customModes.map { it.format() } +
-            snapshot.microsoftModes.filter { it.checked }.map { it.mode.format() } +
-            snapshot.standardModes.filter { it.checked }.map { it.mode.format() }
-        val first = labels.firstOrNull() ?: activity.getString(R.string.custom_empty)
-        val others = (labels.size - 1).coerceAtLeast(0)
-        val scale = scaleLabel(snapshot.pictureScale)
-        if (others == 0) {
-            return "$scale · $first"
-        }
-        return activity.getString(R.string.picture_menu_detail, scale, first, others)
-    }
-
     internal fun customSummary(snapshot: SessionSnapshot): String {
         val modes = snapshot.customModes
         if (modes.isEmpty()) {
@@ -658,12 +573,15 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         me.trinitrix.mirax.SessionPreferences.saveResolutionSettings(activity, session.exportSettings())
     }
 
-    internal fun buildGeneral(snapshot: SessionSnapshot): LinearLayout {
-        val column = column()
-        column.addView(pageTitle(activity.getString(R.string.nav_general)))
-        column.addView(section(activity.getString(R.string.section_broadcast_name)))
-        val name = EditText(activity).apply {
+    /** Builds the broadcast name and idle timeout controls from [snapshot]. */
+    internal fun buildBroadcast(snapshot: SessionSnapshot): LinearLayout = column().apply {
+        addView(pageTitle(activity.getString(R.string.nav_broadcast)).apply { isAccessibilityHeading = true })
+        val label = activity.getString(R.string.section_broadcast_name)
+        val feedback = validationLabel()
+        addView(frameLabel(label).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO })
+        addView(EditText(activity).apply {
             tag = "name"
+            contentDescription = label
             setTextColor(activity.getColor(R.color.mirax_on_surface))
             setHintTextColor(activity.getColor(R.color.mirax_muted))
             textSize = 20f
@@ -671,56 +589,92 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             setPadding(0, dp(16), 0, dp(16))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_ACTION_DONE
-            hint = if (snapshot.displayNameFollowsDevice) {
-                snapshot.displayNameFieldHint
-            } else {
-                activity.getString(R.string.section_broadcast_name)
-            }
-            setText(if (snapshot.displayNameFollowsDevice) "" else snapshot.displayNameOverride.orEmpty())
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                override fun afterTextChanged(s: Editable?) {
-                    val cleaned = BroadcastNameRules.sanitize(s?.toString().orEmpty())
-                    if (cleaned != s?.toString()) {
-                        setText(cleaned)
-                        setSelection(cleaned.length)
+            bindBroadcastName(this, snapshot)
+            doAfterTextChanged { value ->
+                val raw = value?.toString().orEmpty()
+                val cleaned = BroadcastNameRules.sanitize(raw)
+                if (cleaned != raw) {
+                    val caret = selectionStart.takeIf { it >= 0 } ?: raw.length
+                    val offset = BroadcastNameRules.sanitize(raw.take(caret)).length
+                    setText(cleaned)
+                    setSelection(offset.coerceAtMost(cleaned.length))
+                    if (hasFocus()) {
+                        feedback.showValidation(activity.getString(R.string.broadcast_name_cleaned), invalid = true)
                     }
+                } else if (hasFocus()) {
+                    feedback.showValidation(null)
                 }
-            })
+            }
             setOnFocusChangeListener { _, hasFocus ->
                 background = fieldLine(hasFocus)
-                if (!hasFocus && !activity.navigation.suppressBroadcastNameCommit) {
-                    commitBroadcastName(this)
+                if (!hasFocus) {
+                    feedback.showValidation(null)
+                    if (!activity.navigation.suppressBroadcastNameCommit) {
+                        activity.navigation.render(persistBroadcastName(this))
+                    }
                 }
             }
             setOnEditorActionListener { view, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_DONE) {
-                    if (activity.currentFocus === view && activity.navigation.finishEditingBeforeNavigation()) {
-                        activity.navigation.render(MiraxApp.instance.session.snapshot())
-                    }
-                    true
-                } else {
-                    false
+                if (actionId != EditorInfo.IME_ACTION_DONE) return@setOnEditorActionListener false
+                if (activity.currentFocus === view && activity.navigation.finishEditingBeforeNavigation()) {
+                    activity.navigation.render(MiraxApp.instance.session.snapshot())
                 }
+                true
             }
-        }
-        column.addView(name, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ))
-        column.addView(section(activity.getString(R.string.section_leave_projection)))
-        column.addView(switchRow(activity.getString(R.string.show_floating_ball), ballOn(snapshot)) { enabled ->
-            onFloatingBall(enabled)
-        }.apply { tag = "ball" })
-        column.addView(jump(
-            activity.getString(R.string.settings_language_title),
-            languageLabel(snapshot.languagePreference),
-            topDp = 36,
-        ) {
+        })
+        addView(feedback)
+        addView(frameLabel(activity.getString(R.string.broadcast_auto_stop), topDp = 28))
+        addSettingsRow(autoStopRow(snapshot.broadcastAutoStopMinutes))
+    }
+
+    /** Refreshes committed broadcast values without replacing the name field or stepper. */
+    internal fun updateBroadcast(root: View, snapshot: SessionSnapshot) {
+        val column = contentColumn(root)
+        column.findViewWithTag<EditText>("name")?.takeUnless { it.hasFocus() }?.let { bindBroadcastName(it, snapshot) }
+        column.findViewWithTag<TextView>("auto-stop")?.let { bindAutoStopValue(it, snapshot.broadcastAutoStopMinutes) }
+    }
+
+    private fun bindBroadcastName(field: EditText, snapshot: SessionSnapshot) {
+        val inherited = snapshot.displayNameFollowsDevice
+        val hint = if (inherited) snapshot.displayNameFieldHint else activity.getString(R.string.section_broadcast_name)
+        if (field.hint != hint) field.hint = hint
+        val name = if (inherited) "" else snapshot.displayNameOverride.orEmpty()
+        if (field.text?.toString() != name) field.setText(name)
+    }
+
+    /** Builds the application links in navigation order. */
+    internal fun buildApp(snapshot: SessionSnapshot): LinearLayout = column().apply {
+        addView(pageTitle(activity.getString(R.string.nav_app)).apply { isAccessibilityHeading = true })
+        addSettingsRow(SettingLink(R.string.nav_appearance, "link-APPEARANCE", "") {
+            activity.navigation.openPage(Page.APPEARANCE)
+        })
+        addSettingsRow(SettingLink(R.string.settings_language_title, "link-LANGUAGE", languageLabel(snapshot.languagePreference)) {
             activity.navigation.openPage(Page.LANGUAGE)
         })
-        val themes = StandbySettingsPanelView(activity).apply {
+    }
+
+    /** Refreshes the language summary without moving focus on the application page. */
+    internal fun updateApp(root: View, snapshot: SessionSnapshot) {
+        contentColumn(root).findViewWithTag<SettingLink>("link-LANGUAGE")?.updateDetail(languageLabel(snapshot.languagePreference))
+    }
+
+    /** Builds appearance controls without taking ownership of the media preview or edit. */
+    internal fun buildAppearance(): LinearLayout = column().apply {
+        addView(pageTitle(activity.getString(R.string.nav_appearance)).apply { isAccessibilityHeading = true })
+        val editable = activity.activityStarted && activity.standby.mediaLease != null &&
+            !activity.standby.mediaStaging && activity.standby.mediaEdit == null
+        addSettingsRow(SettingLink(R.string.standby_media_import_title, "standby-media-import", "") {
+            activity.standby.launchMediaPicker()
+        }.apply { isEnabled = editable })
+        addView(hint(activity.getString(R.string.standby_media_importing)).apply {
+            tag = "standby-media-importing"
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            visibility = if (activity.standby.mediaStaging) View.VISIBLE else View.GONE
+        })
+        addSettingsRow(SettingLink(R.string.standby_media_restore_title, "standby-media-restore", "", chevronRotation = null) {
+            activity.standby.mediaLease?.let { MiraxApp.instance.standbyMediaOwner.clearCustomBackground(it) }
+        }.apply { isEnabled = editable && MiraxApp.instance.standbyMediaOwner.hasCommittedCustomBackground })
+        addView(StandbySettingsPanelView(activity).apply {
             tag = "standby-theme-settings"
             visibility = View.GONE
             showThemesOnly()
@@ -736,47 +690,9 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                     if (activity.standby.boundThemePanel === this@apply) activity.standby.boundThemePanel = null
                 }
             })
-        }
-        column.addView(themes, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-        ))
-        column.addView(jump(activity.getString(R.string.standby_media_import_title), "") {
-            activity.standby.launchMediaPicker()
-        }.apply {
-            tag = "standby-media-import"
-            isEnabled = !activity.standby.mediaStaging && activity.standby.mediaEdit == null && activity.standby.mediaLease != null
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(16)
         })
-        column.addView(hint(activity.getString(R.string.standby_media_importing)).apply {
-            tag = "standby-media-importing"
-            visibility = if (activity.standby.mediaStaging) View.VISIBLE else View.GONE
-        })
-        column.addView(jump(activity.getString(R.string.standby_media_restore_title), "") {
-            activity.standby.mediaLease?.let { MiraxApp.instance.standbyMediaOwner.clearCustomBackground(it) }
-        }.apply {
-            tag = "standby-media-restore"
-            isEnabled = activity.standby.mediaLease != null &&
-                MiraxApp.instance.standbyMediaOwner.hasCommittedCustomBackground &&
-                !activity.standby.mediaStaging && activity.standby.mediaEdit == null
-        })
-        return column
-    }
-
-    internal fun updateGeneral(root: View, snapshot: SessionSnapshot) {
-        val column = contentColumn(root)
-        val name = column.findViewWithTag<EditText>("name")
-        if (name != null && !name.hasFocus()) {
-            name.hint = if (snapshot.displayNameFollowsDevice) {
-                snapshot.displayNameFieldHint
-            } else {
-                activity.getString(R.string.section_broadcast_name)
-            }
-            val text = if (snapshot.displayNameFollowsDevice) "" else snapshot.displayNameOverride.orEmpty()
-            if (name.text?.toString() != text) {
-                name.setText(text)
-            }
-        }
-        updateSwitch(column, "ball", ballOn(snapshot))
     }
 
     private fun onFloatingBall(enabled: Boolean) {
@@ -830,10 +746,6 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             session.snapshot().displayNameOverride,
         )
         return SessionHost.commit(activity)
-    }
-
-    private fun commitBroadcastName(field: EditText) {
-        activity.navigation.render(persistBroadcastName(field))
     }
 
     internal var languageChoiceGroup: LinearLayout? = null
@@ -916,11 +828,15 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
 
     private fun renderLanguageChoice(model: StandbySettingsPanelModel) {
         val group = languageChoiceGroup ?: return
-        val selected = if (languageReady) model.language.toSessionPreference().name else null
+        bindLanguageRows(group, model.language.toSessionPreference())
+    }
+
+    private fun bindLanguageRows(group: LinearLayout, selected: LanguagePreference) {
         for (index in 0 until group.childCount) {
-            val chip = group.getChildAt(index) as? TextView ?: continue
-            chip.isEnabled = languageReady && languageInputEnabled
-            styleChip(chip, chip.tag == selected)
+            val option = group.getChildAt(index) as? RadioButton ?: continue
+            option.isEnabled = languageReady && languageInputEnabled
+            val checked = languageReady && option.tag == selected.name
+            if (option.isChecked != checked) option.isChecked = checked
         }
     }
 
@@ -930,43 +846,53 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         null -> LanguagePreference.FOLLOW_SYSTEM
     }
 
-    internal fun buildLanguage(snapshot: SessionSnapshot): LinearLayout {
-        val column = column()
-        column.addView(pageTitle(activity.getString(R.string.settings_language_title)))
-        val group = choiceStack("language")
-        val options = listOf(
-            LanguagePreference.FOLLOW_SYSTEM to activity.getString(R.string.language_follow_system),
-            LanguagePreference.TRADITIONAL_CHINESE to activity.getString(R.string.language_traditional_chinese),
-            LanguagePreference.ENGLISH to activity.getString(R.string.language_english),
-        )
-        for ((preference, label) in options) {
-            group.addView(choiceChip(label, preference.name, preference == snapshot.languagePreference) {
-                if (activity.navigation.updatingControls || !languageReady ||
-                    preference == MiraxApp.instance.session.snapshot().languagePreference
-                ) {
-                    return@choiceChip
-                }
-                val choice = when (preference) {
-                    LanguagePreference.TRADITIONAL_CHINESE -> StandbyLanguage.TRADITIONAL_CHINESE
-                    LanguagePreference.ENGLISH -> StandbyLanguage.ENGLISH
-                    LanguagePreference.FOLLOW_SYSTEM -> null
-                }
-                languageSubmission.submit(
-                    languageSubmission.confirmed.withLanguage(choice),
-                    changesLocale = true,
-                ) {
-                    MiraxApp.instance.standbyLanguageGateway.selectLanguage(choice)
+    /** Builds the language choices while keeping the existing persistence and locale handoff. */
+    internal fun buildLanguage(snapshot: SessionSnapshot): LinearLayout = column().apply {
+        addView(pageTitle(activity.getString(R.string.settings_language_title)).apply { isAccessibilityHeading = true })
+        val group = RadioGroup(activity).apply {
+            tag = "language"
+            orientation = LinearLayout.VERTICAL
+        }
+        for (preference in LanguagePreference.entries) {
+            group.addSettingsRow(RadioButton(activity).apply {
+                tag = preference.name
+                text = languageLabel(preference)
+                textSize = 16f
+                setTextColor(activity.getColor(R.color.mirax_on_surface))
+                setSingleLine(false)
+                ellipsize = null
+                minHeight = dp(56)
+                isFocusable = true
+                background = settingsRowBackground()
+                setPaddingRelative(dp(8), dp(10), dp(8), dp(10))
+                layoutParams = RadioGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                clipRipple(this)
+                setOnClickListener {
+                    if (activity.navigation.updatingControls || !languageReady ||
+                        preference == MiraxApp.instance.session.snapshot().languagePreference
+                    ) return@setOnClickListener
+                    val choice = when (preference) {
+                        LanguagePreference.FOLLOW_SYSTEM -> null
+                        LanguagePreference.TRADITIONAL_CHINESE -> StandbyLanguage.TRADITIONAL_CHINESE
+                        LanguagePreference.ENGLISH -> StandbyLanguage.ENGLISH
+                    }
+                    languageSubmission.submit(
+                        languageSubmission.confirmed.withLanguage(choice),
+                        changesLocale = true,
+                    ) {
+                        MiraxApp.instance.standbyLanguageGateway.selectLanguage(choice)
+                    }
                 }
             })
         }
         languageChoiceGroup = group
-        renderLanguageChoice(languageSubmission.confirmed)
-        column.addView(group)
-        return column
+        bindLanguageRows(group, snapshot.languagePreference)
+        addView(group)
     }
 
+    /** Rebinds the confirmed selection without replacing the focused choice. */
     internal fun updateLanguage(root: View, snapshot: SessionSnapshot) {
-        restyleChoices(root, "language", if (languageReady) snapshot.languagePreference.name else "")
+        contentColumn(root).findViewWithTag<LinearLayout>("language")?.let { bindLanguageRows(it, snapshot.languagePreference) }
     }
 
     /** Builds the two Picture groups from the current settings snapshot. */
@@ -985,7 +911,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         addView(frameLabel(activity.getString(R.string.picture_display_touch), topDp = 28).apply {
             isAccessibilityHeading = true
         })
-        addSettingsRow(SettingLink(R.string.settings_scale_title, "link-scale", scaleLabel(snapshot.pictureScale), ::showScaleDialog))
+        addSettingsRow(SettingLink(R.string.settings_scale_title, "link-scale", scaleLabel(snapshot.pictureScale), onClick = ::showScaleDialog))
         addSettingsRow(settingsSwitch(R.string.section_touch, "touch", snapshot.touchEnabled) {
             SessionAction.SetTouchEnabled(it)
         })
@@ -1012,6 +938,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         titleRes: Int,
         focusTag: String,
         initialDetail: String,
+        chevronRotation: Float? = 180f,
         onClick: (View) -> Unit,
     ) : LinearLayout(activity) {
         private val title = TextView(activity).apply {
@@ -1038,7 +965,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
 
             val titleParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
             val detailParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(16) }
-            addView(adaptiveRow({ title.textWidth() + detail.textWidth() + dp(16) }) { stacked ->
+            addView(adaptiveRow({ title.textWidth() + if (detail.visibility == View.VISIBLE) detail.textWidth() + dp(16) else 0 }) { stacked ->
                 titleParams.width = if (stacked) LayoutParams.MATCH_PARENT else 0
                 titleParams.weight = if (stacked) 0f else 1f
                 detailParams.marginStart = if (stacked) 0 else dp(16)
@@ -1048,21 +975,32 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 addView(title, titleParams)
                 addView(detail, detailParams)
             }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-            addView(ImageView(activity).apply {
-                setImageResource(R.drawable.ic_nav_back)
-                imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_hint))
-                rotation = 180f
-                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-            }, LayoutParams(dp(24), dp(24)).apply { marginStart = dp(8) })
+            if (chevronRotation != null) {
+                addView(ImageView(activity).apply {
+                    setImageDrawable(activity.getDrawable(R.drawable.ic_nav_back)?.mutate()?.apply {
+                        isAutoMirrored = chevronRotation == 180f
+                    })
+                    imageTintList = ColorStateList.valueOf(activity.getColor(R.color.mirax_hint))
+                    rotation = chevronRotation
+                    importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LayoutParams(dp(24), dp(24)).apply { marginStart = dp(8) })
+            }
             updateDetail(initialDetail)
         }
 
         override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
 
+        override fun setEnabled(enabled: Boolean) {
+            super.setEnabled(enabled)
+            alpha = if (enabled) 1f else 0.55f
+        }
+
         fun updateDetail(value: String) {
-            if (detail.text == value) return
+            val description = if (value.isEmpty()) title.text else "${title.text}, $value"
+            if (contentDescription == description && detail.text == value) return
             detail.text = value
-            contentDescription = "${title.text}, $value"
+            detail.visibility = if (value.isEmpty()) View.GONE else View.VISIBLE
+            contentDescription = description
             requestLayout()
         }
     }
@@ -1077,7 +1015,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         focusTag: String,
         checked: Boolean,
         action: (Boolean) -> SessionAction,
-    ): MaterialSwitch = switchRow(activity.getString(titleRes), checked) { applyResolutionSetting(action(it)) }.apply {
+    ): MaterialSwitch = switchRow(activity.getString(titleRes), checked) { applyResolutionSetting(action(it)) }
+        .styleSettingsSwitch(focusTag)
+
+    private fun MaterialSwitch.styleSettingsSwitch(focusTag: String): MaterialSwitch = apply {
         tag = focusTag
         setSingleLine(false)
         ellipsize = null
@@ -1245,7 +1186,6 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
 
     private fun MaterialAlertDialogBuilder.showFrom(anchor: View) {
         val scrollY = enclosingScroll(anchor)?.scrollY ?: 0
-        val anchorTag = anchor.tag as? String
         if (activity.currentFocus is EditText) {
             if (!activity.navigation.finishEditingBeforeNavigation()) return
             activity.navigation.render(MiraxApp.instance.session.snapshot())
@@ -1256,17 +1196,19 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 if (event.action == KeyEvent.ACTION_UP) dialog.cancel()
                 true
             }
-            setOnDismissListener {
-                val target = anchor.takeIf { it.isAttachedToWindow }
-                    ?: anchorTag?.let { activity.binding.root.findViewWithTag<View>(it) }
-                target?.doOnPreDraw { view ->
-                    if (!view.isShown) return@doOnPreDraw
-                    view.isFocusableInTouchMode = true
-                    view.requestFocus()
-                    enclosingScroll(view)?.scrollTo(0, scrollY)
-                }
-            }
+            setOnDismissListener { restoreSettingFocus(anchor, scrollY) }
             show()
+        }
+    }
+
+    private fun restoreSettingFocus(anchor: View, scrollY: Int) {
+        val target = anchor.takeIf { it.isAttachedToWindow }
+            ?: (anchor.tag as? String)?.let { activity.binding.root.findViewWithTag<View>(it) }
+        target?.doOnPreDraw { view ->
+            if (!view.isShown || activity.navigation.drawerOpen || activity.standby.mediaEditor != null) return@doOnPreDraw
+            view.isFocusableInTouchMode = true
+            view.requestFocus()
+            enclosingScroll(view)?.scrollTo(0, scrollY)
         }
     }
 
@@ -1309,19 +1251,22 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         updateCustomList(this, snapshot)
     }
 
-    private fun customHeading(): View {
-        val title = activity.getString(R.string.custom_resolution)
-        val heading = pageTitle(title).apply {
-            id = View.generateViewId()
-            isAccessibilityHeading = true
-        }
-        val info = settingsInfoButton(title, activity.getString(R.string.custom_help), "custom-help").apply {
+    private fun customHeading(): View = labelWithInfo(
+        pageTitle(activity.getString(R.string.custom_resolution)).apply { isAccessibilityHeading = true },
+        R.string.custom_help,
+        "custom-help",
+    ).apply {
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { bottomMargin = dp(12) }
+    }
+
+    private fun labelWithInfo(label: TextView, messageRes: Int, focusTag: String): ConstraintLayout {
+        label.id = View.generateViewId()
+        val info = settingsInfoButton(label.text.toString(), activity.getString(messageRes), focusTag).apply {
             id = View.generateViewId()
         }
         return ConstraintLayout(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                .apply { bottomMargin = dp(12) }
-            addView(heading, ConstraintLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            addView(label, ConstraintLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 startToStart = ConstraintLayout.LayoutParams.PARENT_ID
                 endToStart = info.id
                 topToTop = ConstraintLayout.LayoutParams.PARENT_ID
@@ -1331,7 +1276,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 horizontalBias = 0f
             })
             addView(info, ConstraintLayout.LayoutParams(dp(48), dp(48)).apply {
-                startToEnd = heading.id
+                startToEnd = label.id
                 endToEnd = ConstraintLayout.LayoutParams.PARENT_ID
                 topToTop = ConstraintLayout.LayoutParams.PARENT_ID
                 bottomToBottom = ConstraintLayout.LayoutParams.PARENT_ID
@@ -1785,198 +1730,162 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
     }
 
-    private val isDebuggable: Boolean
-        get() = (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    /** Builds the controls page without changing permission or projection ownership. */
+    internal fun buildControl(snapshot: SessionSnapshot): LinearLayout = column().apply {
+        addView(pageTitle(activity.getString(R.string.nav_control)).apply { isAccessibilityHeading = true })
+        addSettingsRow(SettingLink(
+            R.string.control_panel_entry_title,
+            "control-panel-entry",
+            controlPanelEntryLabel(snapshot.controlPanelEntry),
+            chevronRotation = -90f,
+            onClick = ::showControlPanelEntries,
+        ))
+        addSettingsRow(gestureExitRow(snapshot))
+        addSettingsRow(switchRow(activity.getString(R.string.show_floating_ball), ballOn(snapshot), ::onFloatingBall)
+            .styleSettingsSwitch("ball"))
+        addSettingsRow(switchRow(activity.getString(R.string.camera_cutout_affects_layout), snapshot.cameraCutoutAffectsLayout) {
+            applyResolutionSetting(SessionAction.SetCameraCutoutAffectsLayout(it))
+            activity.navigation.refreshDashboardInsets()
+        }.styleSettingsSwitch("cutout"))
+    }
 
-    internal fun buildAdvanced(snapshot: SessionSnapshot): LinearLayout {
-        val column = column()
-        column.addView(pageTitle(activity.getString(R.string.nav_advanced)))
-        column.addView(section(activity.getString(R.string.control_panel_entry_title)))
-        val entryChoices = choiceStack("control-panel-entry")
-        val entries = listOf(
-            ControlPanelEntry.FLOATING_BUTTON to activity.getString(R.string.control_panel_entry_button),
-            ControlPanelEntry.VOLUME_KEYS to activity.getString(R.string.control_panel_entry_volume),
-        )
-        for ((entry, label) in entries) {
-            entryChoices.addView(choiceChip(label, entry.name, entry == snapshot.controlPanelEntry) {
-                if (activity.navigation.updatingControls || entry == MiraxApp.instance.session.snapshot().controlPanelEntry) {
-                    return@choiceChip
+    /** Updates controls in place; a refresh never selects an option or requests permission. */
+    internal fun updateControl(root: View, snapshot: SessionSnapshot) {
+        val column = contentColumn(root)
+        column.findViewWithTag<SettingLink>("control-panel-entry")?.updateDetail(controlPanelEntryLabel(snapshot.controlPanelEntry))
+        updateSwitch(column, "prevent-gesture-exit", snapshot.preventGestureExit)
+        updateSwitch(column, "ball", ballOn(snapshot))
+        updateSwitch(column, "cutout", snapshot.cameraCutoutAffectsLayout)
+        column.findViewWithTag<TextView>("prevent-gesture-exit-status")?.let { bindProtectionStatus(it, snapshot) }
+    }
+
+    private fun controlPanelEntryLabel(entry: ControlPanelEntry): String = activity.getString(when (entry) {
+        ControlPanelEntry.FLOATING_BUTTON -> R.string.control_panel_entry_button
+        ControlPanelEntry.VOLUME_KEYS -> R.string.control_panel_entry_volume
+    })
+
+    private fun showControlPanelEntries(anchor: View) {
+        val entries = ControlPanelEntry.entries
+        val session = MiraxApp.instance.session
+        val selected = session.snapshot().controlPanelEntry.ordinal
+        val scrollY = enclosingScroll(anchor)?.scrollY ?: 0
+        val adapter = object : ArrayAdapter<String>(
+            activity, android.R.layout.simple_list_item_single_choice, entries.map(::controlPanelEntryLabel),
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+                (super.getView(position, convertView, parent) as TextView).apply {
+                    setSingleLine(false)
+                    ellipsize = null
+                    minHeight = dp(48)
+                    layoutParams = AbsListView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    )
                 }
-                activity.navigation.render(SessionHost.setControlPanelEntry(activity, entry))
-            })
         }
-        column.addView(entryChoices)
-        column.addView(hint(activity.getString(R.string.control_panel_entry_setting_hint)).apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
-        })
-        column.addView(switchRow(activity.getString(R.string.debug_messages), snapshot.showDebugMessages) { enabled ->
-            val session = MiraxApp.instance.session
-            session.handle(SessionAction.SetShowDebugMessages(enabled))
-            persist(session)
-            activity.navigation.render(session.snapshot())
-        }.apply {
-            tag = "debug"
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
-        })
-        val cutoutHint = hint(activity.getString(R.string.camera_cutout_affects_layout_hint)).apply {
-            tag = "cutout-hint"
-            visibility = View.GONE
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
-        }
-        column.addView(LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            tag = "cutout-row"
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(8) }
-            val cutoutSwitch = switchRow(
-                activity.getString(R.string.camera_cutout_affects_layout),
-                snapshot.cameraCutoutAffectsLayout,
-            ) { enabled ->
-                val session = MiraxApp.instance.session
-                session.handle(SessionAction.SetCameraCutoutAffectsLayout(enabled))
-                persist(session)
-                activity.navigation.render(session.snapshot())
-                activity.navigation.refreshDashboardInsets()
-            }.apply {
-                tag = "cutout"
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val popup = ListPopupWindow(activity).apply {
+            anchorView = anchor
+            width = anchor.width
+            isModal = true
+            setAdapter(adapter)
+            setOnDismissListener { restoreSettingFocus(anchor, scrollY) }
+            setOnItemClickListener { _, _, position, _ ->
+                val choice = entries[position]
+                dismiss()
+                if (choice != session.snapshot().controlPanelEntry) {
+                    activity.navigation.render(SessionHost.setControlPanelEntry(activity, choice))
+                }
             }
-            addView(cutoutSwitch)
-            addView(infoToggle(
-                "cutout-info",
-                cutoutHint,
-                R.string.cutout_info_label,
-                R.string.cutout_info_expanded,
-                R.string.cutout_info_collapsed,
-            ).apply {
-                (layoutParams as LinearLayout.LayoutParams).apply {
-                    marginStart = dp(8)
-                    gravity = Gravity.CENTER_VERTICAL
-                }
+        }
+        popup.show()
+        popup.listView?.apply {
+            choiceMode = ListView.CHOICE_MODE_SINGLE
+            setItemChecked(selected, true)
+            setOnKeyListener { _, key, event ->
+                if (key != KeyEvent.KEYCODE_ESCAPE) return@setOnKeyListener false
+                if (event.action == KeyEvent.ACTION_UP) popup.dismiss()
+                true
+            }
+        }
+        popup.setSelection(selected)
+    }
+
+    private fun gestureExitRow(snapshot: SessionSnapshot): LinearLayout {
+        val title = activity.getString(R.string.prevent_gesture_exit)
+        val label = TextView(activity).apply {
+            text = title
+            textSize = 17f
+            setTextColor(activity.getColor(R.color.mirax_on_surface))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val toggle = switchRow("", snapshot.preventGestureExit) {
+            activity.navigation.render(SessionHost.setPreventGestureExit(activity, it))
+        }.styleSettingsSwitch("prevent-gesture-exit").apply {
+            contentDescription = title
+            minimumWidth = dp(48)
+            setPadding(0, 0, 0, 0)
+        }
+        return LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPaddingRelative(dp(18), 0, dp(18), 0)
+            addView(LinearLayout(activity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(labelWithInfo(label, R.string.prevent_gesture_exit_hint, "gesture-help"),
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(toggle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             })
-        })
-        column.addView(cutoutHint)
-        column.addView(switchRow(
-            activity.getString(R.string.prevent_gesture_exit),
-            snapshot.preventGestureExit,
-        ) { enabled ->
-            activity.navigation.render(SessionHost.setPreventGestureExit(activity, enabled))
-        }.apply {
-            tag = "prevent-gesture-exit"
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
-        })
-        column.addView(hint(preventGestureExitStatusText(snapshot)).apply {
-            tag = "prevent-gesture-exit-status"
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
-        })
-        // Debug builds add their entry below the gesture-exit section through the
-        // build-type view; release renders an empty placeholder instead.
-        column.addView(extraAdvancedEntry(snapshot))
-        val autoStopTitle = section(activity.getString(R.string.broadcast_auto_stop)).apply {
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(28)
-            layoutParams.width = 0
-            (layoutParams as LinearLayout.LayoutParams).weight = 1f
-        }
-        val autoStopHint = hint(activity.getString(R.string.broadcast_auto_stop_hint)).apply {
-            tag = "auto-stop-hint"
-            visibility = View.GONE
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
-        }
-        val autoStopInfo = infoToggle(
-            "auto-stop-info",
-            autoStopHint,
-            R.string.auto_stop_info_label,
-            R.string.auto_stop_info_expanded,
-            R.string.auto_stop_info_collapsed,
-        )
-        column.addView(LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(autoStopTitle)
-            addView(autoStopInfo)
-        })
-        column.addView(autoStopRow(snapshot.broadcastAutoStopMinutes))
-        column.addView(autoStopHint)
-        return column
-    }
-
-    internal fun updateAdvanced(root: View, snapshot: SessionSnapshot) {
-        updateSwitch(root, "debug", snapshot.showDebugMessages)
-        updateSwitch(root, "cutout", snapshot.cameraCutoutAffectsLayout)
-        updateSwitch(root, "prevent-gesture-exit", snapshot.preventGestureExit)
-        contentColumn(root).findViewWithTag<TextView>("prevent-gesture-exit-status")?.text =
-            preventGestureExitStatusText(snapshot)
-        updateExtraAdvancedEntry(root, snapshot)
-        restyleChoices(root, "control-panel-entry", snapshot.controlPanelEntry.name)
-        contentColumn(root).findViewWithTag<TextView>("auto-stop")?.apply {
-            text = formatAutoStop(snapshot.broadcastAutoStopMinutes)
-            contentDescription = autoStopDescription(snapshot.broadcastAutoStopMinutes)
+            addView(hint("").apply {
+                tag = "prevent-gesture-exit-status"
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                setPadding(0, 0, 0, dp(12))
+                bindProtectionStatus(this, snapshot)
+            })
         }
     }
-
-    /**
-     * Build the Advanced-page extra entry for this build type.
-     *
-     * Debug renders its entry button; release renders an empty placeholder
-     * with no control, label or navigation.
-     *
-     * @param snapshot current session state for the initial entry state.
-     * @return the build-type entry view.
-     */
-    private fun extraAdvancedEntry(snapshot: SessionSnapshot): View =
-        ExtraAdvancedEntryView.build(activity, snapshot)
-
-    /**
-     * Refresh the build-type extra entry.
-     *
-     * @param root Advanced page root holding the entry.
-     * @param snapshot current session state.
-     */
-    private fun updateExtraAdvancedEntry(root: View, snapshot: SessionSnapshot) =
-        ExtraAdvancedEntryView.update(root, snapshot)
 
     private fun autoStopRow(minutes: Int): LinearLayout {
         return LinearLayout(activity).apply {
             tag = "auto-stop-row"
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            val minus = stepButton("−", R.string.broadcast_auto_stop_decrease) { changeAutoStopMinutes(-1) }
+            val minus = stepButton("−", "auto-stop-decrease", R.string.broadcast_auto_stop_decrease) { changeAutoStopMinutes(-1) }
             addView(minus)
             setStepperRepeat(minus, -1)
             addView(TextView(context).apply {
                 tag = "auto-stop"
-                text = formatAutoStop(minutes)
-                contentDescription = autoStopDescription(minutes)
+                bindAutoStopValue(this, minutes)
                 textSize = 18f
                 gravity = Gravity.CENTER
                 setTextColor(activity.getColor(R.color.mirax_on_surface))
                 isFocusable = true
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
-            val plus = stepButton("+", R.string.broadcast_auto_stop_increase) { changeAutoStopMinutes(1) }
+            val plus = stepButton("+", "auto-stop-increase", R.string.broadcast_auto_stop_increase) { changeAutoStopMinutes(1) }
             addView(plus)
             setStepperRepeat(plus, 1)
         }
     }
 
-    private fun stepButton(label: String, labelRes: Int, onClick: () -> Unit): TextView {
-        return TextView(activity).apply {
+    private fun stepButton(label: String, focusTag: String, labelRes: Int, onClick: () -> Unit): TextView {
+        return Button(activity).apply {
+            tag = focusTag
             text = label
             contentDescription = activity.getString(labelRes)
             textSize = 22f
             gravity = Gravity.CENTER
             setTextColor(activity.getColor(R.color.mirax_on_surface))
-            background = rounded(R.color.mirax_chip, 16)
-            isClickable = true
+            stateListAnimator = null
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), rounded(R.color.mirax_chip, 16, R.color.mirax_link, 2))
+                addState(intArrayOf(), rounded(R.color.mirax_chip, 16))
+            }
+            setPadding(0, 0, 0, 0)
             isFocusable = true
             minHeight = dp(48)
-            minimumWidth = dp(48)
+            minWidth = dp(48)
             setOnClickListener { onClick() }
             clipRipple(this)
-            layoutParams = LinearLayout.LayoutParams(dp(56), dp(48))
+            layoutParams = LinearLayout.LayoutParams(dp(56), LinearLayout.LayoutParams.WRAP_CONTENT)
         }
     }
 
@@ -2001,41 +1910,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         }
     }
 
-    private fun autoStopDescription(minutes: Int): String {
-        return "${formatAutoStop(minutes)}. ${activity.getString(R.string.broadcast_auto_stop_adjust_hint)}"
-    }
-
-    private fun infoToggle(
-        tagValue: String,
-        hintView: TextView,
-        labelRes: Int,
-        expandedRes: Int,
-        collapsedRes: Int,
-    ): TextView {
-        return TextView(activity).apply {
-            tag = tagValue
-            text = "ⓘ"
-            textSize = 20f
-            gravity = Gravity.CENTER
-            minHeight = dp(48)
-            minimumWidth = dp(48)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            setTextColor(activity.getColor(R.color.mirax_muted))
-            background = rounded(R.color.mirax_chip, 16)
-            isClickable = true
-            isFocusable = true
-            contentDescription = activity.getString(labelRes)
-            setOnClickListener {
-                val nowVisible = hintView.visibility != View.VISIBLE
-                hintView.visibility = if (nowVisible) View.VISIBLE else View.GONE
-                isSelected = nowVisible
-                stateDescription = activity.getString(if (nowVisible) expandedRes else collapsedRes)
-            }
-            isSelected = false
-            stateDescription = activity.getString(collapsedRes)
-            clipRipple(this)
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-        }
+    private fun bindAutoStopValue(label: TextView, minutes: Int) {
+        val value = formatAutoStop(minutes)
+        if (label.text == value) return
+        label.text = value
+        label.contentDescription = "${activity.getString(R.string.broadcast_auto_stop)}, $value"
     }
 
     private fun setStepperRepeat(button: TextView, delta: Int) {
@@ -2139,10 +2018,17 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return column
     }
 
-    /** Exact drawer inputs; the configuration is copied rather than retained from Resources. */
+    /** A drawer heading or destination with its resolved copy and current-route state. */
+    private data class DrawerItem(
+        val target: Page?,
+        val title: String,
+        val detail: String = "",
+        val selected: Boolean = false,
+    )
+
+    /** The same resolved items drive comparison and binding; style changes also refresh in place. */
     private data class DrawerSignature(
-        val content: List<String>,
-        val selected: List<Boolean>,
+        val items: List<DrawerItem>,
         val configuration: Configuration,
         val density: Float,
         val direction: Int,
@@ -2150,109 +2036,148 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         val rippleStyle: List<DrawerStyleValue>,
     )
 
-    /** Resolved theme values, without Drawable or mutable Theme identity in equality. */
-    private data class DrawerStyleValue(
-        val resolved: Boolean,
-        val valueType: Int,
-        val resourceId: Int,
-        val data: Int,
-    )
+    /** Resolved theme values, without identity comparisons on mutable drawables or themes. */
+    private data class DrawerStyleValue(val resolved: Boolean, val type: Int, val resourceId: Int, val data: Int)
 
-    /**
-     * @param snapshot Current session data used by the unchanged drawer builders.
-     * @return Exact content, ancestor-aware selection, and resolved rendering inputs.
-     */
-    private fun drawerSignature(snapshot: SessionSnapshot): DrawerSignature = DrawerSignature(
-        content = listOf(
-            activity.getString(R.string.nav_standby), activity.standby.dashboardTitle(snapshot),
-            activity.getString(R.string.nav_dashboard_legacy), activity.standby.dashboardTitle(snapshot),
-            activity.getString(R.string.history_title), historyCount(snapshot),
-            activity.getString(R.string.nav_settings),
-            activity.getString(R.string.nav_general), snapshot.effectiveBroadcastName,
-            activity.getString(R.string.nav_picture), pictureDetail(snapshot),
-            activity.getString(R.string.nav_advanced), "",
-            activity.getString(R.string.nav_about_group),
-            activity.getString(R.string.nav_about), versionName(),
-        ),
-        selected = listOf(Page.STANDBY, Page.HISTORY, Page.GENERAL,
-            Page.PICTURE, Page.ADVANCED, Page.ABOUT).map(::menuSelected),
-        configuration = Configuration(activity.resources.configuration),
-        density = activity.resources.displayMetrics.density,
-        direction = activity.binding.drawerBody.layoutDirection,
-        palette = listOf(R.color.mirax_chip_on, R.color.mirax_chip, R.color.mirax_on_surface,
-            R.color.mirax_hint, R.color.mirax_muted).map { activity.getColor(it) },
-        rippleStyle = listOf(android.R.attr.selectableItemBackground,
-            android.R.attr.colorControlHighlight, androidx.appcompat.R.attr.colorControlHighlight).map { attribute ->
-            val value = TypedValue()
-            val resolved = activity.theme.resolveAttribute(attribute, value, true)
-            DrawerStyleValue(resolved, value.type, value.resourceId, value.data)
-        },
-    )
+    private fun drawerSignature(snapshot: SessionSnapshot): DrawerSignature {
+        fun card(page: Page, titleRes: Int, detail: String = "") =
+            DrawerItem(page, activity.getString(titleRes), detail, menuSelected(page))
+        fun heading(titleRes: Int) = DrawerItem(null, activity.getString(titleRes))
+        return DrawerSignature(
+            items = listOf(
+                card(Page.STANDBY, R.string.nav_standby, activity.standby.standbyStatusText(snapshot)),
+                card(Page.HISTORY, R.string.history_title, historyCount(snapshot)),
+                heading(R.string.nav_settings),
+                card(Page.BROADCAST, R.string.nav_broadcast, snapshot.effectiveBroadcastName),
+                card(Page.PICTURE, R.string.nav_picture),
+                card(Page.CONTROL, R.string.nav_control),
+                card(Page.APP, R.string.nav_app),
+                heading(R.string.nav_about_group),
+                card(Page.ABOUT, R.string.nav_about, versionName()),
+            ),
+            configuration = Configuration(activity.resources.configuration),
+            density = activity.resources.displayMetrics.density,
+            direction = activity.binding.drawerBody.layoutDirection,
+            palette = listOf(
+                R.color.mirax_chip_on, R.color.mirax_chip, R.color.mirax_on_surface, R.color.mirax_hint,
+                R.color.mirax_muted, R.color.mirax_link, R.color.mirax_accent,
+            ).map(activity::getColor),
+            rippleStyle = listOf(android.R.attr.selectableItemBackground,
+                android.R.attr.colorControlHighlight, androidx.appcompat.R.attr.colorControlHighlight).map { attribute ->
+                val value = TypedValue()
+                val resolved = activity.theme.resolveAttribute(attribute, value, true)
+                DrawerStyleValue(resolved, value.type, value.resourceId, value.data)
+            },
+        )
+    }
 
-    /** @param snapshot Current drawer content; changed inputs rebuild immediately, even with focus. */
+    /** Refreshes the drawer from [snapshot] without replacing focused cards. */
     internal fun renderDrawer(snapshot: SessionSnapshot) {
         val drawer = activity.binding.drawerBody
         val signature = drawerSignature(snapshot)
-        if (drawer.getTag(R.id.page_signature) == signature) return
-        drawer.setTag(R.id.page_signature, null)
-        drawer.removeAllViews()
-        drawer.addView(menuCard(Page.STANDBY, activity.getString(R.string.nav_standby), activity.standby.dashboardTitle(snapshot), topDp = 0))
-        drawer.addView(menuCard(Page.HISTORY, activity.getString(R.string.history_title), historyCount(snapshot)))
-        drawer.addView(drawerLabel(activity.getString(R.string.nav_settings)))
-        drawer.addView(menuCard(Page.GENERAL, activity.getString(R.string.nav_general), snapshot.effectiveBroadcastName))
-        drawer.addView(menuCard(Page.PICTURE, activity.getString(R.string.nav_picture), pictureDetail(snapshot)))
-        drawer.addView(menuCard(Page.ADVANCED, activity.getString(R.string.nav_advanced), ""))
-        drawer.addView(drawerLabel(activity.getString(R.string.nav_about_group)))
-        drawer.addView(menuCard(Page.ABOUT, activity.getString(R.string.nav_about), versionName()))
+        val previous = drawer.getTag(R.id.page_signature) as? DrawerSignature
+        if (previous == signature) return
+        val restyle = previous?.copy(items = signature.items) != signature
+        signature.items.forEachIndexed { index, item ->
+            if (index == drawer.childCount) {
+                drawer.addView(item.target?.let { DrawerCard(it, if (index == 0) 0 else 4) } ?: drawerLabel())
+            }
+            when (val view = drawer.getChildAt(index)) {
+                is DrawerCard -> view.bind(item, restyle)
+                is TextView -> {
+                    if (view.text != item.title) view.text = item.title
+                    if (restyle) {
+                        view.textSize = 13f
+                        view.setTextColor(activity.getColor(R.color.mirax_muted))
+                        view.setPaddingRelative(dp(8), 0, dp(8), 0)
+                        (view.layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+                        view.requestLayout()
+                    }
+                }
+            }
+        }
         drawer.setTag(R.id.page_signature, signature)
     }
 
     private fun menuSelected(target: Page): Boolean {
-        if (target == Page.STANDBY || target == Page.DASHBOARD) {
-            return activity.navigation.page == target
-        }
+        if (target == Page.STANDBY) return activity.navigation.page == target
         var cursor: Page? = activity.navigation.page
         while (cursor != null) {
-            if (cursor == target) {
-                return true
-            }
+            if (cursor == target) return true
             cursor = activity.navigation.parentOf(cursor)
         }
         return false
     }
 
-    private fun menuCard(target: Page, label: String, detail: String, topDp: Int = 12): LinearLayout {
-        val selected = menuSelected(target)
-        val isHome = target == Page.STANDBY || target == Page.DASHBOARD
-        return LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(20), dp(18), dp(20))
-            background = rounded(if (selected) R.color.mirax_chip_on else R.color.mirax_chip, 16)
-            isClickable = true
+    /** Compact card that keeps the same input and accessibility targets when its summary changes. */
+    private inner class DrawerCard(target: Page, private val topDp: Int) : LinearLayout(activity) {
+        private val title = TextView(activity).apply {
+            typeface = weight(650)
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        private val detail = TextView(activity).apply {
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+        init {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
             isFocusable = true
-            isSelected = selected
-            contentDescription = if (detail.isEmpty()) label else "$label, $detail"
-            setOnClickListener { if (isHome) activity.navigation.openHome(target) else activity.navigation.openPage(target) }
-            clipRipple(this)
-            addView(TextView(context).apply {
-                text = label
-                textSize = 18f
-                typeface = weight(650)
-                setTextColor(activity.getColor(R.color.mirax_on_surface))
-            })
-            if (detail.isNotEmpty()) {
-                addView(TextView(context).apply {
-                    text = detail
-                    textSize = 14f
-                    setTextColor(activity.getColor(R.color.mirax_hint))
-                    setLineSpacing(0f, 1.4f)
-                    setPadding(0, dp(6), 0, 0)
-                })
+            tag = "drawer-${target.name}"
+            setOnClickListener {
+                if (target == Page.STANDBY) activity.navigation.openHome(target) else activity.navigation.openPage(target)
             }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(topDp) }
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            addView(title)
+            addView(detail)
+        }
+
+        override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
+
+        fun bind(item: DrawerItem, restyle: Boolean) {
+            if (title.text != item.title) title.text = item.title
+            if (detail.text != item.detail) detail.text = item.detail
+            detail.visibility = if (item.detail.isEmpty()) View.GONE else View.VISIBLE
+            val description = if (item.detail.isEmpty()) item.title else "${item.title}, ${item.detail}"
+            if (contentDescription != description) contentDescription = description
+            if (restyle || isSelected != item.selected) {
+                isSelected = item.selected
+                title.setCompoundDrawablesRelative(null, null, if (item.selected) currentMark() else null, null)
+                val fill = if (item.selected) R.color.mirax_chip_on else R.color.mirax_chip
+                background = StateListDrawable().apply {
+                    addState(intArrayOf(android.R.attr.state_focused), rounded(fill, 16, R.color.mirax_link, 2))
+                    addState(intArrayOf(), rounded(fill, 16, if (item.selected) R.color.mirax_accent else 0))
+                }
+                clipRipple(this)
+            }
+            if (restyle) {
+                minimumHeight = dp(48)
+                setPaddingRelative(dp(16), dp(6), dp(16), dp(6))
+                (layoutParams as LayoutParams).topMargin = dp(topDp)
+                title.textSize = 18f
+                title.setTextColor(activity.getColor(R.color.mirax_on_surface))
+                title.compoundDrawablePadding = dp(6)
+                detail.textSize = 14f
+                detail.setTextColor(activity.getColor(R.color.mirax_hint))
+                requestLayout()
+            }
+        }
+
+        private fun currentMark(): ShapeDrawable {
+            val path = Path().apply {
+                moveTo(3f, 12f)
+                lineTo(4.5f, 10.5f)
+                lineTo(9f, 15f)
+                lineTo(19.5f, 4.5f)
+                lineTo(21f, 6f)
+                lineTo(9f, 18f)
+                close()
+            }
+            return ShapeDrawable(PathShape(path, 24f, 24f)).apply {
+                paint.color = activity.getColor(R.color.mirax_link)
+                paint.isAntiAlias = true
+                setBounds(0, 0, dp(18), dp(18))
+            }
         }
     }
 
@@ -2268,23 +2193,11 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             }
     }
 
-    /**
-     * Formats localized status text for Advanced settings.
-     * Preserves static explanation and appends active/paused/unavailable reason when turned on.
-     */
-    private fun preventGestureExitStatusText(snapshot: SessionSnapshot): String {
+    private fun bindProtectionStatus(view: TextView, snapshot: SessionSnapshot) {
         val state = currentGestureProtectionState(snapshot)
-        val explanation = activity.getString(R.string.prevent_gesture_exit_hint)
-        if (state is PictureGestureProtection.ProductState.Off) {
-            return explanation
-        }
-        val status = activity.getString(protectionStatusStringRes(state))
-        return "$status\n\n$explanation"
-    }
-
-    /** Computes compact signature for change detection on the Advanced page. */
-    internal fun preventGestureExitStatusSignature(snapshot: SessionSnapshot): String {
-        return currentGestureProtectionState(snapshot).statusSignature()
+        val status = if (state is PictureGestureProtection.ProductState.Off) "" else activity.getString(protectionStatusStringRes(state))
+        view.visibility = if (status.isEmpty()) View.GONE else View.VISIBLE
+        if (view.text != status) view.text = status
     }
 }
 

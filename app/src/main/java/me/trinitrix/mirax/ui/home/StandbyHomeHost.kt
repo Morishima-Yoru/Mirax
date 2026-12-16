@@ -975,7 +975,8 @@ internal class StandbyHomeHost(private val activity: MainActivity) {
         }
     }
 
-    private fun standbyStatusText(snapshot: SessionSnapshot): String {
+    /** @return Current receiver status for both the standby screen and drawer. */
+    internal fun standbyStatusText(snapshot: SessionSnapshot): String {
         return when (snapshot.phase) {
             ScreenPhase.FROZEN -> activity.getString(R.string.standby_phase_frozen)
             ScreenPhase.READY -> activity.getString(R.string.standby_phase_ready)

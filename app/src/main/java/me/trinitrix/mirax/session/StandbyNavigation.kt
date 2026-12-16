@@ -7,13 +7,15 @@ enum class StandbyDestination {
     STANDBY,
     DASHBOARD,
     HISTORY,
-    GENERAL,
-    LANGUAGE,
+    BROADCAST,
     PICTURE,
     CUSTOM,
     MODES,
     RATES,
-    ADVANCED,
+    CONTROL,
+    APP,
+    LANGUAGE,
+    APPEARANCE,
     ABOUT,
 }
 
@@ -49,6 +51,8 @@ data class StandbyNavigationState(
         fun restore(page: String?, home: String?): StandbyNavigationState {
             val target = when (page) {
                 "SCALE" -> StandbyDestination.PICTURE
+                "GENERAL" -> StandbyDestination.BROADCAST
+                "ADVANCED" -> StandbyDestination.CONTROL
                 else -> StandbyDestination.entries.firstOrNull { it.name == page } ?: StandbyDestination.STANDBY
             }
             val origin = if (home == StandbyDestination.DASHBOARD.name) {
@@ -97,13 +101,19 @@ data class StandbyNavigationState(
     fun parent(): StandbyDestination? {
         return when (current) {
             StandbyDestination.STANDBY, StandbyDestination.DASHBOARD -> null
-            StandbyDestination.HISTORY, StandbyDestination.GENERAL,
-            StandbyDestination.PICTURE, StandbyDestination.ADVANCED,
-            StandbyDestination.ABOUT -> homeOrigin
-            StandbyDestination.LANGUAGE -> StandbyDestination.GENERAL
+            StandbyDestination.HISTORY, StandbyDestination.ABOUT -> StandbyDestination.STANDBY
+            StandbyDestination.BROADCAST, StandbyDestination.PICTURE,
+            StandbyDestination.CONTROL, StandbyDestination.APP -> homeOrigin
+            StandbyDestination.LANGUAGE, StandbyDestination.APPEARANCE -> StandbyDestination.APP
             StandbyDestination.RATES -> StandbyDestination.MODES
             StandbyDestination.CUSTOM, StandbyDestination.MODES -> StandbyDestination.PICTURE
         }
+    }
+
+    /** @return Whether the leading control opens the drawer instead of navigating Back. */
+    internal fun showsMenu(): Boolean = current != StandbyDestination.ABOUT && when (parent()) {
+        null, StandbyDestination.STANDBY, StandbyDestination.DASHBOARD -> true
+        else -> false
     }
 
     /**
@@ -126,7 +136,7 @@ data class StandbyNavigationState(
      */
     fun stepUp(): StandbyNavigationState? {
         val parentDest = parent() ?: return null
-        return copy(current = parentDest)
+        return navigateTo(parentDest)
     }
 }
 

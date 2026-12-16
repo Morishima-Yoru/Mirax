@@ -61,6 +61,7 @@ class StandbySettingsPanelView @JvmOverloads constructor(
     /** Stable traversal order for language options; `null` is follow-system. */
     val languageOptionIds: List<StandbyLanguage?> = StandbySettingsPanelModel.LANGUAGE_ORDER
 
+    private val title = TextView(context)
     private val themeGroup = RadioGroup(context)
     private val languageLabel = TextView(context)
     private val languageGroup = RadioGroup(context)
@@ -85,7 +86,6 @@ class StandbySettingsPanelView @JvmOverloads constructor(
         val padding = dpToPx(MIN_TOUCH_DP / 4f)
         setPadding(padding, padding, padding, padding)
 
-        val title = TextView(context)
         title.setText(R.string.standby_settings_panel_title)
         title.textSize = 20f
         addView(title, layoutParams())
@@ -165,6 +165,7 @@ class StandbySettingsPanelView @JvmOverloads constructor(
     /** Shows only themes when the host already has a dedicated language page. */
     fun showThemesOnly() {
         checkMainThread()
+        title.visibility = View.GONE
         languageLabel.visibility = View.GONE
         languageGroup.visibility = View.GONE
         val first = themeButtons[themeOptionIds.first()]

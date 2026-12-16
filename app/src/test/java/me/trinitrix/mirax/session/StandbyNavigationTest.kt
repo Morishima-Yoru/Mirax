@@ -28,8 +28,28 @@ class StandbyNavigationTest {
     }
 
     @Test
+    fun appChildren_returnToTheSectionMenu_whileAboutAndHistoryLeaveToStandby() {
+        val dashboard = StandbyNavigationState().openHome(Page.DASHBOARD)
+        val app = dashboard.navigateTo(Page.APP)
+        for (child in listOf(Page.LANGUAGE, Page.APPEARANCE)) {
+            val selected = app.navigateTo(child)
+            assertThat(selected.panes(600)).isEqualTo(StandbyPanes(Page.APP, child))
+            assertThat(selected.stepUp()).isEqualTo(app)
+            assertThat(selected.showsMenu()).isFalse()
+        }
+        for (section in listOf(Page.APP, Page.BROADCAST, Page.CONTROL, Page.PICTURE)) {
+            val selected = dashboard.navigateTo(section)
+            assertThat(selected.showsMenu()).isTrue()
+            assertThat(selected.stepUp()).isEqualTo(dashboard)
+        }
+        for (standalone in listOf(Page.HISTORY, Page.ABOUT)) {
+            assertThat(dashboard.navigateTo(standalone).stepUp()).isEqualTo(StandbyNavigationState())
+        }
+    }
+
+    @Test
     fun wideSettingsAndHistory_reserveHalfBeforeOpeningDetails_notHomesOrAbout() {
-        for (page in listOf(Page.PICTURE, Page.HISTORY, Page.GENERAL, Page.ADVANCED)) {
+        for (page in listOf(Page.PICTURE, Page.HISTORY, Page.BROADCAST, Page.CONTROL, Page.APP)) {
             val state = StandbyNavigationState(page)
             assertThat(state.panes(599)).isEqualTo(StandbyPanes(page))
             assertThat(state.panes(600)).isEqualTo(StandbyPanes(page, reserveEnd = true))

@@ -332,22 +332,21 @@ class MiraxSessionTest {
         assertThat(dashboard.homeOrigin).isEqualTo(StandbyDestination.DASHBOARD)
         assertThat(dashboard.parent()).isNull()
 
-        // From Dashboard: sections return to Dashboard
-        val dashHistory = dashboard.navigateTo(StandbyDestination.HISTORY)
-        assertThat(dashHistory.parent()).isEqualTo(StandbyDestination.DASHBOARD)
-        assertThat(dashHistory.stepUp()?.current).isEqualTo(StandbyDestination.DASHBOARD)
-
-        val dashAbout = dashboard.navigateTo(StandbyDestination.ABOUT)
-        assertThat(dashAbout.parent()).isEqualTo(StandbyDestination.DASHBOARD)
-        assertThat(dashAbout.stepUp()?.current).isEqualTo(StandbyDestination.DASHBOARD)
+        // History and About are standalone, including when opened from the legacy home.
+        for (page in listOf(StandbyDestination.HISTORY, StandbyDestination.ABOUT)) {
+            val standalone = dashboard.navigateTo(page)
+            assertThat(standalone.parent()).isEqualTo(StandbyDestination.STANDBY)
+            assertThat(standalone.stepUp()).isEqualTo(start)
+        }
 
         // From Standby: sections return to Standby
         val standby = dashboard.openHome(StandbyDestination.STANDBY)
         for (section in listOf(
             StandbyDestination.HISTORY,
-            StandbyDestination.GENERAL,
+            StandbyDestination.BROADCAST,
             StandbyDestination.PICTURE,
-            StandbyDestination.ADVANCED,
+            StandbyDestination.CONTROL,
+            StandbyDestination.APP,
             StandbyDestination.ABOUT,
         )) {
             val state = standby.navigateTo(section)
@@ -355,12 +354,14 @@ class MiraxSessionTest {
             assertThat(state.stepUp()?.current).isEqualTo(StandbyDestination.STANDBY)
         }
 
-        // Subpages: Language -> General -> Standby
-        val lang = standby.navigateTo(StandbyDestination.LANGUAGE)
-        assertThat(lang.parent()).isEqualTo(StandbyDestination.GENERAL)
-        val general = lang.stepUp()
-        assertThat(general?.current).isEqualTo(StandbyDestination.GENERAL)
-        assertThat(general?.stepUp()?.current).isEqualTo(StandbyDestination.STANDBY)
+        // Subpages: Language/Appearance -> App -> Standby
+        for (sub in listOf(StandbyDestination.LANGUAGE, StandbyDestination.APPEARANCE)) {
+            val child = standby.navigateTo(sub)
+            assertThat(child.parent()).isEqualTo(StandbyDestination.APP)
+            val app = child.stepUp()
+            assertThat(app?.current).isEqualTo(StandbyDestination.APP)
+            assertThat(app?.stepUp()).isEqualTo(standby)
+        }
 
         // Subpages: Custom/Modes -> Picture -> Standby
         for (sub in listOf(StandbyDestination.CUSTOM, StandbyDestination.MODES)) {

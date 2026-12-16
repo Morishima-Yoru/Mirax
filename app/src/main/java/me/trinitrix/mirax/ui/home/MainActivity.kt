@@ -10,6 +10,8 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
@@ -75,7 +77,7 @@ class MainActivity : AppCompatActivity() {
      * Persist and clear focus only — do not render / rebuild the drawer here.
      * A synchronous rebuild on ACTION_DOWN destroys the view under the finger
      * (Menu, drawer rows), so the click never lands and navigation sticks on
-     * General. The click target's own handler will render afterwards.
+     * Broadcast. The click target's own handler will render afterwards.
      * @param ev Original touch event.
      * @return Whether dispatch can continue without a failed editing handoff.
      */
@@ -122,6 +124,11 @@ class MainActivity : AppCompatActivity() {
         justCreated = true
         maybeRequestShizuku(session.snapshot())
         navigation.render(session.snapshot())
+        lifecycleScope.launch {
+            session.historyLoadState.collect {
+                if (activityStarted && (page == Page.HISTORY || drawerOpen)) renderFromHost()
+            }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

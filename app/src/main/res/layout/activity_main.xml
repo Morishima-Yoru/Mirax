@@ -126,7 +126,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
-            android:minHeight="72dp"
+            android:minHeight="56dp"
             android:orientation="horizontal"
             android:paddingStart="24dp"
             android:paddingEnd="12dp">
@@ -164,9 +164,9 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
                 android:paddingStart="16dp"
-                android:paddingTop="8dp"
+                android:paddingTop="4dp"
                 android:paddingEnd="16dp"
-                android:paddingBottom="40dp" />
+                android:paddingBottom="8dp" />
         </ScrollView>
     </LinearLayout>
 </FrameLayout>
