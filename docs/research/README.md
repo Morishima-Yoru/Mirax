@@ -19,6 +19,7 @@
 | [win11-source-burst-pacing.md](win11-source-burst-pacing.md) | Win11 來源約每秒 30 AU 突發後靜默 ~550 ms；與 High latency ~500 ms 對齊；sink pacing 只能換成穩定延遲 |
 | [screen-pinning-feasibility.md](screen-pinning-feasibility.md) | 投放畫面釘選只改善部分系統干擾，頂部仍漏接觸，非完整解法 |
 | [android-standby-rendering-feasibility.md](android-standby-rendering-feasibility.md) | 大待機 Android 渲染可行性：Canvas 優先、WebView 備選；感測器與全版驗收待定 |
+| [playback-010.md](playback-010.md) | 播放改善 A–H 與 I 切片整合進 `0.0.13` 的來源、行為對照、JVM 收據與實機 UNKNOWN 界線 |
 
 更早的 Fold 5 / Samsung PoC 與已取代的探索見 [archive/README.md](../archive/README.md)。
 
