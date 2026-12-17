@@ -189,15 +189,22 @@ public final class SpsParser {
             long vuiNumUnits = 0L;
             long vuiTimeScale = 0L;
             boolean vuiFixed = false;
+            boolean vuiMalformed = false;
             if (br.u(1) == 1) {
-                VuiTiming timing = parseVui(br);
-                if (timing.present && frameMbsOnly && timing.fixedFrameRate && !timing.picStructPresent) {
-                    vuiNumUnits = timing.numUnitsInTick;
-                    vuiTimeScale = timing.timeScale;
-                    vuiFixed = true;
+                try {
+                    VuiTiming timing = parseVui(br);
+                    if (timing.present && frameMbsOnly && timing.fixedFrameRate && !timing.picStructPresent) {
+                        vuiNumUnits = timing.numUnitsInTick;
+                        vuiTimeScale = timing.timeScale;
+                        vuiFixed = true;
+                    }
+                } catch (RuntimeException ex) {
+                    // Sizes remain usable without optional VUI metadata.
+                    vuiMalformed = true;
                 }
             }
-            if (br.hasBits() || width <= 0 || height <= 0 || width > Integer.MAX_VALUE || height > Integer.MAX_VALUE) {
+            if ((!vuiMalformed && br.hasBits()) || width <= 0 || height <= 0
+                    || width > Integer.MAX_VALUE || height > Integer.MAX_VALUE) {
                 return null;
             }
             return new Size((int) width, (int) height, log2MaxFrameNumMinus4 + 4, frameMbsOnly,

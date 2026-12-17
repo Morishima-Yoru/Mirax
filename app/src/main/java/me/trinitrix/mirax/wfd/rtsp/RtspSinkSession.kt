@@ -118,9 +118,9 @@ class RtspSinkSession(
     private var uibcEndpointGeneration = 0L
     private var requestedUibcEnableGeneration = -1L
 
-    /** Whether UIBC is enabled on a negotiated endpoint. */
+    /** Whether the source enabled UIBC; endpoint admission still requires a positive [uibcPort]. */
     val uibcEnabled: Boolean
-        get() = uibcPort > 0 && uibcSettingEnabled
+        get() = uibcSettingEnabled
 
     /**
      * HIDC type the source selected: 2 single touch, 3 multi touch.
@@ -601,7 +601,7 @@ class RtspSinkSession(
                 "wfd_uibc_setting" -> {
                     if (value == "enable" || value == "disable") {
                         sourceUibcSettingReceived = true
-                        uibcSettingEnabled = value == "enable" && capabilities.interactiveHints
+                        uibcSettingEnabled = value == "enable"
                     }
                     Log.i(TAG, "uibc setting=$value enabled=$uibcEnabled port=$uibcPort")
                 }
@@ -653,7 +653,6 @@ class RtspSinkSession(
 
     /** Select only the USB HIDC types that both ends offered. */
     private fun applyUibc(value: String) {
-        if (!capabilities.interactiveHints) return
         val normalized = value.lowercase(Locale.US)
         val fields = normalized.split(';').mapNotNull { field ->
             val (name, fieldValue) = field.split('=', limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null

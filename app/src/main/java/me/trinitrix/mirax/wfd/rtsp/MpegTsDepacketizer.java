@@ -108,11 +108,11 @@ public final class MpegTsDepacketizer {
     /**
      * Creates a depacketizer with an optional AVC observer.
      *
-     * @param observer observer for complete, attributed AVC, or null for playback-only delivery
+     * @param observer observer for complete, attributed AVC, or null for media delivery only
      */
     public MpegTsDepacketizer(AvcObserver observer) {
         delivery = null;
-        legacy = observer == null ? null : new Legacy(observer);
+        legacy = new Legacy(observer);
     }
 
     /** Accepts already ordered datagrams; the legacy caller does not require unique RTP sequences. */
@@ -465,8 +465,8 @@ public final class MpegTsDepacketizer {
         private final ArrayDeque<byte[]> audioUnits = new ArrayDeque<byte[]>();
         private AvcObservation avc;
 
-        Legacy(AvcObserver observer) {
-            avc = new AvcObservation(observer);
+        Legacy(@Nullable AvcObserver observer) {
+            avc = observer == null ? null : new AvcObservation(observer);
         }
 
         byte[] poll() {

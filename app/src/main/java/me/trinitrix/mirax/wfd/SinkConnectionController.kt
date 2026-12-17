@@ -73,7 +73,7 @@ internal inline fun RtspSinkSession.replyAndFlush(
     message: String,
     output: OutputStream,
     trace: NegotiationTrace?,
-    stillOwned: () -> Boolean,
+    stillOwned: () -> Boolean = { true },
     crossinline noteReply: (String) -> Unit,
 ): Boolean {
     try {

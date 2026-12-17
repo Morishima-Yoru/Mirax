@@ -288,6 +288,11 @@ private val BITMAP_FORMAT = Regex(
 )
 // Windows M4 sends one two-digit trailing field instead of the two M3 size fields.
 private val WINDOWS_WFD2_SELECTION = Regex("(?:$HEX{2}$SPACE){3}$HEX{4}(?:$SPACE$HEX{12}){3}$BITMAP_TAIL$SPACE$HEX{2}")
+// Sink M3 sends an AVC tuple (four fields) and an SVC tuple (three fields plus a trailing byte).
+private val WFD2_FORMAT = Regex(
+    "(?:$HEX{2}$SPACE$HEX{2}$SPACE$HEX{2}$SPACE$HEX{4}(?:$SPACE$HEX{12}){3}$BITMAP_TAIL)" +
+        "|(?:$HEX{2}$SPACE$HEX{2}$SPACE$HEX{4}(?:$SPACE$HEX{12}){3}$BITMAP_TAIL$SPACE$HEX{2})",
+)
 private val AUDIO_CODEC = Regex("([A-Za-z0-9_-]{1,16})$SPACE$HEX{8}$SPACE$HEX{2}")
 private val HIDC_TYPE = Regex("[A-Za-z0-9_-]{1,24}/[A-Za-z0-9_-]{1,16}")
 private val VIDEO_KEYS = setOf(
@@ -364,6 +369,7 @@ private fun videoValue(name: String, value: String, get: Boolean): String {
     val pattern = when (name) {
         "microsoft_video_formats" -> MICROSOFT_FORMAT
         "microsoft_custom_video_formats" -> CUSTOM_FORMAT
+        "wfd2_video_formats" -> WFD2_FORMAT
         else -> BITMAP_FORMAT
     }
     require(if (name == "microsoft_video_formats") pattern.matches(value)

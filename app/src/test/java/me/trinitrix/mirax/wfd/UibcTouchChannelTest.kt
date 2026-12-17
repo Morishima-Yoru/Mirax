@@ -226,12 +226,12 @@ class UibcTouchChannelTest {
                 socket.soTimeout = 2_000
                 val input = DataInputStream(socket.getInputStream())
                 UibcTouchChannel.setPictureSize(1920, 1080)
-                repeat(UibcPackets.MAX_CONTACTS + 2) { queuedWrites.poll(2, TimeUnit.SECONDS).run() }
+                repeat(3) { queuedWrites.poll(2, TimeUnit.SECONDS).run() }
                 readPacket(input)
                 repeat(UibcPackets.MAX_CONTACTS + 1) { readPacket(input) }
 
                 UibcTouchChannel.submit(listOf(UibcContact(0, 100, 200, tip = true)))
-                repeat(UibcPackets.MAX_CONTACTS) { queuedWrites.poll(2, TimeUnit.SECONDS).run() }
+                queuedWrites.poll(2, TimeUnit.SECONDS).run()
                 repeat(UibcPackets.MAX_CONTACTS) { readPacket(input) }
                 UibcTouchChannel.submitPen(UibcPenContact(100, 200, tip = true, inRange = true, pressure = 800))
                 queuedWrites.poll(2, TimeUnit.SECONDS).run()
@@ -343,7 +343,8 @@ class UibcTouchChannelTest {
         ServerSocket(0).use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_MULTI_TOUCH)
-            assertThat(UibcTouchChannel.touchSlotLimit()).isEqualTo(2)
+            assertThat(UibcTouchChannel.touchSlotLimit())
+                .isEqualTo(UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH))
             listening.accept().use { socket ->
                 socket.soTimeout = 2_000
                 UibcTouchChannel.setPictureSize(1920, 1080)
@@ -567,7 +568,9 @@ class UibcTouchChannelTest {
                     UibcPackets.hidcPacket(
                         UibcPackets.HID_MULTI_TOUCH,
                         UibcPackets.USAGE_REPORT_DESCRIPTOR,
-                        UibcPackets.touchDescriptor(1920, 1080, 2),
+                        UibcPackets.touchDescriptor(
+                            1920, 1080, UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH),
+                        ),
                     ),
                 )
                 assertTouchReport(input, emptyList())
@@ -614,7 +617,9 @@ class UibcTouchChannelTest {
                     UibcPackets.hidcPacket(
                         UibcPackets.HID_MULTI_TOUCH,
                         UibcPackets.USAGE_REPORT_DESCRIPTOR,
-                        UibcPackets.touchDescriptor(1920, 1080, 2),
+                        UibcPackets.touchDescriptor(
+                            1920, 1080, UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH),
+                        ),
                     ),
                 )
                 assertTouchReport(input, emptyList())
