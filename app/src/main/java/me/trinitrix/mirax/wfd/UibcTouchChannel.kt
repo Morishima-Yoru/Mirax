@@ -135,15 +135,14 @@ object UibcTouchChannel {
             return false
         }
         val enabled = sourceEnable && authorized
-        val desired = UibcEndpoint(endpoint.port, endpoint.hidType, endpoint.desktopHidTypes, enabled)
         val current = state.get().channel
         val admitted = synchronized(current) {
+            val sameEndpoint = current.uibcPort == endpoint.port && current.hidType == endpoint.hidType &&
+                current.desktopHidTypes == endpoint.desktopHidTypes
             when {
-                // A closed, failed or absent socket cannot be reused; redial a fresh one.
-                !hasLiveSocket(current) -> false
-                desired == current.endpointOrNull() -> return applyEnabledUnlocked(enabled)
-                current.uibcPort == endpoint.port && current.hidType == endpoint.hidType &&
-                    current.desktopHidTypes == endpoint.desktopHidTypes -> return applyEnabledUnlocked(enabled)
+                // A live or in-flight endpoint keeps its socket; only closed or failed dials reopen.
+                !current.closed && sameEndpoint -> return applyEnabledUnlocked(enabled)
+                current.closed || !hasLiveSocket(current) -> false
                 else -> current.uibcPort == endpoint.port && enabled
             }
         }
@@ -739,20 +738,6 @@ object UibcTouchChannel {
     private fun status(line: String) {
         Log.i(TAG, line)
         onStatus?.invoke(line)
-    }
-
-    /** One admitted socket identity: dialed port, digitizer type and desktop devices. */
-    private data class UibcEndpoint(
-        val port: Int,
-        val hidType: Int?,
-        val desktopHidTypes: Set<Int>,
-        val enabled: Boolean,
-    )
-
-    private fun Channel.endpointOrNull(): UibcEndpoint? {
-        val port = uibcPort ?: return null
-        if (hidType == null && desktopHidTypes.isEmpty()) return null
-        return UibcEndpoint(port, hidType, desktopHidTypes.toSet(), enabled)
     }
 
     private class Channel(

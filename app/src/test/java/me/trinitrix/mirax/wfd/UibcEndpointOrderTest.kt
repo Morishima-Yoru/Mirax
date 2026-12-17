@@ -82,6 +82,25 @@ class UibcEndpointOrderTest {
     }
 
     @Test
+    fun enableWhileDialInFlight_reusesPendingEndpointWithoutSecondDial() {
+        val pending = mutableListOf<Runnable>()
+        UibcTouchChannel.openRunner = { pending.add(it) }
+        val endpoint = UibcTouchChannel.Endpoint("10.0.0.2", 1234, UibcPackets.HID_MULTI_TOUCH)
+        assertThat(UibcTouchChannel.admitEndpoint(endpoint, sourceEnable = false, authorized = true)).isTrue()
+        assertThat(pending).hasSize(1)
+        assertThat(UibcTouchChannel.canForwardInput()).isFalse()
+        assertThat(UibcTouchChannel.admitEndpoint(endpoint, sourceEnable = true, authorized = true)).isTrue()
+        assertThat(pending).hasSize(1)
+        UibcTouchChannel.setPictureSize(1920, 1080)
+        pending.single().run()
+        drainWrites()
+        val bytes = outputs.poll(2, TimeUnit.SECONDS) ?: throw AssertionError("no UIBC socket admitted")
+        val packets = splitHidcPackets(bytes.toByteArray())
+        assertThat(packets.first().usage).isEqualTo(UibcPackets.USAGE_REPORT_DESCRIPTOR)
+        assertThat(UibcTouchChannel.canForwardInput()).isTrue()
+    }
+
+    @Test
     fun directTypeSwap_samePort_advancesEpochWithoutNewSocket() {
         val multi = UibcTouchChannel.Endpoint("10.0.0.2", 1234, UibcPackets.HID_MULTI_TOUCH)
         assertThat(UibcTouchChannel.admitEndpoint(multi, sourceEnable = true, authorized = true)).isTrue()

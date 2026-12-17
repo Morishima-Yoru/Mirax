@@ -1001,7 +1001,7 @@ object SinkConnectionController {
                 if (ownsClient(currentState)) playState.set(currentState)
             }
             fun reconcileUibc() {
-                if (!offer.touchEnabled || !ownsClient(currentState)) return
+                if (!ownsClient(currentState)) return
                 val port = session.uibcPort
                 if (port <= 0) {
                     if (uibcAdmitted) {
@@ -1014,7 +1014,8 @@ object SinkConnectionController {
                 }
                 val host = uibcHost ?: return
                 val snapshot = MiraxApp.instance.session.snapshot()
-                val authorized = snapshot.touchEnabled && snapshot.showPicture && !snapshot.controlPanelExpanded
+                // Touch and panel stay live gates in the input router; the visible picture authorizes the endpoint.
+                val authorized = snapshot.showPicture
                 if (!uibcAdmitted && !authorized) return
                 if (!uibcAdmitted) {
                     note(
@@ -1050,6 +1051,7 @@ object SinkConnectionController {
                         poked = true
                         writeRequest(currentState, session.requestOptionsPoke(), "OPTIONS")
                     }
+                    if (!uibcAdmitted) reconcileUibc()
                     if (!serviceControl(currentState, offer.touchEnabled, trace)) break@loop
                     continue@loop
                 }
@@ -1171,7 +1173,7 @@ object SinkConnectionController {
                 }
             }
         }
-        if (touchEnabled && !state.uibcEnableSent) {
+        if (!state.uibcEnableSent) {
             state.uibcEnableSent = writeRequest(state, session.requestUibcEnable(), "M15 UIBC enable")
         }
         if (touchEnabled && session.uibcEnabled && session.uibcPort > 0 &&

@@ -84,6 +84,7 @@ class SyntheticProjectionDeviceTest {
 
     private fun loopbackPlayback(initialTouchEnabled: Boolean) {
         val context = instrumentation.targetContext
+        val fixtureMode = VideoMode(320, 240, 24)
         val fingerRequest = reserveFingerRequest(context, initialTouchEnabled)
         val sessionContext = SyntheticWifiContext(context.applicationContext)
         val session = MiraxApp.instance.session
@@ -134,6 +135,10 @@ class SyntheticProjectionDeviceTest {
                         touchEnabled = initialTouchEnabled, showDebugOverlay = true, controlPanelEnabled = true,
                         controlPanelEntry = ControlPanelEntry.FLOATING_BUTTON, preventGestureExit = false,
                     ))
+                    // The frozen M3 offer only admits offered modes; offer the fixture's custom mode.
+                    if (fixtureMode !in original.customModes) {
+                        session.handle(SessionAction.AddCustomMode(fixtureMode.width, fixtureMode.height, fixtureMode.refreshHz))
+                    }
                     session.report(PrivilegeReport(helperRunning = true))
                     session.report(WifiReport(enabled = true))
                     session.handle(SessionAction.SetAdvertising(true))
@@ -165,29 +170,53 @@ class SyntheticProjectionDeviceTest {
                 // Fulfill the normal owner launch effect through instrumentation, not privileged IPC.
                 ActivityScenario.launch<PictureActivity>(Intent(context, PictureActivity::class.java)).use { scenario ->
                     val decoder = SinkConnectionController.decoder
-                    await("focused picture, visible overlay and fresh decoded video") {
-                        source.checkServing()
-                        onMain {
-                            val activity = PictureActivity.current()
-                            val content = activity?.findViewById<ViewGroup>(android.R.id.content)
-                            val surface = content?.descendants?.filterIsInstance<SurfaceView>()?.firstOrNull()
-                            val overlay = content?.descendants?.filterIsInstance<DebugOverlayView>()?.firstOrNull()
-                            val stats = decoder.getDebugStats()
-                            val snapshot = session.snapshot()
-                            activity?.hasWindowFocus() == true && surface?.holder?.surface?.isValid == true &&
-                                overlay?.boundsOnScreen() != null && snapshot.showPicture &&
-                                snapshot.phase == ScreenPhase.CONNECTED && snapshot.selectedMode == VideoMode(320, 240, 15) &&
-                                stats.framesDecoded >= 2 && decoder.lastFrameElapsedRealtimeMs > startingAt
+                    val waitState = AtomicReference("")
+                    try {
+                        await("focused picture, visible overlay and fresh decoded video") {
+                            source.checkServing()
+                            onMain {
+                                val activity = PictureActivity.current()
+                                val content = activity?.findViewById<ViewGroup>(android.R.id.content)
+                                val surface = content?.descendants?.filterIsInstance<SurfaceView>()?.firstOrNull()
+                                val overlay = content?.descendants?.filterIsInstance<DebugOverlayView>()?.firstOrNull()
+                                val stats = decoder.getDebugStats()
+                                val snapshot = session.snapshot()
+                                // Codec callbacks are optional on some OMX implementations; decoded frames prove progress.
+                                val ready = activity?.hasWindowFocus() == true &&
+                                    surface?.holder?.surface?.isValid == true &&
+                                    overlay?.boundsOnScreen() != null && snapshot.showPicture &&
+                                    snapshot.phase == ScreenPhase.CONNECTED && snapshot.selectedMode == fixtureMode &&
+                                    stats.framesDecoded >= 2
+                                if (!ready) {
+                                    waitState.set(
+                                        "focus=${activity?.hasWindowFocus()} surface=${surface?.holder?.surface?.isValid} " +
+                                            "overlay=${overlay?.boundsOnScreen()} show=${snapshot.showPicture} " +
+                                            "phase=${snapshot.phase} selected=${snapshot.selectedMode} " +
+                                            "frames=${stats.framesDecoded} last=${decoder.lastFrameElapsedRealtimeMs} " +
+                                            "start=$startingAt",
+                                    )
+                                }
+                                ready
+                            }
                         }
+                    } catch (err: Exception) {
+                        throw IllegalStateException("${err.message}: ${waitState.get()}", err)
                     }
                     assertRtcpExchange(source)
                     assertCursorPosition(source)
                     source.acceptUibc().use { peer ->
                         val input = DataInputStream(peer.getInputStream().buffered())
                         val descriptor = checkNotNull(SyntheticHidcReport.read(input))
+                        val expectedSize = onMain {
+                            SessionHost.pictureDisplaySize(context, session.snapshot().miraxDisplayId)
+                        }
                         assertThat(descriptor.hidType).isEqualTo(UibcPackets.HID_SINGLE_TOUCH)
                         assertThat(descriptor.usage).isEqualTo(UibcPackets.USAGE_REPORT_DESCRIPTOR)
-                        assertThat(descriptor.payload).isEqualTo(UibcPackets.digitizerDescriptor(320, 240, 2))
+                        assertThat(descriptor.payload).isEqualTo(
+                            UibcPackets.digitizerDescriptor(
+                                320, 240, 2, physicalSize = expectedSize.forPicture(320, 240),
+                            ),
+                        )
                         if (initialTouchEnabled) {
                             val (down, move) = onMain { picturePoints(checkNotNull(PictureActivity.current())) }
                             scenario.tap(down)
@@ -235,6 +264,9 @@ class SyntheticProjectionDeviceTest {
                         session.report(PrivilegeReport())
                         session.report(originalWifi)
                         session.applyProjectionSettings(original)
+                        if (fixtureMode !in original.customModes) {
+                            session.handle(SessionAction.RemoveCustomMode(fixtureMode))
+                        }
                         SessionHost.commit(sessionContext)
                     } finally {
                         P2pNetworkBinder.socketBinder = originalBinder

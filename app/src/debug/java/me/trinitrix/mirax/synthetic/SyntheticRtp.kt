@@ -3,7 +3,7 @@ package me.trinitrix.mirax.synthetic
 import java.nio.ByteBuffer
 import me.trinitrix.mirax.wfd.rtsp.MpegTsDepacketizer
 
-/** Muxes one 15 Hz AVC access unit at a time into loopback-sized RTP/MP2T datagrams. */
+/** Muxes one 24 Hz AVC access unit at a time into loopback-sized RTP/MP2T datagrams. */
 internal class SyntheticRtp {
     private var sequence = 0
     private var timestamp = 0L
@@ -48,7 +48,7 @@ internal class SyntheticRtp {
     }
 
     companion object {
-        const val FRAME_RATE = 15
+        const val FRAME_RATE = 24
         const val SSRC = 1
         private const val TS_SIZE = 188
         private const val TS_PAYLOAD = TS_SIZE - 4
