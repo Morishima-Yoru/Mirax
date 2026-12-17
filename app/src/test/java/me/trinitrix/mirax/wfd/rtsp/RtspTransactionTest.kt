@@ -306,6 +306,26 @@ class RtspTransactionTest {
         assertThat(session.acceptsAvcPictureMode(VideoMode(1920, 1080, 60))).isFalse()
     }
 
+    @Test
+    fun audioMuteFollowsSourceSettingAndIgnoresCapabilityTokens() {
+        val session = newSession()
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 70\r\n\r\n" +
+                "microsoft_audio_mute: supported\r\n",
+        )
+        assertThat(session.audioMuted).isFalse()
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 71\r\n\r\n" +
+                "microsoft_audio_mute: mute\r\n",
+        )
+        assertThat(session.audioMuted).isTrue()
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 72\r\n\r\n" +
+                "microsoft_audio_mute: unmute\r\n",
+        )
+        assertThat(session.audioMuted).isFalse()
+    }
+
     private fun startPlay(
         session: RtspSinkSession,
         setupHeaders: String = "Session: mirax-session;timeout=30\r\n",

@@ -960,6 +960,7 @@ object SinkConnectionController {
             )
         }
         val session = RtspSinkSession(capabilities)
+        var lastAudioMuted = session.audioMuted
         val trace = openNegotiationTrace(appContext, runToken.sequence)
         val buffer = RtspMessageBuffer()
         val chunk = ByteArray(8192)
@@ -1072,6 +1073,11 @@ object SinkConnectionController {
                         noteExchange(runToken, incoming = false, reply, offer.preferred)
                     }
                     if (!flushed) break@loop
+                    if (session.audioMuted != lastAudioMuted) {
+                        lastAudioMuted = session.audioMuted
+                        note(runToken, "source audio muted=${session.audioMuted}")
+                        audioPlayer.setMuted(session.audioMuted)
+                    }
                     val selected = session.selectedMode
                     if (selected != null && selected != lastSelected) {
                         lastSelected = selected
@@ -1317,11 +1323,16 @@ object SinkConnectionController {
         val socket = media.rtp
         val rtcp = media.rtcp
         fun ownsMedia(): Boolean = ownsMedia(state, media)
-        var audioInput: LpcmAudioPlayer.Input? = null
+        val presentationClock = PresentationClock()
+        synchronized(decoder) { decoder.setPresentationClock(presentationClock) }
+        val audioSource = state.socket.inetAddress?.hostAddress ?: "source"
+        var audioSessionId: Long? = null
         fun startAudio() {
             synchronized(audioPlayer) {
                 if (ownsMedia()) {
-                    audioInput = audioPlayer.start(trace?.pcmObserver { ownsMedia() })
+                    audioPlayer.start(trace?.pcmObserver { ownsMedia() })
+                    audioSessionId = audioPlayer.snapshot()?.sessionId
+                    audioPlayer.setMuted(state.session.audioMuted)
                 }
             }
         }
@@ -1356,19 +1367,24 @@ object SinkConnectionController {
                 synchronized(decoder) {
                     if (ownsMedia()) {
                         auSinceGap++
-                        decoder.submitAccessUnit(sample.bytes)
+                        decoder.submitAccessUnit(sample.bytes, sample.pts90kHz)
                     }
                 }
             },
             onAudio = { sample ->
                 synchronized(audioPlayer) {
-                    if (ownsMedia()) audioInput?.submit(sample.bytes)
+                    if (ownsMedia()) {
+                        audioSessionId?.let {
+                            submitAudioSample(audioPlayer, sample, it, audioSource, presentationClock)
+                        }
+                    }
                 }
             },
             onEvent = { event ->
                 if (event == WfdRtpReader.Event.VIDEO_EVICTED) videoEvictions++
                 if (event == WfdRtpReader.Event.AUDIO_EVICTED) audioEvictions++
                 if (event == WfdRtpReader.Event.SOURCE_CHANGED) {
+                    presentationClock.reset(AudioObservationReason.SOURCE_CHANGED)
                     synchronized(decoder) {
                         if (ownsMedia()) {
                             decoder.reset()
@@ -1464,6 +1480,7 @@ object SinkConnectionController {
         stopHardwareCursor()
         audioPlayer.stop()
         decoder.reset()
+        decoder.setPresentationClock(null)
     }
 
     private fun stop(reason: String): Int {

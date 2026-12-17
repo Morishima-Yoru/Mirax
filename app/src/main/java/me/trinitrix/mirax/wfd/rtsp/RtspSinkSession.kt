@@ -113,6 +113,9 @@ class RtspSinkSession(
     var uibcPort: Int = -1
         private set
 
+    /** Latest source microsoft_audio_mute state; true silences audio, capability tokens stay false. */
+    var audioMuted: Boolean = false
+        private set
     private var uibcSettingEnabled = false
     private var sourceUibcSettingReceived = false
     private var uibcEndpointGeneration = 0L
@@ -620,9 +623,12 @@ class RtspSinkSession(
                         pendingLatencyRole = null
                     }
                 }
-                "microsoft_audio_mute",
-                "microsoft_format_change_capability",
-                -> {
+                "microsoft_audio_mute" -> {
+                    val normalized = value.lowercase(Locale.US)
+                    audioMuted = normalized == "mute" || normalized == "muted" ||
+                        normalized == "on" || normalized == "true" || normalized == "1"
+                }
+                "microsoft_format_change_capability" -> {
                     // Accepted; does not change picture size.
                 }
             }

@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.wfd.rtsp
 
 import java.net.InetAddress
+import me.trinitrix.mirax.wfd.PlayoutDepthPacer
 
 /**
  * Orders and paces one PLAY on its receive thread; callbacks must not reenter the reader.
@@ -91,9 +92,7 @@ internal class WfdRtpReader(
         }
     }
     private var demux = MpegTsDepacketizer(delivery)
-    private var depthNanos = 0L
-    private var reportOrdinal = 0L
-    private var cleanReports = 0
+    private val pacer = PlayoutDepthPacer()
 
     /** Supplies one datagram with its monotonic receive time. */
     fun receive(packet: ByteArray, length: Int, from: InetAddress, arrivalNanos: Long) {
@@ -119,8 +118,7 @@ internal class WfdRtpReader(
                 held.clear()
                 nextSequence = -1
                 demux = MpegTsDepacketizer(delivery)
-                depthNanos = 0
-                reportOrdinal = 0
+                pacer.reset()
                 clearMedia()
             }
         }
@@ -147,7 +145,7 @@ internal class WfdRtpReader(
 
     /** @return The next monotonic wake deadline, or null when nothing is waiting. */
     fun nextDeadlineNanos(): Long? = listOfNotNull(
-        gapDeadlineNanos(), video.deadline(depthNanos), audio.deadline(depthNanos),
+        gapDeadlineNanos(), video.deadline(pacer.depthNanos), audio.deadline(pacer.depthNanos),
     ).minOrNull()
 
     private fun gapDeadlineNanos(): Long? = held.values.minOfOrNull { it.arrivalNanos + REORDER_WAIT_NS }
@@ -169,7 +167,7 @@ internal class WfdRtpReader(
     }
 
     private fun clearMedia(videoAffected: Boolean = true, audioAffected: Boolean = true) {
-        cleanReports = 0
+        pacer.onMediaDiscontinuity()
         if (videoAffected) video.clear()
         if (audioAffected) audio.clear()
     }
@@ -189,34 +187,15 @@ internal class WfdRtpReader(
 
     private fun emitReady(nowNanos: Long) {
         updateDepth(nowNanos)
-        video.emitIfDue(nowNanos, depthNanos)
-        audio.emitIfDue(nowNanos, depthNanos)
+        video.emitIfDue(nowNanos, pacer.depthNanos)
+        audio.emitIfDue(nowNanos, pacer.depthNanos)
     }
 
     private fun updateDepth(nowNanos: Long) {
+        if (source == null) return
         val feedback = latestFeedback() ?: return
         // The per-PLAY reporter follows the same admitted sources, starting at epoch 1.
-        if (source == null || feedback.sourceEpoch != retired.size.toLong() + 1 || feedback.reportOrdinal <= reportOrdinal) {
-            return
-        }
-        val age = nowNanos - feedback.snapshotTimeNanos
-        if (age < 0) return
-        if (feedback.reportOrdinal != reportOrdinal + 1) cleanReports = 0
-        reportOrdinal = feedback.reportOrdinal
-        when {
-            !feedback.hasCompleteInterval || age > MAX_FEEDBACK_AGE_NS -> cleanReports = 0
-            feedback.fractionLost >= 13 || feedback.jitter90kHz >= 1800u -> {
-                depthNanos = (depthNanos + DEPTH_STEP_NS).coerceAtMost(MAX_DEPTH_NS)
-                cleanReports = 0
-            }
-            feedback.fractionLost <= 2 && feedback.jitter90kHz <= 720u -> {
-                if (++cleanReports == 3) {
-                    depthNanos = (depthNanos - DEPTH_STEP_NS).coerceAtLeast(0)
-                    cleanReports = 0
-                }
-            }
-            else -> cleanReports = 0
-        }
+        pacer.onCommitted(feedback, nowNanos, expectedSourceEpoch = retired.size.toLong() + 1)
     }
 
     private companion object {
@@ -224,8 +203,5 @@ internal class WfdRtpReader(
         const val REORDER_WAIT_NS = 20_000_000L
         const val REORDER_LIMIT = 32
         const val MAX_RETIRED_SOURCES = 32
-        const val DEPTH_STEP_NS = 20_000_000L
-        const val MAX_DEPTH_NS = 80_000_000L
-        const val MAX_FEEDBACK_AGE_NS = 1_000_000_000L
     }
 }

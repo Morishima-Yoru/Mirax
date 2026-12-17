@@ -31,7 +31,11 @@ class H264SurfaceDecoder internal constructor(
 ) {
     constructor() : this(AndroidAvcCodecFactory, vsyncPoster = ChoreographerVsyncPoster())
 
-    private class PendingPicture(val picture: AvcParameters.Picture, var retriedConfig: Boolean = false)
+    private class PendingPicture(
+        val picture: AvcParameters.Picture,
+        var retriedConfig: Boolean = false,
+        val pts90k: Long? = null,
+    )
 
     private enum class QueueResult { ACCEPTED, STARVED, FAILED }
 
@@ -105,6 +109,8 @@ class H264SurfaceDecoder internal constructor(
     private var lastSubmitLagLogMs: Long = 0
     private var lastPresentGapLogMs: Long = 0
     private val submitTimesMs = LinkedHashMap<Long, Long>()
+    @Volatile private var presentationClock: PresentationClock? = null
+    @Volatile private var playoutMarkers: VideoPlayoutMarkers? = null
 
 
 
@@ -160,6 +166,7 @@ class H264SurfaceDecoder internal constructor(
                 if (pending.request !== request || pending.flushed) return
                 pending.flushed = true
                 releasedRenders.clear()
+                playoutMarkers?.reset()
                 lastIdrRequestElapsedMs = elapsedRealtime()
             } else if (recovery == null && lastIdrRequestElapsedMs == 0L) {
                 lastIdrRequestElapsedMs = elapsedRealtime()
@@ -466,7 +473,16 @@ class H264SurfaceDecoder internal constructor(
         }
     }
 
-    fun submitAccessUnit(au: ByteArray) {
+    /** Binds the shared PLAY clock whose video markers follow render callbacks. */
+    internal fun setPresentationClock(clock: PresentationClock?) {
+        synchronized(this) {
+            playoutMarkers?.reset()
+            presentationClock = clock
+            playoutMarkers = clock?.let(::VideoPlayoutMarkers)
+        }
+    }
+
+    fun submitAccessUnit(au: ByteArray, pts90k: Long? = null) {
         synchronized(this) {
             val picture = parameters.inspect(au)
             if (picture != null && maybeTransitionBoundMode(picture)) {
@@ -481,7 +497,7 @@ class H264SurfaceDecoder internal constructor(
                 beginVideoRecovery("hard backlog")
                 if (!picture.idr) return
             }
-            pending.addLast(PendingPicture(picture))
+            pending.addLast(PendingPicture(picture, pts90k = pts90k))
             drainPending()
             maybeLogStats("submit")
         }
@@ -494,6 +510,7 @@ class H264SurfaceDecoder internal constructor(
             pending.clear()
             parameters.clear()
             recovery = null
+            playoutMarkers?.reset()
             renderedCallbacks = 0
             ordinaryRecoveryCompleted = false
             releasedRenders.clear()
@@ -561,7 +578,7 @@ class H264SurfaceDecoder internal constructor(
                 }
             }
             val flags = if (picture.idr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            when (queue(active, picture.bytes, flags)) {
+            when (queue(active, picture.bytes, flags, next.pts90k)) {
                 QueueResult.STARVED -> break
                 QueueResult.FAILED -> {
                     rebuildInput(active, retainIdr = false)
@@ -704,7 +721,7 @@ class H264SurfaceDecoder internal constructor(
 
 
 
-    private fun queue(active: CodecLease, au: ByteArray, flags: Int): QueueResult {
+    private fun queue(active: CodecLease, au: ByteArray, flags: Int, sourcePts90k: Long? = null): QueueResult {
         val codec = active.native
         try {
             val index = codec.dequeueInputBuffer(0)
@@ -721,6 +738,7 @@ class H264SurfaceDecoder internal constructor(
             val ptsUs = if (isConfig) 0L else (submitted + 1) * CODEC_PTS_STEP_US
             val queuedAt = if (isConfig) 0L else elapsedRealtime()
             if (!isConfig) active.lastPicturePtsUs = ptsUs
+            val marker = if (isConfig) null else presentationClock?.submitVideo(sourcePts90k)
             codec.queueInputBuffer(index, au.size, ptsUs, flags)
             rateWindowBytes += au.size.toLong()
             if (!isConfig) {
@@ -729,6 +747,7 @@ class H264SurfaceDecoder internal constructor(
                 if (submitTimesMs.size > MAX_SUBMIT_TIMES) {
                     submitTimesMs.remove(submitTimesMs.keys.first())
                 }
+                playoutMarkers?.queued(ptsUs, marker)
             }
             return QueueResult.ACCEPTED
         } catch (err: Exception) {
@@ -871,14 +890,20 @@ class H264SurfaceDecoder internal constructor(
     }
 
     private fun onFrameRendered(source: CodecLease, ptsUs: Long) {
+        val arrivedNanos = presentationClock?.nowNanos() ?: 0L
         val record = synchronized(this) {
-            val current = codec?.takeIf { it === source } ?: return
-            releasedRenders.remove(ptsUs)?.takeIf {
+            val current = codec?.takeIf { it === source }
+            if (current == null) null else releasedRenders.remove(ptsUs)?.takeIf {
                 it.lease == current.generation && it.surface === current.outputSurface &&
                     it.epoch == current.surfaceEpoch
             }
-        } ?: return
+        }
+        if (record == null) {
+            playoutMarkers?.released(ptsUs, render = false)
+            return
+        }
         lastFrameElapsedRealtimeMs = record.atMs
+        playoutMarkers?.rendered(ptsUs, arrivedNanos)
         synchronized(this) {
             if (codec !== source) return
             renderedCallbacks++
@@ -910,8 +935,10 @@ class H264SurfaceDecoder internal constructor(
         frames++
         if (releasedSurface !== currentSurface) {
             submitTimesMs.remove(picture.ptsUs)
+            playoutMarkers?.released(picture.ptsUs, render = false)
             return
         }
+        playoutMarkers?.released(picture.ptsUs, render = picture.rendered)
         if (picture.rendered) {
             val lease = active?.generation ?: 0L
             releasedRenders[picture.ptsUs] = Rendered(lease, releasedSurface, active?.surfaceEpoch ?: 0L, picture.atMs)
@@ -1136,6 +1163,7 @@ class H264SurfaceDecoder internal constructor(
         if (discarded != null) {
             frames++
             submitTimesMs.remove(discarded.ptsUs)
+            playoutMarkers?.released(discarded.ptsUs, render = false)
         }
     }
 
@@ -1145,6 +1173,7 @@ class H264SurfaceDecoder internal constructor(
         configured = null
         submitTimesMs.clear()
         releasedRenders.clear()
+        playoutMarkers?.reset()
         try {
             active.native.setFrameRenderedListener(null)
         } catch (err: Exception) {
