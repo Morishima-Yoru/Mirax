@@ -126,7 +126,7 @@ class AvcPesTest {
         val packets = source.literalZeroFrame(unit)
         val observed = mutableListOf<ByteArray>()
         val demux = MpegTsDepacketizer { _, bytes -> observed += bytes }
-        val playback = MpegTsDepacketizer()
+        val playback = MpegTsDepacketizer(null as MpegTsDepacketizer.AvcObserver?)
         for (packet in packets) {
             playback.pushRtp(packet, packet.size)
             demux.pushRtp(packet, packet.size, 1)
@@ -404,7 +404,7 @@ class AvcPesTest {
             observations += epoch to unit
             onObservation(unit)
         }
-        val legacy = MpegTsDepacketizer()
+        val legacy = MpegTsDepacketizer(null as MpegTsDepacketizer.AvcObserver?)
         for ((index, input) in inputs.withIndex()) {
             val (packet, epoch) = input
             legacy.pushRtp(packet, packet.size)

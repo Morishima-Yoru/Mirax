@@ -11,13 +11,13 @@ import org.junit.Test
 
 /** Verifies which source selections and responses can be attributed to one flushed exchange. */
 class RtspExchangeTest {
-    private val mode = VideoMode(1920, 1200, 60)
+    private val mode = VideoMode(1600, 1000, 60)
     private val session = RtspSinkSession(WfdCapabilityTable(setOf(mode), mode, "Mirax"))
 
     /** A later control-only request does not select the previous format again. */
     @Test
     fun repeatedSelectionAndControlOnlyRequests_haveDistinctObservations() {
-        val format = "microsoft_custom_video_formats: 0780 04B0 003C"
+        val format = "microsoft_custom_video_formats: 0640 03E8 003C"
         val selections = mutableListOf<VideoMode?>()
         val bodies = listOf(format, "wfd_uibc_setting: enable", format, "microsoft_custom_video_formats: none")
         bodies.forEachIndexed { index, body ->

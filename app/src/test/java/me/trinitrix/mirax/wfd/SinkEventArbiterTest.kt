@@ -107,6 +107,39 @@ class SinkEventArbiterTest {
     private val selected = VideoMode(1280, 720, 30)
 
     @Test
+    fun failedMediaBindingDoesNotEnterPlayOrRecordSuccess() {
+        val f = Fixture()
+        val source = SinkAttemptSource(1, 1L)
+        val token = SinkRunToken(source, 1L)
+        f.arbiter.start(1)
+        assertThat(f.arbiter.accept(source)).isTrue()
+        assertThat(f.arbiter.begin(token, "peer")).isTrue()
+        val admitted = f.arbiter.admitPlay(token) { false }
+        f.arbiter.finish(token, admitted, selected, false)
+        assertThat(f.actions).doesNotContain(SessionAction.EnteredPlay)
+        assertThat(f.history.runs().single().succeeded).isFalse()
+        assertThat(f.terminals).isEmpty()
+    }
+
+    @Test
+    fun finishingDuringPlayDispatchRevokesMediaButRetainsDropIdentity() {
+        val f = Fixture()
+        val source = SinkAttemptSource(1, 1L)
+        val token = SinkRunToken(source, 1L)
+        f.arbiter.start(1)
+        f.arbiter.accept(source)
+        f.arbiter.begin(token, "peer")
+        f.afterAction = { action ->
+            if (action == SessionAction.EnteredPlay) f.arbiter.finish(token, true, selected, false)
+        }
+        assertThat(f.arbiter.admitPlay(token) { true }).isFalse()
+        assertThat(f.arbiter.admitPlay(token) { error("retired run cannot bind") }).isFalse()
+        assertThat(f.history.runs().single().succeeded).isTrue()
+        assertThat(f.arbiter.drop(source, token)).isTrue()
+        assertThat(f.actions.last()).isEqualTo(SessionAction.ConnectionEnded)
+    }
+
+    @Test
     fun oldGenerationCannotPolluteNewRunOrHistory() {
         val f = Fixture()
         val oldSource = SinkAttemptSource(1, 1L)

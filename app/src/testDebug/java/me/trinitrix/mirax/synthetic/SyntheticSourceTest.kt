@@ -24,7 +24,7 @@ class SyntheticSourceTest {
     fun loopbackNegotiatesAndStreamsSuccessiveAccessUnits() {
         val address = InetAddress.getByName(SyntheticSource.ADDRESS)
         val unit = ByteArray(2_000) { index -> index.toByte() }
-        val mode = VideoMode(320, 240, 15)
+        val mode = VideoMode(320, 240, 24)
         val session = RtspSinkSession(WfdCapabilityTable(setOf(mode), mode, "Mirax", touchEnabled = true))
         DatagramSocket(0, address).use { udp ->
             udp.soTimeout = 5_000
@@ -54,7 +54,7 @@ class SyntheticSourceTest {
                     assertThat(session.uibcHidType).isEqualTo(UibcPackets.HID_SINGLE_TOUCH)
                     val demux = MpegTsDepacketizer()
                     var nextSequence = 0
-                    for (pts in listOf(0, 6000)) {
+                    for (pts in listOf(0, 90_000 / SyntheticRtp.FRAME_RATE)) {
                         var complete: ByteArray?
                         do {
                             val packet = DatagramPacket(ByteArray(1500), 1500)
