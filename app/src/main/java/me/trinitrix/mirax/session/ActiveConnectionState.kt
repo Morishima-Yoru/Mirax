@@ -129,15 +129,6 @@ internal class ActiveConnectionState {
         return true
     }
 
-    /** Enter a connected session for debug verification with [mode]. */
-    fun enterMockConnected(mode: VideoMode = VideoMode(1920, 1080, 60)) {
-        _phase = ConnectionPhase.PLAYING
-        picturePresented = false
-        _selectedMode = mode
-        connectionAdvertisedModesInternal = setOf(mode)
-        awayOnHomeScreen = false
-        controlPanelExpanded = false
-    }
     /** Close an expanded control panel without affecting the connection. */
     fun onSystemBack() {
         if (isConnected) {

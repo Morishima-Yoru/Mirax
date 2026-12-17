@@ -898,10 +898,8 @@ class H264SurfaceDecoder internal constructor(
                     it.epoch == current.surfaceEpoch
             }
         }
-        if (record == null) {
-            playoutMarkers?.released(ptsUs, render = false)
-            return
-        }
+        // A stale lease callback can reuse ptsUs; never evict the active lease's marker.
+        if (record == null) return
         lastFrameElapsedRealtimeMs = record.atMs
         playoutMarkers?.rendered(ptsUs, arrivedNanos)
         synchronized(this) {

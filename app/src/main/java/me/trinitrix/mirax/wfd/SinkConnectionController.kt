@@ -1384,7 +1384,7 @@ object SinkConnectionController {
                 if (event == WfdRtpReader.Event.VIDEO_EVICTED) videoEvictions++
                 if (event == WfdRtpReader.Event.AUDIO_EVICTED) audioEvictions++
                 if (event == WfdRtpReader.Event.SOURCE_CHANGED) {
-                    presentationClock.reset(AudioObservationReason.SOURCE_CHANGED)
+                    // startAudio() cancels the old session, whose audioStopped() resets the clock once.
                     synchronized(decoder) {
                         if (ownsMedia()) {
                             decoder.reset()

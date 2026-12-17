@@ -1,9 +1,7 @@
 package me.trinitrix.mirax.wfd
 
 import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.AudioTimestamp
 import android.util.Log
@@ -460,7 +458,8 @@ internal class LpcmAudioPlayer(
                     discard(session)
                     val underrun = try {
                         (output.observeClock() as? PcmClockObservation.Sample)?.underrunCount
-                    } catch (_: Exception) {
+                    } catch (err: Exception) {
+                        Log.w(TAG, "PCM underrun probe failed", err)
                         null
                     }
                     val detail = if (underrun != null) {
@@ -556,9 +555,7 @@ internal interface PcmOutput {
     fun close()
 }
 /** Streams PCM to the device's media audio track. */
-internal class AndroidPcmOutput(
-    private val audioFocus: AudioFocusOwner = SystemAudioFocusOwner,
-) : PcmOutput {
+internal class AndroidPcmOutput : PcmOutput {
     private var track: AudioTrack? = null
     private var localReleaseFailure: Exception? = null
     private var muted = false
@@ -594,7 +591,6 @@ internal class AndroidPcmOutput(
             check(next.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack failed to initialize" }
             applyMute(next, muted)
             next.play()
-            audioFocus.request()
         } catch (err: Exception) {
             try {
                 next.release()
@@ -626,7 +622,8 @@ internal class AndroidPcmOutput(
         val timestamp = AudioTimestamp()
         val underruns = try {
             current.underrunCount
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            Log.w(TAG, "PCM underrun count failed", err)
             null
         }
         if (!current.getTimestamp(timestamp)) {
@@ -655,11 +652,6 @@ internal class AndroidPcmOutput(
 
     /** Pauses, discards buffered audio, and releases the track. */
     override fun close() {
-        try {
-            audioFocus.abandon()
-        } catch (err: Exception) {
-            Log.w(TAG, "Audio focus abandon failed", err)
-        }
         localReleaseFailure?.let { throw it }
         val current = track ?: return
         track = null
@@ -681,37 +673,6 @@ internal class AndroidPcmOutput(
 
     private companion object {
         const val TAG = "MiraxAudio"
-    }
-}
-
-/** Minimal AudioFocus seam so unit tests inject a fake without a Context. */
-internal interface AudioFocusOwner {
-    fun request()
-    fun abandon()
-}
-
-/** No-op until a Context seam is provided; real request needs AudioManager. */
-internal object SystemAudioFocusOwner : AudioFocusOwner {
-    /** Held only to build one focus request when a manager becomes available. */
-    @Volatile var audioManager: AudioManager? = null
-    private var focusRequest: AudioFocusRequest? = null
-
-    override fun request() {
-        val manager = audioManager ?: return
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
-            .build()
-        focusRequest = request
-        manager.requestAudioFocus(request)
-    }
-
-    override fun abandon() {
-        val manager = audioManager
-        val request = focusRequest
-        focusRequest = null
-        if (manager != null && request != null) {
-            manager.abandonAudioFocusRequest(request)
-        }
     }
 }
 

@@ -1,5 +1,7 @@
 package me.trinitrix.mirax.wfd.rtsp;
 
+import android.util.Log;
+
 /**
  * Reads visible width and height out of an H.264 SPS NAL, including frame cropping.
  * Used to confirm the stream Windows actually sent.
@@ -110,7 +112,19 @@ public final class SpsParser {
         return null;
     }
 
+    private static final String TAG = "MiraxSps";
+
+    /** Size lookup tolerates malformed optional VUI; binding callers use {@link #parseNalStrict}. */
     public static Size parseNal(byte[] nal, int off, int len) {
+        return parseNal(nal, off, len, false);
+    }
+
+    /** Binding validation requires a complete VUI declaration when VUI is present. */
+    public static Size parseNalStrict(byte[] nal, int off, int len) {
+        return parseNal(nal, off, len, true);
+    }
+
+    private static Size parseNal(byte[] nal, int off, int len, boolean strictVui) {
         try {
             byte[] rbsp = ebspToRbsp(nal, off, len);
             int last = rbsp.length - 1;
@@ -199,6 +213,8 @@ public final class SpsParser {
                         vuiFixed = true;
                     }
                 } catch (RuntimeException ex) {
+                    Log.w(TAG, "Malformed SPS VUI; declared timing unusable", ex);
+                    if (strictVui) return null;
                     // Sizes remain usable without optional VUI metadata.
                     vuiMalformed = true;
                 }

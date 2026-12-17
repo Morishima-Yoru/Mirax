@@ -100,7 +100,7 @@ internal class AvcParameters {
             if (bits.read(24) < 0 || rbsp[1].toInt() and 3 != 0) return false
             id = bits.ue(31)
             if (id < 0) return false
-            spsHeader = SpsParser.parseNal(bytes, nal.header, nal.end - nal.header) ?: return false
+            spsHeader = SpsParser.parseNalStrict(bytes, nal.header, nal.end - nal.header) ?: return false
             spsId = id
             table = sps
         } else {

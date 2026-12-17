@@ -56,6 +56,7 @@ class SpsParserTest {
         picStructPresent: Boolean = false,
         frameMbsOnly: Boolean = true,
         timingPresent: Boolean = true,
+        completeVuiBody: Boolean = true,
     ): ByteArray = Bits().apply {
         u(8, 0x67)
         u(8, 66)
@@ -79,15 +80,15 @@ class SpsParserTest {
         u(1, 0) // video signal
         u(1, 0) // chroma loc
         u(1, if (timingPresent) 1 else 0)
-        if (timingPresent) {
+        if (timingPresent && completeVuiBody) {
             u(32, numUnitsInTick)
             u(32, timeScale)
             u(1, if (fixedFrameRate) 1 else 0)
+            u(1, 0) // nal hrd
+            u(1, 0) // vcl hrd
+            u(1, if (picStructPresent) 1 else 0)
+            u(1, 0) // bitstream restriction
         }
-        u(1, 0) // nal hrd
-        u(1, 0) // vcl hrd
-        u(1, if (picStructPresent) 1 else 0)
-        u(1, 0) // bitstream restriction
     }.annexB()
 
     @Test
@@ -126,5 +127,17 @@ class SpsParserTest {
         assertThat(SpsParser.verifiedVuiFrameRate(nonFixed)).isEqualTo(0)
         val interlaced = SpsParser.parseAnnexB(sps(1000, 60_000, frameMbsOnly = false)) ?: error("missing")
         assertThat(SpsParser.verifiedVuiFrameRate(interlaced)).isEqualTo(0)
+    }
+
+    @Test
+    fun truncatedDeclaredVuiKeepsSizeButFailsStrictBindingParse() {
+        val truncated = sps(1000, 60_000, completeVuiBody = false)
+        val start = truncated.indexOfFirst { (it.toInt() and 0xff) == 0x67 }
+        val len = truncated.size - start
+        val size = SpsParser.parseNal(truncated, start, len) ?: error("size lookup must tolerate truncated VUI")
+        assertThat(size.width).isEqualTo(192)
+        assertThat(size.height).isEqualTo(144)
+        assertThat(size.vuiNumUnitsInTick).isEqualTo(0L)
+        assertThat(SpsParser.parseNalStrict(truncated, start, len)).isNull()
     }
 }
