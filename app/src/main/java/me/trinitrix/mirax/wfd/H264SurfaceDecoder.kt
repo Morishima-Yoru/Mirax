@@ -225,6 +225,7 @@ class H264SurfaceDecoder internal constructor(
     private var lastNonZeroRateElapsedMs: Long = 0
     @Volatile
     private var lastSubmitToFrameMs: Long = 0
+    private var lastSubmitToFrameScheduled = false
     private var rateWindowBytes: Long = 0
     private var rateWindowFrames: Long = 0
     private var rateWindowStartMs: Long = 0
@@ -571,6 +572,7 @@ class H264SurfaceDecoder internal constructor(
             submitTimesMs.clear()
             lastFrameElapsedRealtimeMs = 0L
             lastSubmitToFrameMs = 0L
+            lastSubmitToFrameScheduled = false
             lastTouchElapsedRealtimeMs = 0L
             lastKeyframeRequestMs = 0L
             lastStatsMs = 0L
@@ -1106,6 +1108,7 @@ class H264SurfaceDecoder internal constructor(
         val submittedAt = submitTimesMs.remove(picture.ptsUs) ?: return
         val lagMs = (picture.atMs - submittedAt).coerceAtLeast(0L)
         lastSubmitToFrameMs = lagMs
+        lastSubmitToFrameScheduled = picture.timestamped
         val now = uptimeMillis()
         if (now - lastSubmitLagLogMs < SUBMIT_LAG_LOG_INTERVAL_MS) {
             return
@@ -1206,7 +1209,8 @@ class H264SurfaceDecoder internal constructor(
                 "pes_unbounded=${shared.unboundedVideoPes} pes_complete_ms=${shared.maxPesCompletionMs} " +
                 "cap_target_bps=${shared.bitrateCapTargetBps} cap_reason=${shared.bitrateCapReason} " +
                 "idr_reason=${shared.lastIdrReason} idr_to_keyframe_ms=${shared.idrToKeyframeMs} " +
-                "timestamped_vsync=$timestampedVsyncEnabled",
+                "timestamped_vsync=$timestampedVsyncEnabled " +
+                "submit_to_frame_basis=${if (lastSubmitToFrameScheduled) "schedule" else "release"}",
         )
     }
 

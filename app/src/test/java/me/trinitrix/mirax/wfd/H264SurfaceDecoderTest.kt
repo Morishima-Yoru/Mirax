@@ -826,8 +826,52 @@ class H264SurfaceDecoderTest {
         assertThat(stats).contains(
             "video_evictions=1 audio_evictions=1 playout_depth_ms=42 pes_unbounded=1 " +
                 "pes_complete_ms=33 cap_target_bps=16000000 cap_reason=poor_loss " +
-                "idr_reason=soft_stall idr_to_keyframe_ms=77 timestamped_vsync=false",
+                "idr_reason=soft_stall idr_to_keyframe_ms=77 timestamped_vsync=false " +
+                "submit_to_frame_basis=release",
         )
+    }
+
+    @Test
+    fun timestampedScheduleMarksSubmitToFrameBasisAsSchedule() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val logs = mutableListOf<String>()
+        val deadlines = FakeDeadlineSource(1_010_000_000L)
+        val decoder = decoder(
+            codecs,
+            workers::add,
+            now::get,
+            deadlineSource = deadlines,
+            nanoTime = { 1_000_000_000L },
+            infoLogger = logs::add,
+        )
+        decoder.setTimestampedVsyncEnabled(true)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            output.block = false
+            output.ready.add(Output(71, codec.input.last().ptsUs))
+            output.resume.release()
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 1L }
+            now.set(12_000L)
+            decoder.submitAccessUnit(P_3)
+            val stats = logs.filter { it.startsWith("[DEBUG-a4f2] stats ") }.last()
+            assertThat(stats).contains("timestamped_vsync=true submit_to_frame_basis=schedule")
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
     }
 
     @Test
