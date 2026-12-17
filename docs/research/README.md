@@ -6,6 +6,7 @@
 
 | 文件 | 保留的判斷 |
 |------|------------|
+| [playback-010.md](playback-010.md) | 0.1.0 投放功能線的行為對照、決策與 JVM 驗證範圍；不代表實機或發布驗收 |
 | [custom-format.md](custom-format.md) | `2176×1812` 怎麼寫進 Microsoft 自訂格式，Windows 要先查詢才選得到 |
 | [daemon-privilege.md](daemon-privilege.md) | `setWfdInfo()` 綁在 shell 身分，一般 APK 過不了 |
 | [device-owner-wifi-display.md](device-owner-wifi-display.md) | Device Owner 不能取得或轉授 `CONFIGURE_WIFI_DISPLAY` |
