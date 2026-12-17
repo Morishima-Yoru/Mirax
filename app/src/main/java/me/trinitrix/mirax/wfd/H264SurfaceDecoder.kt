@@ -29,7 +29,9 @@ class H264SurfaceDecoder internal constructor(
     private val uptimeMillis: () -> Long = SystemClock::uptimeMillis,
     private val vsyncPoster: VsyncPoster = ImmediateVsyncPoster,
 ) {
-    constructor() : this(AndroidAvcCodecFactory, vsyncPoster = ChoreographerVsyncPoster())
+    // Choreographer-gated release added ~15 ms latency and ~40% dropped frames on real devices;
+    // SurfaceFlinger already presents on vsync, so release decoded buffers immediately.
+    constructor() : this(AndroidAvcCodecFactory, vsyncPoster = ImmediateVsyncPoster)
 
     private class PendingPicture(
         val picture: AvcParameters.Picture,
