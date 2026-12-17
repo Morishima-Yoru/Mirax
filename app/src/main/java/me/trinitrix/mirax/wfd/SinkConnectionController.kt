@@ -1217,7 +1217,10 @@ object SinkConnectionController {
                         }
                         val media = MediaRoute(socket, rtcp)
                         state.media = media
-                        decoder.setFormat(mode.width, mode.height, mode.refreshHz, state.session.latencyRole)
+                        decoder.setFormat(mode.width, mode.height, mode.refreshHz, state.session.latencyRole) { candidate ->
+                            ownsClient(state) && ownsMedia(state, media) &&
+                                state.session.acceptsAvcPictureMode(candidate)
+                        }
                         if (!ownsMedia(state, media)) return@admitPlay false
                         audioPlayer.start()
                         startRtpReader(media, mode, state)
@@ -1302,7 +1305,9 @@ object SinkConnectionController {
                     synchronized(decoder) {
                         if (ownsMedia()) {
                             decoder.reset()
-                            decoder.setFormat(mode.width, mode.height, mode.refreshHz, state.session.latencyRole)
+                            decoder.setFormat(mode.width, mode.height, mode.refreshHz, state.session.latencyRole) { candidate ->
+                                ownsMedia() && state.session.acceptsAvcPictureMode(candidate)
+                            }
                         }
                     }
                     synchronized(audioPlayer) {

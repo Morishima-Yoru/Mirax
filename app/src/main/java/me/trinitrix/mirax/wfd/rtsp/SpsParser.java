@@ -11,18 +11,53 @@ public final class SpsParser {
         public final int frameNumBits;
         public final boolean frameMbsOnly;
         public final boolean separateColourPlane;
+        public final int profileIdc;
+        public final int levelIdc;
+        /** Present fixed-rate progressive VUI timing; zero when absent or ambiguous. */
+        public final long vuiNumUnitsInTick;
+        public final long vuiTimeScale;
+        public final boolean vuiFixedFrameRate;
 
         public Size(int width, int height) {
-            this(width, height, 4, true, false);
+            this(width, height, 4, true, false, -1, -1, 0L, 0L, false);
         }
 
-        private Size(int width, int height, int frameNumBits, boolean frameMbsOnly, boolean separateColourPlane) {
+        private Size(int width, int height, int frameNumBits, boolean frameMbsOnly, boolean separateColourPlane,
+                     int profileIdc, int levelIdc, long vuiNumUnitsInTick, long vuiTimeScale,
+                     boolean vuiFixedFrameRate) {
             this.width = width;
             this.height = height;
             this.frameNumBits = frameNumBits;
             this.frameMbsOnly = frameMbsOnly;
             this.separateColourPlane = separateColourPlane;
+            this.profileIdc = profileIdc;
+            this.levelIdc = levelIdc;
+            this.vuiNumUnitsInTick = vuiNumUnitsInTick;
+            this.vuiTimeScale = vuiTimeScale;
+            this.vuiFixedFrameRate = vuiFixedFrameRate;
         }
+    }
+
+    /** Verified whole progressive fps in 1..120, exact integer or exact 1000/1001 nominal; else 0. */
+    public static int verifiedVuiFrameRate(Size info) {
+        if (info == null || !info.vuiFixedFrameRate || info.vuiNumUnitsInTick <= 0L
+                || info.vuiTimeScale <= 0L) {
+            return 0;
+        }
+        long units = info.vuiNumUnitsInTick;
+        long scale = info.vuiTimeScale;
+        if (units > Long.MAX_VALUE / 2L) return 0;
+        long perFrame = 2L * units;
+        if (scale % perFrame == 0L) {
+            long fps = scale / perFrame;
+            return fps >= 1L && fps <= 120L ? (int) fps : 0;
+        }
+        if (perFrame > Long.MAX_VALUE / 1000L || scale > Long.MAX_VALUE / 1001L) return 0;
+        long numerator = scale * 1001L;
+        long denominator = perFrame * 1000L;
+        if (numerator % denominator != 0L) return 0;
+        long nominal = numerator / denominator;
+        return nominal >= 1L && nominal <= 120L ? (int) nominal : 0;
     }
 
     private SpsParser() {}
@@ -88,7 +123,7 @@ public final class SpsParser {
             if ((nalHeader & 0x9F) != 7 || (nalHeader & 0x60) == 0) return null;
             int profile = br.u(8);
             if ((br.u(8) & 3) != 0) return null;
-            br.u(8);
+            int levelIdc = br.u(8);
             if (br.ue() > 31) return null;
             int chroma = 1;
             boolean separateColourPlane = false;
@@ -151,18 +186,46 @@ public final class SpsParser {
                 width -= ((long) left + right) * cropX;
                 height -= ((long) top + bottom) * cropY * fieldsPerFrame;
             }
-            if (br.u(1) == 1) skipVui(br);
+            long vuiNumUnits = 0L;
+            long vuiTimeScale = 0L;
+            boolean vuiFixed = false;
+            if (br.u(1) == 1) {
+                VuiTiming timing = parseVui(br);
+                if (timing.present && frameMbsOnly && timing.fixedFrameRate && !timing.picStructPresent) {
+                    vuiNumUnits = timing.numUnitsInTick;
+                    vuiTimeScale = timing.timeScale;
+                    vuiFixed = true;
+                }
+            }
             if (br.hasBits() || width <= 0 || height <= 0 || width > Integer.MAX_VALUE || height > Integer.MAX_VALUE) {
                 return null;
             }
-            return new Size((int) width, (int) height, log2MaxFrameNumMinus4 + 4, frameMbsOnly, separateColourPlane);
+            return new Size((int) width, (int) height, log2MaxFrameNumMinus4 + 4, frameMbsOnly,
+                separateColourPlane, profile, levelIdc, vuiNumUnits, vuiTimeScale, vuiFixed);
         } catch (RuntimeException ex) {
             return null;
         }
     }
 
-    /** Validate VUI structure without interpreting its timing or using it for format selection. */
-    private static void skipVui(BitReader br) {
+    private static final class VuiTiming {
+        final boolean present;
+        final long numUnitsInTick;
+        final long timeScale;
+        final boolean fixedFrameRate;
+        final boolean picStructPresent;
+
+        VuiTiming(boolean present, long numUnitsInTick, long timeScale,
+                  boolean fixedFrameRate, boolean picStructPresent) {
+            this.present = present;
+            this.numUnitsInTick = numUnitsInTick;
+            this.timeScale = timeScale;
+            this.fixedFrameRate = fixedFrameRate;
+            this.picStructPresent = picStructPresent;
+        }
+    }
+
+    /** Validates VUI structure and retains fixed progressive timing evidence. */
+    private static VuiTiming parseVui(BitReader br) {
         if (br.u(1) == 1 && br.u(8) == 255) br.u(32); // Extended SAR.
         if (br.u(1) == 1) br.u(1); // Overscan.
         if (br.u(1) == 1) {
@@ -173,21 +236,31 @@ public final class SpsParser {
             br.ue();
             br.ue();
         }
+        boolean present = false;
+        long numUnits = 0L;
+        long timeScale = 0L;
+        boolean fixed = false;
         if (br.u(1) == 1) {
-            br.u(32);
-            br.u(32);
-            br.u(1);
+            numUnits = br.u(32) & 0xffffffffL;
+            timeScale = br.u(32) & 0xffffffffL;
+            if (numUnits == 0L || timeScale == 0L) throw new IllegalStateException("zero timing");
+            present = true;
+            fixed = br.u(1) == 1;
         }
         boolean nalHrd = br.u(1) == 1;
         if (nalHrd) skipHrd(br);
         boolean vclHrd = br.u(1) == 1;
         if (vclHrd) skipHrd(br);
-        if (nalHrd || vclHrd) br.u(1);
-        br.u(1); // pic_struct_present_flag.
+        if (nalHrd || vclHrd) {
+            boolean lowDelay = br.u(1) == 1;
+            if (lowDelay && fixed) throw new IllegalStateException("low delay fixed rate");
+        }
+        boolean picStructPresent = br.u(1) == 1;
         if (br.u(1) == 1) {
             br.u(1);
             for (int i = 0; i < 6; i++) br.ue();
         }
+        return new VuiTiming(present, numUnits, timeScale, fixed, picStructPresent);
     }
 
     private static void skipHrd(BitReader br) {

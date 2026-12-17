@@ -10,6 +10,7 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.H264LowLatencyConfigurePolicy.Phase
 import org.junit.Test
 
@@ -632,7 +633,497 @@ class H264SurfaceDecoderTest {
         codecs: FakeCodecs,
         startOutput: (Thread) -> Unit = {},
         elapsedRealtime: () -> Long = { 10_000L },
-    ) = H264SurfaceDecoder(codecs, startOutput, elapsedRealtime, uptimeMillis = elapsedRealtime)
+        vsyncPoster: VsyncPoster = ImmediateVsyncPoster,
+    ) = H264SurfaceDecoder(codecs, startOutput, elapsedRealtime, uptimeMillis = elapsedRealtime, vsyncPoster = vsyncPoster)
+
+    @Test
+    fun withheldVsyncHoldsNewestUntilTickAndIgnoresEmptyDuplicateTicks() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val vsync = FakeVsync()
+        val decoder = decoder(codecs, workers::add, now::get, vsync)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            decoder.submitAccessUnit(P_3)
+            val pictures = codec.input.filter { it.flags != CONFIG }
+            assertThat(pictures).hasSize(2)
+            now.set(10_200L)
+            output.ready.addAll(listOf(
+                Output(21, pictures[0].ptsUs), Output(22, pictures[1].ptsUs),
+                Output(23, pictures[1].ptsUs, CONFIG), Output(24, 0),
+            ))
+            output.block = false
+            output.resume.release()
+            output.waitUntil { codec.outputReleases.size == 3 && vsync.posts == 1 }
+            assertThat(codec.outputReleases).containsExactly(21 to false, 23 to false, 24 to false).inOrder()
+            vsync.fire()
+            assertThat(codec.outputReleases).containsExactly(
+                21 to false, 23 to false, 24 to false, 22 to true,
+            ).inOrder()
+            vsync.fire()
+            assertThat(codec.outputReleases).hasSize(4)
+            assertThat(decoder.getDebugStats().framesDecoded).isEqualTo(2)
+            assertThat(decoder.getDebugStats().submitToFrameMs).isEqualTo(200)
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun vsyncUnavailableDropsHeldFrameOnceAndNextOutputRearms() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val vsync = FakeVsync()
+        val decoder = decoder(codecs, workers::add, now::get, vsync)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            decoder.submitAccessUnit(P_3)
+            val pictures = codec.input.filter { it.flags != CONFIG }
+            output.block = false
+            output.ready.add(Output(41, pictures[0].ptsUs))
+            output.resume.release()
+            output.waitUntil { vsync.posts == 1 }
+            assertThat(codec.outputReleases).isEmpty()
+            vsync.fireUnavailable()
+            assertThat(codec.outputReleases).containsExactly(41 to false).inOrder()
+
+            output.ready.add(Output(42, pictures[1].ptsUs))
+            output.waitUntil { vsync.posts == 2 }
+            vsync.fireFrame()
+            assertThat(codec.outputReleases).containsExactly(41 to false, 42 to true).inOrder()
+            assertThat(decoder.getDebugStats().framesDecoded).isEqualTo(2)
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun resetAndSwapDiscardHeldVsyncOnceBeforeStopOrSwapAndStaleTicksStayInert() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val vsync = FakeVsync()
+        val decoder = decoder(codecs, workers::add, now::get, vsync)
+        val first = FakeSurface("A")
+        decoder.attachSurface(first)
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            decoder.submitAccessUnit(P_3)
+            val pictures = codec.input.filter { it.flags != CONFIG }
+            output.block = false
+            output.ready.add(Output(51, pictures[0].ptsUs))
+            output.resume.release()
+            output.waitUntil { vsync.posts == 1 }
+            assertThat(codec.outputReleases).isEmpty()
+            codec.lifetime.clear()
+            decoder.attachSurface(FakeSurface("B"))
+            assertThat(codec.outputReleases).containsExactly(51 to false).inOrder()
+            assertThat(codec.lifetime).containsExactly("output:51:false", "swap:B").inOrder()
+            val oldTick = vsync.frames.removeFirst()
+            oldTick()
+            assertThat(codec.outputReleases).hasSize(1)
+
+            output.ready.add(Output(52, pictures[1].ptsUs))
+            output.waitUntil { vsync.posts == 2 }
+            assertThat(codec.outputReleases).containsExactly(51 to false).inOrder()
+            decoder.reset()
+            assertThat(codec.outputReleases).containsExactly(51 to false, 52 to false).inOrder()
+            assertThat(codec.lifetime).containsExactly(
+                "output:51:false", "swap:B", "output:52:false", "stop", "release",
+            ).inOrder()
+            vsync.frames.toList().forEach { it() }
+            assertThat(codec.outputReleases).hasSize(2)
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun vsyncReleaseThrowIsAttemptedOnceAndOldSurfaceCallbackStaysFencedAcrossSurfaceEpochs() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val decoder = decoder(codecs, workers::add, now::get)
+        var requests = 0
+        decoder.onNeedKeyframe = { requests++ }
+        val surfaceA = FakeSurface("A")
+        decoder.attachSurface(surfaceA)
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val rendered = checkNotNull(codec.renderedListener)
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            val idrPts = codec.input.last().ptsUs
+            output.block = false
+            output.ready.add(Output(61, idrPts))
+            output.resume.release()
+            output.waitUntil { codec.outputReleases.isNotEmpty() }
+            assertThat(codec.outputReleases).containsExactly(61 to true).inOrder()
+            // A -> B -> A surface switches invalidate old panel callback evidence.
+            decoder.attachSurface(FakeSurface("B"))
+            decoder.attachSurface(surfaceA)
+            rendered(idrPts)
+            assertThat(decoder.getDebugStats().renderedCallbackFrames).isEqualTo(0)
+            assertThat(decoder.lastFrameElapsedRealtimeMs).isEqualTo(0L)
+
+            decoder.submitAccessUnit(P_3)
+            val pPts = codec.input.last().ptsUs
+            output.ready.add(Output(62, pPts))
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 2L }
+            rendered(pPts)
+            assertThat(decoder.getDebugStats().renderedCallbackFrames).isEqualTo(1)
+
+            // A throwing tick release retires the lease once and never repeats the slot.
+            decoder.submitAccessUnit(P_3)
+            val badPts = codec.input.last().ptsUs
+            codec.failOutputIndex = 63
+            output.ready.add(Output(63, badPts))
+            output.waitUntil { codec.outputReleases.contains(63 to true) }
+            output.waitUntil { decoder.decoderName == "none" }
+            assertThat(codec.outputReleases.count { it.first == 63 }).isEqualTo(1)
+            assertThat(decoder.isAwaitingKeyframe).isTrue()
+            assertThat(codec.lifetime.count { it == "stop" }).isEqualTo(1)
+            assertThat(codec.lifetime.count { it == "release" }).isEqualTo(1)
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun withheldTickHardRecoveryAt1500msWithoutNewerPictureProgress() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val vsync = FakeVsync()
+        var requests = 0
+        val decoder = decoder(codecs, workers::add, now::get, vsync)
+        decoder.onNeedKeyframe = { requests++ }
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            val idrPts = codec.input.last().ptsUs
+            output.ready.add(Output(30, idrPts))
+            output.block = false
+            output.resume.release()
+            output.waitUntil { vsync.posts == 1 }
+            assertThat(codec.outputReleases).isEmpty()
+            synchronized(decoder) { requests = 0 }
+
+            repeat(6) { decoder.submitAccessUnit(P_3) }
+            now.set(11_499L)
+            Thread.sleep(60)
+            assertThat(requests).isEqualTo(0)
+            assertThat(decoder.isAwaitingKeyframe).isFalse()
+            now.set(11_500L)
+            assertThat(output.waitFor { requests == 1 }).isTrue()
+            assertThat(requests).isEqualTo(1)
+            assertThat(decoder.isAwaitingKeyframe).isTrue()
+            // A late tick against the recovered pipeline does not reset the IDR gate.
+            vsync.fire()
+            assertThat(decoder.isAwaitingKeyframe).isTrue()
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun runtimeModeTransitionRetiresCodecOnceAndRequiresMatchingCleanIdr() {
+        val codecs = FakeCodecs()
+        val decoder = decoder(codecs)
+        val formats = mutableListOf<Triple<Int, Int, Int>>()
+        decoder.onFormat = { w, h, f -> formats.add(Triple(w, h, f)) }
+        var requests = 0
+        decoder.onNeedKeyframe = { requests++ }
+        val offered = setOf(VideoMode(192, 144, 60), VideoMode(48, 32, 60), VideoMode(192, 144, 30))
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(192, 144, 60, null) { it in offered }
+        val first = codecs.opened.single()
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(0, 12, 9, 1, 120) + AvcModeFixtures.pps(0, 0) +
+                AvcModeFixtures.slice(0, true),
+        )
+        assertThat(decoder.isAwaitingKeyframe).isFalse()
+        first.freeInputSlots = 0
+        decoder.submitAccessUnit(AvcModeFixtures.slice(0, false))
+        assertThat(decoder.pendingFrames).isEqualTo(1)
+        first.freeInputSlots = Int.MAX_VALUE
+        formats.clear()
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(1, 3, 2, 1, 120) + AvcModeFixtures.pps(1, 1) +
+                AvcModeFixtures.slice(1, false),
+        )
+        assertThat(decoder.inputWidth).isEqualTo(48)
+        assertThat(decoder.inputHeight).isEqualTo(32)
+        assertThat(decoder.isAwaitingKeyframe).isTrue()
+        assertThat(decoder.pendingFrames).isEqualTo(0)
+        assertThat(requests).isEqualTo(1)
+        assertThat(first.lifetime).containsExactly("stop", "release").inOrder()
+        assertThat(formats).containsExactly(Triple(48, 32, 60)).inOrder()
+        assertThat(codecs.opened).hasSize(1)
+
+        // An old-mode IDR cannot bounce the mode or open the gate while the new mode awaits its IDR.
+        decoder.submitAccessUnit(AvcModeFixtures.slice(0, true))
+        assertThat(decoder.inputFps).isEqualTo(60)
+        assertThat(decoder.isAwaitingKeyframe).isTrue()
+        assertThat(codecs.opened).hasSize(1)
+        assertThat(requests).isEqualTo(1)
+
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(1, 3, 2, 1, 120) + AvcModeFixtures.pps(1, 1) +
+                AvcModeFixtures.slice(1, true),
+        )
+        assertThat(decoder.isAwaitingKeyframe).isFalse()
+        assertThat(codecs.opened).hasSize(2)
+        val second = codecs.opened.last()
+        assertThat(second.input.map { it.flags }).containsExactly(KEY_FRAME).inOrder()
+        assertThat(second.configured).containsExactly(Triple(48, 32, 60)).inOrder()
+    }
+
+    @Test
+    fun sameSizeHzChangeSwitchesOnVerifiedBoundNonIdrAndWaitsForMatchingIdr() {
+        val codecs = FakeCodecs()
+        val decoder = decoder(codecs)
+        val formats = mutableListOf<Triple<Int, Int, Int>>()
+        decoder.onFormat = { w, h, f -> formats.add(Triple(w, h, f)) }
+        var requests = 0
+        decoder.onNeedKeyframe = { requests++ }
+        val offered = setOf(VideoMode(192, 144, 60), VideoMode(192, 144, 30))
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(192, 144, 60, null) { it in offered }
+        val first = codecs.opened.single()
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(0, 12, 9, 1000, 120_000) + AvcModeFixtures.pps(0, 0) +
+                AvcModeFixtures.slice(0, true),
+        )
+        formats.clear()
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(1, 12, 9, 1000, 60_000) + AvcModeFixtures.pps(1, 1) +
+                AvcModeFixtures.slice(1, false),
+        )
+        assertThat(decoder.inputWidth).isEqualTo(192)
+        assertThat(decoder.inputHeight).isEqualTo(144)
+        assertThat(decoder.inputFps).isEqualTo(30)
+        assertThat(decoder.isAwaitingKeyframe).isTrue()
+        assertThat(requests).isEqualTo(1)
+        assertThat(formats).containsExactly(Triple(192, 144, 30)).inOrder()
+        assertThat(first.lifetime).containsExactly("stop", "release").inOrder()
+
+        // New-mode IDR continues into a fresh codec configured for the new mode.
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(1, 12, 9, 1000, 60_000) + AvcModeFixtures.pps(1, 1) +
+                AvcModeFixtures.slice(1, true),
+        )
+        assertThat(decoder.isAwaitingKeyframe).isFalse()
+        val second = codecs.opened.last()
+        assertThat(second.input.map { it.flags }).containsExactly(KEY_FRAME).inOrder()
+        assertThat(second.configured).containsExactly(Triple(192, 144, 30)).inOrder()
+    }
+
+    @Test
+    fun rejectedTimingUnofferedTargetDistanceAndUnreferencedSpsLeaveModeWithoutModeIdr() {
+        // 60.4 fps: timing present but unverifiable, same geometry.
+        val codecs = FakeCodecs()
+        val decoder = decoder(codecs)
+        var requests = 0
+        decoder.onNeedKeyframe = { requests++ }
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(192, 144, 60, null) { true }
+        val codec = codecs.opened.single()
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(0, 12, 9, 1000, 120_000) + AvcModeFixtures.pps(0, 0) +
+                AvcModeFixtures.slice(0, true),
+        )
+        requests = 0
+        val queuedBefore = codec.input.size
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(1, 12, 9, 5, 604) + AvcModeFixtures.pps(1, 1) +
+                AvcModeFixtures.slice(1, false),
+        )
+        assertThat(decoder.inputFps).isEqualTo(60)
+        assertThat(requests).isEqualTo(0)
+        assertThat(codec.lifetime).isEmpty()
+        assertThat(codec.input.size).isEqualTo(queuedBefore)
+
+        // Unoffered changed geometry with verified timing.
+        decoder.setFormat(192, 144, 60, null) { it == VideoMode(192, 144, 60) }
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(2, 3, 2, 1, 120) + AvcModeFixtures.pps(2, 2) +
+                AvcModeFixtures.slice(2, false),
+        )
+        assertThat(decoder.inputWidth).isEqualTo(192)
+        assertThat(decoder.inputHeight).isEqualTo(144)
+        assertThat(requests).isEqualTo(0)
+        assertThat(codec.lifetime).isEmpty()
+
+        // Level 5.1 macroblock-rate overflow at verified 60 Hz.
+        decoder.setFormat(192, 144, 60, null) { true }
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(3, 128, 144, 1, 120) + AvcModeFixtures.pps(3, 3) +
+                AvcModeFixtures.slice(3, false),
+        )
+        assertThat(decoder.inputWidth).isEqualTo(192)
+        assertThat(requests).isEqualTo(0)
+
+        // Damaged bound picture with changed SPS: no switch, no mode-driven IDR.
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(4, 3, 2, 1, 120) + AvcModeFixtures.pps(4, 4) +
+                byteArrayOf(0, 0, 0, 1, 0x65),
+        )
+        assertThat(decoder.inputWidth).isEqualTo(192)
+        assertThat(requests).isEqualTo(0)
+
+        // Unreferenced standalone changed SPS is not a picture.
+        decoder.submitAccessUnit(AvcModeFixtures.sps(5, 3, 2, 1, 120))
+        assertThat(decoder.inputWidth).isEqualTo(192)
+        assertThat(requests).isEqualTo(0)
+        assertThat(codec.lifetime).isEmpty()
+
+        // Same geometry without timing preserves the unchanged mode and queues the picture.
+        decoder.setFormat(192, 144, 60, null) { true }
+        val beforeNoTiming = codec.input.size
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(6, 12, 9) + AvcModeFixtures.pps(6, 6) +
+                AvcModeFixtures.slice(6, false),
+        )
+        assertThat(decoder.inputFps).isEqualTo(60)
+        assertThat(decoder.inputWidth).isEqualTo(192)
+        assertThat(requests).isEqualTo(0)
+        assertThat(codec.input.size).isGreaterThan(beforeNoTiming)
+    }
+
+    @Test
+    fun withoutOfferValidatorAndOver60HzChangedTriplesNeverSwitchOrRequestModeIdr() {
+        val codecs = FakeCodecs()
+        val decoder = decoder(codecs)
+        var requests = 0
+        decoder.onNeedKeyframe = { requests++ }
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(192, 144, 60)
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(0, 12, 9, 1000, 120_000) + AvcModeFixtures.pps(0, 0) +
+                AvcModeFixtures.slice(0, true),
+        )
+        requests = 0
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(1, 3, 2, 1, 120) + AvcModeFixtures.pps(1, 1) +
+                AvcModeFixtures.slice(1, false),
+        )
+        assertThat(decoder.inputWidth).isEqualTo(192)
+        assertThat(decoder.inputFps).isEqualTo(60)
+        assertThat(requests).isEqualTo(0)
+
+        decoder.setFormat(192, 144, 60, null) { true }
+        // 120 Hz verified VUI exceeds the same-PLAY runtime limit of 60.
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(2, 12, 9, 1, 240) + AvcModeFixtures.pps(2, 2) +
+                AvcModeFixtures.slice(2, false),
+        )
+        assertThat(decoder.inputWidth).isEqualTo(192)
+        assertThat(decoder.inputFps).isEqualTo(60)
+        assertThat(requests).isEqualTo(0)
+    }
+
+    @Test
+    fun coldStartupAbsentTimingBorrowsNegotiatedHzForAllowedOfferedGeometry() {
+        val codecs = FakeCodecs()
+        val decoder = decoder(codecs)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(192, 144, 60, null) { it == VideoMode(48, 32, 60) }
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(0, 3, 2) + AvcModeFixtures.pps(0, 0) + AvcModeFixtures.slice(0, true),
+        )
+        assertThat(decoder.inputWidth).isEqualTo(48)
+        assertThat(decoder.inputHeight).isEqualTo(32)
+        assertThat(decoder.inputFps).isEqualTo(60)
+        assertThat(codecs.opened).hasSize(2)
+        assertThat(codecs.opened.last().input.map { it.flags }).containsExactly(KEY_FRAME).inOrder()
+        assertThat(codecs.opened.last().configured).containsExactly(Triple(48, 32, 60)).inOrder()
+    }
+
+    private class FakeVsync : VsyncPoster {
+        val frames = ArrayDeque<() -> Unit>()
+        val unavailable = ArrayDeque<() -> Unit>()
+        var posts = 0
+        override fun postOnce(onFrame: () -> Unit, onUnavailable: () -> Unit) {
+            posts++
+            frames.addLast(onFrame)
+            unavailable.addLast(onUnavailable)
+        }
+
+        fun fire() {
+            val next = frames.removeFirstOrNull()
+            if (next != null) next() else unavailable.removeFirstOrNull()?.invoke()
+        }
+
+        fun fireFrame() {
+            unavailable.removeFirstOrNull()
+            val next = requireNotNull(frames.removeFirstOrNull()) { "no frame tick" }
+            next()
+        }
+
+        fun fireUnavailable() {
+            frames.removeFirstOrNull()
+            val next = requireNotNull(unavailable.removeFirstOrNull()) { "no unavailable tick" }
+            next()
+        }
+    }
 
     private fun <T> runOffThread(task: () -> T): FutureTask<T> = FutureTask(task).also {
         Thread(it).apply { isDaemon = true; start() }
@@ -647,10 +1138,11 @@ class H264SurfaceDecoderTest {
         val resume = Semaphore(0)
         private val calls = LinkedBlockingQueue<DequeueCall>()
         private val closed = AtomicBoolean(false)
+        @Volatile var block = true
 
         fun dequeue(info: AvcOutputInfo, timeoutUs: Long): Int {
             val holdsDecoder = Thread.holdsLock(decoder)
-            if (!closed.get() && Thread.currentThread() === worker && (timeoutUs > 0 || holdsDecoder)) {
+            if (block && !closed.get() && Thread.currentThread() === worker && (timeoutUs > 0 || holdsDecoder)) {
                 calls.add(DequeueCall(timeoutUs, holdsDecoder))
                 if (!resume.tryAcquire(5, SECONDS)) throw IllegalStateException("output resume timed out")
             }
@@ -661,6 +1153,19 @@ class H264SurfaceDecoderTest {
         }
 
         fun awaitDequeue(): DequeueCall = checkNotNull(calls.poll(5, SECONDS)) { "output worker did not dequeue" }
+
+        fun waitUntil(condition: () -> Boolean) {
+            check(waitFor(condition)) { "condition timed out" }
+        }
+
+        fun waitFor(condition: () -> Boolean): Boolean {
+            val deadline = System.nanoTime() + SECONDS.toNanos(5)
+            while (!condition()) {
+                if (System.nanoTime() >= deadline) return false
+                Thread.sleep(1)
+            }
+            return true
+        }
 
         /** Release the worker on both sides of reset: reset blocks until the parked dequeue returns. */
         fun releaseAll() {
@@ -703,6 +1208,7 @@ class H264SurfaceDecoderTest {
     private class FakeCodec(override val name: String, private val factory: FakeCodecs) : AvcCodec {
         val input = mutableListOf<Input>()
         val outputReleases = mutableListOf<Pair<Int, Boolean>>()
+        val configured = mutableListOf<Triple<Int, Int, Int>>()
         val lifetime = mutableListOf<String>()
         var failOutputIndex: Int? = null
         var failClose = false
@@ -716,6 +1222,7 @@ class H264SurfaceDecoderTest {
 
         override fun configure(surface: AvcSurface, width: Int, height: Int, fps: Int, phase: Phase) {
             factory.selection += "$name:$phase"
+            configured += Triple(width, height, fps)
             check(!factory.rejectConfigure(name, phase)) { "configure rejected" }
         }
 

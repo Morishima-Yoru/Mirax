@@ -292,6 +292,20 @@ class RtspTransactionTest {
         assertThat(session.uibcPort).isEqualTo(50010)
     }
 
+    @Test
+    fun runtimePictureModeRequiresPlayingFrozenOfferAndRuntimeLimits() {
+        val session = newSession()
+        assertThat(session.acceptsAvcPictureMode(VideoMode(1280, 720, 30))).isFalse()
+        val play = startPlay(session)
+        val startupIdr = session.handle(reply(play)).single()
+        session.handle(reply(startupIdr))
+        assertThat(session.state).isEqualTo("PLAYING")
+        assertThat(session.acceptsAvcPictureMode(VideoMode(1280, 720, 30))).isTrue()
+        assertThat(session.acceptsAvcPictureMode(VideoMode(1280, 720, 60))).isTrue()
+        assertThat(session.acceptsAvcPictureMode(VideoMode(1280, 720, 61))).isFalse()
+        assertThat(session.acceptsAvcPictureMode(VideoMode(1920, 1080, 60))).isFalse()
+    }
+
     private fun startPlay(
         session: RtspSinkSession,
         setupHeaders: String = "Session: mirax-session;timeout=30\r\n",

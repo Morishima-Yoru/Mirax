@@ -19,7 +19,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.session.PicturePlacement
+import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.PictureTouchMap
 import me.trinitrix.mirax.session.VideoMode
@@ -76,6 +78,7 @@ internal class ProjectionViewportController(
     private var currentFixedH: Int = 0
     private var lastPictureFrame: PictureFrame? = null
     private val appliedFrames = PictureTouchMap.AppliedFrameState()
+    private var formatRevision: Long = 0L
     private val pictureLayoutRunnable = Runnable { layoutPicture() }
 
     /** Pixel and visible-viewport geometry for the current picture. */
@@ -140,10 +143,17 @@ internal class ProjectionViewportController(
             applyProjectionCutoutInsets(view, insets)
             insets
         }
-        SinkConnectionController.decoder.onFormat = { w, h, _ ->
+        SinkConnectionController.decoder.onFormat = { w, h, fps ->
+            val revision = ++formatRevision
             activity.runOnUiThread {
+                if (revision != formatRevision) return@runOnUiThread
                 bufferW = w
                 bufferH = h
+                val applied = VideoMode(w, h, if (fps > 0) fps else 60)
+                if (MiraxApp.instance.session.snapshot().selectedMode != applied) {
+                    SessionHost.dispatchConnectionEvent(activity, SessionAction.SourceSelectedMode(applied))
+                    PictureActivity.refreshIfShowing()
+                }
                 layoutPicture()
             }
         }
@@ -159,12 +169,14 @@ internal class ProjectionViewportController(
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        appliedFrames.clear()
         onGeometryChanged()
         SinkConnectionController.decoder.attachSurface(null)
     }
 
     /** Releases the decoder surface and the host's format listener. */
     fun clearDecoder() {
+        formatRevision++
         appliedFrames.clear()
         SinkConnectionController.decoder.attachSurface(null)
         SinkConnectionController.decoder.onFormat = null

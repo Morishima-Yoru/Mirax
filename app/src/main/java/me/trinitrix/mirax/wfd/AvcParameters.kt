@@ -7,7 +7,13 @@ import me.trinitrix.mirax.wfd.rtsp.SpsParser
 internal class AvcParameters {
     data class Binding(val sps: ByteArray, val pps: ByteArray)
 
-    data class Picture(val bytes: ByteArray, val idr: Boolean, val binding: Binding, val hasInlineConfig: Boolean)
+    data class Picture(
+        val bytes: ByteArray,
+        val idr: Boolean,
+        val binding: Binding,
+        val hasInlineConfig: Boolean,
+        val spsInfo: SpsParser.Size?,
+    )
 
     private class Parameter(
         val bytes: ByteArray,
@@ -33,6 +39,7 @@ internal class AvcParameters {
         var ppsStart = -1
         var parameterCount = 0
         var binding: Binding? = null
+        var bindingInfo: SpsParser.Size? = null
         var idr = false
         var invalid = false
         for (nal in nals(bytes)) {
@@ -55,6 +62,7 @@ internal class AvcParameters {
                     val sliceBinding = Binding(pictureSps.bytes, picturePps.bytes)
                     if (binding == null) {
                         binding = sliceBinding
+                        bindingInfo = pictureSps.spsHeader
                         idr = isIdr
                         spsStart = if (pictureSps.seenIn == unit) pictureSps.start else -1
                         ppsStart = if (picturePps.seenIn == unit) picturePps.start else -1
@@ -77,7 +85,7 @@ internal class AvcParameters {
             }
             output.toByteArray()
         }
-        return Picture(picture, idr, binding, inline)
+        return Picture(picture, idr, binding, inline, bindingInfo)
     }
 
     private fun remember(bytes: ByteArray, nal: Nal): Boolean {

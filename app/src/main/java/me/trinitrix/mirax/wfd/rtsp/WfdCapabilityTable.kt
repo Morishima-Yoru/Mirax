@@ -44,6 +44,9 @@ class WfdCapabilityTable(
     internal fun selectVideoMode(fields: List<Pair<String, String>>): VideoMode? =
         WfdVideoFormatCodec.selectM4(fields, offer)
 
+    /** @return whether [mode] belongs to the frozen offer advertised for this connection. */
+    internal fun admitsFrozenMode(mode: VideoMode): Boolean = mode in offer
+
     fun valueFor(name: String): String {
         return when (name) {
             "wfd_video_formats" -> WfdVideoFormatCodec.wfdVideoFormats(offer, offer.preferredMode)

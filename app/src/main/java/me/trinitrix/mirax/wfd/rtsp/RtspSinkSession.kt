@@ -632,6 +632,18 @@ class RtspSinkSession(
         return trigger
     }
 
+    /**
+     * @return whether a picture-bound runtime mode may replace the active PLAY mode
+     */
+    fun acceptsAvcPictureMode(mode: VideoMode): Boolean {
+        if (state != "PLAYING" || !playAccepted || mode.refreshHz !in 1..60 ||
+            !me.trinitrix.mirax.session.H264Level51.fits(mode) || !capabilities.admitsFrozenMode(mode)
+        ) return false
+        selectedMode = mode
+        formatChosen = true
+        return true
+    }
+
     /** Select only the USB HIDC types that both ends offered. */
     private fun applyUibc(value: String) {
         if (!capabilities.interactiveHints) return
