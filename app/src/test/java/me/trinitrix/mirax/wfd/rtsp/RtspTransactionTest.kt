@@ -307,6 +307,34 @@ class RtspTransactionTest {
     }
 
     @Test
+    fun runtimeM4VideoSelectionIsResolvedAndConsumedByBoundMode() {
+        val session = RtspSinkSession(
+            WfdCapabilityTable(setOf(VideoMode(1280, 720, 60), VideoMode(2560, 1600, 60)), null, "Mirax"),
+        )
+        val options = session.handle("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n").last()
+        session.handle(reply(options))
+        val setup = session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\n\r\n" +
+                "wfd_trigger_method: SETUP\r\n",
+        ).last()
+        val play = session.handle(reply(setup, headers = "Session: s;timeout=30\r\n")).single()
+        val startupIdr = session.handle(reply(play)).single()
+        session.handle(reply(startupIdr))
+        assertThat(session.state).isEqualTo("PLAYING")
+
+        session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
+                "wfd2_video_formats: 00 01 04 0040 000000000000 000200000000 000000000000 00 0000 0000 00 00\r\n",
+        )
+        val selected = VideoMode(2560, 1600, 60)
+        assertThat(session.runtimeSelectedModeFor(2560, 1600)).isEqualTo(selected)
+        assertThat(session.runtimeSelectedModeFor(1280, 720)).isNull()
+        assertThat(session.acceptsAvcPictureMode(selected)).isTrue()
+        assertThat(session.selectedMode).isEqualTo(selected)
+        assertThat(session.runtimeSelectedModeFor(2560, 1600)).isNull()
+    }
+
+    @Test
     fun audioMuteFollowsSourceSettingAndIgnoresCapabilityTokens() {
         val session = newSession()
         session.handle(

@@ -1486,6 +1486,73 @@ class H264SurfaceDecoderTest {
     }
 
     @Test
+    fun runtimeGeometryChangeWithoutVuiAdoptsM4SelectedModeAndRecoversOnIdr() {
+        val codecs = FakeCodecs()
+        val decoder = decoder(codecs)
+        val formats = mutableListOf<Triple<Int, Int, Int>>()
+        decoder.onFormat = { w, h, f -> formats.add(Triple(w, h, f)) }
+        var requests = 0
+        decoder.onNeedKeyframe = { requests++ }
+        val offered = setOf(VideoMode(192, 144, 60), VideoMode(48, 32, 30))
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(
+            192, 144, 60, null,
+            resolveRuntimeMode = { w, h -> if (w == 48 && h == 32) VideoMode(48, 32, 30) else null },
+        ) { it in offered }
+        val first = codecs.opened.single()
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(0, 12, 9, 1000, 120_000) + AvcModeFixtures.pps(0, 0) +
+                AvcModeFixtures.slice(0, true),
+        )
+        formats.clear()
+        // Windows omits VUI timing; the SPS changes geometry without an IDR flag.
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(1, 3, 2) + AvcModeFixtures.pps(1, 1) +
+                AvcModeFixtures.slice(1, false),
+        )
+        assertThat(decoder.inputWidth).isEqualTo(48)
+        assertThat(decoder.inputHeight).isEqualTo(32)
+        assertThat(decoder.inputFps).isEqualTo(30)
+        assertThat(decoder.isAwaitingKeyframe).isTrue()
+        assertThat(requests).isEqualTo(1)
+        assertThat(formats).containsExactly(Triple(48, 32, 30)).inOrder()
+        assertThat(first.lifetime).containsExactly("stop", "release").inOrder()
+
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(1, 3, 2) + AvcModeFixtures.pps(1, 1) +
+                AvcModeFixtures.slice(1, true),
+        )
+        assertThat(decoder.isAwaitingKeyframe).isFalse()
+        val second = codecs.opened.last()
+        assertThat(second.input.map { it.flags }).containsExactly(KEY_FRAME).inOrder()
+        assertThat(second.configured).containsExactly(Triple(48, 32, 30)).inOrder()
+        decoder.reset()
+    }
+
+    @Test
+    fun runtimeGeometryChangeWithoutVuiAndWithoutM4SelectionStaysDropped() {
+        val codecs = FakeCodecs()
+        val decoder = decoder(codecs)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(192, 144, 60, null) { true }
+        val first = codecs.opened.single()
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(0, 12, 9, 1000, 120_000) + AvcModeFixtures.pps(0, 0) +
+                AvcModeFixtures.slice(0, true),
+        )
+        val queuedBefore = first.input.size
+        decoder.submitAccessUnit(
+            AvcModeFixtures.sps(1, 3, 2) + AvcModeFixtures.pps(1, 1) +
+                AvcModeFixtures.slice(1, false),
+        )
+        assertThat(decoder.inputWidth).isEqualTo(192)
+        assertThat(decoder.inputHeight).isEqualTo(144)
+        assertThat(first.input.size).isEqualTo(queuedBefore)
+        assertThat(first.lifetime).isEmpty()
+        decoder.reset()
+    }
+
+    @Test
     fun coldStartupAbsentTimingBorrowsNegotiatedHzForAllowedOfferedGeometry() {
         val codecs = FakeCodecs()
         val decoder = decoder(codecs)

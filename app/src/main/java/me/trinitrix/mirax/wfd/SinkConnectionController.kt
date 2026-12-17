@@ -1300,7 +1300,15 @@ object SinkConnectionController {
                         state.media = media
                         telemetry.reset()
                         decoder.setTimestampedVsyncEnabled(timestampedVsyncPreference())
-                        decoder.setFormat(mode.width, mode.height, mode.refreshHz, state.session.latencyRole) { candidate ->
+                        decoder.setFormat(
+                            mode.width,
+                            mode.height,
+                            mode.refreshHz,
+                            state.session.latencyRole,
+                            resolveRuntimeMode = { width, height ->
+                                state.session.runtimeSelectedModeFor(width, height)
+                            }
+                        ) { candidate ->
                             ownsClient(state) && ownsMedia(state, media) &&
                                 state.session.acceptsAvcPictureMode(candidate)
                         }
@@ -1408,7 +1416,15 @@ object SinkConnectionController {
                     synchronized(decoder) {
                         if (ownsMedia()) {
                             decoder.reset()
-                            decoder.setFormat(mode.width, mode.height, mode.refreshHz, state.session.latencyRole) { candidate ->
+                            decoder.setFormat(
+                                mode.width,
+                                mode.height,
+                                mode.refreshHz,
+                                state.session.latencyRole,
+                                resolveRuntimeMode = { width, height ->
+                                    state.session.runtimeSelectedModeFor(width, height)
+                                }
+                            ) { candidate ->
                                 ownsMedia() && state.session.acceptsAvcPictureMode(candidate)
                             }
                         }

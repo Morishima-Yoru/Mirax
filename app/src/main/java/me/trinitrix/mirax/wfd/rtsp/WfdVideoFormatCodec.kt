@@ -27,7 +27,11 @@ object WfdVideoFormatCodec {
     private val WIRE_SPACES = Regex("\\s+")
     private val WIRE_HEX = Regex("[0-9A-Fa-f]+")
 
-    /** Indexed CEA table matching the WFD resolution bitmap (duplicates share distinct bits). */
+    /**
+     * CEA table shared by classic bitmaps (bits 0..16) and WFD2 bitmaps (bits 0..26).
+     * Interlaced slots duplicate their progressive refresh so a sink only sets the
+     * first matching slot per distinct mode.
+     */
     private val CEA: Array<VideoMode> = arrayOf(
         VideoMode(640, 480, 60),
         VideoMode(720, 480, 60),
@@ -43,10 +47,26 @@ object WfdVideoFormatCodec {
         VideoMode(1280, 720, 50),
         VideoMode(1920, 1080, 25),
         VideoMode(1920, 1080, 50),
+        VideoMode(1920, 1080, 50),
         VideoMode(1280, 720, 24),
         VideoMode(1920, 1080, 24),
     )
 
+    /** WFD R2 Table 71 CEA entries at bits 0..26; bits 27..47 stay reserved/clear. */
+    private val WFD2_CEA: Array<VideoMode> = CEA + arrayOf(
+        VideoMode(3840, 2160, 24),
+        VideoMode(3840, 2160, 25),
+        VideoMode(3840, 2160, 30),
+        VideoMode(3840, 2160, 50),
+        VideoMode(3840, 2160, 60),
+        VideoMode(4096, 2160, 24),
+        VideoMode(4096, 2160, 25),
+        VideoMode(4096, 2160, 30),
+        VideoMode(4096, 2160, 50),
+        VideoMode(4096, 2160, 60),
+    )
+
+    /** Classic Table 35 VESA entries at bits 0..29. */
     private val VESA: Array<VideoMode> = arrayOf(
         VideoMode(800, 600, 30), VideoMode(800, 600, 60),
         VideoMode(1024, 768, 30), VideoMode(1024, 768, 60),
@@ -65,6 +85,14 @@ object WfdVideoFormatCodec {
         VideoMode(1920, 1200, 30), VideoMode(1920, 1200, 60),
     )
 
+    /** WFD R2 Table 72 VESA entries at bits 0..33; bits 34..47 stay reserved/clear. */
+    private val WFD2_VESA: Array<VideoMode> = VESA + arrayOf(
+        VideoMode(2560, 1440, 30),
+        VideoMode(2560, 1440, 60),
+        VideoMode(2560, 1600, 30),
+        VideoMode(2560, 1600, 60),
+    )
+
     private val HH: Array<VideoMode> = arrayOf(
         VideoMode(800, 480, 30), VideoMode(800, 480, 60),
         VideoMode(854, 480, 30), VideoMode(854, 480, 60),
@@ -75,7 +103,7 @@ object WfdVideoFormatCodec {
     )
 
     private val STANDARD_LOOKUP: Set<VideoMode> =
-        (CEA + VESA + HH).toSet()
+        (WFD2_CEA + WFD2_VESA + HH).toSet()
 
     fun isStandardMode(mode: VideoMode): Boolean = mode in STANDARD_LOOKUP
 
@@ -123,6 +151,12 @@ object WfdVideoFormatCodec {
     fun vesaMask(modes: Collection<VideoMode>): Long = maskFor(modes, VESA)
 
     fun hhMask(modes: Collection<VideoMode>): Long = maskFor(modes, HH)
+
+    /** WFD R2 Table 71 48-bit mask; classic-only modes never set reserved bits. */
+    fun wfd2CeaMask(modes: Collection<VideoMode>): Long = maskFor(modes, WFD2_CEA)
+
+    /** WFD R2 Table 72 48-bit mask; classic-only modes never set reserved bits. */
+    fun wfd2VesaMask(modes: Collection<VideoMode>): Long = maskFor(modes, WFD2_VESA)
 
     private fun maskFor(modes: Collection<VideoMode>, table: Array<VideoMode>): Long {
         var mask = 0L
@@ -184,7 +218,9 @@ object WfdVideoFormatCodec {
 
     /** Encodes the two WFD R2.1 AVC tuples with three 48-bit mode masks each. */
     fun wfd2VideoFormats(modes: Set<VideoMode>): String {
-        val fields = "%012X %012X %012X 00 0000 0000 00".format(ceaMask(modes), vesaMask(modes), hhMask(modes))
+        val fields = "%012X %012X %012X 00 0000 0000 00".format(
+            wfd2CeaMask(modes), wfd2VesaMask(modes), hhMask(modes),
+        )
         return "00 01 04 00$H264_LEVEL_51 $fields, 01 01 00$H264_LEVEL_51 $fields 00"
     }
 
@@ -234,7 +270,18 @@ object WfdVideoFormatCodec {
         val cea = wireHex(fields[4], 12) ?: return null
         val vesa = wireHex(fields[5], 12) ?: return null
         val hh = wireHex(fields[6], 12) ?: return null
-        return bitmapModes(cea, vesa, hh)?.takeIf { it.size <= 1 }
+        return wfd2BitmapModes(cea, vesa, hh)?.takeIf { it.size <= 1 }
+    }
+
+    private fun wfd2BitmapModes(cea: Long, vesa: Long, hh: Long): Set<VideoMode>? {
+        val modes = mutableSetOf<VideoMode>()
+        for ((mask, table) in listOf(cea to WFD2_CEA, vesa to WFD2_VESA, hh to HH)) {
+            if (mask ushr table.size != 0L) return null
+            table.forEachIndexed { index, mode ->
+                if (mask and (1L shl index) != 0L) modes.add(mode)
+            }
+        }
+        return modes
     }
 
     private fun bitmapModes(cea: Long, vesa: Long, hh: Long): Set<VideoMode>? {

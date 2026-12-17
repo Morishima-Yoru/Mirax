@@ -365,6 +365,67 @@ class WfdProtocolTest {
         }
     }
 
+    /** Verifies WFD2 tables round-trip extended bits and classic bitmaps keep reserved bits clear. */
+    @Test
+    fun wfd2ExtendedModesEncodeAt48BitTableIndicesAndClassicStaysClear() {
+        val modes = setOf(
+            VideoMode(1280, 720, 24),
+            VideoMode(1920, 1080, 24),
+            VideoMode(3840, 2160, 30),
+            VideoMode(4096, 2160, 25),
+            VideoMode(2560, 1440, 60),
+            VideoMode(2560, 1600, 60),
+        )
+        // CEA bits 15,16,19,23 and VESA bits 31,33 per Wi-Fi Display 2.x Tables 71-72.
+        assertThat(WfdVideoFormatCodec.wfd2CeaMask(modes)).isEqualTo(0x898000L)
+        assertThat(WfdVideoFormatCodec.wfd2VesaMask(modes)).isEqualTo(0x280000000L)
+        assertThat(WfdVideoFormatCodec.ceaMask(modes)).isEqualTo(0x18000L)
+        assertThat(WfdVideoFormatCodec.vesaMask(modes)).isEqualTo(0L)
+
+        val response = RtspSinkSession(WfdCapabilityTable(modes, null, "Mirax")).handle(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\n\r\n" +
+                "wfd_video_formats\r\nwfd2_video_formats\r\n",
+        ).single()
+        assertThat(response).contains(
+            "wfd2_video_formats: 00 01 04 0040 000000898000 000280000000 000000000000 00 0000 0000 00, " +
+                "01 01 0040 000000898000 000280000000 000000000000 00 0000 0000 00 00\r\n",
+        )
+        val classic = response.lineSequence().first { it.startsWith("wfd_video_formats:") }
+        assertThat(classic).contains(" 00018000 00000000 ")
+    }
+
+    /** Verifies M4 selects WFD2 extended modes and rejects reserved 48-bit mask bits. */
+    @Test
+    fun m4SelectsWfd2ExtendedModesAndRejectsReservedBits() {
+        val vesa = VideoMode(2560, 1600, 60)
+        val cea = VideoMode(3840, 2160, 30)
+        val offered = setOf(vesa, cea)
+        for ((mask, expected) in listOf(
+            "000000000000 000200000000 000000000000" to vesa,
+            "000000080000 000000000000 000000000000" to cea,
+        )) {
+            val session = RtspSinkSession(WfdCapabilityTable(offered, null, "Mirax"))
+            session.handle(
+                "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
+                    "wfd2_video_formats: 00 01 04 0040 $mask 00 0000 0000 00 00\r\n",
+            )
+            assertThat(session.selectedMode).isEqualTo(expected)
+        }
+        val unoffered = VideoMode(2560, 1440, 60)
+        for (reserved in listOf(
+            "000008000000 000000000000 000000000000", // CEA bit 27 reserved
+            "000000000000 000400000000 000000000000", // VESA bit 34 reserved
+            "000000000000 000000000000 800000000000", // HH bit 47 reserved
+        )) {
+            val session = RtspSinkSession(WfdCapabilityTable(offered + unoffered, null, "Mirax"))
+            session.handle(
+                "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
+                    "wfd2_video_formats: 00 01 04 0040 $reserved 00 0000 0000 00 00\r\n",
+            )
+            assertThat(session.selectedMode).isNull()
+        }
+    }
+
     /** Verifies custom priority is order-independent and does not lock later requests. */
     @Test
     fun m4CustomSelectionWinsInEitherOrderButDoesNotLatchAcrossRequests() {

@@ -118,6 +118,8 @@ class H264SurfaceDecoder internal constructor(
     private var surface: AvcSurface? = null
     private var surfaceEpoch: Long = 0L
     private var allowedModeUpdate: ((VideoMode) -> Boolean)? = null
+    private var resolveRuntimeMode: ((Int, Int) -> VideoMode?)? = null
+    private var warnedUnverifiedGeometry: String? = null
     private var modeSwitchAwaitingIdr = false
     @Volatile private var videoW = 0
     @Volatile private var videoH = 0
@@ -387,12 +389,15 @@ class H264SurfaceDecoder internal constructor(
         height: Int,
         fps: Int,
         role: PlaybackLatencyRole?,
+        resolveRuntimeMode: ((Int, Int) -> VideoMode?)? = null,
         allowedModeUpdate: ((VideoMode) -> Boolean)? = null,
     ) {
         synchronized(this) {
             if (role != null) updateLatencyRole(role)
+            this.resolveRuntimeMode = resolveRuntimeMode
             this.allowedModeUpdate = allowedModeUpdate
             modeSwitchAwaitingIdr = false
+            warnedUnverifiedGeometry = null
             val changed = videoW != 0 && (width != videoW || height != videoH)
             videoW = width
             videoH = height
@@ -461,11 +466,20 @@ class H264SurfaceDecoder internal constructor(
             return true
         }
         if (geometryChanged && verifiedFps <= 0) {
-            // Cold startup may borrow the negotiated Hz for an offered geometry only.
+            // Windows sources omit VUI timing; adopt only the geometry the source
+            // just selected in M4 (or the negotiated Hz at cold startup).
+            val selected = resolveRuntimeMode?.invoke(width, height)
+            if (selected != null && selected.width == width && selected.height == height) {
+                return transitionToBoundMode(width, height, selected.refreshHz, picture.idr)
+            }
             if (frames == 0L && submitted == 0L) {
                 return transitionToBoundMode(width, height, videoFps, picture.idr)
             }
-            Log.w(TAG, "bound ${width}x${height} has no verifiable timing; keeping current mode")
+            val geometry = "${width}x$height"
+            if (warnedUnverifiedGeometry != geometry) {
+                warnedUnverifiedGeometry = geometry
+                Log.w(TAG, "bound $geometry has no verifiable timing; keeping current mode")
+            }
             return true
         }
         return transitionToBoundMode(width, height, candidateFps, picture.idr)
@@ -479,6 +493,7 @@ class H264SurfaceDecoder internal constructor(
         }
         pending.clear()
         stopCodec()
+        warnedUnverifiedGeometry = null
         videoW = width
         videoH = height
         videoFps = fps
@@ -558,6 +573,8 @@ class H264SurfaceDecoder internal constructor(
             stopCodec()
             surfaceEpoch++
             allowedModeUpdate = null
+            resolveRuntimeMode = null
+            warnedUnverifiedGeometry = null
             modeSwitchAwaitingIdr = false
             videoW = 0
             videoH = 0

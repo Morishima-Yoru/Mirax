@@ -87,6 +87,9 @@ class RtspSinkSession(
     private var lastBitrateFeedback: RtcpReporter.Feedback? = null
     private var lastBitrateFlushMs: Long? = null
     private var cleanBitrateIntervals = 0
+    /** Latest M4 video selection received during PLAY, consumed by the AVC bound-mode handoff. */
+    @Volatile
+    private var runtimeSelectedMode: VideoMode? = null
 
     /**
      * Immutable terminal failure evidence once the session reaches `ERROR`.
@@ -648,17 +651,31 @@ class RtspSinkSession(
                 }
             }
         }
-        if (!playAccepted && videoFields.isNotEmpty()) {
+        if (videoFields.isNotEmpty()) {
             val mode = capabilities.selectVideoMode(videoFields)
             if (mode == null) {
                 Log.w(TAG, "Ignoring invalid, conflicting or unoffered M4 video selection")
-            } else {
+            } else if (!playAccepted) {
                 selectedMode = mode
                 formatChosen = true
+            } else {
+                runtimeSelectedMode = mode
             }
         }
         return trigger
     }
+
+    /**
+     * Resolves a mid-PLAY SPS geometry change without VUI timing against the latest
+     * M4 selection. Windows sources omit VUI timing, so the bound picture cannot
+     * verify Hz from SPS alone.
+     *
+     * @param width SPS visible width
+     * @param height SPS visible height
+     * @return the selected mode when its geometry matches, otherwise null
+     */
+    fun runtimeSelectedModeFor(width: Int, height: Int): VideoMode? =
+        runtimeSelectedMode?.takeIf { it.width == width && it.height == height }
 
     /**
      * @return whether a picture-bound runtime mode may replace the active PLAY mode
@@ -669,6 +686,7 @@ class RtspSinkSession(
         ) return false
         selectedMode = mode
         formatChosen = true
+        if (runtimeSelectedMode == mode) runtimeSelectedMode = null
         return true
     }
 

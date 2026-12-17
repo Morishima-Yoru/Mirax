@@ -1417,16 +1417,31 @@ class MiraxSessionTest {
         assertThat(modes).contains(VideoMode(1280, 720, 60))
         assertThat(modes).contains(VideoMode(1920, 1200, 60))
         assertThat(modes).contains(VideoMode(800, 480, 60))
+        // WFD2 48-bit extended entries are selectable up to H.264 Level 5.1.
+        assertThat(modes).contains(VideoMode(2560, 1440, 60))
+        assertThat(modes).contains(VideoMode(2560, 1600, 60))
+        assertThat(modes).contains(VideoMode(3840, 2160, 30))
+        assertThat(modes).contains(VideoMode(4096, 2160, 25))
+        assertThat(modes).doesNotContain(VideoMode(3840, 2160, 60))
+        assertThat(modes).doesNotContain(VideoMode(4096, 2160, 30))
         assertThat(modes.toSet().size).isEqualTo(modes.size)
+        val wfd2Only = setOf(
+            VideoMode(2560, 1440, 30), VideoMode(2560, 1440, 60),
+            VideoMode(2560, 1600, 30), VideoMode(2560, 1600, 60),
+            VideoMode(3840, 2160, 24), VideoMode(3840, 2160, 25), VideoMode(3840, 2160, 30),
+            VideoMode(4096, 2160, 24), VideoMode(4096, 2160, 25),
+        )
         for (mode in modes) {
             assertThat(H264Level51.fits(mode)).isTrue()
-            assertThat(StandardVideoModes.estimatedBitrateBps(mode))
-                .isAtMost(session.snapshot().maxVideoBitrateBps)
+            if (mode !in wfd2Only) {
+                assertThat(StandardVideoModes.estimatedBitrateBps(mode))
+                    .isAtMost(session.snapshot().maxVideoBitrateBps)
+            }
         }
     }
 
     @Test
-    fun bitrateCap_filtersStandardList_doesNotRewritePreferredMode() {
+    fun bitrateCap_filtersClassicStandardList_doesNotRewritePreferredMode() {
         val session = MiraxSession(
             SessionSettings(
                 preferredMode = VideoMode(1920, 1080, 60),
@@ -1436,11 +1451,15 @@ class MiraxSessionTest {
             ),
             TestConnectionHistory(),
         )
-        // Floor clamp still leaves the catalog empty vs preferred-mode-only offer.
+        // Floor clamp still hides classic modes vs preferred-mode offer; WFD2-only rows
+        // keep the Microsoft-style opt-in policy.
         assertThat(session.snapshot().maxVideoBitrateBps)
             .isEqualTo(StandardVideoModes.BITRATE_FLOOR_BPS)
         assertThat(session.snapshot().preferredMode).isEqualTo(VideoMode(1920, 1080, 60))
-        assertThat(session.snapshot().standardModes).isEmpty()
+        val rows = session.snapshot().standardModes.map { it.mode }
+        assertThat(rows).doesNotContain(VideoMode(1920, 1080, 60))
+        assertThat(rows).doesNotContain(VideoMode(1280, 720, 60))
+        assertThat(rows).contains(VideoMode(2560, 1600, 60))
         assertThat(session.snapshot().nextAdvertisementModes)
             .containsExactly(VideoMode(1920, 1080, 60))
     }
