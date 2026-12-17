@@ -379,7 +379,7 @@ class RtcpChannel {
             socket.reuseAddress = true
             socket.receiveBufferSize = 64 * 1024
             socket.soTimeout = RtcpReporter.SEND_INTERVAL_MS.toInt()
-            socket.bind(InetSocketAddress(localPort))
+            socket.bind(InetSocketAddress(P2pNetworkBinder.localP2pAddress(), localPort))
             if (!P2pNetworkBinder.bind(bindContext, socket)) {
                 Log.w(TAG, "RTCP disabled: required P2P bind failed on $localPort")
                 return false

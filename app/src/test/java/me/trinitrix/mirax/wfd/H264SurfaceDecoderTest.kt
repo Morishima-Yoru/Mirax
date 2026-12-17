@@ -683,6 +683,42 @@ class H264SurfaceDecoderTest {
     }
 
     @Test
+    fun repeatedAttachOfSameSurfaceStillReleasesHeldFrameForRender() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val vsync = FakeVsync()
+        val decoder = decoder(codecs, workers::add, now::get, vsync)
+        val surface = FakeSurface()
+        decoder.attachSurface(surface)
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            decoder.submitAccessUnit(P_3)
+            val pictures = codec.input.filter { it.flags != CONFIG }
+            output.block = false
+            output.ready.add(Output(31, pictures[0].ptsUs))
+            output.resume.release()
+            output.waitUntil { vsync.posts == 1 }
+            decoder.attachSurface(surface)
+            vsync.fireFrame()
+            assertThat(codec.outputReleases).containsExactly(31 to true).inOrder()
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
     fun vsyncUnavailableDropsHeldFrameOnceAndNextOutputRearms() {
         val codecs = FakeCodecs()
         val workers = mutableListOf<Thread>()

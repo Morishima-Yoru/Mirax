@@ -307,11 +307,11 @@ class H264SurfaceDecoder internal constructor(
                 }
                 return
             }
-            this.surface = next
             if (next == previous && codec != null) {
                 drainPending()
                 return
             }
+            this.surface = next
             val active = codec
             if (active != null) {
                 // Fence the parked pass and any withheld output before changing the native surface.

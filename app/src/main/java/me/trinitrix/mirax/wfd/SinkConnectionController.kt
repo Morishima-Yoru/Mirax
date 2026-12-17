@@ -1264,7 +1264,7 @@ object SinkConnectionController {
         try {
             socket.reuseAddress = true
             socket.receiveBufferSize = 4 * 1024 * 1024
-            socket.bind(InetSocketAddress(port))
+            socket.bind(InetSocketAddress(P2pNetworkBinder.localP2pAddress(), port))
             if (!P2pNetworkBinder.bind(appContext, socket)) {
                 noteWarn(token, "RTP P2P bind failed on $port")
                 return false
