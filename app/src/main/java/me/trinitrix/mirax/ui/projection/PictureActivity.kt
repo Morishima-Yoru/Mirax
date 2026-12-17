@@ -39,6 +39,7 @@ class PictureActivity : AppCompatActivity() {
         controlButton = { controlPanel.controlButtonOrNull },
         debugOverlay = { debugOverlay.viewOrNull },
         onVolumeEntryChanged = ::syncProtectionHost,
+        appliedFrame = { mode, scale -> viewport.appliedFrame(mode, scale) },
     )
     private val controlPanel = ProjectionControlPanelHost(
         activity = this,
@@ -122,6 +123,7 @@ class PictureActivity : AppCompatActivity() {
             }
             if (handled) return true
         }
+        if (inputRouter.forwardHardwareKey(event)) return true
         return super.dispatchKeyEvent(event)
     }
 

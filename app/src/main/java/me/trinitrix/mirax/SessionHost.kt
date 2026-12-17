@@ -3,6 +3,7 @@ package me.trinitrix.mirax
 import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
+import android.util.DisplayMetrics
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -13,6 +14,7 @@ import android.widget.Toast
 import androidx.lifecycle.Lifecycle
 import java.util.concurrent.atomic.AtomicInteger
 import me.trinitrix.mirax.broadcast.BroadcastAutoStop
+import me.trinitrix.mirax.wfd.WfdDisplaySize
 import me.trinitrix.mirax.broadcast.EndConnectionConfirm
 import me.trinitrix.mirax.host.SessionPlatformBinding
 import me.trinitrix.mirax.session.ControlPanelEntry
@@ -664,6 +666,17 @@ object SessionHost {
             Surface.ROTATION_270 -> 270
             else -> 0
         }
+    }
+
+    /** Capture the projection display's paired pixel and DPI axes once for EDID and HID. */
+    @Suppress("DEPRECATION")
+    internal fun pictureDisplaySize(context: Context, displayId: Int): WfdDisplaySize {
+        val display = PictureActivity.current()?.window?.decorView?.display
+            ?: context.getSystemService(DisplayManager::class.java)?.getDisplay(displayId)
+            ?: return WfdDisplaySize.UNKNOWN
+        val metrics = DisplayMetrics()
+        display.getRealMetrics(metrics)
+        return WfdDisplaySize.fromPixels(metrics.widthPixels, metrics.heightPixels, metrics.xdpi, metrics.ydpi)
     }
 
     /**

@@ -2,6 +2,7 @@ package me.trinitrix.mirax.wfd
 
 import android.os.SystemClock
 import android.util.Log
+import java.io.Closeable
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -34,6 +35,9 @@ object UibcTouchChannel {
     /** @return Monotonic version of the exact installed channel and input configuration. */
     fun inputGeneration(): Long = inputIdentity().generation
 
+    /** @return Monotonic endpoint version; direct port or type swaps advance it without withdrawal. */
+    fun endpointEpoch(): Long = epoch.get()
+
     /**
      * Stamps a new input generation cut if [current] is still the installed channel.
      *
@@ -57,19 +61,32 @@ object UibcTouchChannel {
 
     /** @return Whether this exact input generation can accept a new picture contact. */
     fun canForwardInput(expectedGeneration: Long = inputGeneration()): Boolean {
+        return canForwardInput(desktopHidType = null, expectedGeneration = expectedGeneration)
+    }
+
+    /** @return Whether this input generation can forward digitizer or the given desktop HID type. */
+    fun canForwardInput(desktopHidType: Int?, expectedGeneration: Long = inputGeneration()): Boolean {
         val current = state.get().channel
         synchronized(current) {
-            val socket = current.socket
-            return matchesInput(current, expectedGeneration) && current.enabled && !current.closed &&
-                current.descriptorSent && socket != null && socket.isConnected && !socket.isClosed
+            return matchesInput(current, expectedGeneration) && isReady(current) &&
+                if (desktopHidType == null) current.hidType != null else desktopHidType in current.desktopHidTypes
         }
+    }
+
+    private fun isReady(current: Channel): Boolean {
+        return current.enabled && current.descriptorSent && hasLiveSocket(current)
+    }
+
+    private fun hasLiveSocket(current: Channel): Boolean {
+        val socket = current.socket
+        return !current.closed && socket != null && socket.isConnected && !socket.isClosed
     }
 
     /** @return Touch slots for this input generation, or zero if it was replaced. */
     fun touchSlotLimit(expectedGeneration: Long = inputGeneration()): Int {
         val current = state.get().channel
         synchronized(current) {
-            return if (matchesInput(current, expectedGeneration)) UibcPackets.maxContacts(current.hidType) else 0
+            return if (matchesInput(current, expectedGeneration)) UibcPackets.maxContactsOrZero(current.hidType) else 0
         }
     }
     private val writer = Executors.newSingleThreadExecutor { runnable ->
@@ -88,31 +105,123 @@ object UibcTouchChannel {
     /** Bind the real socket before dialing; localhost wire tests supply an explicit route. */
     internal var bindSocket: (android.content.Context?, Socket) -> Boolean = P2pNetworkBinder::bind
 
+    internal var socketFactory: () -> Socket = { Socket() }
+    internal var openRunner: (Runnable) -> Unit = { task ->
+        Thread(task, "mirax-uibc").apply { isDaemon = true }.start()
+    }
+
     var context: android.content.Context? = null
 
     /** Optional English status line, for the connection log. */
     var onStatus: ((String) -> Unit)? = null
 
-    /** Open a UIBC channel to [host]:[port] with the negotiated [hidType]. */
-    fun open(host: String, port: Int, hidType: Int, enabled: Boolean = true) {
-        Log.d(TAG, "open: host=$host port=$port hidType=$hidType enabled=$enabled")
+    /**
+     * Admit a UIBC endpoint with frozen capability, source enable and local authorization.
+     *
+     * The source UIBC port and device set are the frozen interactive capability,
+     * [sourceEnable] is the confirmed source setting, and [authorized] is the
+     * current local authorization. Direct port or type replacement retires the
+     * old socket; disable only parks it.
+     *
+     * @return false when mandatory inputs are unmet and nothing was admitted
+     */
+    fun admitEndpoint(
+        endpoint: Endpoint,
+        sourceEnable: Boolean,
+        authorized: Boolean,
+        physicalSize: WfdDisplaySize = endpoint.physicalSize,
+    ): Boolean {
+        if (!endpoint.isComplete()) {
+            return false
+        }
+        val enabled = sourceEnable && authorized
+        val desired = UibcEndpoint(endpoint.port, endpoint.hidType, endpoint.desktopHidTypes, enabled)
+        val current = state.get().channel
+        val admitted = synchronized(current) {
+            when {
+                // A closed, failed or absent socket cannot be reused; redial a fresh one.
+                !hasLiveSocket(current) -> false
+                desired == current.endpointOrNull() -> return applyEnabledUnlocked(enabled)
+                current.uibcPort == endpoint.port && current.hidType == endpoint.hidType &&
+                    current.desktopHidTypes == endpoint.desktopHidTypes -> return applyEnabledUnlocked(enabled)
+                else -> current.uibcPort == endpoint.port && enabled
+            }
+        }
+        if (admitted) {
+            epoch.incrementAndGet()
+            setHidDevices(endpoint.hidType, endpoint.desktopHidTypes)
+            setEnabled(enabled)
+            return true
+        }
+        open(endpoint.host, endpoint.port, endpoint.hidType, enabled, endpoint.desktopHidTypes, physicalSize)
+        return true
+    }
+
+    private fun applyEnabledUnlocked(enabled: Boolean): Boolean {
+        // The caller releases its channel snapshot before toggling.
+        setEnabled(enabled)
+        return true
+    }
+
+    /**
+     * Withdraw the admitted endpoint, closing its socket and retiring held state.
+     *
+     * Local authorization removal parks input instead: held keys, buttons and
+     * contacts are released on the old socket while TCP stays open.
+     */
+    fun withdrawEndpoint() {
         close()
-        val next = Channel(hidType = hidType, enabled = enabled)
+    }
+
+    /** Frozen UIBC target: source host, port and USB HIDC device set. */
+    data class Endpoint(
+        val host: String,
+        val port: Int,
+        val hidType: Int?,
+        val desktopHidTypes: Set<Int> = emptySet(),
+        val physicalSize: WfdDisplaySize = WfdDisplaySize.UNKNOWN,
+    ) {
+        /** @return true when every mandatory dial input is present. */
+        fun isComplete(): Boolean {
+            if (host.isEmpty() || port !in 1..65535) return false
+            return hidType != null || desktopHidTypes.isNotEmpty()
+        }
+    }
+
+    /**
+     * Open a UIBC channel to [host]:[port] with the negotiated [hidType].
+     *
+     * @return a handle that retires only this channel when closed
+     */
+    fun open(
+        host: String,
+        port: Int,
+        hidType: Int?,
+        enabled: Boolean = true,
+        desktopHidTypes: Set<Int> = emptySet(),
+        physicalSize: WfdDisplaySize = WfdDisplaySize.UNKNOWN,
+    ): Closeable {
+        Log.d(TAG, "open: host=$host port=$port hidType=$hidType desktop=$desktopHidTypes enabled=$enabled")
+        close()
+        val next = Channel(hidType = hidType, enabled = enabled, desktopHidTypes = desktopHidTypes, physicalSize = physicalSize)
+        next.uibcPort = port
         state.updateAndGet { it.cut(next) }
-        Thread({
-            val socket = Socket()
+        openRunner {
+            var socket: Socket? = null
             try {
-                if (!bindSocket(context, socket)) {
+                val created = socketFactory()
+                socket = created
+                if (!bindSocket(context, created)) {
                     throw IOException("P2P route unavailable")
                 }
-                socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress(host, port), 3_000)
+                created.tcpNoDelay = true
+                created.connect(InetSocketAddress(host, port), 3_000)
                 synchronized(next) {
                     if (next.closed) {
-                        socket.close()
-                        return@Thread
+                        created.close()
+                        return@openRunner
                     }
-                    next.socket = socket
+                    next.socket = created
                     status("UIBC connected to $host:$port")
                     sendDescriptor(next)
                     flushPending(next)
@@ -121,12 +230,29 @@ object UibcTouchChannel {
                 Log.w(TAG, "UIBC dial $host:$port failed", err)
                 status("UIBC dial $host:$port failed: ${err.message}")
                 try {
-                    socket.close()
+                    socket?.close()
                 } catch (closeErr: Exception) {
                     Log.w(TAG, "failed to close UIBC socket after dial failure", closeErr)
                 }
+                retireFailedDial(next)
             }
-        }, "mirax-uibc").apply { isDaemon = true }.start()
+        }
+        return Closeable { closeCurrent(next) }
+    }
+
+    /** Invalidates a failed dial so stale input generations cannot reuse or observe it. */
+    private fun retireFailedDial(failed: Channel) {
+        synchronized(failed) {
+            failed.closed = true
+            failed.enabled = false
+            failed.descriptorSent = false
+            failed.pending = null
+            failed.pendingPen = null
+            failed.last = emptyList()
+            failed.lastPen = null
+            failed.socket = null
+        }
+        advanceInputGeneration(failed)
     }
 
     /** Change input availability, releasing live contacts before disabling. */
@@ -137,11 +263,12 @@ object UibcTouchChannel {
                 return
             }
             if (!enabled) {
-                epoch.incrementAndGet()
+                current.enableQueueEpoch++
             }
             advanceInputGeneration(current)
             if (!enabled) {
                 liftActive(current)
+                releaseDesktop(current, invalidatedQueue = true)
             }
             current.enabled = enabled
             Log.i(TAG, "setEnabled=$enabled hidType=${current.hidType}")
@@ -149,6 +276,8 @@ object UibcTouchChannel {
             current.pendingPen = null
             current.last = emptyList()
             current.lastPen = null
+            current.pressedKeys.clear()
+            current.mouseButtons = 0
             if (enabled) {
                 current.descriptorSent = false
                 sendDescriptor(current)
@@ -164,6 +293,7 @@ object UibcTouchChannel {
                 return
             }
             liftActive(current)
+            releaseDesktop(current)
             advanceInputGeneration(current)
             current.pictureWidth = width
             current.pictureHeight = height
@@ -173,27 +303,41 @@ object UibcTouchChannel {
         }
     }
 
+    /** Release the old layout before publishing a mid-session device selection. */
+    fun setHidDevices(hidType: Int?, desktopHidTypes: Set<Int> = currentDesktopHidTypes()) {
+        val current = state.get().channel
+        synchronized(current) {
+            if (current.hidType == hidType && current.desktopHidTypes == desktopHidTypes) return
+            epoch.incrementAndGet()
+            current.digitizerQueueEpoch++
+            liftActive(current)
+            releaseDesktop(current)
+            advanceInputGeneration(current)
+            current.hidType = hidType
+            current.desktopHidTypes = desktopHidTypes
+            current.descriptorSent = false
+            current.pending = null
+            current.pendingPen = null
+            current.last = emptyList()
+            current.lastPen = null
+            sendDescriptor(current)
+        }
+    }
+
+    private fun currentDesktopHidTypes(): Set<Int> {
+        val current = state.get().channel
+        synchronized(current) {
+            return current.desktopHidTypes.toSet()
+        }
+    }
+
     /**
      * Propagates a mid-session HID type change.
      *
      * Applies the new type to the channel and re-sends the descriptor when one has
      * already been sent, so the source learns the updated contact limit.
      */
-    fun setHidType(hidType: Int) {
-        val current = state.get().channel
-        synchronized(current) {
-            if (current.hidType == hidType) {
-                return
-            }
-            liftActive(current)
-            advanceInputGeneration(current)
-            current.hidType = hidType
-            if (current.descriptorSent) {
-                current.descriptorSent = false
-                sendDescriptor(current)
-            }
-        }
-    }
+    fun setHidType(hidType: Int?) = setHidDevices(hidType, currentDesktopHidTypes())
 
     /**
      * Selects how the contact count maximum is declared and re-sends the
@@ -213,10 +357,74 @@ object UibcTouchChannel {
         }
     }
 
+    /** Apply one key transition only to the input generation that admitted it. */
+    fun submitKey(usage: Int, down: Boolean, expectedGeneration: Long = inputGeneration()): Boolean {
+        val current = state.get().channel
+        synchronized(current) {
+            val type = UibcPackets.HID_KEYBOARD
+            if (!acceptsDesktop(current, type, expectedGeneration)) return false
+            val changed = if (down) current.pressedKeys.add(usage) else current.pressedKeys.remove(usage)
+            if (changed) {
+                writeDesktop(current, type, UibcPackets.USAGE_INPUT_REPORT, UibcPackets.keyboardReport(current.pressedKeys))
+            }
+            return true
+        }
+    }
+
+    /** Send motion and held buttons without translating the mouse into a touch contact. */
+    fun submitMouse(sample: UibcMouseInput, expectedGeneration: Long = inputGeneration()): Boolean {
+        val current = state.get().channel
+        synchronized(current) {
+            val type = UibcPackets.HID_MOUSE
+            if (!acceptsDesktop(current, type, expectedGeneration)) return false
+            if (current.mouseButtons != sample.buttons || sample.dx != 0 || sample.dy != 0 ||
+                sample.wheel != 0 || sample.pan != 0
+            ) {
+                current.mouseButtons = sample.buttons
+                writeDesktop(
+                    current, type, UibcPackets.USAGE_INPUT_REPORT,
+                    UibcPackets.mouseReport(sample.buttons, sample.dx, sample.dy, sample.wheel, sample.pan),
+                )
+            }
+            return true
+        }
+    }
+
+    private fun acceptsDesktop(current: Channel, type: Int, expectedGeneration: Long): Boolean =
+        matchesInput(current, expectedGeneration) && type in current.desktopHidTypes && isReady(current)
+
+    /** Drop queued desktop input on focus loss, or just release buttons when the mouse leaves the picture. */
+    fun releaseDesktopInput(expectedGeneration: Long, mouseOnly: Boolean = false) {
+        val current = state.get().channel
+        synchronized(current) {
+            if (matchesInput(current, expectedGeneration) && isReady(current)) {
+                releaseDesktop(current, mouseOnly = mouseOnly)
+            }
+        }
+    }
+
+    private fun releaseDesktop(current: Channel, mouseOnly: Boolean = false, invalidatedQueue: Boolean = false) {
+        if (!mouseOnly) {
+            current.desktopQueueEpoch++
+            val type = UibcPackets.HID_KEYBOARD
+            if (current.pressedKeys.isNotEmpty() || (invalidatedQueue && type in current.desktopDescriptorsQueued)) {
+                current.pressedKeys.clear()
+                writeDesktop(current, type, UibcPackets.USAGE_INPUT_REPORT, UibcPackets.keyboardReport(emptySet()))
+            }
+        }
+        val type = UibcPackets.HID_MOUSE
+        // A queued mouse-up can contain motion and be dropped even when no buttons remain held locally.
+        val resetMouse = !mouseOnly && (invalidatedQueue || (current.enabled && type in current.desktopHidTypes))
+        if (current.mouseButtons != 0 || (resetMouse && type in current.desktopDescriptorsQueued)) {
+            current.mouseButtons = 0
+            writeDesktop(current, type, UibcPackets.USAGE_INPUT_REPORT, UibcPackets.mouseReport())
+        }
+    }
+
     fun submit(contacts: List<UibcContact>, expectedGeneration: Long = inputGeneration()) {
         val current = state.get().channel
         synchronized(current) {
-            if (!matchesInput(current, expectedGeneration) || !current.enabled || current.closed) {
+            if (!acceptsDigitizer(current, expectedGeneration) || current.hidType == null) {
                 return
             }
             if (contacts.isEmpty() && current.last.isEmpty()) {
@@ -230,6 +438,9 @@ object UibcTouchChannel {
             writeContacts(current, contacts)
         }
     }
+
+    private fun acceptsDigitizer(current: Channel, expectedGeneration: Long): Boolean =
+        matchesInput(current, expectedGeneration) && current.enabled && !current.closed
 
     fun submitPen(pen: UibcPenContact, expectedGeneration: Long = inputGeneration()) {
         val current = state.get().channel
@@ -338,10 +549,15 @@ object UibcTouchChannel {
         }
     }
 
-    fun close() {
+    fun close() = closeCurrent(null)
+
+    private fun closeCurrent(expected: Channel?) {
+        val current = state.get().channel
+        if (expected != null && current !== expected) return
         epoch.incrementAndGet()
         val replacement = Channel()
-        val current = state.getAndUpdate { it.cut(replacement) }.channel
+        val retired = state.getAndUpdate { if (it.channel === current) it.cut(replacement) else it }.channel
+        if (retired !== current) return
         synchronized(current) {
             current.closed = true
             try {
@@ -371,80 +587,137 @@ object UibcTouchChannel {
 
     private fun sendDescriptor(current: Channel) {
         val socket = current.socket ?: return
-        if (!current.enabled || current.closed) {
-            return
-        }
-        if (current.descriptorSent || current.pictureWidth <= 0 || current.pictureHeight <= 0) {
-            return
-        }
-        val maxContacts = UibcPackets.maxContacts(current.hidType)
-        val descriptor = UibcPackets.digitizerDescriptor(
-            current.pictureWidth, current.pictureHeight, current.hidType, current.maximumMode,
-        )
-        if (!write(current, socket, UibcPackets.hidcPacket(current.hidType, UibcPackets.USAGE_REPORT_DESCRIPTOR, descriptor)) {
+        if (!current.enabled || current.closed || current.descriptorSent ||
+            current.pictureWidth <= 0 || current.pictureHeight <= 0
+        ) return
+
+        val hidType = current.hidType
+        val desktop = current.desktopHidTypes
+        if (hidType == null && desktop.isEmpty()) return
+        val maxContacts = UibcPackets.maxContactsOrZero(hidType)
+        if (hidType != null) {
+            val size = current.physicalSize.forPicture(current.pictureWidth, current.pictureHeight)
+            val descriptor = UibcPackets.digitizerDescriptor(
+                current.pictureWidth, current.pictureHeight, hidType, current.maximumMode, size,
+            )
+            if (!write(
+                    current, socket,
+                    UibcPackets.hidcPacket(hidType, UibcPackets.USAGE_REPORT_DESCRIPTOR, descriptor),
+                    hidType, descriptor = true,
+                )
+            ) {
                 current.descriptorSent = false
-            }) {
-            current.descriptorSent = false
-            Log.w(TAG, "descriptor write failed; will retry on next picture-size update")
-            return
+                Log.w(TAG, "descriptor write failed; will retry on next picture-size update")
+                return
+            }
+            Log.i(TAG, "descriptor queued ${descriptor.size}B ${current.pictureWidth}x${current.pictureHeight} hidType=$hidType contacts=$maxContacts")
+        }
+        for (type in desktop) {
+            val descriptor = when (type) {
+                UibcPackets.HID_KEYBOARD -> UibcPackets.keyboardDescriptor()
+                UibcPackets.HID_MOUSE -> UibcPackets.mouseDescriptor()
+                else -> continue
+            }
+            current.desktopDescriptorsQueued.add(type)
+            if (!writeDesktop(current, type, UibcPackets.USAGE_REPORT_DESCRIPTOR, descriptor)) return
         }
         current.descriptorSent = true
-        Log.i(TAG, "descriptor sent ${descriptor.size}B ${current.pictureWidth}x${current.pictureHeight} hidType=${current.hidType} contacts=$maxContacts")
-        if (current.hidType == UibcPackets.HID_MULTI_TOUCH &&
-            current.maximumMode == UibcPackets.ContactMaximumMode.INPUT_REPORT
-        ) {
-            // The count maximum is an input item, so the source only learns it
-            // from this report and not from a GetFeature answer.
+
+        // Windows uses the first input report as the device's initial state.
+        if (UibcPackets.HID_KEYBOARD in desktop) {
+            writeDesktop(current, UibcPackets.HID_KEYBOARD, UibcPackets.USAGE_INPUT_REPORT, UibcPackets.keyboardReport(emptySet()))
+        }
+        if (UibcPackets.HID_MOUSE in desktop) {
+            writeDesktop(current, UibcPackets.HID_MOUSE, UibcPackets.USAGE_INPUT_REPORT, UibcPackets.mouseReport())
+        }
+        if (hidType == UibcPackets.HID_MULTI_TOUCH && current.maximumMode == UibcPackets.ContactMaximumMode.INPUT_REPORT) {
             write(
-                current,
-                socket,
-                UibcPackets.hidcPacket(
-                    current.hidType,
-                    UibcPackets.USAGE_INPUT_REPORT,
-                    UibcPackets.contactMaximumReport(maxContacts),
-                ),
+                current, socket, UibcPackets.hidcPacket(
+                    hidType, UibcPackets.USAGE_INPUT_REPORT, UibcPackets.contactMaximumReport(maxContacts),
+                ), hidType,
             )
         }
-        // Windows keeps the first input report as the device's initial report.
-        // A descriptor alone does not create the virtual touch device, so the
-        // reports that follow are dropped until this clear frame has been seen.
-        writeContacts(current, emptyList())
-        if (current.hidType == UibcPackets.HID_SINGLE_TOUCH) {
-            writePen(current, UibcPenContact(0, 0, tip = false, inRange = false))
+        if (hidType != null) {
+            writeContacts(current, emptyList())
+            if (hidType == UibcPackets.HID_SINGLE_TOUCH) {
+                writePen(current, UibcPenContact(0, 0, tip = false, inRange = false))
+            }
         }
     }
 
     private fun writeContacts(current: Channel, contacts: List<UibcContact>) {
         val socket = current.socket ?: return
+        val hidType = current.hidType ?: return
         Log.i(TAG, "writeContacts: ${contacts.size} contacts")
-        for (report in UibcPackets.touchReports(contacts, current.hidType)) {
-            write(current, socket, UibcPackets.hidcPacket(current.hidType, UibcPackets.USAGE_INPUT_REPORT, report))
+        val packet = UibcPackets.hidcContactGroup(UibcPackets.touchReports(contacts, hidType), hidType)
+        val activeEpoch = current.digitizerQueueEpoch.takeIf { contacts.any { it.tip } }
+        // A mixed frame can contain the only lift for a slot absent from later frames.
+        val terminalPacket = when {
+            activeEpoch == null -> packet
+            contacts.any { !it.tip } ->
+                UibcPackets.hidcContactGroup(UibcPackets.touchReports(contacts.filterNot { it.tip }, hidType), hidType)
+            else -> null
         }
+        write(current, socket, packet, hidType, digitizerQueueEpoch = activeEpoch, terminalPacket = terminalPacket)
     }
 
     private fun writePen(current: Channel, pen: UibcPenContact) {
         val socket = current.socket ?: return
-        val report = UibcPackets.penReport(pen, current.hidType)
+        val hidType = current.hidType ?: return
+        val report = UibcPackets.penReport(pen, hidType)
+        val packet = UibcPackets.hidcPacket(hidType, UibcPackets.USAGE_INPUT_REPORT, report)
+        val activeEpoch = current.digitizerQueueEpoch.takeIf { pen.tip || pen.inRange }
         Log.i(TAG, "writePen: tip=${pen.tip} inRange=${pen.inRange} x=${pen.x} y=${pen.y} p=${pen.pressure} barrel=${pen.barrel} eraser=${pen.eraser}")
-        write(current, socket, UibcPackets.hidcPacket(current.hidType, UibcPackets.USAGE_INPUT_REPORT, report))
+        write(
+            current, socket, packet, hidType,
+            digitizerQueueEpoch = activeEpoch, terminalPacket = packet.takeIf { activeEpoch == null },
+        )
     }
 
-    private fun write(current: Channel, socket: Socket, packet: ByteArray, onFailure: () -> Unit = {}): Boolean {
+    private fun writeDesktop(current: Channel, type: Int, usage: Int, bytes: ByteArray): Boolean {
+        val socket = current.socket ?: return false
+        val descriptor = usage == UibcPackets.USAGE_REPORT_DESCRIPTOR
+        // Descriptors and neutral reports must survive a desktop queue reset.
+        val desktopQueueEpoch = current.desktopQueueEpoch.takeIf { !descriptor && bytes.any { it != 0.toByte() } }
+        return write(current, socket, UibcPackets.hidcPacket(type, usage, bytes), type, descriptor, desktopQueueEpoch)
+    }
+
+    private fun write(
+        current: Channel,
+        socket: Socket,
+        packet: ByteArray,
+        hidType: Int,
+        descriptor: Boolean = false,
+        desktopQueueEpoch: Long? = null,
+        digitizerQueueEpoch: Long? = null,
+        terminalPacket: ByteArray? = null,
+    ): Boolean {
         val target = socket
         val enqueuedEpoch = epoch.get()
+        val enqueuedEnableEpoch = current.enableQueueEpoch
         var inlineResult: Boolean? = null
         writeRunner {
-            // Read the epoch lock-free: a synchronous writeRunner joins while
+            // Read epochs lock-free: a synchronous writeRunner joins while
             // the caller holds the channel lock, so taking it here deadlocks.
-            if (state.get().channel !== current || enqueuedEpoch != epoch.get() || current.closed) {
+            if (state.get().channel !== current || current.closed) {
                 return@writeRunner
             }
+            val enabledPayload = if (enqueuedEnableEpoch != current.enableQueueEpoch) {
+                terminalPacket ?: return@writeRunner
+            } else packet
+            // A disable can supersede queued descriptors before their terminal reports run.
+            if (!descriptor && hidType !in current.descriptorsWritten) return@writeRunner
             try {
                 val output = target.getOutputStream()
-                output.write(packet)
+                if (desktopQueueEpoch != null && desktopQueueEpoch != current.desktopQueueEpoch) return@writeRunner
+                val payload = if (digitizerQueueEpoch != null && digitizerQueueEpoch != current.digitizerQueueEpoch) {
+                    terminalPacket ?: return@writeRunner
+                } else enabledPayload
+                output.write(payload)
                 output.flush()
+                if (descriptor) current.descriptorsWritten.add(hidType)
                 inlineResult = true
-                Log.i(TAG, "wrote ${packet.size} bytes (usage=${packet[6]})")
+                Log.i(TAG, "wrote ${payload.size} bytes (usage=${payload[6]})")
             } catch (err: Exception) {
                 inlineResult = false
                 Log.w(TAG, "UIBC write failed", err)
@@ -452,7 +725,6 @@ object UibcTouchChannel {
                     current.closed = true
                     current.descriptorSent = false
                     advanceInputGeneration(current)
-                    onFailure()
                     try {
                         target.close()
                     } catch (closeErr: Exception) {
@@ -469,10 +741,35 @@ object UibcTouchChannel {
         onStatus?.invoke(line)
     }
 
+    /** One admitted socket identity: dialed port, digitizer type and desktop devices. */
+    private data class UibcEndpoint(
+        val port: Int,
+        val hidType: Int?,
+        val desktopHidTypes: Set<Int>,
+        val enabled: Boolean,
+    )
+
+    private fun Channel.endpointOrNull(): UibcEndpoint? {
+        val port = uibcPort ?: return null
+        if (hidType == null && desktopHidTypes.isEmpty()) return null
+        return UibcEndpoint(port, hidType, desktopHidTypes.toSet(), enabled)
+    }
+
     private class Channel(
-        var hidType: Int = UibcPackets.HID_MULTI_TOUCH,
+        var hidType: Int? = UibcPackets.HID_MULTI_TOUCH,
         var enabled: Boolean = true,
+        var desktopHidTypes: Set<Int> = emptySet(),
+        val physicalSize: WfdDisplaySize = WfdDisplaySize.UNKNOWN,
     ) {
+        val desktopDescriptorsQueued = mutableSetOf<Int>()
+        // Confined to the serial writer; may outlive an enable epoch on this socket.
+        val descriptorsWritten = mutableSetOf<Int>()
+        val pressedKeys = linkedSetOf<Int>()
+        var mouseButtons = 0
+        @Volatile var enableQueueEpoch = 0L
+        @Volatile var desktopQueueEpoch = 0L
+        @Volatile var digitizerQueueEpoch = 0L
+        var uibcPort: Int? = null
         var socket: Socket? = null
         var pictureWidth: Int = 0
         var pictureHeight: Int = 0
