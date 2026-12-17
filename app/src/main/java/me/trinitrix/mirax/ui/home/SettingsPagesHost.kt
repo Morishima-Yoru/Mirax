@@ -339,7 +339,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             if (detail.isNotEmpty()) {
                 addView(TextView(context).apply {
                     text = detail
-                    textSize = 16f
+                    textSize = 12f
                     setTextColor(activity.getColor(R.color.mirax_hint))
                     gravity = Gravity.END
                     maxLines = 2
@@ -1029,7 +1029,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             setTextColor(activity.getColor(R.color.mirax_on_surface))
         }
         private val detail = TextView(activity).apply {
-            textSize = 16f
+            textSize = 12f
             gravity = Gravity.END
             setTextColor(activity.getColor(R.color.mirax_hint))
         }
@@ -2471,7 +2471,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 title.textSize = 18f
                 title.setTextColor(activity.getColor(R.color.mirax_on_surface))
                 title.compoundDrawablePadding = dp(6)
-                detail.textSize = 16f
+                detail.textSize = 12f
                 detail.setTextColor(activity.getColor(R.color.mirax_hint))
                 detail.setLineSpacing(0f, 1.4f)
                 detail.setPadding(0, dp(6), 0, 0)
