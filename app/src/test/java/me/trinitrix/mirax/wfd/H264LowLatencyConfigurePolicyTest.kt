@@ -51,6 +51,16 @@ class H264LowLatencyConfigurePolicyTest {
     }
 
     @Test
+    fun lowLatencyKeysLabel_listsAppliedKeysPerPhase() {
+        assertThat(H264LowLatencyConfigurePolicy.lowLatencyKeysLabel(Phase.WITH_VENDOR_LOW_LATENCY))
+            .isEqualTo("vdec-lowlatency=1")
+        assertThat(H264LowLatencyConfigurePolicy.lowLatencyKeysLabel(Phase.WITH_LOW_LATENCY))
+            .isEqualTo("KEY_LOW_LATENCY=1")
+        assertThat(H264LowLatencyConfigurePolicy.lowLatencyKeysLabel(Phase.WITHOUT_LOW_LATENCY))
+            .isEqualTo("none")
+    }
+
+    @Test
     fun nextPhase_afterVendorLowLatency_retriesAndroid() {
         val next = H264LowLatencyConfigurePolicy.nextPhaseAfterFailure(
             phase = Phase.WITH_VENDOR_LOW_LATENCY,

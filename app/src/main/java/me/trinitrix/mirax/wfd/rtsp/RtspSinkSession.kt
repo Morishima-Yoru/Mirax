@@ -304,7 +304,7 @@ class RtspSinkSession(
      * @param report Committed RR feedback for the current RTCP route.
      * @param nowNanos Current time on the same monotonic clock as the RR snapshot.
      * @param send Writes and flushes on the owning pump; true only on successful flush.
-     * @return True only when the flushed decrease needs a separate M13 request.
+     * @return True when the flushed decrease was triggered by poor packet loss.
      */
     internal fun offerFeedback(report: RtcpReporter.Feedback, nowNanos: Long, send: (String) -> Boolean): Boolean {
         if (!canOfferBitrate() || nowNanos - report.snapshotTimeNanos !in 0L..MAX_FEEDBACK_AGE_NANOS) return false

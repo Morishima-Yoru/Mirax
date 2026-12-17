@@ -177,11 +177,14 @@ class SessionPreferencesTest {
     }
 
     @Test
-    fun saveTimestampedVsyncEnabled_roundTripsOnAndOff() {
+    fun saveResolutionSettings_timestampedVsyncRoundTripsOnAndOff() {
         val preferences = BooleanPreferences()
         val context = PreferenceContext(preferences)
         for (enabled in listOf(true, false)) {
-            SessionPreferences.saveTimestampedVsyncEnabled(context, enabled)
+            SessionPreferences.saveResolutionSettings(
+                context,
+                SessionSettings(timestampedVsyncEnabled = enabled),
+            )
             assertThat(preferences.getBoolean("timestamped_vsync_enabled", !enabled)).isEqualTo(enabled)
             assertThat(SessionPreferences.load(context).timestampedVsyncEnabled).isEqualTo(enabled)
         }

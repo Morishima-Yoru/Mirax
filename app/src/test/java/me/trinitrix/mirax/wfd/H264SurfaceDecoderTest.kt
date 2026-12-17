@@ -636,6 +636,8 @@ class H264SurfaceDecoderTest {
         vsyncPoster: VsyncPoster = ImmediateVsyncPoster,
         deadlineSource: VsyncDeadlineSource? = null,
         nanoTime: () -> Long = { 0L },
+        telemetry: PlaybackTelemetry = PlaybackTelemetry(),
+        infoLogger: ((String) -> Unit)? = null,
     ) = H264SurfaceDecoder(
         codecs,
         startOutput,
@@ -644,6 +646,8 @@ class H264SurfaceDecoderTest {
         vsyncPoster = vsyncPoster,
         deadlineSource = deadlineSource,
         nanoTime = nanoTime,
+        telemetry = telemetry,
+        infoLogger = infoLogger,
     )
 
     @Test
@@ -783,6 +787,172 @@ class H264SurfaceDecoderTest {
             output.waitUntil { decoder.getDebugStats().framesDecoded == 2L }
             assertThat(codec.outputReleases).containsExactly(41 to true, 42 to true).inOrder()
             assertThat(codec.timedReleases).isEmpty()
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun statsLineKeepsLegacyPrefixAndAppendsTelemetryFields() {
+        val codecs = FakeCodecs()
+        val logs = mutableListOf<String>()
+        val now = AtomicLong(10_000)
+        val telemetry = PlaybackTelemetry()
+        val decoder = decoder(codecs, elapsedRealtime = now::get, telemetry = telemetry, infoLogger = logs::add)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+        decoder.submitAccessUnit(IDR_3)
+        telemetry.recordEviction(audio = false)
+        telemetry.recordEviction(audio = true)
+        telemetry.recordPlayoutDepthMs(42L)
+        telemetry.recordPesCompletion(unbounded = true, completionMs = 33L)
+        telemetry.recordPesCompletion(unbounded = false, completionMs = 5L)
+        telemetry.recordBitrateCap(16_000_000L, "poor_loss")
+        telemetry.recordIdrReason("soft_stall")
+        telemetry.recordIdrToKeyframeMs(77L)
+        now.set(12_000L)
+        decoder.submitAccessUnit(P_3)
+
+        val stats = logs.filter { it.startsWith("[DEBUG-a4f2] stats ") }.last()
+        val legacyPrefix = Regex(
+            "^\\[DEBUG-a4f2] stats where=\\w+ out=\\d+ in=\\d+ pending=\\d+ awaitIdr=(?:true|false) " +
+                "fps=\\d+ bitrate_kbps=\\d+ submit_to_frame_ms=\\d+ size=\\d+x\\d+@\\d+ ",
+        )
+        assertThat(legacyPrefix.containsMatchIn(stats)).isTrue()
+        assertThat(stats).contains(
+            "video_evictions=1 audio_evictions=1 playout_depth_ms=42 pes_unbounded=1 " +
+                "pes_complete_ms=33 cap_target_bps=16000000 cap_reason=poor_loss " +
+                "idr_reason=soft_stall idr_to_keyframe_ms=77 timestamped_vsync=false",
+        )
+    }
+
+    @Test
+    fun decoderStartLogIncludesSelectionAndLowLatencyDiagnostics() {
+        val codecs = FakeCodecs().apply {
+            available = listOf(
+                AvcCandidate("rejected", true) { _, _, _ -> false },
+                AvcCandidate("chosen", true) { _, _, _ -> true },
+            )
+        }
+        val logs = mutableListOf<String>()
+        val decoder = decoder(codecs, infoLogger = logs::add)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        assertThat(logs).containsExactly(
+            "decoder started chosen 16x16@60 lowLatency=vendor priority=realtime source=hardware " +
+                "low_latency_phase=WITH_VENDOR_LOW_LATENCY low_latency_keys=vdec-lowlatency=1 " +
+                "rejected=rejected:unsupported_size_rate",
+        )
+
+        val fallbackCodecs = FakeCodecs().apply {
+            available = listOf(AvcCandidate("rejected", true) { _, _, _ -> false })
+        }
+        val fallbackLogs = mutableListOf<String>()
+        val fallback = decoder(fallbackCodecs, infoLogger = fallbackLogs::add)
+        fallback.attachSurface(FakeSurface())
+        fallback.setFormat(16, 16, 60)
+        assertThat(fallbackLogs).contains(
+            "no verified hardware decoder created; using MIME fallback " +
+                "hardware_candidates=1 rejected=rejected:unsupported_size_rate",
+        )
+        assertThat(fallbackLogs).contains(
+            "decoder started default 16x16@60 lowLatency=vendor priority=realtime source=mime_fallback " +
+                "low_latency_phase=WITH_VENDOR_LOW_LATENCY low_latency_keys=vdec-lowlatency=1 " +
+                "rejected=rejected:unsupported_size_rate",
+        )
+    }
+
+    @Test
+    fun touchToFrameLogsOnlyForFreshRenderedFramesAndKeepsThrottle() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val logs = mutableListOf<String>()
+        val decoder = decoder(codecs, workers::add, now::get, infoLogger = logs::add)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            output.block = false
+            output.ready.add(Output(51, codec.input.last().ptsUs))
+            output.resume.release()
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 1L }
+
+            // A stale timestamp beyond the 250 ms freshness bound is ignored.
+            decoder.lastTouchElapsedRealtimeMs = 9_700L
+            decoder.submitAccessUnit(P_3)
+            output.ready.add(Output(52, codec.input.last().ptsUs))
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 2L }
+            assertThat(logs.none { it.startsWith("touch_to_frame_ms=") }).isTrue()
+
+            decoder.lastTouchElapsedRealtimeMs = 10_000L
+            decoder.submitAccessUnit(P_3)
+            output.ready.add(Output(53, codec.input.last().ptsUs))
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 3L }
+            assertThat(logs.filter { it.startsWith("touch_to_frame_ms=") })
+                .containsExactly("touch_to_frame_ms=0")
+
+            now.set(10_100L)
+            decoder.lastTouchElapsedRealtimeMs = 10_100L
+            decoder.submitAccessUnit(P_3)
+            output.ready.add(Output(54, codec.input.last().ptsUs))
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 4L }
+            assertThat(logs.filter { it.startsWith("touch_to_frame_ms=") }).hasSize(1)
+
+            now.set(10_200L)
+            decoder.submitAccessUnit(P_3)
+            output.ready.add(Output(55, codec.input.last().ptsUs))
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 5L }
+            assertThat(logs.filter { it.startsWith("touch_to_frame_ms=") })
+                .containsExactly("touch_to_frame_ms=0", "touch_to_frame_ms=100").inOrder()
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun droppedPictureDoesNotConsumeTouchTimestamp() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val logs = mutableListOf<String>()
+        val decoder = decoder(codecs, workers::add, now::get, infoLogger = logs::add)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            decoder.submitAccessUnit(P_3)
+            val pictures = codec.input.filter { it.flags != CONFIG }
+            decoder.lastTouchElapsedRealtimeMs = 10_000L
+            output.block = false
+            output.ready.addAll(listOf(Output(61, pictures[0].ptsUs), Output(62, pictures[1].ptsUs)))
+            output.resume.release()
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 2L }
+            assertThat(codec.outputReleases).containsExactly(61 to false, 62 to true).inOrder()
+            assertThat(decoder.getDebugStats().framesDropped).isEqualTo(1)
+            assertThat(logs.filter { it.startsWith("touch_to_frame_ms=") })
+                .containsExactly("touch_to_frame_ms=0")
         } finally {
             output.releaseAll()
             decoder.reset()

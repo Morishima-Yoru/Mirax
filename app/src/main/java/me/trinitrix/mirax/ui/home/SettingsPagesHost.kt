@@ -681,7 +681,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     }
 
     /**
-     * @param snapshot Initial language preference shown in the summary.
+     * @param snapshot Initial language preference and timestamped-vsync state.
      * @return The application page with appearance and language links.
      */
     internal fun buildApp(snapshot: SessionSnapshot): LinearLayout = column().apply {
@@ -705,7 +705,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
      * Refreshes the language summary without replacing the link.
      *
      * @param root Existing application page.
-     * @param snapshot Latest language preference.
+     * @param snapshot Latest language and timestamped-vsync state.
      */
     internal fun updateApp(root: View, snapshot: SessionSnapshot) {
         val column = contentColumn(root)

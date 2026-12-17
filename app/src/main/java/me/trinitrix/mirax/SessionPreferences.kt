@@ -192,19 +192,6 @@ object SessionPreferences {
         lastSavedResolutionSettings = settings
     }
 
-    /**
-     * Persist the experimental timestamped-vsync release mode.
-     *
-     * @param context Context providing the session preferences.
-     * @param enabled Whether decoded frames release at a predicted display deadline.
-     */
-    fun saveTimestampedVsyncEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_TIMESTAMPED_VSYNC_ENABLED, enabled)
-            .apply()
-    }
-
     /** Persist whether the floating ball appears outside the projection activity. */
     fun saveFloatingBallEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

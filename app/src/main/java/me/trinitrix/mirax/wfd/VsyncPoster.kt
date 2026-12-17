@@ -57,6 +57,7 @@ internal class ChoreographerDeadlineClock(
     private var lastVsyncNanos = 0L
     private var periodNanos = 0L
     private var lastRequestMs = 0L
+    private var lastDeadlineNanos = 0L
     private var loggedPeriod = false
 
     private val callback = object : Choreographer.FrameCallback {
@@ -136,14 +137,16 @@ internal class ChoreographerDeadlineClock(
     }
 
     private fun predictLocked(): Long? {
-        val last = lastVsyncNanos
-        val period = periodNanos
-        if (last == 0L || period <= 0L) return null
-        val now = nanoTime()
-        if (now - last > period * MAX_STALE_PERIODS) return null
-        var target = last + period
-        while (target <= now + LEAD_NANOS) target += period
-        return target
+        val deadline = nextVsyncDeadlineNanos(
+            lastVsyncNanos = lastVsyncNanos,
+            periodNanos = periodNanos,
+            nowNanos = nanoTime(),
+            previousDeadlineNanos = lastDeadlineNanos,
+            leadNanos = LEAD_NANOS,
+            maxStalePeriods = MAX_STALE_PERIODS,
+        ) ?: return null
+        lastDeadlineNanos = deadline
+        return deadline
     }
 
     private companion object {
@@ -155,6 +158,28 @@ internal class ChoreographerDeadlineClock(
         /** Advance past an imminent vsync so the release lands on the following one. */
         const val LEAD_NANOS = 4_000_000L
     }
+}
+
+/**
+ * Predicts the next strictly increasing display deadline from measured vsync ticks.
+ *
+ * Returns null when no period is known or the last tick is stale. The result also
+ * advances past [previousDeadlineNanos] so two frames never share one deadline.
+ */
+internal fun nextVsyncDeadlineNanos(
+    lastVsyncNanos: Long,
+    periodNanos: Long,
+    nowNanos: Long,
+    previousDeadlineNanos: Long,
+    leadNanos: Long,
+    maxStalePeriods: Long,
+): Long? {
+    if (lastVsyncNanos == 0L || periodNanos <= 0L) return null
+    if (nowNanos - lastVsyncNanos > periodNanos * maxStalePeriods) return null
+    val floor = maxOf(nowNanos + leadNanos, previousDeadlineNanos)
+    var target = lastVsyncNanos + periodNanos
+    while (target <= floor) target += periodNanos
+    return target
 }
 
 /**

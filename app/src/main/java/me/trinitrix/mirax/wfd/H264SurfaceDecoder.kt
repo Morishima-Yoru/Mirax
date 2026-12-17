@@ -31,9 +31,10 @@ class H264SurfaceDecoder internal constructor(
     private val deadlineSource: VsyncDeadlineSource? = null,
     private val nanoTime: () -> Long = System::nanoTime,
     internal val telemetry: PlaybackTelemetry = PlaybackTelemetry(),
+    private val infoLogger: ((String) -> Unit)? = null,
 ) {
     // Choreographer-gated release added ~15 ms latency and ~40% dropped frames on real devices;
-    // SurfaceFlinger already presents on vsync, so release decoded buffers immediately.
+    // SurfaceFlinger already presents on vsync, so the default path releases decoded buffers immediately.
     constructor() : this(
         AndroidAvcCodecFactory,
         vsyncPoster = ImmediateVsyncPoster,
@@ -663,9 +664,11 @@ class H264SurfaceDecoder internal constructor(
         val idrAt = lastIdrRequestElapsedMs
         lastIdrRequestElapsedMs = 0L
         if (idrAt > 0L) {
-            Log.i(TAG, "keyframe queued $size idr_to_keyframe_ms=${elapsedRealtime() - idrAt}")
+            val idrToKeyframeMs = elapsedRealtime() - idrAt
+            telemetry.recordIdrToKeyframeMs(idrToKeyframeMs)
+            logInfo("keyframe queued $size idr_to_keyframe_ms=$idrToKeyframeMs")
         } else {
-            Log.i(TAG, "keyframe queued $size")
+            logInfo("keyframe queued $size")
         }
     }
 
@@ -740,11 +743,12 @@ class H264SurfaceDecoder internal constructor(
             stopCodec()
             return
         }
-        Log.i(
-            TAG,
+        logInfo(
             "decoder started $selectedName ${videoW}x${videoH}@$videoFps " +
                 "lowLatency=${H264LowLatencyConfigurePolicy.lowLatencyLabel(phase)} priority=realtime " +
-                "source=${selection.origin} low_latency_phase=${phase.name} rejected=${selection.rejected}",
+                "source=${selection.origin} low_latency_phase=${phase.name} " +
+                "low_latency_keys=${H264LowLatencyConfigurePolicy.lowLatencyKeysLabel(phase)} " +
+                "rejected=${selection.rejected}",
         )
     }
 
@@ -775,8 +779,7 @@ class H264SurfaceDecoder internal constructor(
             Log.w(TAG, "AVC decoder discovery failed", err)
         }
         val summary = rejectedSummary(rejected)
-        Log.i(
-            TAG,
+        logInfo(
             "no verified hardware decoder created; using MIME fallback " +
                 "hardware_candidates=$hardwareCandidates rejected=$summary",
         )
@@ -1108,7 +1111,7 @@ class H264SurfaceDecoder internal constructor(
             return
         }
         lastSubmitLagLogMs = now
-        Log.i(TAG, "submit_to_frame_ms=$lagMs")
+        logInfo("submit_to_frame_ms=$lagMs")
     }
 
 
@@ -1133,7 +1136,7 @@ class H264SurfaceDecoder internal constructor(
         }
         lastTouchLagLogMs = now
         lastTouchElapsedRealtimeMs = 0L
-        Log.i(TAG, "touch_to_frame_ms=$lagMs")
+        logInfo("touch_to_frame_ms=$lagMs")
     }
 
 
@@ -1192,8 +1195,7 @@ class H264SurfaceDecoder internal constructor(
         lastStatsMs = now
         refreshRateWindowLocked()
         val shared = telemetry
-        Log.i(
-            TAG,
+        logInfo(
             "[DEBUG-a4f2] stats where=$where out=$frames in=$submitted pending=${pending.size} " +
                 "awaitIdr=$awaitingKeyframe fps=$currentFps bitrate_kbps=$currentBitrateKbps " +
                 "submit_to_frame_ms=$lastSubmitToFrameMs " +
@@ -1203,8 +1205,14 @@ class H264SurfaceDecoder internal constructor(
                 "audio_evictions=${shared.audioEvictions} playout_depth_ms=${shared.playoutDepthMs} " +
                 "pes_unbounded=${shared.unboundedVideoPes} pes_complete_ms=${shared.maxPesCompletionMs} " +
                 "cap_target_bps=${shared.bitrateCapTargetBps} cap_reason=${shared.bitrateCapReason} " +
-                "idr_reason=${shared.lastIdrReason} timestamped_vsync=$timestampedVsyncEnabled",
+                "idr_reason=${shared.lastIdrReason} idr_to_keyframe_ms=${shared.idrToKeyframeMs} " +
+                "timestamped_vsync=$timestampedVsyncEnabled",
         )
+    }
+
+    private fun logInfo(line: String) {
+        val logger = infoLogger
+        if (logger != null) logger(line) else Log.i(TAG, line)
     }
 
 
@@ -1279,7 +1287,7 @@ class H264SurfaceDecoder internal constructor(
         }
         lastKeyframeRequestMs = now
         telemetry.recordIdrReason(reason)
-        Log.i(TAG, "idr_request reason=$reason")
+        logInfo("idr_request reason=$reason")
         onNeedKeyframe?.invoke()
     }
 
@@ -1366,7 +1374,7 @@ class H264SurfaceDecoder internal constructor(
         private const val CODEC_PTS_STEP_US = 1_000L
         private const val MAX_SUBMIT_TIMES = 120
         private const val STATS_INTERVAL_MS = 1_000L
-        private const val TOUCH_LAG_LOG_INTERVAL_MS = 500L
+        private const val TOUCH_LAG_LOG_INTERVAL_MS = 200L
         private const val SUBMIT_LAG_LOG_INTERVAL_MS = 500L
         /** Overlay rate smoothing; higher = snappier, lower = calmer. */
         private const val RATE_EMA_ALPHA = 0.2f

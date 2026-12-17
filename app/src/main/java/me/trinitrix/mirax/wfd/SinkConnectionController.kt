@@ -1298,6 +1298,7 @@ object SinkConnectionController {
                         }
                         val media = MediaRoute(socket, rtcp)
                         state.media = media
+                        telemetry.reset()
                         decoder.setTimestampedVsyncEnabled(timestampedVsyncPreference())
                         decoder.setFormat(mode.width, mode.height, mode.refreshHz, state.session.latencyRole) { candidate ->
                             ownsClient(state) && ownsMedia(state, media) &&

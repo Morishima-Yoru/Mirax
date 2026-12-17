@@ -1003,6 +1003,48 @@ class UibcTouchChannelTest {
         }
     }
 
+    @Test
+    fun timestampNotifiesMouseButNotKeyboardOrNeutralReports() {
+        val previousObserver = UibcTouchChannel.onTouchSent
+        val previousClock = UibcTouchChannel.elapsedRealtimeMs
+        val previousFactory = UibcTouchChannel.socketFactory
+        val previousOpenRunner = UibcTouchChannel.openRunner
+        val timestamps = mutableListOf<Long>()
+        UibcTouchChannel.onTouchSent = { timestamps.add(it) }
+        UibcTouchChannel.elapsedRealtimeMs = { 30_000L }
+        UibcTouchChannel.openRunner = { it.run() }
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { it.run() }
+        UibcTouchChannel.socketFactory = { Socket() }
+        try {
+            ServerSocket(0).use { listening ->
+                listening.soTimeout = 3_000
+                UibcTouchChannel.open(
+                    "127.0.0.1",
+                    listening.localPort,
+                    hidType = null,
+                    desktopHidTypes = setOf(UibcPackets.HID_KEYBOARD, UibcPackets.HID_MOUSE),
+                )
+                listening.accept().use {
+                    UibcTouchChannel.setPictureSize(1920, 1080)
+                    assertThat(timestamps).isEmpty()
+                    val generation = UibcTouchChannel.inputGeneration()
+                    assertThat(UibcTouchChannel.submitKey(0x04, down = true, generation)).isTrue()
+                    assertThat(timestamps).isEmpty()
+                    assertThat(
+                        UibcTouchChannel.submitMouse(UibcMouseInput(buttons = 0, dx = 1, dy = 0), generation),
+                    ).isTrue()
+                    assertThat(timestamps).containsExactly(30_000L)
+                }
+            }
+        } finally {
+            UibcTouchChannel.onTouchSent = previousObserver
+            UibcTouchChannel.elapsedRealtimeMs = previousClock
+            UibcTouchChannel.socketFactory = previousFactory
+            UibcTouchChannel.openRunner = previousOpenRunner
+        }
+    }
+
     /** Checks each independent touch report using the transmitted frame timestamp. */
     private fun assertTypeTwoTouchReports(input: DataInputStream, contacts: List<UibcContact>) {
         repeat(UibcPackets.MAX_CONTACTS) { slot ->

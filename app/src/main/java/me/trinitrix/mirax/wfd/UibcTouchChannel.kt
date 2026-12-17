@@ -116,8 +116,8 @@ object UibcTouchChannel {
     var onStatus: ((String) -> Unit)? = null
 
     /**
-     * Called with a monotonic elapsedRealtime timestamp after an input report
-     * (touch/pen/mouse/keyboard) is written and flushed successfully.
+     * Called with a monotonic elapsedRealtime timestamp after a touch, pen or
+     * mouse input report is written and flushed successfully.
      */
     @Volatile
     var onTouchSent: ((Long) -> Unit)? = null
@@ -393,6 +393,7 @@ object UibcTouchChannel {
                 writeDesktop(
                     current, type, UibcPackets.USAGE_INPUT_REPORT,
                     UibcPackets.mouseReport(sample.buttons, sample.dx, sample.dy, sample.wheel, sample.pan),
+                    recordTouchLatency = true,
                 )
             }
             return true
@@ -667,7 +668,11 @@ object UibcTouchChannel {
                 UibcPackets.hidcContactGroup(UibcPackets.touchReports(contacts.filterNot { it.tip }, hidType), hidType)
             else -> null
         }
-        write(current, socket, packet, hidType, digitizerQueueEpoch = activeEpoch, terminalPacket = terminalPacket)
+        write(
+            current, socket, packet, hidType,
+            digitizerQueueEpoch = activeEpoch, terminalPacket = terminalPacket,
+            recordTouchLatency = contacts.isNotEmpty(),
+        )
     }
 
     private fun writePen(current: Channel, pen: UibcPenContact) {
@@ -680,15 +685,25 @@ object UibcTouchChannel {
         write(
             current, socket, packet, hidType,
             digitizerQueueEpoch = activeEpoch, terminalPacket = packet.takeIf { activeEpoch == null },
+            recordTouchLatency = pen.tip || pen.inRange,
         )
     }
 
-    private fun writeDesktop(current: Channel, type: Int, usage: Int, bytes: ByteArray): Boolean {
+    private fun writeDesktop(
+        current: Channel,
+        type: Int,
+        usage: Int,
+        bytes: ByteArray,
+        recordTouchLatency: Boolean = false,
+    ): Boolean {
         val socket = current.socket ?: return false
         val descriptor = usage == UibcPackets.USAGE_REPORT_DESCRIPTOR
         // Descriptors and neutral reports must survive a desktop queue reset.
         val desktopQueueEpoch = current.desktopQueueEpoch.takeIf { !descriptor && bytes.any { it != 0.toByte() } }
-        return write(current, socket, UibcPackets.hidcPacket(type, usage, bytes), type, descriptor, desktopQueueEpoch)
+        return write(
+            current, socket, UibcPackets.hidcPacket(type, usage, bytes), type,
+            descriptor, desktopQueueEpoch, recordTouchLatency = recordTouchLatency,
+        )
     }
 
     private fun write(
@@ -700,6 +715,7 @@ object UibcTouchChannel {
         desktopQueueEpoch: Long? = null,
         digitizerQueueEpoch: Long? = null,
         terminalPacket: ByteArray? = null,
+        recordTouchLatency: Boolean = false,
     ): Boolean {
         val target = socket
         val enqueuedEpoch = epoch.get()
@@ -727,7 +743,7 @@ object UibcTouchChannel {
                 if (descriptor) current.descriptorsWritten.add(hidType)
                 inlineResult = true
                 Log.i(TAG, "wrote ${payload.size} bytes (usage=${payload[6]})")
-                if (!descriptor) notifyTouchSent()
+                if (!descriptor && recordTouchLatency) notifyTouchSent()
             } catch (err: Exception) {
                 inlineResult = false
                 Log.w(TAG, "UIBC write failed", err)
