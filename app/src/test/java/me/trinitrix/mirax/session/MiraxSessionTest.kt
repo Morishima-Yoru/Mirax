@@ -2453,6 +2453,26 @@ class MiraxSessionTest {
     }
 
     @Test
+    fun timestampedVsync_defaultsChangesExportsAndReloads() {
+        val session = freshSession()
+        assertThat(session.snapshot().timestampedVsyncEnabled).isFalse()
+        assertThat(session.exportSettings().timestampedVsyncEnabled).isFalse()
+
+        for (enabled in listOf(true, false)) {
+            val before = session.snapshot()
+            val settingsBefore = session.exportSettings()
+            session.handle(SessionAction.SetTimestampedVsync(enabled))
+
+            assertThat(session.snapshot()).isEqualTo(before.copy(timestampedVsyncEnabled = enabled))
+            val exported = session.exportSettings()
+            assertThat(exported).isEqualTo(settingsBefore.copy(timestampedVsyncEnabled = enabled))
+            val reloaded = MiraxSession(exported, TestConnectionHistory())
+            assertThat(reloaded.snapshot().timestampedVsyncEnabled).isEqualTo(enabled)
+            assertThat(reloaded.exportSettings().timestampedVsyncEnabled).isEqualTo(enabled)
+        }
+    }
+
+    @Test
     fun preventGestureExit_survivesConnectionEndAndReconnect_withoutChangingConnectionState() {
         for (enabled in listOf(true, false)) {
             val session = connectedSession()

@@ -1,6 +1,8 @@
 package me.trinitrix.mirax.wfd.rtsp
 
+import me.trinitrix.mirax.wfd.PlaybackTelemetry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MpegTsDepacketizerTest {
@@ -147,6 +149,36 @@ class MpegTsDepacketizerTest {
             if (demux.video() != listOf(short.toList())) failures += "$stage prevented recovery"
         }
         assertEquals(emptyList<String>(), failures)
+    }
+
+    @Test
+    fun unboundedVideoPesCompletionIsCountedInTelemetry() {
+        val telemetry = PlaybackTelemetry()
+        val samples = mutableListOf<List<Byte>>()
+        val reader = WfdRtpReader(
+            onVideo = { samples.add(it.bytes.toList()) },
+            onAudio = {},
+            telemetry = telemetry,
+        )
+        val source = java.net.InetAddress.getByAddress(byteArrayOf(10, 0, 0, 1))
+        fun receive(sequence: Int, payload: ByteArray, atMs: Long, marker: Boolean = false) {
+            val packet = RtpVectors.rtp(sequence, payload, marker)
+            reader.receive(packet, packet.size, source, atMs * 1_000_000L)
+        }
+        val short = byteArrayOf(0x65, 7)
+        receive(
+            1,
+            RtpVectors.tables() + RtpVectors.ts(0x101, true, 0, RtpVectors.pes(short, unbounded = true)),
+            0,
+            marker = true,
+        )
+        assertTrue(telemetry.unboundedVideoPes == 0L)
+        receive(2, RtpVectors.picture(1, 8), 30)
+        reader.onIdle(200 * 1_000_000L)
+        assertEquals(listOf(short.toList(), byteArrayOf(0x65, 8).toList()), samples)
+        assertEquals(1L, telemetry.unboundedVideoPes)
+        assertTrue(telemetry.maxPesCompletionMs >= 30L)
+        assertEquals(0L, telemetry.playoutDepthMs)
     }
 
     private fun MpegTsDepacketizer.push(payload: ByteArray, marker: Boolean = false) {

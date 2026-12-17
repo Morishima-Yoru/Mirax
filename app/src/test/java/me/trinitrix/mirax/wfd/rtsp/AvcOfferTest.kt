@@ -43,7 +43,7 @@ class AvcOfferTest {
                     "01 01 0040 000000000180 000000000003 000000000040 00 0000 0000 00 00\r\n",
             )
             assertThat(reply).contains("microsoft_max_bitrate: $advertised\r\n")
-            assertThat(reply).contains("microsoft_format_change_capability: none\r\n")
+            assertThat(reply).contains("microsoft_format_change_capability: supported\r\n")
         }
     }
 

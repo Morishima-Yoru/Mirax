@@ -634,7 +634,162 @@ class H264SurfaceDecoderTest {
         startOutput: (Thread) -> Unit = {},
         elapsedRealtime: () -> Long = { 10_000L },
         vsyncPoster: VsyncPoster = ImmediateVsyncPoster,
-    ) = H264SurfaceDecoder(codecs, startOutput, elapsedRealtime, uptimeMillis = elapsedRealtime, vsyncPoster = vsyncPoster)
+        deadlineSource: VsyncDeadlineSource? = null,
+        nanoTime: () -> Long = { 0L },
+    ) = H264SurfaceDecoder(
+        codecs,
+        startOutput,
+        elapsedRealtime,
+        uptimeMillis = elapsedRealtime,
+        vsyncPoster = vsyncPoster,
+        deadlineSource = deadlineSource,
+        nanoTime = nanoTime,
+    )
+
+    @Test
+    fun immediatePathReleasesNewestInOnePassAndCountsDroppedFrames() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val decoder = decoder(codecs, workers::add, now::get)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            decoder.submitAccessUnit(P_3)
+            val pictures = codec.input.filter { it.flags != CONFIG }
+            output.block = false
+            output.ready.addAll(listOf(Output(21, pictures[0].ptsUs), Output(22, pictures[1].ptsUs)))
+            now.set(10_050L)
+            output.resume.release()
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 2L }
+            assertThat(codec.outputReleases).containsExactly(21 to false, 22 to true).inOrder()
+            assertThat(codec.outputReleases.count { it.second }).isEqualTo(1)
+            val stats = decoder.getDebugStats()
+            assertThat(stats.framesDropped).isEqualTo(1)
+            assertThat(stats.submitToFrameMs).isEqualTo(50)
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun timestampedVsyncSchedulesIncreasingDeadlinesAndCountsCallbacksAsRendered() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val nowNanos = AtomicLong(1_000_000_000L)
+        val deadlines = FakeDeadlineSource(1_010_000_000L, 1_010_000_000L, 1_030_000_000L)
+        val decoder = decoder(
+            codecs,
+            workers::add,
+            now::get,
+            deadlineSource = deadlines,
+            nanoTime = nowNanos::get,
+        )
+        decoder.setTimestampedVsyncEnabled(true)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val rendered = checkNotNull(codec.renderedListener)
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            val firstPts = codec.input.last().ptsUs
+            output.block = false
+            output.ready.add(Output(31, firstPts))
+            output.resume.release()
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 1L }
+            assertThat(codec.timedReleases).containsExactly(31 to 1_010_000_000L)
+            assertThat(codec.outputReleases).isEmpty()
+            // Scheduled is not rendered until the frame-rendered callback arrives.
+            assertThat(decoder.lastFrameElapsedRealtimeMs).isEqualTo(0L)
+            assertThat(decoder.getDebugStats().renderedCallbackFrames).isEqualTo(0)
+            rendered(firstPts)
+            assertThat(decoder.getDebugStats().renderedCallbackFrames).isEqualTo(1)
+            assertThat(decoder.lastFrameElapsedRealtimeMs).isEqualTo(10_000L)
+
+            // A duplicate deadline cannot schedule two pictures; it falls back to immediate release.
+            decoder.submitAccessUnit(P_3)
+            val secondPts = codec.input.last().ptsUs
+            output.ready.add(Output(32, secondPts))
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 2L }
+            assertThat(codec.outputReleases).containsExactly(32 to true)
+            assertThat(codec.timedReleases).hasSize(1)
+
+            // A strictly later deadline schedules again.
+            decoder.submitAccessUnit(P_3)
+            val thirdPts = codec.input.last().ptsUs
+            output.ready.add(Output(33, thirdPts))
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 3L }
+            assertThat(codec.timedReleases.last()).isEqualTo(33 to 1_030_000_000L)
+            rendered(thirdPts)
+            assertThat(decoder.getDebugStats().renderedCallbackFrames).isEqualTo(2)
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
+
+    @Test
+    fun timestampedVsyncFallsBackToImmediateWhenDeadlineIsUnavailableOrTooClose() {
+        val codecs = FakeCodecs()
+        val workers = mutableListOf<Thread>()
+        val now = AtomicLong(10_000)
+        val deadlines = FakeDeadlineSource(null, 1_000_500_000L)
+        val decoder = decoder(
+            codecs,
+            workers::add,
+            now::get,
+            deadlineSource = deadlines,
+            nanoTime = { 1_000_000_000L },
+        )
+        decoder.setTimestampedVsyncEnabled(true)
+        decoder.attachSurface(FakeSurface())
+        decoder.setFormat(16, 16, 60)
+        val codec = codecs.opened.single()
+        val worker = workers.single()
+        val output = ParkedOutput(decoder, worker)
+        codec.readOutput = output::dequeue
+        worker.start()
+        try {
+            output.awaitDequeue()
+            decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1)
+            decoder.submitAccessUnit(IDR_3)
+            output.block = false
+            output.ready.add(Output(41, codec.input.last().ptsUs))
+            output.resume.release()
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 1L }
+            assertThat(codec.outputReleases).containsExactly(41 to true)
+            decoder.submitAccessUnit(P_3)
+            output.ready.add(Output(42, codec.input.last().ptsUs))
+            output.waitUntil { decoder.getDebugStats().framesDecoded == 2L }
+            assertThat(codec.outputReleases).containsExactly(41 to true, 42 to true).inOrder()
+            assertThat(codec.timedReleases).isEmpty()
+        } finally {
+            output.releaseAll()
+            decoder.reset()
+            output.releaseAll()
+            worker.join(5_000)
+        }
+    }
 
     @Test
     fun withheldVsyncHoldsNewestUntilTickAndIgnoresEmptyDuplicateTicks() {
@@ -1133,6 +1288,12 @@ class H264SurfaceDecoderTest {
         assertThat(codecs.opened.last().configured).containsExactly(Triple(48, 32, 60)).inOrder()
     }
 
+    private class FakeDeadlineSource(vararg deadlines: Long?) : VsyncDeadlineSource {
+        private val values = ArrayDeque(deadlines.toList())
+
+        override fun nextDeadlineNanos(): Long? = if (values.isEmpty()) null else values.removeFirst()
+    }
+
     private class FakeVsync : VsyncPoster {
         val frames = ArrayDeque<() -> Unit>()
         val unavailable = ArrayDeque<() -> Unit>()
@@ -1244,6 +1405,7 @@ class H264SurfaceDecoderTest {
     private class FakeCodec(override val name: String, private val factory: FakeCodecs) : AvcCodec {
         val input = mutableListOf<Input>()
         val outputReleases = mutableListOf<Pair<Int, Boolean>>()
+        val timedReleases = mutableListOf<Pair<Int, Long>>()
         val configured = mutableListOf<Triple<Int, Int, Int>>()
         val lifetime = mutableListOf<String>()
         var failOutputIndex: Int? = null
@@ -1304,6 +1466,12 @@ class H264SurfaceDecoderTest {
         override fun releaseOutputBuffer(index: Int, render: Boolean) {
             outputReleases += index to render
             lifetime += "output:$index:$render"
+            check(index != failOutputIndex) { "output release rejected" }
+        }
+
+        override fun releaseOutputBufferAt(index: Int, renderTimestampNanos: Long) {
+            timedReleases += index to renderTimestampNanos
+            lifetime += "timed:$index:$renderTimestampNanos"
             check(index != failOutputIndex) { "output release rejected" }
         }
 

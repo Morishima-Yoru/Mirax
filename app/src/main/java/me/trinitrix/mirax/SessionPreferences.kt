@@ -38,6 +38,7 @@ object SessionPreferences {
     private const val KEY_CONTROL_PANEL_ENTRY = "control_panel_entry"
     private const val KEY_ORIENTATION_LOCK_ENABLED = "orientation_lock_enabled"
     private const val KEY_PREVENT_GESTURE_EXIT = "prevent_gesture_exit"
+    private const val KEY_TIMESTAMPED_VSYNC_ENABLED = "timestamped_vsync_enabled"
 
     /** Last settings written by [saveResolutionSettings]; skips redundant startup writes. */
     @Volatile
@@ -116,6 +117,7 @@ object SessionPreferences {
             },
             orientationLockEnabled = prefs.getBoolean(KEY_ORIENTATION_LOCK_ENABLED, false),
             preventGestureExit = prefs.getBoolean(KEY_PREVENT_GESTURE_EXIT, false),
+            timestampedVsyncEnabled = prefs.getBoolean(KEY_TIMESTAMPED_VSYNC_ENABLED, false),
         )
     }
 
@@ -184,9 +186,23 @@ object SessionPreferences {
                 putString(KEY_CONTROL_PANEL_ENTRY, settings.controlPanelEntry.name)
                 putBoolean(KEY_ORIENTATION_LOCK_ENABLED, settings.orientationLockEnabled)
                 putBoolean(KEY_PREVENT_GESTURE_EXIT, settings.preventGestureExit)
+                putBoolean(KEY_TIMESTAMPED_VSYNC_ENABLED, settings.timestampedVsyncEnabled)
             }
             .apply()
         lastSavedResolutionSettings = settings
+    }
+
+    /**
+     * Persist the experimental timestamped-vsync release mode.
+     *
+     * @param context Context providing the session preferences.
+     * @param enabled Whether decoded frames release at a predicted display deadline.
+     */
+    fun saveTimestampedVsyncEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_TIMESTAMPED_VSYNC_ENABLED, enabled)
+            .apply()
     }
 
     /** Persist whether the floating ball appears outside the projection activity. */

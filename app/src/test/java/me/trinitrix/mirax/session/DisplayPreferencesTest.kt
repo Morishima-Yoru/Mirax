@@ -37,4 +37,19 @@ class DisplayPreferencesTest {
         assertThat(preferences.preventGestureExit).isFalse()
         assertThat(preferences.touchEnabled).isTrue()
     }
+
+    @Test
+    fun timestampedVsync_defaultsOff_keepsInitialAndUpdates() {
+        assertThat(DisplayPreferences().timestampedVsyncEnabled).isFalse()
+        assertThat(
+            DisplayPreferences(initialTimestampedVsyncEnabled = true).timestampedVsyncEnabled,
+        ).isTrue()
+
+        val preferences = DisplayPreferences(initialTouchEnabled = false)
+        preferences.setTimestampedVsyncEnabled(true)
+        assertThat(preferences.timestampedVsyncEnabled).isTrue()
+        assertThat(preferences.touchEnabled).isFalse()
+        preferences.setTimestampedVsyncEnabled(false)
+        assertThat(preferences.timestampedVsyncEnabled).isFalse()
+    }
 }

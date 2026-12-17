@@ -116,6 +116,16 @@ object UibcTouchChannel {
     var onStatus: ((String) -> Unit)? = null
 
     /**
+     * Called with a monotonic elapsedRealtime timestamp after an input report
+     * (touch/pen/mouse/keyboard) is written and flushed successfully.
+     */
+    @Volatile
+    var onTouchSent: ((Long) -> Unit)? = null
+
+    /** Monotonic clock for input-report timestamps; tests replace it. */
+    internal var elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime
+
+    /**
      * Admit a UIBC endpoint with frozen capability, source enable and local authorization.
      *
      * The source UIBC port and device set are the frozen interactive capability,
@@ -717,6 +727,7 @@ object UibcTouchChannel {
                 if (descriptor) current.descriptorsWritten.add(hidType)
                 inlineResult = true
                 Log.i(TAG, "wrote ${payload.size} bytes (usage=${payload[6]})")
+                if (!descriptor) notifyTouchSent()
             } catch (err: Exception) {
                 inlineResult = false
                 Log.w(TAG, "UIBC write failed", err)
@@ -733,6 +744,15 @@ object UibcTouchChannel {
             }
         }
         return inlineResult ?: true
+    }
+
+    private fun notifyTouchSent() {
+        val observer = onTouchSent ?: return
+        try {
+            observer(elapsedRealtimeMs())
+        } catch (err: Exception) {
+            Log.w(TAG, "touch timestamp observer failed", err)
+        }
     }
 
     private fun status(line: String) {

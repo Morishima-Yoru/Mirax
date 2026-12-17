@@ -51,6 +51,7 @@
     <string name="standard_modes_label">Standard modes</string>
     <string name="modes_all_refresh_rates">All refresh rates</string>
     <string name="settings_language_title">Language</string>
+    <string name="settings_timestamped_vsync">Experimental: timestamped vsync release (off = immediate)</string>
     <string name="language_follow_system">Follow system</string>
     <string name="language_traditional_chinese">Traditional Chinese</string>
     <string name="language_english">English</string>

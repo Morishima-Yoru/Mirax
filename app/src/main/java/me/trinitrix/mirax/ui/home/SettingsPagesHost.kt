@@ -692,6 +692,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         addView(SettingLink(R.string.settings_language_title, "link-LANGUAGE", languageLabel(snapshot.languagePreference)) {
             activity.navigation.openPage(Page.LANGUAGE)
         })
+        addView(settingsSwitch(
+            R.string.settings_timestamped_vsync,
+            "timestamped-vsync",
+            snapshot.timestampedVsyncEnabled,
+        ) {
+            SessionAction.SetTimestampedVsync(it)
+        })
     }
 
     /**
@@ -701,7 +708,9 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
      * @param snapshot Latest language preference.
      */
     internal fun updateApp(root: View, snapshot: SessionSnapshot) {
-        contentColumn(root).findViewWithTag<SettingLink>("link-LANGUAGE")?.updateDetail(languageLabel(snapshot.languagePreference))
+        val column = contentColumn(root)
+        column.findViewWithTag<SettingLink>("link-LANGUAGE")?.updateDetail(languageLabel(snapshot.languagePreference))
+        updateSwitch(column, "timestamped-vsync", snapshot.timestampedVsyncEnabled)
     }
 
     /** @return Appearance controls backed by the existing media and theme owners. */

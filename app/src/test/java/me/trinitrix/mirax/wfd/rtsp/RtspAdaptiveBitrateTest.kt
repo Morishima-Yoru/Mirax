@@ -85,7 +85,7 @@ class RtspAdaptiveBitrateTest {
             assertThat(peer.offer(1, fractionLost = 12, jitter = 1_799u)).isFalse()
             assertThat(peer.writes).isEmpty()
 
-            assertThat(peer.offer(2, fractionLost = 0, jitter = 1_800u)).isTrue()
+            assertThat(peer.offer(2, fractionLost = 13, jitter = 0u)).isTrue()
             val firstStep = if (touchEnabled) "14000000" else "2000000"
             assertThat(peer.writes.single()).endsWith("microsoft_max_bitrate: $firstStep\r\n")
             peer.reply(peer.writes.single())
@@ -103,6 +103,30 @@ class RtspAdaptiveBitrateTest {
             assertThat(peer.offer(5)).isFalse()
             assertThat(peer.writes).hasSize(2)
         }
+    }
+
+    @Test
+    fun jitterOnlyFeedbackNeverLowersCapWhileLossRecordsTargetAndReason() {
+        val telemetry = me.trinitrix.mirax.wfd.PlaybackTelemetry()
+        val peer = Peer(telemetry = telemetry)
+        peer.query()
+        peer.startPlaying()
+        assertThat(peer.offer(1, fractionLost = 0, jitter = 1_800u)).isFalse()
+        assertThat(peer.writes).isEmpty()
+        assertThat(telemetry.bitrateCapTargetBps).isEqualTo(0L)
+        assertThat(telemetry.bitrateCapReason).isEqualTo("none")
+
+        assertThat(peer.offer(2, fractionLost = 13, jitter = 0u)).isTrue()
+        assertThat(peer.writes.single()).endsWith("microsoft_max_bitrate: 16000000\r\n")
+        assertThat(telemetry.bitrateCapTargetBps).isEqualTo(16_000_000L)
+        assertThat(telemetry.bitrateCapReason).isEqualTo("poor_loss")
+        peer.reply(peer.writes.single())
+
+        peer.nowMs = 2_000L
+        assertThat(peer.offer(3, fractionLost = 0, jitter = 1_800u)).isFalse()
+        assertThat(peer.writes).hasSize(1)
+        assertThat(telemetry.bitrateCapTargetBps).isEqualTo(16_000_000L)
+        assertThat(telemetry.bitrateCapReason).isEqualTo("poor_loss")
     }
 
     @Test
@@ -218,13 +242,18 @@ class RtspAdaptiveBitrateTest {
         }
     }
 
-    private class Peer(touchEnabled: Boolean = true, ceiling: Long = 20_000_000L) {
+    private class Peer(
+        touchEnabled: Boolean = true,
+        ceiling: Long = 20_000_000L,
+        telemetry: me.trinitrix.mirax.wfd.PlaybackTelemetry? = null,
+    ) {
         var nowMs = 0L
         val writes = mutableListOf<String>()
         val session = VideoMode(1920, 1080, 60).let { mode ->
             RtspSinkSession(
                 WfdCapabilityTable(setOf(mode), mode, "Mirax", touchEnabled, maxBitrateBps = ceiling),
                 clockMs = { nowMs },
+                telemetry = telemetry,
             )
         }
 

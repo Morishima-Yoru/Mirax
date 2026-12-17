@@ -131,7 +131,13 @@ object SinkConnectionController {
     private const val TOUCH_IDLE_IDR_MIN_INTERVAL_MS = 4_000
     private const val LOG_LIMIT = 700
 
-    val decoder: H264SurfaceDecoder = H264SurfaceDecoder()
+    private val telemetry = PlaybackTelemetry()
+    val decoder: H264SurfaceDecoder = H264SurfaceDecoder(
+        AndroidAvcCodecFactory,
+        vsyncPoster = ImmediateVsyncPoster,
+        deadlineSource = ChoreographerDeadlineClock(),
+        telemetry = telemetry,
+    )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
@@ -301,6 +307,7 @@ object SinkConnectionController {
 
     init {
         decoder.onNeedKeyframe = { playState.get()?.requestedIdr?.incrementAndGet() }
+        UibcTouchChannel.onTouchSent = { atMs -> decoder.lastTouchElapsedRealtimeMs = atMs }
     }
 
     /**
@@ -334,7 +341,17 @@ object SinkConnectionController {
         if (!state.lastTouchIdleIdrMs.compareAndSet(previousIdr, nowInt)) {
             return
         }
+        telemetry.recordIdrReason("touch_idle")
+        Log.i(TAG, "idr_request reason=touch_idle")
         state.requestedIdr.incrementAndGet()
+    }
+
+    /** @return The experimental timestamped-vsync setting for the next PLAY. */
+    private fun timestampedVsyncPreference(): Boolean = try {
+        MiraxApp.instance.session.snapshot().timestampedVsyncEnabled
+    } catch (err: Exception) {
+        Log.w(TAG, "timestamped vsync preference unavailable", err)
+        false
     }
 
     /**
@@ -959,7 +976,7 @@ object SinkConnectionController {
                     "preferred=${offer.preferred?.format() ?: "none"} modes=${offer.modes.size}",
             )
         }
-        val session = RtspSinkSession(capabilities)
+        val session = RtspSinkSession(capabilities, telemetry = telemetry)
         var lastAudioMuted = session.audioMuted
         val trace = openNegotiationTrace(appContext, runToken.sequence)
         val buffer = RtspMessageBuffer()
@@ -1184,12 +1201,10 @@ object SinkConnectionController {
         val reporter = media.rtcp?.stats
         val feedback = reporter?.latestFeedback
         if (reporter != null && feedback != null) {
-            val decreased = session.offerFeedback(feedback, SystemClock.elapsedRealtimeNanos()) { message ->
+            // A cap decrease no longer requests an IDR; IDRs stay on loss/recovery/touch paths.
+            session.offerFeedback(feedback, SystemClock.elapsedRealtimeNanos()) { message ->
                 ownsMedia(state, media) && reporter.latestFeedback === feedback &&
                     writeRequest(state, message, "runtime bitrate cap")
-            }
-            if (decreased && ownsMedia(state, media) && reporter.latestFeedback?.sourceEpoch == feedback.sourceEpoch) {
-                state.requestedIdr.incrementAndGet()
             }
         }
         return session.state != "ERROR"
@@ -1283,6 +1298,7 @@ object SinkConnectionController {
                         }
                         val media = MediaRoute(socket, rtcp)
                         state.media = media
+                        decoder.setTimestampedVsyncEnabled(timestampedVsyncPreference())
                         decoder.setFormat(mode.width, mode.height, mode.refreshHz, state.session.latencyRole) { candidate ->
                             ownsClient(state) && ownsMedia(state, media) &&
                                 state.session.acceptsAvcPictureMode(candidate)
@@ -1349,6 +1365,7 @@ object SinkConnectionController {
             videoRefreshHz = mode.refreshHz,
             activeVideoRefreshHz = { decoder.inputFps },
             latestFeedback = { rtcp?.stats?.latestFeedback },
+            telemetry = telemetry,
             onArrival = { data, length, from, arrivalNanos ->
                 if (ownsMedia()) {
                     rtcp?.onRtp(data, length, from, arrivalNanos)

@@ -356,6 +356,8 @@ data class SessionSettings(
     val orientationLockEnabled: Boolean = false,
     /** Requested preference only; does not report active gesture-exit protection. */
     val preventGestureExit: Boolean = false,
+    /** Experimental timestamped-vsync release; defaults off to preserve immediate presentation. */
+    val timestampedVsyncEnabled: Boolean = false,
 )
 
 /**
@@ -546,6 +548,8 @@ data class SessionSnapshot(
     val connectionPreferredMode: VideoMode? = null,
     /** Requested preference only; does not report active gesture-exit protection. */
     val preventGestureExit: Boolean = false,
+    /** Experimental timestamped-vsync release setting; off by default. */
+    val timestampedVsyncEnabled: Boolean = false,
     /** Opt-in Microsoft 3:2 rows, separate from the CEA/VESA/HH catalog. */
     val microsoftModes: List<StandardModeRow> = emptyList(),
     /** Checked standard modes temporarily hidden by the current bitrate limit. */
@@ -841,6 +845,9 @@ sealed interface SessionAction {
 
     /** Set the requested preference only, not active gesture-exit protection. */
     data class SetPreventGestureExit(val enabled: Boolean) : SessionAction
+
+    /** Toggle experimental timestamped-vsync release. Persisted; defaults off. */
+    data class SetTimestampedVsync(val enabled: Boolean) : SessionAction
 
     /** Set the source device name for display. */
     data class SetSourceDeviceName(val name: String?) : SessionAction

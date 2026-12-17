@@ -65,12 +65,14 @@ public final class MpegTsDepacketizer {
         long arrivalNanos;
         Long pts90kHz;
         boolean marker;
+        boolean unbounded;
         final ArrayDeque<Sample> units = new ArrayDeque<>();
 
         void discard() {
             pes.reset();
             need = -1;
             origin = null;
+            unbounded = false;
         }
 
         void reset() {
@@ -93,16 +95,23 @@ public final class MpegTsDepacketizer {
     private final Track audio = new Track();
     private final Delivery delivery;
     private final Legacy legacy;
+    private final me.trinitrix.mirax.wfd.PlaybackTelemetry telemetry;
 
     /** Creates a depacketizer without an AVC observer. */
     public MpegTsDepacketizer() {
         delivery = null;
         legacy = null;
+        telemetry = null;
     }
 
     MpegTsDepacketizer(Delivery delivery) {
+        this(delivery, null);
+    }
+
+    MpegTsDepacketizer(Delivery delivery, me.trinitrix.mirax.wfd.PlaybackTelemetry telemetry) {
         this.delivery = delivery;
         this.legacy = null;
+        this.telemetry = telemetry;
     }
 
     /**
@@ -113,6 +122,7 @@ public final class MpegTsDepacketizer {
     public MpegTsDepacketizer(AvcObserver observer) {
         delivery = null;
         legacy = new Legacy(observer);
+        telemetry = null;
     }
 
     /** Accepts already ordered datagrams; the legacy caller does not require unique RTP sequences. */
@@ -271,6 +281,7 @@ public final class MpegTsDepacketizer {
             if (track.need == 0) finishPes(track);
             if (track.need > 0) flagDamage(track);
             track.discard();
+            track.unbounded = length == 0;
             track.need = length == 0 ? 0 : length - (data - from - 6);
             track.origin = header;
             track.arrivalNanos = arrivalNanos;
@@ -323,6 +334,10 @@ public final class MpegTsDepacketizer {
     }
 
     private void finishPes(Track track) {
+        if (track == video && telemetry != null) {
+            long completionMs = Math.max(0L, (completedAtNanos - track.arrivalNanos) / 1_000_000L);
+            telemetry.recordPesCompletion(track.unbounded, completionMs);
+        }
         byte[] bytes = track.pes.toByteArray();
         if (track == audio) {
             if (bytes.length < 4 || (bytes[0] & 0xFF) != 0xA0 || bytes[1] == 0 || bytes[3] != 0x11

@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.util.Log
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.PlaybackLatencyRole
+import me.trinitrix.mirax.wfd.PlaybackTelemetry
 import me.trinitrix.mirax.wfd.UibcPackets
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -69,6 +70,7 @@ class RtspSinkSession(
     private val capabilities: WfdCapabilityTable,
     private val rtpPort: Int = WfdVideoFormatCodec.RTP_PORT,
     private val clockMs: () -> Long = SystemClock::elapsedRealtime,
+    private val telemetry: PlaybackTelemetry? = null,
 ) {
     private var localCseq: Int = 1
     private var outstandingCseq: Int = -1
@@ -316,14 +318,21 @@ class RtspSinkSession(
         ) cleanBitrateIntervals = 0
         if (!report.hasCompleteInterval) return false
 
-        val poor = report.fractionLost >= POOR_LOSS || report.jitter90kHz >= POOR_JITTER_TICKS
+        // Jitter alone is handled by playout depth; only real packet loss lowers the cap.
+        val poorLoss = report.fractionLost >= POOR_LOSS
         val clean = report.fractionLost <= CLEAN_LOSS && report.jitter90kHz <= CLEAN_JITTER_TICKS
         cleanBitrateIntervals = if (clean) minOf(cleanBitrateIntervals + 1, CLEAN_INTERVALS_TO_INCREASE) else 0
         val ceiling = capabilities.advertisedMaxBitrateBps
+        val reason: String
         val target = when {
-            poor -> maxOf(requestedBitrateBps - BITRATE_DECREASE_BPS, minOf(capabilities.adaptiveBitrateFloorBps, ceiling))
-            cleanBitrateIntervals == CLEAN_INTERVALS_TO_INCREASE ->
+            poorLoss -> {
+                reason = "poor_loss"
+                maxOf(requestedBitrateBps - BITRATE_DECREASE_BPS, minOf(capabilities.adaptiveBitrateFloorBps, ceiling))
+            }
+            cleanBitrateIntervals == CLEAN_INTERVALS_TO_INCREASE -> {
+                reason = "clean_recovery"
                 requestedBitrateBps + minOf(BITRATE_INCREASE_BPS, ceiling - requestedBitrateBps)
+            }
             else -> return false
         }
         if (target == requestedBitrateBps ||
@@ -348,7 +357,13 @@ class RtspSinkSession(
         lastBitrateFlushMs = outstandingAtMs
         requestedBitrateBps = target
         cleanBitrateIntervals = 0
-        return poor
+        telemetry?.recordBitrateCap(target, reason)
+        Log.i(
+            TAG,
+            "bitrate_cap target_bps=$target reason=$reason " +
+                "fraction_lost=${report.fractionLost} jitter_ticks=${report.jitter90kHz}",
+        )
+        return poorLoss
     }
 
     private fun canOfferBitrate(): Boolean =
@@ -768,7 +783,6 @@ class RtspSinkSession(
         private const val BITRATE_COOLDOWN_MS = 2_000L
         private const val MAX_FEEDBACK_AGE_NANOS = 1_000_000_000L
         private const val POOR_LOSS = 13
-        private const val POOR_JITTER_TICKS = 1_800u
         private const val CLEAN_LOSS = 2
         private const val CLEAN_JITTER_TICKS = 720u
         private const val CLEAN_INTERVALS_TO_INCREASE = 6

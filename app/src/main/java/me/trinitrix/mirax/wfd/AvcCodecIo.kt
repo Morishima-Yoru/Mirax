@@ -43,6 +43,8 @@ internal interface AvcCodec {
     fun queueInputBuffer(index: Int, size: Int, presentationTimeUs: Long, flags: Int)
     fun dequeueOutputBuffer(info: AvcOutputInfo, timeoutUs: Long): Int
     fun releaseOutputBuffer(index: Int, render: Boolean)
+    /** Release with an explicit display timestamp in System.nanoTime, or immediate render when 0. */
+    fun releaseOutputBufferAt(index: Int, renderTimestampNanos: Long) = releaseOutputBuffer(index, true)
     fun setFrameRenderedListener(listener: ((presentationTimeUs: Long) -> Unit)?)
 }
 
@@ -109,6 +111,9 @@ private class AndroidAvcCodec(private val codec: MediaCodec) : AvcCodec {
     }
 
     override fun releaseOutputBuffer(index: Int, render: Boolean) = codec.releaseOutputBuffer(index, render)
+
+    override fun releaseOutputBufferAt(index: Int, renderTimestampNanos: Long) =
+        codec.releaseOutputBuffer(index, renderTimestampNanos)
 
     override fun setFrameRenderedListener(listener: ((presentationTimeUs: Long) -> Unit)?) {
         if (listener == null) {

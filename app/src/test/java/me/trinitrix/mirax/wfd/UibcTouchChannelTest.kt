@@ -949,6 +949,60 @@ class UibcTouchChannelTest {
         }
     }
 
+    @Test
+    fun successfulInputReportWriteNotifiesTouchTimestampAndFailedWriteDoesNot() {
+        val previousObserver = UibcTouchChannel.onTouchSent
+        val previousClock = UibcTouchChannel.elapsedRealtimeMs
+        val previousFactory = UibcTouchChannel.socketFactory
+        val previousOpenRunner = UibcTouchChannel.openRunner
+        val timestamps = mutableListOf<Long>()
+        var nowMs = 12_000L
+        var failWrites = false
+        UibcTouchChannel.onTouchSent = { timestamps.add(it) }
+        UibcTouchChannel.elapsedRealtimeMs = { nowMs }
+        UibcTouchChannel.openRunner = { it.run() }
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { it.run() }
+        UibcTouchChannel.socketFactory = {
+            object : Socket() {
+                override fun getOutputStream(): java.io.OutputStream {
+                    if (failWrites) throw IOException("injected write failure")
+                    return super.getOutputStream()
+                }
+            }
+        }
+        try {
+            ServerSocket(0).use { listening ->
+                listening.soTimeout = 3_000
+                UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_MULTI_TOUCH)
+                listening.accept().use { socket ->
+                    socket.soTimeout = 2_000
+                    val input = DataInputStream(socket.getInputStream())
+                    UibcTouchChannel.setPictureSize(1920, 1080)
+                    readPacket(input)
+                    assertThat(readPacket(input)).isNotEmpty()
+                    timestamps.clear()
+
+                    nowMs = 20_000L
+                    val contacts = listOf(UibcContact(id = 0, x = 10, y = 20, tip = true))
+                    UibcTouchChannel.submit(contacts)
+                    assertTouchReport(input, contacts)
+                    assertThat(timestamps).containsExactly(20_000L)
+
+                    failWrites = true
+                    nowMs = 21_000L
+                    UibcTouchChannel.submit(listOf(contacts.single().copy(x = 30)))
+                    assertThat(timestamps).containsExactly(20_000L)
+                }
+            }
+        } finally {
+            UibcTouchChannel.onTouchSent = previousObserver
+            UibcTouchChannel.elapsedRealtimeMs = previousClock
+            UibcTouchChannel.socketFactory = previousFactory
+            UibcTouchChannel.openRunner = previousOpenRunner
+        }
+    }
+
     /** Checks each independent touch report using the transmitted frame timestamp. */
     private fun assertTypeTwoTouchReports(input: DataInputStream, contacts: List<UibcContact>) {
         repeat(UibcPackets.MAX_CONTACTS) { slot ->

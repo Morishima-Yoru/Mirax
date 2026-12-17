@@ -84,11 +84,11 @@ class WfdCapabilityTable(
             "intel_sink_model_name" -> "Mirax"
             "intel_sink_device_URL" -> "none"
             "intel_sink_version" -> "product_ID=Mirax hw_version=1 sw_version=1"
+            "microsoft_format_change_capability" -> "supported"
             "wfd_coupled_sink",
             "wfd_content_protection",
             "wfd_3d_video_formats",
             "wfd_presentation_URL",
-            "microsoft_format_change_capability",
             "microsoft_color_space_conversion",
             "microsoft_multiscreen_projection",
             "wfd2_rotation_capability",

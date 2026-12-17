@@ -34,6 +34,7 @@ class SessionPreferencesTest {
         assertThat(settings.controlPanelEnabled).isTrue()
         assertThat(settings.controlPanelEntry).isEqualTo(ControlPanelEntry.FLOATING_BUTTON)
         assertThat(settings.orientationLockEnabled).isFalse()
+        assertThat(settings.timestampedVsyncEnabled).isFalse()
     }
 
     @Test
@@ -154,6 +155,54 @@ class SessionPreferencesTest {
             assertThat(reloaded.snapshot().preventGestureExit).isEqualTo(enabled)
             assertThat(reloaded.exportSettings().preventGestureExit).isEqualTo(enabled)
             assertThat(reloaded.snapshot().touchEnabled).isFalse()
+        }
+    }
+
+    @Test
+    fun timestampedVsync_defaultsAndMissingUpgradeKeyAreOff() {
+        val preferences = BooleanPreferences()
+        val context = PreferenceContext(preferences)
+        assertThat(preferences.contains("timestamped_vsync_enabled")).isFalse()
+        assertThat(SessionPreferences.load(context).timestampedVsyncEnabled).isFalse()
+
+        preferences.edit()
+            .putBoolean("touch_enabled", false)
+            .putBoolean("prevent_gesture_exit", true)
+            .apply()
+        assertThat(preferences.contains("timestamped_vsync_enabled")).isFalse()
+        val loaded = SessionPreferences.load(context)
+        assertThat(loaded.timestampedVsyncEnabled).isFalse()
+        assertThat(loaded.touchEnabled).isFalse()
+        assertThat(loaded.preventGestureExit).isTrue()
+    }
+
+    @Test
+    fun saveTimestampedVsyncEnabled_roundTripsOnAndOff() {
+        val preferences = BooleanPreferences()
+        val context = PreferenceContext(preferences)
+        for (enabled in listOf(true, false)) {
+            SessionPreferences.saveTimestampedVsyncEnabled(context, enabled)
+            assertThat(preferences.getBoolean("timestamped_vsync_enabled", !enabled)).isEqualTo(enabled)
+            assertThat(SessionPreferences.load(context).timestampedVsyncEnabled).isEqualTo(enabled)
+        }
+    }
+
+    @Test
+    fun timestampedVsync_bulkExportSaveLoadAndNewSession_roundTripsOnAndOff() {
+        val preferences = BooleanPreferences()
+        val context = PreferenceContext(preferences)
+        val session = MiraxSession(SessionSettings(touchEnabled = false), TestConnectionHistory())
+        for (enabled in listOf(true, false)) {
+            session.handle(SessionAction.SetTimestampedVsync(enabled))
+            SessionPreferences.saveResolutionSettings(context, session.exportSettings())
+
+            assertThat(preferences.getBoolean("timestamped_vsync_enabled", !enabled)).isEqualTo(enabled)
+            val loaded = SessionPreferences.load(context)
+            assertThat(loaded.timestampedVsyncEnabled).isEqualTo(enabled)
+            assertThat(loaded.touchEnabled).isFalse()
+            val reloaded = MiraxSession(loaded, TestConnectionHistory())
+            assertThat(reloaded.snapshot().timestampedVsyncEnabled).isEqualTo(enabled)
+            assertThat(reloaded.exportSettings().timestampedVsyncEnabled).isEqualTo(enabled)
         }
     }
 

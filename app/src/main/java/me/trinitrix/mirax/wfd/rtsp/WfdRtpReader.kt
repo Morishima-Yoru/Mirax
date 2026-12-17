@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.wfd.rtsp
 
 import java.net.InetAddress
+import me.trinitrix.mirax.wfd.PlaybackTelemetry
 import me.trinitrix.mirax.wfd.PlayoutDepthPacer
 
 /**
@@ -19,6 +20,7 @@ internal class WfdRtpReader(
     private val latestFeedback: () -> RtcpReporter.Feedback? = { null },
     videoRefreshHz: Int = 30,
     activeVideoRefreshHz: () -> Int? = { null },
+    private val telemetry: PlaybackTelemetry? = null,
 ) {
     /** Damage events identify the lanes invalidated by corruption or PID retirement. Gaps and replacements affect both. */
     enum class Event { RTP_GAP, MEDIA_DAMAGE, VIDEO_DAMAGE, AUDIO_DAMAGE, SOURCE_CHANGED, VIDEO_EVICTED, AUDIO_EVICTED }
@@ -77,6 +79,7 @@ internal class WfdRtpReader(
         override fun onSample(sample: MpegTsDepacketizer.Sample, isAudio: Boolean, completedAtNanos: Long) {
             val lane = if (isAudio) audio else video
             if (lane.enqueue(sample, completedAtNanos)) {
+                telemetry?.recordEviction(isAudio)
                 onEvent(if (isAudio) Event.AUDIO_EVICTED else Event.VIDEO_EVICTED)
             }
         }
@@ -91,7 +94,7 @@ internal class WfdRtpReader(
             if (notifiedDamage.add(event)) onEvent(event)
         }
     }
-    private var demux = MpegTsDepacketizer(delivery)
+    private var demux = MpegTsDepacketizer(delivery, telemetry)
     private val pacer = PlayoutDepthPacer()
 
     /** Supplies one datagram with its monotonic receive time. */
@@ -117,7 +120,7 @@ internal class WfdRtpReader(
                 retired += previous
                 held.clear()
                 nextSequence = -1
-                demux = MpegTsDepacketizer(delivery)
+                demux = MpegTsDepacketizer(delivery, telemetry)
                 pacer.reset()
                 clearMedia()
             }
@@ -187,6 +190,7 @@ internal class WfdRtpReader(
 
     private fun emitReady(nowNanos: Long) {
         updateDepth(nowNanos)
+        telemetry?.recordPlayoutDepthMs(pacer.depthNanos / NANOS_PER_MILLI)
         video.emitIfDue(nowNanos, pacer.depthNanos)
         audio.emitIfDue(nowNanos, pacer.depthNanos)
     }
@@ -200,6 +204,7 @@ internal class WfdRtpReader(
 
     private companion object {
         const val NANOS_PER_SECOND = 1_000_000_000L
+        const val NANOS_PER_MILLI = 1_000_000L
         const val REORDER_WAIT_NS = 20_000_000L
         const val REORDER_LIMIT = 32
         const val MAX_RETIRED_SOURCES = 32
