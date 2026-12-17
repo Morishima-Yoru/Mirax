@@ -79,7 +79,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     internal fun weight(value: Int): Typeface = Typeface.create(Typeface.DEFAULT, value, false)
 
     internal fun versionName(): String {
-        return activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "0.1.0"
+        return activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "0.0.12"
     }
 
     internal fun rounded(fill: Int, radiusDp: Int, stroke: Int = 0, strokeDp: Int = 1): GradientDrawable {
