@@ -216,23 +216,29 @@ class MainActivityMediaEditorTest {
                         assertDrawerIsolation(currentMain)
                         val drawer = requireNotNull(currentMain.findViewById<View>(R.id.drawer))
                         val scrim = requireNotNull(currentMain.findViewById<View>(R.id.drawerScrim))
-                        val close = requireNotNull(currentMain.findViewById<View>(R.id.drawerClose))
+                        val drawerBody = requireNotNull(currentMain.findViewById<ViewGroup>(R.id.drawerBody))
                         val bounds = Rect()
                         drawer.visibility == View.VISIBLE && scrim.visibility == View.VISIBLE &&
                             drawer.isLaidOut && drawer.translationX == 0f && scrim.alpha == 1f &&
-                            drawer.hasWindowFocus() && close.isShown && close.getGlobalVisibleRect(bounds) && !bounds.isEmpty
+                            drawer.hasWindowFocus() && (0 until drawerBody.childCount).any { index ->
+                                val card = drawerBody.getChildAt(index)
+                                card.isShown && card.isClickable && card.isEnabled &&
+                                    card.getGlobalVisibleRect(bounds) && !bounds.isEmpty
+                            }
                     }
                     awaitDrawerAction(scenario, expectedMain) { currentMain ->
                         assertDrawerIsolation(currentMain)
                         val root = requireNotNull(currentMain.findViewById<View>(R.id.root))
                         val drawer = requireNotNull(currentMain.findViewById<ViewGroup>(R.id.drawer))
+                        val drawerBody = requireNotNull(currentMain.findViewById<ViewGroup>(R.id.drawerBody))
                         val scrim = requireNotNull(currentMain.findViewById<View>(R.id.drawerScrim))
                         val focus = currentMain.currentFocus
                         val bounds = Rect()
                         assertFalse(root.isFocusable)
-                        assertTrue("Opening from a parked root naturally focuses a meaningful drawer child",
+                        assertTrue("Opening from a parked root naturally focuses a meaningful drawer destination",
                             focus != null && focus !== root && focus !== drawer && focus !== scrim &&
-                                drawerDescendants(drawer).any { it === focus } && focus.isFocused && focus.hasWindowFocus() &&
+                                focus.parent === drawerBody && drawerDescendants(drawer).any { it === focus } &&
+                                focus.isFocused && focus.hasWindowFocus() &&
                                 focus.isAttachedToWindow && focus.isShown && focus.isEnabled && focus.isFocusable &&
                                 focus.isLaidOut && focus.width > 0 && focus.height > 0 && focus.alpha > 0f &&
                                 root.windowToken != null && focus.windowToken === root.windowToken &&
@@ -248,8 +254,8 @@ class MainActivityMediaEditorTest {
                         if (opened) {
                             awaitDrawerAction(scenario, expectedMain) { currentMain ->
                                 if (!drawerGone(currentMain)) {
-                                    assertTrue("Own drawer Close must handle cleanup",
-                                        requireNotNull(currentMain.findViewById<View>(R.id.drawerClose)).performClick())
+                                    assertTrue("Own drawer scrim must handle cleanup",
+                                        requireNotNull(currentMain.findViewById<View>(R.id.drawerScrim)).performClick())
                                 }
                             }
                             awaitDrawerGone(scenario, expectedMain)
@@ -331,15 +337,14 @@ class MainActivityMediaEditorTest {
                         assertTrue(menu.performClick())
                         assertDrawerIsolation(currentMain)
                         assertFalse(menu.hasFocus())
-                        val close = requireNotNull(currentMain.findViewById<View>(R.id.drawerClose))
-                        assertTrue(close.requestFocus())
-                        assertTrue(close.hasFocus())
                         val drawer = requireNotNull(currentMain.findViewById<ViewGroup>(R.id.drawer))
                         val label = drawerDescendants(drawer).filterIsInstance<TextView>().first {
                             it.text.toString() == currentMain.getString(destination)
                         }
                         var card: View = label
                         while (!card.isClickable) card = card.parent as View
+                        assertTrue(card.requestFocus())
+                        assertTrue(card.isFocused)
                         assertTrue(card.performClick())
                         assertDrawerClosingOrRestored(currentMain)
                     }
@@ -352,7 +357,7 @@ class MainActivityMediaEditorTest {
                         closeOrigin = menu
                         assertTrue(menu.performClick())
                         assertDrawerIsolation(currentMain)
-                        assertTrue(requireNotNull(currentMain.findViewById<View>(R.id.drawerClose)).performClick())
+                        assertTrue(requireNotNull(currentMain.findViewById<View>(R.id.drawerScrim)).performClick())
                         assertDrawerClosingOrRestored(currentMain)
                     }
                     awaitDrawerGone(scenario, expectedMain)
@@ -442,7 +447,7 @@ class MainActivityMediaEditorTest {
                     awaitActivityAction(scenario) { currentMain ->
                         if (dragStarted) currentMain.finishDrawerDrag(0f, 0f)
                         if (!drawerGone(currentMain)) {
-                            requireNotNull(currentMain.findViewById<View>(R.id.drawerClose)).performClick()
+                            requireNotNull(currentMain.findViewById<View>(R.id.drawerScrim)).performClick()
                         }
                     }
                     awaitDrawerPhase(scenario, null) { drawerGone(it) }

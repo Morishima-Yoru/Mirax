@@ -266,6 +266,9 @@ data class ConnectionRunFact(
     val value: String,
 )
 
+/** Whether the current list includes the persisted history, even when it is empty. */
+enum class HistoryLoadState { LOADING, LOADED, FAILED }
+
 /**
  * One finished connection attempt: outcome, time, source, the settings in
  * force when it started, and the English diagnostic log.
@@ -545,6 +548,10 @@ data class SessionSnapshot(
     val preventGestureExit: Boolean = false,
     /** Opt-in Microsoft 3:2 rows, separate from the CEA/VESA/HH catalog. */
     val microsoftModes: List<StandardModeRow> = emptyList(),
+    /** Checked standard modes temporarily hidden by the current bitrate limit. */
+    val hiddenCheckedModeCount: Int = 0,
+    /** Whether an empty list can invalidate a restored selection. */
+    val historyLoadState: HistoryLoadState = HistoryLoadState.LOADED,
 )
 
 /**

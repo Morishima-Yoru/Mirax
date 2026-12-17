@@ -23,18 +23,25 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import me.trinitrix.mirax.session.ConnectionRun
 import me.trinitrix.mirax.session.ConnectionRunFact
+import me.trinitrix.mirax.session.HistoryLoadState
 
 /**
  * ConnectionHistory interface defining the contract for connection run storage.
  * Deep module: exposes a small interface hiding complex persistence logic.
  */
 interface ConnectionHistory {
+    /** Initial read signal for restoring a selection without mistaking startup for deletion. */
+    val loadState: StateFlow<HistoryLoadState>
+
     /** Starts a run for [host] with its [configuration]. */
     fun start(host: String, configuration: List<ConnectionRunFact>)
 
@@ -83,7 +90,9 @@ class ConnectionHistoryImpl(
     // blind-writing unknown old data; a later finish triggers a guarded retry.
     // shortcut: retry is best-effort single-flight, upgrade when transient recovery needs backoff.
     private var initialLoadGate = CompletableDeferred<Unit>()
-    private var initialCredible = false
+    private val mutableLoadState = MutableStateFlow(HistoryLoadState.LOADING)
+    override val loadState = mutableLoadState.asStateFlow()
+    private val initialCredible get() = loadState.value == HistoryLoadState.LOADED
     private var loadRetryInFlight = false
     private var pendingClearRecovery: ClearRecovery? = null
 
@@ -101,6 +110,7 @@ class ConnectionHistoryImpl(
         stateLock.withLock {
             if (clearGeneration == generation && initialLoadGate === gate && !initialCredible) {
                 loadRetryInFlight = false
+                mutableLoadState.value = HistoryLoadState.FAILED
                 gate.completeExceptionally(cause)
             }
         }
@@ -151,6 +161,7 @@ class ConnectionHistoryImpl(
             } else {
                 val gate = CompletableDeferred<Unit>()
                 initialLoadGate = gate
+                mutableLoadState.value = HistoryLoadState.LOADING
                 loadRetryInFlight = true
                 clearGeneration to gate
             }
@@ -276,7 +287,7 @@ class ConnectionHistoryImpl(
                     trimToLimitLocked()
                 }
                 pendingClearRecovery = null
-                initialCredible = true
+                mutableLoadState.value = HistoryLoadState.LOADED
                 loadRetryInFlight = false
                 gate.complete(Unit)
                 if (hasUnpersistedRuns) ++persistRequestedVersion else null
@@ -524,7 +535,7 @@ class ConnectionHistoryImpl(
                         pendingSnapshot = null
                         clearGeneration++
                         persistRequestedVersion++
-                        initialCredible = false
+                        mutableLoadState.value = HistoryLoadState.LOADING
                         loadRetryInFlight = false
                         initialLoadGate = state.clearGate
                         state
@@ -551,7 +562,7 @@ class ConnectionHistoryImpl(
                         }
                         stateLock.withLock {
                             pendingClearRecovery = null
-                            initialCredible = true
+                            mutableLoadState.value = HistoryLoadState.LOADED
                             clearState.previousGate.complete(Unit)
                             clearState.clearGate.complete(Unit)
                         }

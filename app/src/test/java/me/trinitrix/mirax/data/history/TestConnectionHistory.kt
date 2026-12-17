@@ -1,14 +1,17 @@
 package me.trinitrix.mirax.data.history
 
 import io.reactivex.rxjava3.core.Completable
+import kotlinx.coroutines.flow.MutableStateFlow
 import me.trinitrix.mirax.session.ConnectionRun
 import me.trinitrix.mirax.session.ConnectionRunFact
+import me.trinitrix.mirax.session.HistoryLoadState
 
 /**
  * In-memory implementation of [ConnectionHistory] for testing.
  * Does not persist to DataStore.
  */
 class TestConnectionHistory : ConnectionHistory {
+    override val loadState = MutableStateFlow(HistoryLoadState.LOADED)
 
     private var openRun: OpenConnectionRun? = null
     private val runs: MutableList<ConnectionRun> = mutableListOf()

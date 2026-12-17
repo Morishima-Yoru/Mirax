@@ -18,6 +18,9 @@ class MiraxSession(
     initialSettings: SessionSettings = SessionSettings(),
     private val connectionHistory: ConnectionHistory,
 ) {
+    /** Notifies the dashboard when an initial history read finishes without a session action. */
+    val historyLoadState = connectionHistory.loadState
+
     private val advertisingState = AdvertisingState(initialSettings.advertisingEnabled)
     private val caps = CapsAndProvisioning(
         initialPreferredMode = initialSettings.preferredMode,
@@ -353,6 +356,9 @@ class MiraxSession(
             preferredModeText = caps.preferredMode?.format().orEmpty(),
             canUseThisScreen = canRead,
             standardModes = standardRows,
+            hiddenCheckedModeCount = if (caps.maxVideoBitrateBps == StandardVideoModes.BITRATE_CAP_BPS) 0 else {
+                StandardVideoModes.catalog().count { it in caps.checkedStandardModes } - standardRows.count { it.checked }
+            },
             microsoftModes = MicrosoftVideoModes.catalog().map { mode ->
                 StandardModeRow(mode = mode, checked = mode in caps.checkedStandardModes)
             },
@@ -369,6 +375,8 @@ class MiraxSession(
             showOverlayPermissionReminder = !overlayGranted,
             showFloatingBall = showBall,
             pictureScale = display.pictureScale,
+            // Read readiness first: a concurrent load must not mark a stale empty list as final.
+            historyLoadState = historyLoadState.value,
             connectionRuns = connectionHistory.runs(),
             customModes = caps.customModes,
             autoAddWmSizeOnConnect = caps.autoAddWmSizeOnConnect,

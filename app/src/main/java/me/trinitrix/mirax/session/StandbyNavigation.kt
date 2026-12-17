@@ -7,15 +7,31 @@ enum class StandbyDestination {
     STANDBY,
     DASHBOARD,
     HISTORY,
-    GENERAL,
-    LANGUAGE,
+    HISTORY_LOG,
+    BROADCAST,
     PICTURE,
     CUSTOM,
     MODES,
-    SCALE,
-    ADVANCED,
+    RATES,
+    CONTROL,
+    APP,
+    LANGUAGE,
+    APPEARANCE,
     ABOUT,
 }
+
+/**
+ * Visible pages for the current window. A reserved end pane may be empty.
+ *
+ * @property start Page shown at the start of the window.
+ * @property end Immediate child, if visible beside its parent.
+ * @property reserveEnd Whether the start pane occupies only half the window.
+ */
+internal data class StandbyPanes(
+    val start: StandbyDestination,
+    val end: StandbyDestination? = null,
+    val reserveEnd: Boolean = end != null,
+)
 
 /**
  * Pure typed navigation state integrating homes, origins, and hierarchy.
@@ -27,6 +43,28 @@ data class StandbyNavigationState(
     val current: StandbyDestination = StandbyDestination.STANDBY,
     val homeOrigin: StandbyDestination = StandbyDestination.STANDBY,
 ) {
+    companion object {
+        /**
+         * @param page Destination saved by the last activity, possibly from a previous version.
+         * @param home Saved origin for Back.
+         * @return A valid route without reopening transient dialogs.
+         */
+        fun restore(page: String?, home: String?): StandbyNavigationState {
+            val target = when (page) {
+                "SCALE" -> StandbyDestination.PICTURE
+                "GENERAL" -> StandbyDestination.BROADCAST
+                "ADVANCED" -> StandbyDestination.CONTROL
+                else -> StandbyDestination.entries.firstOrNull { it.name == page } ?: StandbyDestination.STANDBY
+            }
+            val origin = if (home == StandbyDestination.DASHBOARD.name) {
+                StandbyDestination.DASHBOARD
+            } else {
+                StandbyDestination.STANDBY
+            }
+            return StandbyNavigationState(homeOrigin = origin).navigateTo(target)
+        }
+    }
+
     /**
      * Switch to another home root. Replaces both current and root origin.
      *
@@ -64,23 +102,43 @@ data class StandbyNavigationState(
     fun parent(): StandbyDestination? {
         return when (current) {
             StandbyDestination.STANDBY, StandbyDestination.DASHBOARD -> null
-            StandbyDestination.HISTORY, StandbyDestination.GENERAL,
-            StandbyDestination.PICTURE, StandbyDestination.ADVANCED,
-            StandbyDestination.ABOUT -> homeOrigin
-            StandbyDestination.LANGUAGE -> StandbyDestination.GENERAL
-            StandbyDestination.CUSTOM, StandbyDestination.MODES,
-            StandbyDestination.SCALE -> StandbyDestination.PICTURE
+            StandbyDestination.HISTORY, StandbyDestination.ABOUT -> StandbyDestination.STANDBY
+            StandbyDestination.BROADCAST, StandbyDestination.PICTURE,
+            StandbyDestination.CONTROL, StandbyDestination.APP -> homeOrigin
+            StandbyDestination.LANGUAGE, StandbyDestination.APPEARANCE -> StandbyDestination.APP
+            StandbyDestination.RATES -> StandbyDestination.MODES
+            StandbyDestination.HISTORY_LOG -> StandbyDestination.HISTORY
+            StandbyDestination.CUSTOM, StandbyDestination.MODES -> StandbyDestination.PICTURE
+        }
+    }
+
+    /** @return Whether the leading control opens the drawer instead of navigating Back. */
+    internal fun showsMenu(): Boolean = current != StandbyDestination.ABOUT && when (parent()) {
+        null, StandbyDestination.STANDBY, StandbyDestination.DASHBOARD -> true
+        else -> false
+    }
+
+    /**
+     * @param widthDp Usable window width after system insets.
+     * @return Only the current page and, on a wide screen, its direct section parent.
+     */
+    internal fun panes(widthDp: Int): StandbyPanes {
+        if (widthDp < 600 || current == StandbyDestination.ABOUT) return StandbyPanes(current)
+        return when (val section = parent()) {
+            null -> StandbyPanes(current)
+            StandbyDestination.STANDBY, StandbyDestination.DASHBOARD -> StandbyPanes(current, reserveEnd = true)
+            else -> StandbyPanes(section, current)
         }
     }
 
     /**
-     * Step back to parent destination, preserving home origin.
+     * Step back to the parent. Reaching either home makes it the new origin.
      *
      * @return State navigated to parent, or null if already at a root.
      */
     fun stepUp(): StandbyNavigationState? {
         val parentDest = parent() ?: return null
-        return copy(current = parentDest)
+        return navigateTo(parentDest)
     }
 }
 

@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import me.trinitrix.mirax.session.ConnectionRun
 import me.trinitrix.mirax.session.ConnectionRunFact
+import me.trinitrix.mirax.session.HistoryLoadState
 import me.trinitrix.mirax.session.MiraxSession
 import me.trinitrix.mirax.session.SessionAction
 import org.junit.Test
@@ -1215,6 +1216,18 @@ class ConnectionHistoryConcurrencyTest {
             assertThat(store.editCalls).isEqualTo(0)
             assertThat(store.storedJson()).isEqualTo(original)
         }
+    }
+
+    /** A malformed store stays untouched and exposes an error to the history screen. */
+    @Test(timeout = 30_000L)
+    fun unreadableHistory_reportsFailureInsteadOfPermanentLoadingOrEmptySuccess() {
+        val store = FakeHistoryStore(initialJson = "[null]")
+        val dispatcher = ManualDispatcher()
+        val session = MiraxSession(connectionHistory = historyOf(store, dispatcher))
+        dispatcher.pumpAll()
+        assertThat(session.snapshot().historyLoadState).isEqualTo(HistoryLoadState.FAILED)
+        assertThat(store.storedJson()).isEqualTo("[null]")
+        assertThat(store.editCalls).isEqualTo(0)
     }
 
     @Test(timeout = 30_000L)

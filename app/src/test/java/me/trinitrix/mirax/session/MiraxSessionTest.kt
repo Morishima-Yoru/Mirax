@@ -332,22 +332,21 @@ class MiraxSessionTest {
         assertThat(dashboard.homeOrigin).isEqualTo(StandbyDestination.DASHBOARD)
         assertThat(dashboard.parent()).isNull()
 
-        // From Dashboard: sections return to Dashboard
-        val dashHistory = dashboard.navigateTo(StandbyDestination.HISTORY)
-        assertThat(dashHistory.parent()).isEqualTo(StandbyDestination.DASHBOARD)
-        assertThat(dashHistory.stepUp()?.current).isEqualTo(StandbyDestination.DASHBOARD)
-
-        val dashAbout = dashboard.navigateTo(StandbyDestination.ABOUT)
-        assertThat(dashAbout.parent()).isEqualTo(StandbyDestination.DASHBOARD)
-        assertThat(dashAbout.stepUp()?.current).isEqualTo(StandbyDestination.DASHBOARD)
+        // History and About are standalone, including when opened from the legacy home.
+        for (page in listOf(StandbyDestination.HISTORY, StandbyDestination.ABOUT)) {
+            val standalone = dashboard.navigateTo(page)
+            assertThat(standalone.parent()).isEqualTo(StandbyDestination.STANDBY)
+            assertThat(standalone.stepUp()).isEqualTo(start)
+        }
 
         // From Standby: sections return to Standby
         val standby = dashboard.openHome(StandbyDestination.STANDBY)
         for (section in listOf(
             StandbyDestination.HISTORY,
-            StandbyDestination.GENERAL,
+            StandbyDestination.BROADCAST,
             StandbyDestination.PICTURE,
-            StandbyDestination.ADVANCED,
+            StandbyDestination.CONTROL,
+            StandbyDestination.APP,
             StandbyDestination.ABOUT,
         )) {
             val state = standby.navigateTo(section)
@@ -355,15 +354,17 @@ class MiraxSessionTest {
             assertThat(state.stepUp()?.current).isEqualTo(StandbyDestination.STANDBY)
         }
 
-        // Subpages: Language -> General -> Standby
-        val lang = standby.navigateTo(StandbyDestination.LANGUAGE)
-        assertThat(lang.parent()).isEqualTo(StandbyDestination.GENERAL)
-        val general = lang.stepUp()
-        assertThat(general?.current).isEqualTo(StandbyDestination.GENERAL)
-        assertThat(general?.stepUp()?.current).isEqualTo(StandbyDestination.STANDBY)
+        // Subpages: Language/Appearance -> App -> Standby
+        for (sub in listOf(StandbyDestination.LANGUAGE, StandbyDestination.APPEARANCE)) {
+            val child = standby.navigateTo(sub)
+            assertThat(child.parent()).isEqualTo(StandbyDestination.APP)
+            val app = child.stepUp()
+            assertThat(app?.current).isEqualTo(StandbyDestination.APP)
+            assertThat(app?.stepUp()).isEqualTo(standby)
+        }
 
-        // Subpages: Custom/Modes/Scale -> Picture -> Standby
-        for (sub in listOf(StandbyDestination.CUSTOM, StandbyDestination.MODES, StandbyDestination.SCALE)) {
+        // Subpages: Custom/Modes -> Picture -> Standby
+        for (sub in listOf(StandbyDestination.CUSTOM, StandbyDestination.MODES)) {
             val subState = standby.navigateTo(sub)
             assertThat(subState.parent()).isEqualTo(StandbyDestination.PICTURE)
             val picState = subState.stepUp()
@@ -1380,6 +1381,26 @@ class MiraxSessionTest {
         assertThat(session.snapshot().standardModes).isEmpty()
         assertThat(session.snapshot().nextAdvertisementModes)
             .containsExactly(VideoMode(1920, 1080, 60))
+    }
+
+    /** Batch edits to visible rates must not remove a filtered preference. */
+    @Test
+    fun bitrateFilter_reportsHiddenChecks_andRestoresThemAfterReloadAndBatchEdit() {
+        val fast = VideoMode(1920, 1080, 60)
+        val slow = VideoMode(1920, 1080, 30)
+        val session = MiraxSession(SessionSettings(checkedStandardModes = setOf(fast, slow)), TestConnectionHistory())
+        session.handle(SessionAction.SetMaxVideoBitrateBps(16_000_000L))
+        val filtered = session.snapshot()
+        assertThat(filtered.hiddenCheckedModeCount).isEqualTo(1)
+        assertThat(filtered.standardModes.filter { it.checked }.map { it.mode }).containsExactly(slow)
+        session.handle(SessionAction.SetStandardModesChecked(listOf(slow), checked = false))
+
+        val restored = MiraxSession(session.exportSettings(), TestConnectionHistory())
+        assertThat(restored.snapshot().hiddenCheckedModeCount).isEqualTo(1)
+        restored.handle(SessionAction.SetMaxVideoBitrateBps(StandardVideoModes.BITRATE_CAP_BPS))
+        val visible = restored.snapshot()
+        assertThat(visible.hiddenCheckedModeCount).isEqualTo(0)
+        assertThat(visible.standardModes.filter { it.checked }.map { it.mode }).containsExactly(fast)
     }
 
     @Test

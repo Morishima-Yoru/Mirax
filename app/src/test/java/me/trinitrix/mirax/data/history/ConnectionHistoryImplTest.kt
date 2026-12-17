@@ -21,6 +21,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import me.trinitrix.mirax.session.ConnectionRun
+import me.trinitrix.mirax.session.HistoryLoadState
+import me.trinitrix.mirax.session.MiraxSession
 import org.junit.Test
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -30,6 +32,24 @@ import java.util.concurrent.atomic.AtomicInteger
 class ConnectionHistoryImplTest {
     private val key = stringPreferencesKey("connection_runs")
     private val oldRun = ConnectionRun(true, 1, 2, "old", emptyList(), emptyList(), "")
+
+    /** An empty startup snapshot is provisional until the saved history has loaded. */
+    @Test
+    fun historyScreen_distinguishesPendingReadFromConfirmedEmptyList() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val store = GatedStore(mutablePreferencesOf())
+            val session = MiraxSession(connectionHistory = ConnectionHistoryImpl(store, scope))
+            assertThat(session.snapshot().historyLoadState).isEqualTo(HistoryLoadState.LOADING)
+            store.allowRead.complete(Unit)
+            await { session.historyLoadState.value == HistoryLoadState.LOADED }
+            assertThat(session.snapshot().historyLoadState).isEqualTo(HistoryLoadState.LOADED)
+            assertThat(session.snapshot().connectionRuns).isEmpty()
+            assertThat(store.completedWrites.get()).isEqualTo(0)
+        } finally {
+            scope.cancel()
+        }
+    }
 
     @Test
     fun finish_before_load_keeps_old_and_new_runs_after_restart() = runBlocking {

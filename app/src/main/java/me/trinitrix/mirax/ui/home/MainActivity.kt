@@ -4,12 +4,15 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
 import android.util.Size
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.widget.EditText
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
@@ -58,6 +61,18 @@ class MainActivity : AppCompatActivity() {
     internal fun isCurrentInstance(): Boolean = instance === this
     internal fun superDispatchTouchEvent(ev: MotionEvent): Boolean = super.dispatchTouchEvent(ev)
 
+    /**
+     * @param event Hardware key input for the active window.
+     * @return True when Escape dismisses the drawer, otherwise the normal dispatch result.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && navigation.drawerOpen && standby.mediaEditor == null) {
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) navigation.closeDrawer()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (standby.mediaEditor == null && navigation.onDrawerSwipe(ev)) {
             return true
@@ -75,7 +90,7 @@ class MainActivity : AppCompatActivity() {
      * Persist and clear focus only — do not render / rebuild the drawer here.
      * A synchronous rebuild on ACTION_DOWN destroys the view under the finger
      * (Menu, drawer rows), so the click never lands and navigation sticks on
-     * General. The click target's own handler will render afterwards.
+     * Broadcast. The click target's own handler will render afterwards.
      * @param ev Original touch event.
      * @return Whether dispatch can continue without a failed editing handoff.
      */
@@ -105,7 +120,6 @@ class MainActivity : AppCompatActivity() {
         binding.menuButton.setOnClickListener { navigation.openDrawer() }
         navigation.onStartBack()
         navigation.onEndBack()
-        binding.drawerClose.setOnClickListener { navigation.closeDrawer() }
         binding.drawerScrim.setOnClickListener { navigation.closeDrawer() }
         onBackPressedDispatcher.addCallback(
             this,
@@ -122,6 +136,11 @@ class MainActivity : AppCompatActivity() {
         justCreated = true
         maybeRequestShizuku(session.snapshot())
         navigation.render(session.snapshot())
+        lifecycleScope.launch {
+            session.historyLoadState.collect {
+                if (activityStarted && (page == Page.HISTORY || page == Page.HISTORY_LOG || drawerOpen)) renderFromHost()
+            }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -191,8 +210,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString(STATE_PAGE, navigation.navState.current.name)
-        outState.putString(STATE_HOME, navigation.navState.homeOrigin.name)
+        navigation.saveState(outState)
     }
 
     private fun renderFromHost() {
@@ -285,7 +303,6 @@ class MainActivity : AppCompatActivity() {
         internal const val LEAVE_APP_CONFIRM_MS = 2_000L
         internal const val CLOCK_SKEW_MS = 50L
         internal const val MIN_CLOCK_DELAY_MS = 1_000L
-        internal const val WIDE_BREAKPOINT_DP = 600
         internal const val STATE_PAGE = "dashboard_page"
         internal const val STATE_HOME = "dashboard_home"
         internal const val PERMISSION_GUIDE_URL =
