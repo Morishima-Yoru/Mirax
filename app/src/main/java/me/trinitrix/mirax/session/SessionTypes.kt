@@ -266,6 +266,9 @@ data class ConnectionRunFact(
     val value: String,
 )
 
+/** Whether the current list includes the persisted history, even when it is empty. */
+enum class HistoryLoadState { LOADING, LOADED, FAILED }
+
 /**
  * One finished connection attempt: outcome, time, source, the settings in
  * force when it started, and the English diagnostic log.
@@ -319,7 +322,7 @@ data class OverlayPermissionReport(
  *     pictureScale: How the picture sits on the panel (等比 / 鋪滿 / 拉伸 / 原寸).
  *     customModes: Ordered custom resolutions. First is preferred when auto wm size is off.
  *     autoAddWmSizeOnConnect: When true, the connection offer prefers the current wm size.
- *     touchEnabled: When true, M3 advertises HIDC. When false, the picture is display-only.
+ *     touchEnabled: Allows live pointer forwarding when the source permits it. M3 advertises HIDC either way.
  *     showDebugMessages: When true, the connecting dashboard shows the live handshake
  *         log. Recording into the connection run is unchanged either way.
  *     cameraCutoutAffectsLayout: When true, dashboard padding also clears the display
@@ -364,6 +367,13 @@ sealed interface SessionEffect {
      * Host must not open the authorization dialog for this effect.
      */
     data object ShowShizukuNotOpenToast : SessionEffect
+
+    /**
+     * Open the Shizuku authorization dialog after an explicit user broadcast
+     * action found Shizuku offerable (service running, unauthorized).
+     * The host calls the platform permission request exactly once per emission.
+     */
+    data object RequestShizukuPermission : SessionEffect
 
     /**
      * Advertise arm failed: privileged owner did not reach listening.
@@ -538,6 +548,10 @@ data class SessionSnapshot(
     val preventGestureExit: Boolean = false,
     /** Opt-in Microsoft 3:2 rows, separate from the CEA/VESA/HH catalog. */
     val microsoftModes: List<StandardModeRow> = emptyList(),
+    /** Checked standard modes temporarily hidden by the current bitrate limit. */
+    val hiddenCheckedModeCount: Int = 0,
+    /** Whether an empty list can invalidate a restored selection. */
+    val historyLoadState: HistoryLoadState = HistoryLoadState.LOADED,
 )
 
 /**
@@ -572,10 +586,12 @@ sealed interface SessionAction {
     /**
      * Quick Settings tile click after the host refreshed [PrivilegeReport].
      *
-     * With a WFD owner, toggles advertising. With no owner (gray tile), emits
-     * [SessionEffect.ShowShizukuNotOpenToast] and does not request authorization.
-     * A gray-tile probe that finds Shizuku ready is handled by the host via
-     * [SetAdvertising] `(true)` after the privilege report, not by this action alone.
+     * With a WFD owner, toggles advertising. With no owner (gray tile) and
+     * Shizuku offerable, emits [SessionEffect.RequestShizukuPermission];
+     * otherwise emits [SessionEffect.ShowShizukuNotOpenToast] without
+     * requesting authorization. A gray-tile probe that finds Shizuku ready
+     * is handled by the host via [SetAdvertising] `(true)` after the
+     * privilege report, not by this action alone.
      */
     data object TileTap : SessionAction
 

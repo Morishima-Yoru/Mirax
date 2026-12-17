@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import java.io.Closeable
 import java.io.FileDescriptor
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -69,7 +70,7 @@ object P2pNetworkBinder {
         }
     }
 
-    private fun extractFd(target: Any): FileDescriptor? {
+    private fun extractFd(target: Closeable): FileDescriptor? {
         try {
             val m = target.javaClass.getMethod("getFileDescriptor$")
             m.isAccessible = true
@@ -99,7 +100,14 @@ object P2pNetworkBinder {
         return null
     }
 
-    fun bind(context: Context?, socket: Any): Boolean {
+    /** Shared route for TCP and UDP sockets. */
+    @Volatile
+    internal var socketBinder: (Context?, Closeable) -> Boolean = ::bindP2p
+
+    /** Binds [socket] through the current route; returns whether binding succeeded. */
+    fun bind(context: Context?, socket: Closeable): Boolean = socketBinder(context, socket)
+
+    private fun bindP2p(context: Context?, socket: Closeable): Boolean {
         val local = localP2pAddress()
         if (local != null && socket is Socket && !socket.isBound) {
             try {

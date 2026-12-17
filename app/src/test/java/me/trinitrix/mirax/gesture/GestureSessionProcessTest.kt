@@ -7,12 +7,12 @@ import org.junit.Test
 class GestureSessionProcessTest {
     @Test
     fun onlyExactFullyQualifiedBrokerProcessSkipsDefaultInitialization() {
-        assertThat(GestureSessionProcess.isBrokerProcess("me.trinitrix.mirax:gesture_slot_a")).isTrue()
-        assertThat(GestureSessionProcess.isBrokerProcess("me.trinitrix.mirax:gesture_slot_b")).isTrue()
+        assertThat(PictureGestureProtection.isBrokerProcess("me.trinitrix.mirax:gesture_slot_a")).isTrue()
+        assertThat(PictureGestureProtection.isBrokerProcess("me.trinitrix.mirax:gesture_slot_b")).isTrue()
         listOf(null, "me.trinitrix.mirax", "me.trinitrix.mirax:wfd", ":gesture_slot_a",
             "other.app:gesture_slot_a", "me.trinitrix.mirax:gesture_slot_a_extra",
             "me.trinitrix.mirax:gesture_session").forEach { name ->
-            assertThat(GestureSessionProcess.isBrokerProcess(name)).isFalse()
+            assertThat(PictureGestureProtection.isBrokerProcess(name)).isFalse()
         }
     }
 

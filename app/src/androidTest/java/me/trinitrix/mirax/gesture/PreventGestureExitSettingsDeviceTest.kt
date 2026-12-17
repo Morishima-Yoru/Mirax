@@ -11,6 +11,8 @@ import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.common.truth.Truth.assertThat
 import java.util.concurrent.atomic.AtomicReference
@@ -24,14 +26,16 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import me.trinitrix.mirax.MainActivity
+import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.MiraxApp
-import me.trinitrix.mirax.PictureActivity
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.awaitActivityAction
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.session.ScreenPhase
+import me.trinitrix.mirax.session.StandbyDestination
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -123,7 +127,7 @@ class PreventGestureExitSettingsDeviceTest {
      * InputManager, shell commands, hidden privileges, or input injection are used.
      */
     @Test
-    fun advancedPreventGestureExitPreferencePersistsAndSeparatesRequestedState() {
+    fun controlPreventGestureExitPreferencePersistsAndSeparatesRequestedState() {
         check(Looper.myLooper() !== Looper.getMainLooper()) { "Test must run off H MAIN" }
         val initialUid = Process.myUid()
         check(initialUid >= 10_000) { "Process must run under ordinary App UID >= 10000, was $initialUid" }
@@ -181,7 +185,7 @@ class PreventGestureExitSettingsDeviceTest {
             assertThat(offSnapshot.preventGestureExit).isFalse()
             assertThat(offSnapshot.touchEnabled).isEqualTo(originalTouch)
 
-            // Pin LEGACY standby so MainActivity renders non-animated chrome with menuButton.
+            // Pin LEGACY before launch; entry still waits for its visible menuButton.
             val app = context.applicationContext as MiraxApp
             val capturedTheme = runBlocking { app.standbyThemeSettings.current() }
             originalStandbyTheme = capturedTheme
@@ -210,26 +214,15 @@ class PreventGestureExitSettingsDeviceTest {
                 owned
             }
 
-            val notProjecting = context.getString(R.string.status_prevent_gesture_exit_not_projecting)
-            val activeStatus = context.getString(R.string.status_prevent_gesture_exit_active)
-            val exitHelp = context.getString(R.string.prevent_gesture_exit_hint)
-
-            bounded(scope, workDeadline, "navigate to Advanced and verify initial off state") {
-                onWorkingActivity(scenario) { activity ->
-                    navigateToAdvanced(activity, ::checkWorkAdmission)
+            bounded(scope, workDeadline, "navigate to Control and verify initial off state") {
+                withControl(scenario, workDeadline, ::checkWorkAdmission) { activity ->
                     val switch = checkNotNull(activity.window.decorView.findViewWithTag<MaterialSwitch>(TAG_PREVENT_GESTURE_EXIT)) {
                         "prevent-gesture-exit switch view missing"
                     }
-                    val statusView = checkNotNull(activity.window.decorView.findViewWithTag<TextView>(TAG_PREVENT_GESTURE_EXIT_STATUS)) {
-                        "prevent-gesture-exit-status TextView missing"
-                    }
                     check(switch.isShown) { "prevent-gesture-exit switch is not shown" }
-                    check(statusView.isShown) { "prevent-gesture-exit-status TextView is not shown" }
                     assertThat(switch.isChecked).isFalse()
-                    assertThat(switch.text.toString()).isEqualTo(activity.getString(R.string.prevent_gesture_exit))
-                    val statusText = statusView.text.toString()
-                    assertThat(statusText).isEqualTo(exitHelp)
-                    assertThat(statusText.startsWith(activeStatus)).isFalse()
+                    assertThat(switch.contentDescription.toString()).isEqualTo(activity.getString(R.string.prevent_gesture_exit))
+                    assertThat(visibleGestureStatus(activity)).isEmpty()
                 }
             }
 
@@ -246,18 +239,11 @@ class PreventGestureExitSettingsDeviceTest {
                     val currentSwitch = checkNotNull(activity.window.decorView.findViewWithTag<MaterialSwitch>(TAG_PREVENT_GESTURE_EXIT)) {
                         "prevent-gesture-exit switch view missing after toggle on"
                     }
-                    val currentStatus = checkNotNull(activity.window.decorView.findViewWithTag<TextView>(TAG_PREVENT_GESTURE_EXIT_STATUS)) {
-                        "prevent-gesture-exit-status TextView missing after toggle on"
-                    }
                     check(currentSwitch.isShown) { "prevent-gesture-exit switch is not shown after toggle on" }
-                    check(currentStatus.isShown) { "prevent-gesture-exit-status TextView is not shown after toggle on" }
                     assertThat(currentSwitch.isChecked).isTrue()
-
-                    val statusText = currentStatus.text.toString()
-                    assertThat(statusText.startsWith(notProjecting)).isTrue()
-                    assertThat(statusText.substringBefore("\n\n")).isEqualTo(notProjecting)
-                    assertThat(statusText.substringBefore("\n\n")).doesNotContain(activeStatus)
-                    assertThat(statusText).contains(exitHelp)
+                    assertThat(visibleGestureStatus(activity)).isEmpty()
+                    val help = checkNotNull(activity.window.decorView.findViewWithTag<View>("gesture-help"))
+                    check(help.isShown && help.isClickable) { "Prevent Gesture Exit help must remain available" }
                 }
             }
 
@@ -279,23 +265,14 @@ class PreventGestureExitSettingsDeviceTest {
                 scenario.recreate()
             }
 
-            bounded(scope, workDeadline, "navigate to Advanced and verify persisted on then toggle off") {
-                onWorkingActivity(scenario) { activity ->
-                    navigateToAdvanced(activity, ::checkWorkAdmission)
+            bounded(scope, workDeadline, "navigate to Control and verify persisted on then toggle off") {
+                withControl(scenario, workDeadline, ::checkWorkAdmission) { activity ->
                     val currentSwitch = checkNotNull(activity.window.decorView.findViewWithTag<MaterialSwitch>(TAG_PREVENT_GESTURE_EXIT)) {
                         "prevent-gesture-exit switch view missing after recreate"
                     }
-                    val currentStatus = checkNotNull(activity.window.decorView.findViewWithTag<TextView>(TAG_PREVENT_GESTURE_EXIT_STATUS)) {
-                        "prevent-gesture-exit-status TextView missing after recreate"
-                    }
                     check(currentSwitch.isShown) { "prevent-gesture-exit switch is not shown after recreate" }
-                    check(currentStatus.isShown) { "prevent-gesture-exit-status TextView is not shown after recreate" }
                     assertThat(currentSwitch.isChecked).isTrue()
-                    val statusText = currentStatus.text.toString()
-                    assertThat(statusText.startsWith(notProjecting)).isTrue()
-                    assertThat(statusText.substringBefore("\n\n")).isEqualTo(notProjecting)
-                    assertThat(statusText.substringBefore("\n\n")).doesNotContain(activeStatus)
-                    assertThat(statusText).contains(exitHelp)
+                    assertThat(visibleGestureStatus(activity)).isEmpty()
 
                     checkWorkAdmission("Toggle Prevent Gesture Exit off")
                     currentSwitch.performClick()
@@ -303,15 +280,9 @@ class PreventGestureExitSettingsDeviceTest {
                     val switchAfterOff = checkNotNull(activity.window.decorView.findViewWithTag<MaterialSwitch>(TAG_PREVENT_GESTURE_EXIT)) {
                         "prevent-gesture-exit switch view missing after toggle off"
                     }
-                    val statusAfterOff = checkNotNull(activity.window.decorView.findViewWithTag<TextView>(TAG_PREVENT_GESTURE_EXIT_STATUS)) {
-                        "prevent-gesture-exit-status TextView missing after toggle off"
-                    }
                     check(switchAfterOff.isShown) { "prevent-gesture-exit switch is not shown after toggle off" }
-                    check(statusAfterOff.isShown) { "prevent-gesture-exit-status TextView is not shown after toggle off" }
                     assertThat(switchAfterOff.isChecked).isFalse()
-                    val offStatusText = statusAfterOff.text.toString()
-                    assertThat(offStatusText).isEqualTo(exitHelp)
-                    assertThat(offStatusText.startsWith(activeStatus)).isFalse()
+                    assertThat(visibleGestureStatus(activity)).isEmpty()
                 }
             }
 
@@ -432,30 +403,79 @@ class PreventGestureExitSettingsDeviceTest {
         }
     }
 
-    private fun navigateToAdvanced(activity: MainActivity, checkWorkAdmission: (String) -> Unit) {
-        val currentSwitch = activity.window.decorView.findViewWithTag<MaterialSwitch>(TAG_PREVENT_GESTURE_EXIT)
-        if (currentSwitch != null && currentSwitch.isShown) {
-            return
-        }
-        check(PictureActivity.current() == null) { "PictureActivity must not be present during navigation" }
+    /** @param activity Control page host. @return Status text, or empty when absent or hidden. */
+    private fun visibleGestureStatus(activity: MainActivity): String =
+        activity.window.decorView.findViewWithTag<TextView>(TAG_PREVENT_GESTURE_EXIT_STATUS)
+            ?.takeIf { it.isShown }?.text?.toString().orEmpty()
 
-        val menuButton = checkNotNull(activity.findViewById<View>(R.id.menuButton)) {
-            "menuButton not found in MainActivity layout"
+    /** Poll off MAIN while keeping foreground readiness, entry, and assertions in the same callback. */
+    private fun withControl(
+        scenario: ActivityScenario<MainActivity>,
+        workDeadline: Long,
+        checkWorkAdmission: (String) -> Unit,
+        action: (MainActivity) -> Unit,
+    ) {
+        val pollEnd = minOf(workDeadline, SystemClock.elapsedRealtime() + 5_000L)
+        var last = "no Main callback"
+        while (true) {
+            val remaining = pollEnd - SystemClock.elapsedRealtime()
+            check(remaining > 0L) { "Control entry timed out: $last" }
+            checkWorkAdmission("Poll Control entry")
+            var ready = false
+            awaitActivityAction(scenario, remaining) { activity ->
+                checkWorkAdmission("Settings activity callback")
+                val stage = ActivityLifecycleMonitorRegistry.getInstance().getLifecycleStageOf(activity)
+                val current = activity.isCurrentInstance()
+                val focused = activity.hasWindowFocus()
+                val finishing = activity.isFinishing
+                val theme = activity.standbyTheme
+                val page = activity.page
+                val menuButton = activity.findViewById<View>(R.id.menuButton)
+                val menu = when {
+                    menuButton == null -> "missing"
+                    menuButton.isShown -> "shown"
+                    else -> "not-shown"
+                }
+                val switchShown = activity.window.decorView
+                    .findViewWithTag<MaterialSwitch>(TAG_PREVENT_GESTURE_EXIT)?.isShown == true
+                last = "stage=$stage current=$current focus=$focused finishing=$finishing " +
+                    "theme=$theme page=$page menu=$menu switchShown=$switchShown"
+                if (stage != Stage.RESUMED || !current || !focused || finishing) return@awaitActivityAction
+                if (page == StandbyDestination.CONTROL) {
+                    if (!switchShown) return@awaitActivityAction
+                } else {
+                    if (theme != StandbyThemeId.LEGACY || menuButton == null || !menuButton.isShown) {
+                        return@awaitActivityAction
+                    }
+                    navigateFromLegacyMenu(activity, menuButton, checkWorkAdmission)
+                }
+                action(activity)
+                ready = true
+            }
+            if (ready) return
+            SystemClock.sleep(50L)
         }
-        check(menuButton.isShown) { "menuButton is not shown" }
+    }
+
+    private fun navigateFromLegacyMenu(
+        activity: MainActivity,
+        menuButton: View,
+        checkWorkAdmission: (String) -> Unit,
+    ) {
+        check(PictureActivity.current() == null) { "PictureActivity must not be present during navigation" }
         checkWorkAdmission("Open settings drawer")
         check(menuButton.performClick()) { "menuButton click refused" }
 
-        val label = activity.getString(R.string.nav_advanced)
+        val label = activity.getString(R.string.nav_control)
         val matches = ArrayList<View>()
         activity.window.decorView.findViewsWithText(matches, label, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
-        val advancedCard = checkNotNull(matches.firstOrNull {
+        val controlCard = checkNotNull(matches.firstOrNull {
             it.contentDescription?.toString() == label && it.isClickable && it.isShown
         }) {
-            "Clickable and shown nav_advanced menu card not found"
+            "Clickable and shown nav_control menu card not found"
         }
-        checkWorkAdmission("Open Advanced settings")
-        check(advancedCard.performClick()) { "nav_advanced click refused" }
+        checkWorkAdmission("Open Control settings")
+        check(controlCard.performClick()) { "nav_control click refused" }
     }
 
     /** Queue one MAIN operation. Removing it cannot stop an action already running. */

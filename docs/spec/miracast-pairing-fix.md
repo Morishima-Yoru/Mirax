@@ -147,8 +147,8 @@ Make Mirax compliant with Wi-Fi Display specification for trust pairing by:
 - API 34+ (Android 14): Enhanced WPS callbacks
 
 ### Key Files to Modify
-1. `helper/src/me/trinitrix/mirax/wfd/PrimarySinkBeacon.java` - Core pairing logic
-2. `helper/src/me/trinitrix/mirax/wfd/SavedP2pGroups.java` - Add utility methods
+1. `wfd-helper/src/main/java/me/trinitrix/mirax/wfd/PrimarySinkBeacon.java` - Core pairing logic
+2. `wfd-helper/src/main/java/me/trinitrix/mirax/wfd/SavedP2pGroups.java` - Add utility methods
 3. `app/src/main/java/me/trinitrix/mirax/wfd/WfdOwnerBridge.kt` - Expose pairing APIs
 4. `app/src/main/java/me/trinitrix/mirax/SessionHost.kt` - User-facing pairing controls
 

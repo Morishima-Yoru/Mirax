@@ -1,6 +1,8 @@
 package me.trinitrix.mirax.session
 
 import com.google.common.truth.Truth.assertThat
+import me.trinitrix.mirax.data.history.TestConnectionHistory
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -15,6 +17,11 @@ import org.junit.Test
  * second seam. Placement rectangles are covered by [PicturePlacementTest].
  */
 class MiraxSessionTest {
+    @Before
+    fun resetProcessShizukuFlag() {
+        MiraxSession.shizukuAskedThisProcess = false
+    }
+
     /** Privileged owner ready and listen confirmed — UI may say Broadcasting. */
     private fun sessionWithBroadcast(
         settings: SessionSettings = SessionSettings(advertisingEnabled = true),
@@ -60,46 +67,80 @@ class MiraxSessionTest {
     }
 
     @Test
-    fun openApp_shizukuRunningUnauthorized_requestsPermissionOnce() {
+    fun openApp_neverRequestsShizukuPermission() {
         val session = freshSession()
         session.report(
             PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
         )
         session.handle(SessionAction.OpenApp)
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+    }
+
+    @Test
+    fun tileTap_withoutOwner_requestsPermissionOnceWhenOfferable() {
+        val session = freshSession()
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        session.handle(SessionAction.TileTap)
         assertThat(session.snapshot().shouldRequestShizukuPermission).isTrue()
+        assertThat(session.snapshot().effects).doesNotContain(SessionEffect.ShowShizukuNotOpenToast)
 
         session.handle(SessionAction.Retry)
         assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
-
-        session.handle(SessionAction.AutoWait)
-        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
     }
 
     @Test
-    fun openApp_shizukuNotRunning_doesNotRequestPermission() {
+    fun setAdvertising_withoutOwner_requestsPermissionOnceWhenOfferable() {
         val session = freshSession()
-        session.report(PrivilegeReport())
-        session.handle(SessionAction.OpenApp)
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        session.handle(SessionAction.SetAdvertising(true))
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isTrue()
+        assertThat(session.snapshot().advertisingEnabled).isFalse()
+    }
+
+    @Test
+    fun broadcastAction_withHelperOwner_neverRequestsPermission() {
+        val session = freshSession()
+        session.report(PrivilegeReport(helperRunning = true))
+        session.handle(SessionAction.TileTap)
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+        session.handle(SessionAction.SetAdvertising(true))
         assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
     }
 
     @Test
-    fun newStay_canRequestPermissionAgain() {
+    fun setAdvertisingOff_offerableProbe_neverRequestsPermission() {
+        val session = freshSession()
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        session.handle(SessionAction.SetAdvertising(false))
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+        assertThat(session.snapshot().effects).doesNotContain(SessionEffect.RequestShizukuPermission)
+    }
+
+    @Test
+    fun newStay_doesNotReaskShizukuWithinProcess() {
         val first = freshSession()
         first.report(
             PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
         )
-        first.handle(SessionAction.OpenApp)
+        first.handle(SessionAction.TileTap)
         assertThat(first.snapshot().shouldRequestShizukuPermission).isTrue()
         first.handle(SessionAction.Retry)
         assertThat(first.snapshot().shouldRequestShizukuPermission).isFalse()
 
+        // Same process, new session: the dialog already fired once, so later
+        // user broadcast actions skip instead of re-popping.
         val second = freshSession()
         second.report(
             PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
         )
-        second.handle(SessionAction.OpenApp)
-        assertThat(second.snapshot().shouldRequestShizukuPermission).isTrue()
+        second.handle(SessionAction.TileTap)
+        assertThat(second.snapshot().shouldRequestShizukuPermission).isFalse()
     }
 
     @Test
@@ -291,22 +332,21 @@ class MiraxSessionTest {
         assertThat(dashboard.homeOrigin).isEqualTo(StandbyDestination.DASHBOARD)
         assertThat(dashboard.parent()).isNull()
 
-        // From Dashboard: sections return to Dashboard
-        val dashHistory = dashboard.navigateTo(StandbyDestination.HISTORY)
-        assertThat(dashHistory.parent()).isEqualTo(StandbyDestination.DASHBOARD)
-        assertThat(dashHistory.stepUp()?.current).isEqualTo(StandbyDestination.DASHBOARD)
-
-        val dashAbout = dashboard.navigateTo(StandbyDestination.ABOUT)
-        assertThat(dashAbout.parent()).isEqualTo(StandbyDestination.DASHBOARD)
-        assertThat(dashAbout.stepUp()?.current).isEqualTo(StandbyDestination.DASHBOARD)
+        // History and About are standalone, including when opened from the legacy home.
+        for (page in listOf(StandbyDestination.HISTORY, StandbyDestination.ABOUT)) {
+            val standalone = dashboard.navigateTo(page)
+            assertThat(standalone.parent()).isEqualTo(StandbyDestination.STANDBY)
+            assertThat(standalone.stepUp()).isEqualTo(start)
+        }
 
         // From Standby: sections return to Standby
         val standby = dashboard.openHome(StandbyDestination.STANDBY)
         for (section in listOf(
             StandbyDestination.HISTORY,
-            StandbyDestination.GENERAL,
+            StandbyDestination.BROADCAST,
             StandbyDestination.PICTURE,
-            StandbyDestination.ADVANCED,
+            StandbyDestination.CONTROL,
+            StandbyDestination.APP,
             StandbyDestination.ABOUT,
         )) {
             val state = standby.navigateTo(section)
@@ -314,15 +354,17 @@ class MiraxSessionTest {
             assertThat(state.stepUp()?.current).isEqualTo(StandbyDestination.STANDBY)
         }
 
-        // Subpages: Language -> General -> Standby
-        val lang = standby.navigateTo(StandbyDestination.LANGUAGE)
-        assertThat(lang.parent()).isEqualTo(StandbyDestination.GENERAL)
-        val general = lang.stepUp()
-        assertThat(general?.current).isEqualTo(StandbyDestination.GENERAL)
-        assertThat(general?.stepUp()?.current).isEqualTo(StandbyDestination.STANDBY)
+        // Subpages: Language/Appearance -> App -> Standby
+        for (sub in listOf(StandbyDestination.LANGUAGE, StandbyDestination.APPEARANCE)) {
+            val child = standby.navigateTo(sub)
+            assertThat(child.parent()).isEqualTo(StandbyDestination.APP)
+            val app = child.stepUp()
+            assertThat(app?.current).isEqualTo(StandbyDestination.APP)
+            assertThat(app?.stepUp()).isEqualTo(standby)
+        }
 
-        // Subpages: Custom/Modes/Scale -> Picture -> Standby
-        for (sub in listOf(StandbyDestination.CUSTOM, StandbyDestination.MODES, StandbyDestination.SCALE)) {
+        // Subpages: Custom/Modes -> Picture -> Standby
+        for (sub in listOf(StandbyDestination.CUSTOM, StandbyDestination.MODES)) {
             val subState = standby.navigateTo(sub)
             assertThat(subState.parent()).isEqualTo(StandbyDestination.PICTURE)
             val picState = subState.stepUp()
@@ -575,11 +617,23 @@ class MiraxSessionTest {
     }
 
     @Test
-    fun tileTap_withoutOwner_showsShizukuNotOpen_keepsSwitchOff_doesNotRequestPermission() {
+    fun tileTap_withoutOwner_offerable_requestsPermissionInsteadOfToast() {
         val session = freshSession()
         session.report(
             PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
         )
+        session.handle(SessionAction.TileTap)
+        val snap = session.snapshot()
+        assertThat(snap.advertisingEnabled).isFalse()
+        assertThat(snap.phase).isEqualTo(ScreenPhase.FROZEN)
+        assertThat(snap.shouldRequestShizukuPermission).isTrue()
+        assertThat(snap.effects).doesNotContain(SessionEffect.ShowShizukuNotOpenToast)
+    }
+
+    @Test
+    fun tileTap_withoutOwner_unofferable_showsToastWithoutRequest() {
+        val session = freshSession()
+        session.report(PrivilegeReport())
         session.handle(SessionAction.TileTap)
         val snap = session.snapshot()
         assertThat(snap.advertisingEnabled).isFalse()
@@ -1327,6 +1381,26 @@ class MiraxSessionTest {
         assertThat(session.snapshot().standardModes).isEmpty()
         assertThat(session.snapshot().nextAdvertisementModes)
             .containsExactly(VideoMode(1920, 1080, 60))
+    }
+
+    /** Batch edits to visible rates must not remove a filtered preference. */
+    @Test
+    fun bitrateFilter_reportsHiddenChecks_andRestoresThemAfterReloadAndBatchEdit() {
+        val fast = VideoMode(1920, 1080, 60)
+        val slow = VideoMode(1920, 1080, 30)
+        val session = MiraxSession(SessionSettings(checkedStandardModes = setOf(fast, slow)), TestConnectionHistory())
+        session.handle(SessionAction.SetMaxVideoBitrateBps(16_000_000L))
+        val filtered = session.snapshot()
+        assertThat(filtered.hiddenCheckedModeCount).isEqualTo(1)
+        assertThat(filtered.standardModes.filter { it.checked }.map { it.mode }).containsExactly(slow)
+        session.handle(SessionAction.SetStandardModesChecked(listOf(slow), checked = false))
+
+        val restored = MiraxSession(session.exportSettings(), TestConnectionHistory())
+        assertThat(restored.snapshot().hiddenCheckedModeCount).isEqualTo(1)
+        restored.handle(SessionAction.SetMaxVideoBitrateBps(StandardVideoModes.BITRATE_CAP_BPS))
+        val visible = restored.snapshot()
+        assertThat(visible.hiddenCheckedModeCount).isEqualTo(0)
+        assertThat(visible.standardModes.filter { it.checked }.map { it.mode }).containsExactly(fast)
     }
 
     @Test

@@ -41,7 +41,7 @@ _Avoid_: 暫停, 追溯
 _Avoid_: 只顯示
 
 **觸控開關**:
-使用者是否允許把一般觸控送往 Windows 的持久偏好；可在投放控制面板的二級選單中調整，不等同本次連線的 UIBC 通道是否可用。
+使用者是否允許手機把手指與觸控筆輸入送往 Windows 的持久偏好，可在投放中切換。接收端宣告支援輸入，不代表手機開關已開啟，也不取代 Windows 的輸入許可。
 _Avoid_: UIBC 通道狀態, 可觸控
 
 **防止手勢退出**:
@@ -55,8 +55,8 @@ _Avoid_: 鎖定手勢, 系統鎖定, Kiosk模式
 _Avoid_: 斷線, 黑屏, 可觸控
 
 **觸控筆**:
-裝置的筆。與一般觸控是兩種輸入。
-_Avoid_: S Pen, stylus
+與手指分開識別的筆輸入。專案中文一律稱「觸控筆」，英文敘述用 stylus；平台與協定識別碼保留原名。
+_Avoid_: 品牌筆名
 
 **背景取景**:
 自訂待機背景媒體（圖片、影片或 GIF）在面板上呈現的可見區域、位置平移與放大倍率。僅決定背景媒體當下顯示的視窗範圍，不同於影片時間軸的起訖剪輯（Trimming），亦不屬於投放畫面的縮放。
@@ -103,7 +103,7 @@ _Avoid_: 畫布, 顯示層, ViewportContainer
 _Avoid_: Session實例, 永久連線
 
 **活動連線階段**:
-活動連線內部的生命週期階段。四種：無、協商中、供給凍結、播放中、已結束。
+活動連線內部的生命週期階段。五種：無、協商中、供給凍結、播放中、已結束。
 _Avoid_: SessionPhase, 階段狀態
 英文代碼術語：`ConnectionPhase { NONE, NEGOTIATING, OFFER_FROZEN, PLAYING, ENDED }`
 
@@ -113,29 +113,45 @@ _Avoid_: AdvertisingState, 廣告狀態
 英文代碼術語：`AdvertisingPhase { IDLE, ADVERTISING, BEACON_LISTENING, DENIED }`
 
 **連線歷程**:
-一次完整連線嘗試的固定快照紀錄，包含來源主機、連線起訖時間、成功與否、協商參數與診斷日誌，最多保留 500 筆，持久化儲存（DataStore），重啟不遺失。進階設定提供一鍵清除。
+一次完整連線嘗試的固定快照紀錄，包含來源主機、連線起訖時間、成功與否、協商參數與診斷日誌，最多保留 500 筆，持久化儲存（DataStore），重啟不遺失。內部支援 `ClearConnectionHistory`，目前進階設定沒有清除入口。
 _Avoid_: 歷史記錄, LogBuffer
 
 ## E2E 測試與驗證
 
 **端到端測試 (E2E Test)**:
-從電腦（Windows 投射端）透過 `click-fold.ps1` 自動化發起 Miracast 投射，在手機端（Mirax 接收端）經 Wi-Fi Direct 連線、RTSP 協商、H.264 解碼串流至 `PictureActivity` 前景顯示，並驗證即時除錯疊層（Debug Overlay）完整呈現的自動化閉環檢驗流程。
+Mirax 的自動化測試分兩層：Tier 1 以可控制的合成來源驗證接收端，Tier 2 以真實 Windows 11 來源驗證跨裝置投放。某一層通過，不能推定另一層通過。
 _Avoid_: 單元測試, 局部測試
 
 **UI 階層傾印 (UiAutomator Dump)**:
 透過 `adb shell "uiautomator dump /sdcard/dump.xml"` 取得手機當前畫面節點樹 XML，作為視圖節點（如 `DebugOverlayView`）是否存在與可見的客觀真實依據（Ground Truth）。
 _Avoid_: 純日誌推定, 盲測
 
-**投射自動化腳本 (click-fold.ps1)**:
-位於 `scripts/click-fold.ps1` 的 PowerShell 測試腳本。自動呼叫 Windows 控制中心（Win+K 快速設定），利用 OCR 識別掃描到的裝置名稱正則（`-DeviceMatch`）並點選連線，並留存前後螢幕擷圖。
-_Avoid_: 手動投射, 人工點擊
+**合成投射源 (Tier 1 Synthetic Miracast Source)**:
+提供可重現的協商與串流輸入，驗證 Android 端的工作階段、解碼與投射畫面；不驗證真實 Windows 或 Wi-Fi Direct 互通。
+_Avoid_: 真實 Win+K 投射, 桌面點擊自動化
+
+**真實來源端到端測試 (Tier 2)**:
+由測試設施從真實 Windows 11 來源裝置向指定的 Mirax 發起投放，核對 Miracast 協商與手機上實際呈現的延伸桌面圖樣，並保留可離線重判功能結果的原始觀測。
+_Avoid_: 合成來源, 人工操作清單
+
+**投放觸控測試**:
+由 ADB 在接收端模擬手指或觸控筆輸入。真實來源案例分別核對 Windows 收到的原生事件，以及手機上與該事件對應的圖樣回應。
+_Avoid_: 直接在 Windows 端產生受測輸入
+
+**接收端除錯配置 (Debug Test Configuration)**:
+僅供測試設施設定接收端前置條件，release 不開放。#138 要求保留 Windows 端的紀錄，只讓接收端無法沿用指定來源的配對；目前尚無這項單一來源控制，不能以清除所有配對代替。設定前置條件不代表已驗證配對、重連或投放成功。
+_Avoid_: 使用者偏好, 清除 Windows 配對
+
+**PR 前 APK 試玩 (HITL)**:
+單元測試與自動端到端測試結束後、向 `main` 開 PR 前，從同一候選版本編出 APK 交由維護者按日常情境自由使用，找出既有案例沒涵蓋的使用問題。試玩不代跑或簽核自動測項。
+_Avoid_: Tier 2, 人工逐項驗收
 
 **除錯疊層 (Debug Overlay)**:
-位於 `PictureActivity` 右上角（邊界約 `[848,24][1256,776]`）的半透明疊層（`DebugOverlayView`）。由 500ms 週期性 Handler 定時觸發 `updateDebugOverlay()`，繪製串流數據（Decoder/Input/Output/Frames/Bitrate）與即時折線圖（FPS, Latency, Bandwidth）。
+位於 `PictureActivity` 右上角半透明疊層（`DebugOverlayView`），經由節點可見性與非空 bounds 驗證。由 500ms 週期性 Handler 定時觸發 `updateDebugOverlay()`，繪製串流數據（Decoder/Input/Output/Frames/Bitrate）與即時折線圖（FPS, Latency, Bandwidth）。
 _Avoid_: 浮動按鈕, 吐司訊息
 
-**多模態視覺檢驗 (OCR 檢驗)**:
-利用 `click-fold.ps1` 產生的螢幕擷圖與本機 OCR 引擎識別畫面上實際繪製出的文字（如 `DEBUG OVERLAY`, `STREAM INFO`, `1280X720@60`），確認像素層級的正確繪出。
+**視覺真值核對 (Visual Ground Truth)**:
+用 Android 裝置的螢幕擷圖與人工檢視或 OCR，核對實際繪出的除錯疊層及文字（如 `DEBUG OVERLAY`、`REAL-TIME PLOTS`）。日誌與 UI 節點不能證明畫面像素正確，不以單一裝置的固定座標做斷言。
 _Avoid_: 無視覺驗證
 
 
@@ -162,7 +178,7 @@ The original native dashboard view of Mirax, preserved and maintained alongside 
 _Avoid_: Deprecated home, web simple-view, abandoned dashboard
 
 **Receiver Unavailability**:
-Receiver session or Wi-Fi Direct service is unavailable due to no eligible privileged WFD owner per composeScreenPhase, missing permissions, or hardware denial (ScreenPhase.FROZEN); distinct from ordinary listen startup (ARMING) or active connection offer freeze (ConnectionPhase.OFFER_FROZEN). Broadcasting cannot start, but ambient Big Standby rendering remains active.
+When disconnected and no privileged WFD owner is available, the dashboard shows `ScreenPhase.FROZEN`. Broadcast cannot start, but Big Standby keeps rendering. A beacon failure (`AdvertisingPhase.DENIED`) with an eligible owner returns the idle dashboard to `READY`. Neither state means listen startup (`ARMING`) or a frozen connection offer (`ConnectionPhase.OFFER_FROZEN`).
 _Avoid_: Connection offer frozen, OFFER_FROZEN, frozen screen, frozen animation
 
 **Connection Offer Frozen**:

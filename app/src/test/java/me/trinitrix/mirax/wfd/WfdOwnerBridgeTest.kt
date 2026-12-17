@@ -8,7 +8,7 @@ import me.trinitrix.mirax.session.DeviceNameReport
 import me.trinitrix.mirax.session.MiraxSession
 import me.trinitrix.mirax.session.PrivilegeReport
 import me.trinitrix.mirax.session.SessionSettings
-import me.trinitrix.mirax.session.TestConnectionHistory
+import me.trinitrix.mirax.data.history.TestConnectionHistory
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.session.WfdAdvertiseCommand
 import me.trinitrix.mirax.session.WfdOwner

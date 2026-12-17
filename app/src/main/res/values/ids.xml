@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <item name="page_signature" type="id" />
-    <item name="page_exiting" type="id" />
-    <item name="mock_projection_debug" type="id" />
+    <item name="field_invalid" type="id" />
 </resources>

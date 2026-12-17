@@ -504,6 +504,55 @@ class UibcTouchChannelTest {
     }
 
     @Test
+    fun penTipUpEchoesLastReportedPositionWhenLiftingWithoutMoving() {
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
+        ServerSocket(0).use { listening ->
+            listening.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
+            listening.accept().use { socket ->
+                socket.soTimeout = 2_000
+                UibcTouchChannel.setPictureSize(320, 240)
+                val input = DataInputStream(socket.getInputStream())
+                readPacket(input)
+                repeat(UibcPackets.MAX_CONTACTS + 1) { readPacket(input) }
+                val down = UibcPenContact(180, 120, tip = true, inRange = true, pressure = 800)
+                val moved = UibcPenContact(186, 120, tip = true, inRange = true, pressure = 800)
+                UibcTouchChannel.submitPen(down)
+                assertTypeTwoPenReport(input, down)
+                UibcTouchChannel.submitPen(moved)
+                assertTypeTwoPenReport(input, moved)
+                // UP re-quantized one pixel below the MOVE sample (Fold 5 :307 signature).
+                UibcTouchChannel.submitPen(UibcPenContact(180, 120, tip = false, inRange = true, pressure = 0))
+                assertTypeTwoPenReport(input, moved.copy(tip = false, inRange = true, pressure = 0))
+            }
+        }
+    }
+
+    @Test
+    fun penOutOfRangeKeepsItsOwnCoordinates() {
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { runnable -> runnable.run() }
+        ServerSocket(0).use { listening ->
+            listening.soTimeout = 3_000
+            UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_SINGLE_TOUCH)
+            listening.accept().use { socket ->
+                socket.soTimeout = 2_000
+                UibcTouchChannel.setPictureSize(320, 240)
+                val input = DataInputStream(socket.getInputStream())
+                readPacket(input)
+                repeat(UibcPackets.MAX_CONTACTS + 1) { readPacket(input) }
+                val down = UibcPenContact(30, 40, tip = true, inRange = true, pressure = 500)
+                UibcTouchChannel.submitPen(down)
+                assertTypeTwoPenReport(input, down)
+                val outOfRange = UibcPenContact(0, 0, tip = false, inRange = false, pressure = 0)
+                UibcTouchChannel.submitPen(outOfRange)
+                assertTypeTwoPenReport(input, outOfRange)
+            }
+        }
+    }
+
+    @Test
     fun disablingActiveChannelLiftsTouchAndPenBeforeStoppingWrites() {
         previousRunner = UibcTouchChannel.writeRunner
         UibcTouchChannel.writeRunner = { runnable -> runnable.run() }

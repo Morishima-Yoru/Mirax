@@ -3,6 +3,8 @@ package me.trinitrix.mirax
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import com.google.common.truth.Truth.assertThat
+import me.trinitrix.mirax.broadcast.AutoStopDefaults
+import me.trinitrix.mirax.data.history.TestConnectionHistory
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.LanguagePreference
 import me.trinitrix.mirax.session.MiraxSession
@@ -10,7 +12,6 @@ import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionSettings
 import me.trinitrix.mirax.session.StandardVideoModes
-import me.trinitrix.mirax.session.TestConnectionHistory
 import me.trinitrix.mirax.session.VideoMode
 import org.junit.Before
 import org.junit.Test
@@ -90,6 +91,15 @@ class SessionPreferencesTest {
         val empty = SessionSettings()
 
         assertThat(empty).isEqualTo(defaults)
+    }
+
+    @Test
+    fun broadcastAutoStopMinutes_missingKey_fallsBackToBuildDefault() {
+        val preferences = BooleanPreferences()
+        val context = PreferenceContext(preferences)
+        assertThat(preferences.contains("broadcast_auto_stop_minutes")).isFalse()
+        assertThat(SessionPreferences.load(context).broadcastAutoStopMinutes)
+            .isEqualTo(AutoStopDefaults.DEFAULT_MINUTES)
     }
 
     @Test

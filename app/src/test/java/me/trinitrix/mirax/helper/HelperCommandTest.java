@@ -124,6 +124,7 @@ public class HelperCommandTest {
                 "show_projection", "SHOW_PROJECTION_EXTRA", " SHOW_PROJECTION",
                 "SHOW_PROJECTION ", "SHOW_PROJECTION\t",
                 "SHOW_PROJECTION me.trinitrix.mirax/.PictureActivity",
+                "SHOW_PROJECTION me.trinitrix.mirax/.ui.projection.PictureActivity",
                 "SHOW_PROJECTION\tother.package/.Activity",
                 "SHOW_PROJECTION --user 0", "SHOW_PROJECTION -f 0",
                 "SHOW_PROJECTION; id",
@@ -151,7 +152,7 @@ public class HelperCommandTest {
     public void projectionLaunchCommand_hasFixedTargetCurrentUserAndFlags() {
         assertArrayEquals(new String[] {
                 "/system/bin/am", "start", "--user", "current",
-                "-n", "me.trinitrix.mirax/.MainActivity", "-f", "0x30020000",
+                "-n", "me.trinitrix.mirax/.ui.home.MainActivity", "-f", "0x30020000",
         }, Helper.projectionLaunchCommand());
     }
 

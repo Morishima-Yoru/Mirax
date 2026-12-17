@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.session
 
 import android.util.Log
+import me.trinitrix.mirax.data.history.ConnectionHistory
 
 /**
  * Mirax product session facade: the single external test seam preserving
@@ -17,6 +18,9 @@ class MiraxSession(
     initialSettings: SessionSettings = SessionSettings(),
     private val connectionHistory: ConnectionHistory,
 ) {
+    /** Notifies the dashboard when an initial history read finishes without a session action. */
+    val historyLoadState = connectionHistory.loadState
+
     private val advertisingState = AdvertisingState(initialSettings.advertisingEnabled)
     private val caps = CapsAndProvisioning(
         initialPreferredMode = initialSettings.preferredMode,
@@ -60,8 +64,13 @@ class MiraxSession(
     private var pendingPermissionRequest: Boolean = false
     private var pendingEffects: List<SessionEffect> = emptyList()
 
-    private companion object {
+    internal companion object {
         private const val TAG = "MiraxSession"
+
+        // Ask Shizuku at most once per process from explicit user broadcast
+        // actions only; cold launch never asks. Later actions skip.
+        @Volatile
+        internal var shizukuAskedThisProcess: Boolean = false
 
         fun clampAutoStopMinutes(minutes: Int): Int = DisplayPreferences.clampAutoStopMinutes(minutes)
 
@@ -126,12 +135,6 @@ class MiraxSession(
         overlayGranted = report.granted
         overlayCanPrompt = report.canPrompt
         maybeEndHomeStayWithoutBall()
-    }
-
-    /** Enter a mock connected state with [mode] and a visible source [name]. */
-    fun enterMockConnected(mode: VideoMode = VideoMode(1920, 1080, 60), name: String = "Mock Device") {
-        activeConnection.enterMockConnected(mode)
-        sourceDeviceName = name
     }
 
     fun handle(action: SessionAction) {
@@ -353,6 +356,9 @@ class MiraxSession(
             preferredModeText = caps.preferredMode?.format().orEmpty(),
             canUseThisScreen = canRead,
             standardModes = standardRows,
+            hiddenCheckedModeCount = if (caps.maxVideoBitrateBps == StandardVideoModes.BITRATE_CAP_BPS) 0 else {
+                StandardVideoModes.catalog().count { it in caps.checkedStandardModes } - standardRows.count { it.checked }
+            },
             microsoftModes = MicrosoftVideoModes.catalog().map { mode ->
                 StandardModeRow(mode = mode, checked = mode in caps.checkedStandardModes)
             },
@@ -369,6 +375,8 @@ class MiraxSession(
             showOverlayPermissionReminder = !overlayGranted,
             showFloatingBall = showBall,
             pictureScale = display.pictureScale,
+            // Read readiness first: a concurrent load must not mark a stale empty list as final.
+            historyLoadState = historyLoadState.value,
             connectionRuns = connectionHistory.runs(),
             customModes = caps.customModes,
             autoAddWmSizeOnConnect = caps.autoAddWmSizeOnConnect,
@@ -418,16 +426,10 @@ class MiraxSession(
     }
 
     private fun onOpenApp() {
-        val shouldAsk =
-            privilege.shizukuServiceRunning &&
-                !privilege.shizukuAuthorized &&
-                !permissionRequestedThisStay
-        if (shouldAsk) {
-            permissionRequestedThisStay = true
-            pendingPermissionRequest = true
-        } else {
-            pendingPermissionRequest = false
-        }
+        // Never ask Shizuku on launch: a helper owner already works, and an
+        // unsolicited dialog steals focus from UI suites. The user-triggered
+        // broadcast path requests authorization only when no owner exists.
+        pendingPermissionRequest = false
         maybeRequestProvisioningRead()
     }
 
@@ -471,8 +473,10 @@ class MiraxSession(
     private fun onTileTap() {
         val owner = resolveOwner(privilege)
         if (owner == WfdOwner.NONE) {
-            pendingPermissionRequest = false
-            pendingEffects = pendingEffects + SessionEffect.ShowShizukuNotOpenToast
+            requestShizukuIfOfferable()
+            if (!pendingPermissionRequest) {
+                pendingEffects = pendingEffects + SessionEffect.ShowShizukuNotOpenToast
+            }
             return
         }
         setAdvertising(!advertisingState.advertisingEnabledState)
@@ -481,7 +485,9 @@ class MiraxSession(
     private fun setAdvertising(enabled: Boolean) {
         val owner = resolveOwner(privilege)
         when (val res = advertisingState.setAdvertising(enabled, owner, wifiEnabled)) {
-            AdvertisingState.SetAdvertisingResult.NoOwner -> Unit
+            AdvertisingState.SetAdvertisingResult.NoOwner -> {
+                if (enabled) requestShizukuIfOfferable()
+            }
             AdvertisingState.SetAdvertisingResult.WifiDisabled -> {
                 pendingEffects = pendingEffects + SessionEffect.PromptEnableWifi
             }
@@ -491,6 +497,26 @@ class MiraxSession(
                 }
             }
         }
+    }
+
+    /**
+     * Requests Shizuku authorization only from an explicit user broadcast action.
+     *
+     * Fires at most once per process while the service runs unauthorized. Only
+     * paths with no WFD owner reach here; a helper or authorized-Shizuku owner
+     * resolves before NONE.
+     */
+    private fun requestShizukuIfOfferable() {
+        if (!privilege.shizukuServiceRunning || privilege.shizukuAuthorized ||
+            permissionRequestedThisStay || shizukuAskedThisProcess
+        ) {
+            pendingPermissionRequest = false
+            return
+        }
+        permissionRequestedThisStay = true
+        shizukuAskedThisProcess = true
+        pendingPermissionRequest = true
+        enqueueEffect(SessionEffect.RequestShizukuPermission)
     }
 
     private fun onBeaconListening() {
@@ -577,6 +603,44 @@ class MiraxSession(
             activeConnection.onPlayStarted()
             enqueueEffect(SessionEffect.BringProjectionToFront)
         }
+    }
+
+    /**
+     * Drive the session to the connected picture through the generic path.
+     *
+     * The caller supplies the pre-play evidence: the advertised offer set,
+     * the source-selected mode and the display name. The session validates
+     * the mode against the same rules as a real negotiation and freezes the
+     * offer before entering PLAY, so this path carries its own evidence and
+     * needs no separate mock branch.
+     *
+     * @param offeredModes modes frozen as this connection's M3 offer.
+     * @param selectedMode mode the source selected from the offer.
+     * @param sourceName peer display name, null when unavailable.
+     * @return true when the session reached the connected picture.
+     */
+    internal fun presentConnection(
+        offeredModes: Set<VideoMode>,
+        selectedMode: VideoMode,
+        sourceName: String?,
+    ): Boolean {
+        if (offeredModes.isEmpty() || selectedMode !in offeredModes) return false
+        if (!H264Level51.fits(selectedMode)) {
+            Log.w(TAG, "PresentConnection ${selectedMode.format()} exceeds Level 5.1, rejecting")
+            return false
+        }
+        handle(SessionAction.SetAdvertising(false))
+        handle(SessionAction.BeginConnectionRun(remoteHost = "", sourceDeviceName = sourceName))
+        activeConnection.freezeOffer(
+            offeredModes = offeredModes,
+            preferredMode = selectedMode,
+            touchEnabled = true,
+            rotationDegrees = 0,
+        )
+        handle(SessionAction.SourceSelectedMode(selectedMode))
+        activeConnection.enterPlay()
+        activeConnection.onPlayStarted()
+        return snapshot().showPicture
     }
 
     private fun clearConnectionEphemerals() {

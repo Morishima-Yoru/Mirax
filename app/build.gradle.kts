@@ -14,8 +14,8 @@ android {
         applicationId = "me.trinitrix.mirax"
         minSdk = 34
         targetSdk = 34
-        versionCode = 11
-        versionName = "0.0.11"
+        versionCode = 12
+        versionName = "0.0.12"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "TRIAL_SHIZUKU_ONLY", trialShizukuOnlyBuild.toString())
     }
@@ -41,13 +41,6 @@ android {
         viewBinding = true
         buildConfig = true
         aidl = true
-    }
-
-    sourceSets {
-        getByName("main") {
-            // Shared shell-UID WFD beacon and helper entry (also packaged via helper/build.ps1).
-            java.srcDir("${rootDir}/helper/src")
-        }
     }
 
     testOptions {
@@ -80,6 +73,7 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("io.reactivex.rxjava3:rxjava:3.1.6")
     implementation("com.google.code.gson:gson:2.10.1")
+    implementation(project(":wfd-helper"))
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.google.truth:truth:1.4.4")
@@ -92,4 +86,14 @@ dependencies {
     androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
     androidTestImplementation("com.google.truth:truth:1.4.4")
     androidTestImplementation("junit:junit:4.13.2")
+}
+
+tasks.register<JavaExec>("replayTier2") {
+    // Reuse the test inputs without depending on test execution.
+    classpath(tasks.named<Test>("testDebugUnitTest").get().classpath)
+    mainClass.set("me.trinitrix.mirax.wfd.rtsp.Tier2ReplayKt")
+    val record = providers.gradleProperty("tier2Record")
+    argumentProviders.add(org.gradle.process.CommandLineArgumentProvider {
+        listOf(record.orNull ?: throw GradleException("Pass -Ptier2Record=<absolute file>"))
+    })
 }

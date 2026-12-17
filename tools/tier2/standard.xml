@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <string name="preferred_mode">1280x720@30</string>
+    <set name="checked_standard_modes"><string>1280x720@30</string></set>
+    <boolean name="auto_wm_size_on_connect" value="false" />
+    <boolean name="touch_enabled" value="true" />
+    <string name="picture_scale">PROPORTIONAL</string>
+</map>

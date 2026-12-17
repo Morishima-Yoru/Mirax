@@ -10,6 +10,7 @@ import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.widget.Toast
+import androidx.lifecycle.Lifecycle
 import java.util.concurrent.atomic.AtomicInteger
 import me.trinitrix.mirax.broadcast.BroadcastAutoStop
 import me.trinitrix.mirax.broadcast.EndConnectionConfirm
@@ -34,8 +35,11 @@ import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.session.WfdAdvertiseCommand
 import me.trinitrix.mirax.session.WfdOwner
 import me.trinitrix.mirax.session.WmSizeReading
+import me.trinitrix.mirax.ui.home.MainActivity
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.wfd.SinkWmReadCoordinator
 import me.trinitrix.mirax.wfd.SinkWmReadScope
+import me.trinitrix.mirax.wfd.WfdOwnerBridge
 import me.trinitrix.mirax.wfd.isCurrentSinkWmReading
 
 /**
@@ -53,6 +57,14 @@ import me.trinitrix.mirax.wfd.isCurrentSinkWmReading
  * the session decides visible-picture axes.
  */
 object SessionHost {
+    /**
+     * Wire bridge callbacks so WfdOwnerBridge never imports SessionHost.
+     */
+    internal fun bindBridge() {
+        WfdOwnerBridge.hostCommit = { commit(it) }
+        WfdOwnerBridge.connectionEventSink = { ctx, action -> dispatchConnectionEvent(ctx, action) }
+    }
+
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val projectionLaunchGeneration = AtomicInteger(0)
     private val wmCalibration by lazy {
@@ -168,8 +180,9 @@ object SessionHost {
      * Quick Settings tile click. Refreshes privilege first.
      *
      * Gray tile: probe only — turn advertising on when an owner appears;
-     * otherwise show the shared Shizuku-not-open toast without requesting
-     * authorization. Non-gray: [SessionAction.TileTap] toggles advertising.
+     * otherwise request Shizuku authorization when offerable, else show the
+     * shared Shizuku-not-open toast. Non-gray: [SessionAction.TileTap]
+     * toggles advertising.
      */
     fun onTileClick(context: Context): SessionSnapshot {
         val session = MiraxApp.instance.session
@@ -330,6 +343,13 @@ object SessionHost {
         val session = MiraxApp.instance.session
         session.handle(action)
         val snapshot = commit(context)
+        // Extend can change the negotiated picture without another PLAY or Activity launch.
+        if (action is SessionAction.SourceSelectedMode && snapshot.showPicture && snapshot.selectedMode == action.mode) {
+            val host = PictureActivity.current()
+            if (host != null && !host.isFinishing && host.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                PictureActivity.refreshIfShowing()
+            }
+        }
         // Genuine RTSP terminal evidence opens FAILED; unproven paths stay silent.
         // PrePlayGroupDropped / user drops carry no RtspFailure and never fake FAILED.
         MainActivity.refreshIfShowing()
@@ -601,14 +621,6 @@ object SessionHost {
     }
 
     /**
-     * Enter mock connected state for debug / E2E verification without real remote device.
-     */
-    fun enterMockConnected(context: Context): SessionSnapshot {
-        MiraxApp.instance.session.enterMockConnected()
-        return commit(context)
-    }
-
-    /**
      * Refresh privilege, overlay grant, and push status surfaces without a user action.
      */
     fun refreshPrivilegeAndSurfaces(context: Context): SessionSnapshot {
@@ -682,6 +694,10 @@ object SessionHost {
                 context.getString(R.string.shizuku_not_open),
                 Toast.LENGTH_SHORT,
             ).show()
+            consumed = true
+        }
+        if (SessionEffect.RequestShizukuPermission in snapshot.effects) {
+            SessionPlatformBinding.platform.requestShizukuPermission(context)
             consumed = true
         }
         if (SessionEffect.ShowAdvertiseFailedToast in snapshot.effects) {

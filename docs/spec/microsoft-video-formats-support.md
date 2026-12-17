@@ -143,7 +143,7 @@ The verified implementation candidate is `5d07ddd`, which also fixes the
 first-use provisioning opt-in bypass found during specification review.
 Conflict resolution preserves upstream source-name lifecycle checks and
 approver rearming, including the announcement guard on listening failures.
-The Microsoft decision is now [ADR 0007](../adr/0007-microsoft-video-formats-support.md);
+The Microsoft decision is now [ADR 0008](../adr/0008-microsoft-video-formats-support.md);
 upstream's projection-control ADR 0006 keeps its existing identity.
 
 The integrated candidate passed 20 host test suites / 312 tests with zero

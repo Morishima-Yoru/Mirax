@@ -14,7 +14,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewParent
 import android.view.WindowManager
-import me.trinitrix.mirax.gesture.GestureProtectionController.RetirementTrace.Point
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController
+import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RetirementTrace.Point
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.RejectedExecutionException

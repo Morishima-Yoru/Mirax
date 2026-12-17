@@ -11,6 +11,7 @@ import kotlinx.coroutines.withTimeout
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.TileState
 import me.trinitrix.mirax.session.WidgetStatus
+import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.wfd.UibcTouchChannel
 import me.trinitrix.mirax.wfd.WfdOwnerBridge
 import org.junit.Assume.assumeTrue

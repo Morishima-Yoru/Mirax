@@ -14,12 +14,16 @@ import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
 import androidx.appcompat.widget.AppCompatImageButton
 import androidx.core.animation.doOnEnd
-import me.trinitrix.mirax.gesture.PictureGestureProtectionGate
 import kotlin.math.abs
 
 private const val HANDLE_ALPHA_REST = 144
 private const val HANDLE_ALPHA_PRESSED = 184
 private const val HANDLE_SETTLE_DURATION_MS = 180L
+
+/** @return Whether a cancellation flag is for the handle's own pointer. */
+internal fun cancelsHandleContact(actionMasked: Int, flags: Int, splitCanceledPointer: Int?, ownedPointer: Int): Boolean =
+    actionMasked == MotionEvent.ACTION_CANCEL || if (splitCanceledPointer == null) (flags and MotionEvent.FLAG_CANCELED) != 0
+    else splitCanceledPointer == ownedPointer
 
 /**
  * A translucent edge handle with an accessible touch target and draggable docking.
@@ -190,7 +194,7 @@ internal class ProjectionControlButton(context: Context) : AppCompatImageButton(
         handleTouch(event, canceledPointer)
 
     private fun handleTouch(event: MotionEvent, canceledPointer: Int?): Boolean {
-        if (PictureGestureProtectionGate.cancelsHandleContact(event.actionMasked, event.flags, canceledPointer, pointerId)) {
+        if (cancelsHandleContact(event.actionMasked, event.flags, canceledPointer, pointerId)) {
             cancelContact()
             return true
         }

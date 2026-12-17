@@ -4,7 +4,7 @@ import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.session.MiraxSession
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SinkAttemptSource
-import me.trinitrix.mirax.session.TestConnectionHistory
+import me.trinitrix.mirax.data.history.TestConnectionHistory
 import me.trinitrix.mirax.session.WfdOwner
 import me.trinitrix.mirax.wfd.rtsp.RtspMessageBuffer
 import org.junit.Test

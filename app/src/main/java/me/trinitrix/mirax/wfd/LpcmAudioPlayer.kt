@@ -15,6 +15,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
+/** Observes accepted PCM on the playback worker. Do not mutate or retain the borrowed buffer. */
+internal typealias PcmObserver = (pcm: ByteArray, offset: Int, length: Int) -> Unit
+
 /**
  * Sends stereo 48 kHz PCM16 to an output without blocking video reception.
  *
@@ -24,37 +27,45 @@ internal class LpcmAudioPlayer(
     private val createOutput: () -> PcmOutput = { AndroidPcmOutput() },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    @Volatile private var pending: Channel<ByteArray>? = null
+    private var pending: Channel<ByteArray>? = null
     private var playbackJob: Job? = null
 
-    /** Starts playback for one connection. */
+    /**
+     * Starts playback for one connection.
+     *
+     * @param onAccepted optional observer for PCM accepted by this output.
+     * @return this playback's input, or null if the output could not start.
+     */
     @Synchronized
-    fun start() {
+    fun start(onAccepted: PcmObserver? = null): Input? {
         stop()
         val output = createOutput()
-        if (!output.start()) return
+        if (!output.start()) return null
         val frames = Channel<ByteArray>(MAX_BUFFERED_FRAMES)
         pending = frames
         // Enter try/finally before stop() can cancel the playback coroutine.
-        playbackJob = scope.launch(start = CoroutineStart.UNDISPATCHED) { play(output, frames) }
+        playbackJob = scope.launch(start = CoroutineStart.UNDISPATCHED) { play(output, frames, onAccepted) }
+        return Input(frames)
     }
 
-    /**
-     * Queues PCM in 10 ms blocks, dropping stale audio after 120 ms rather than stalling video.
-     *
-     * @param pcm 48 kHz stereo PCM16 in little-endian byte order.
-     */
-    fun submit(pcm: ByteArray) {
-        val frames = pending ?: return
-        var dropped = false
-        for (offset in pcm.indices step PCM_BLOCK_BYTES) {
-            val block = if (pcm.size <= PCM_BLOCK_BYTES) pcm else
-                pcm.copyOfRange(offset, minOf(offset + PCM_BLOCK_BYTES, pcm.size))
-            if (frames.trySend(block).isFailure && frames.tryReceive().isSuccess) {
-                if (frames.trySend(block).isSuccess) dropped = true
+    /** PCM input bound to one playback queue, including after it is cancelled. */
+    class Input internal constructor(private val frames: Channel<ByteArray>) {
+        /**
+         * Queues PCM in 10 ms blocks, dropping stale audio after 120 ms rather than stalling video.
+         *
+         * @param pcm 48 kHz stereo PCM16 in little-endian byte order.
+         */
+        fun submit(pcm: ByteArray) {
+            var dropped = false
+            for (offset in pcm.indices step PCM_BLOCK_BYTES) {
+                val block = if (pcm.size <= PCM_BLOCK_BYTES) pcm else
+                    pcm.copyOfRange(offset, minOf(offset + PCM_BLOCK_BYTES, pcm.size))
+                if (frames.trySend(block).isFailure && frames.tryReceive().isSuccess) {
+                    if (frames.trySend(block).isSuccess) dropped = true
+                }
             }
+            if (dropped) Log.w(TAG, "Audio queue overflow; dropping stale samples")
         }
-        if (dropped) Log.w(TAG, "Audio queue overflow; dropping stale samples")
     }
 
     /** Stops playback and discards all queued PCM from this connection. */
@@ -71,18 +82,27 @@ internal class LpcmAudioPlayer(
      *
      * @param output the playback device for this connection.
      * @param frames bounded PCM queue for this connection.
+     * @param onAccepted optional observer for accepted writes from this connection.
      */
-    private suspend fun play(output: PcmOutput, frames: Channel<ByteArray>) {
+    private suspend fun play(output: PcmOutput, frames: Channel<ByteArray>, onAccepted: PcmObserver?) {
         var firstPcm = true
         try {
+            val playbackContext = currentCoroutineContext()
             for (pcm in frames) {
                 var offset = 0
                 while (offset < pcm.size) {
-                    currentCoroutineContext().ensureActive()
-                    val written = output.write(pcm, offset, pcm.size - offset)
-                    if (written <= 0) {
-                        Log.e(TAG, "AudioTrack write failed: $written")
+                    playbackContext.ensureActive()
+                    val remaining = pcm.size - offset
+                    val written = output.write(pcm, offset, remaining)
+                    playbackContext.ensureActive()
+                    if (written !in 1..remaining) {
+                        Log.e(TAG, "AudioTrack write failed: $written (requested $remaining bytes)")
                         return
+                    }
+                    try {
+                        onAccepted?.invoke(pcm, offset, written)
+                    } catch (err: Exception) {
+                        Log.w(TAG, "PCM acceptance observer failed", err)
                     }
                     offset += written
                 }

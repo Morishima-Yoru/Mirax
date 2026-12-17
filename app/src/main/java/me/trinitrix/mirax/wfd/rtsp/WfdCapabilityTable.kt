@@ -10,7 +10,7 @@ import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
  * Capability answers for one RTSP connection. Built from the advertisement set
  * for that connection — never latches extra 720p/1080p after a pre-PLAY drop.
  *
- * Advertises UIBC HIDC only when [touchEnabled] is true. Does not open the UIBC socket.
+ * Always advertises UIBC HIDC; the local touch preference gates live input only. Does not open the UIBC socket.
  * Interactive refresh alternatives are prepared here so all wire answers use the same offer.
  */
 class WfdCapabilityTable(
@@ -80,7 +80,7 @@ class WfdCapabilityTable(
                 WfdEdid.parameterValue(edidMode, friendlyName.take(13).ifEmpty { "Mirax" })
             }
             "wfd_connector_type" -> "07"
-            "wfd_uibc_capability" -> if (touchEnabled) UIBC_HIDC else "none"
+            "wfd_uibc_capability" -> UIBC_HIDC
             "wfd_idr_request_capability" -> "1"
             "microsoft_format_change_capability",
             "microsoft_diagnostics_capability",

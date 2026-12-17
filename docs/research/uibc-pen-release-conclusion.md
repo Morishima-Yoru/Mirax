@@ -10,7 +10,7 @@ Android 仍以同一條 type-2 UIBC socket 傳送十個 Touch collection（IDs 1
 
 ## 清理與可重現性
 
-- 移除 Git 末端的 41 個 `scripts/_*.ps1` 單次診斷腳本、三個硬編碼本機路徑的 probe 產生器、`scripts/state.png` 暫存截圖和編譯後的 `scripts/pointer-probe/MultiTouchProbe.exe`。保留可檢查的 `scripts/pointer-probe/MultiTouchProbe.cs`；該程式為驗證工具，不是 Android 安裝套件的一部分。
+- 移除 Git 末端的 41 個 `scripts/_*.ps1` 單次診斷腳本、三個硬編碼本機路徑的 probe 產生器、`scripts/state.png` 暫存截圖和編譯後的 `scripts/pointer-probe/MultiTouchProbe.exe`。保留可檢查的 `tools/pointer-probe/MultiTouchProbe.cs`（C4a 自 `scripts/pointer-probe/` 遷移）；該程式為驗證工具，不是 Android 安裝套件的一部分。
 - 工作樹根目錄 19 份零散 `.log` 已複製至 `C:/Users/User/AppData/Local/Temp/opencode/mirax/release-pen-final-20261020/original-root-logs/`，並以 `artifacts.sha256` 核對，再從根目錄移除。
 - **保留** `C:/Users/User/AppData/Local/Temp/opencode/mirax/` 原本的正／負／無效實驗原始檔、run 86/87 的 probe 原始碼與測試 EXE、APK、雜湊清單及舊手機 APK 備份。刪掉 Git 末端的 EXE 不會抹去已提交的歷史；如需從整段 Git 歷史消除二進位檔，必須另外規劃改寫歷史，不屬於本次清理。
 - 早期研究中的 S Pen 範圍限制是歷史狀態；現行功能與限制以本頁和 [完整調查](uibc-multitouch-investigation.md) 為準。Windows 的 Cast 視窗曾遮擋診斷 probe 的筆座標；這是已確認的量測缺陷，並**不能**倒推所有歷史負例的原因。

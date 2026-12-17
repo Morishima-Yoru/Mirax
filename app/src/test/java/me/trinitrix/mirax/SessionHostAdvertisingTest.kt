@@ -11,7 +11,7 @@ import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionEffect
 import me.trinitrix.mirax.session.SessionSettings
 import me.trinitrix.mirax.session.SessionSnapshot
-import me.trinitrix.mirax.session.TestConnectionHistory
+import me.trinitrix.mirax.data.history.TestConnectionHistory
 import me.trinitrix.mirax.session.SinkAttemptSource
 import me.trinitrix.mirax.session.TileState
 import me.trinitrix.mirax.session.VideoMode
@@ -91,10 +91,18 @@ class SessionHostAdvertisingTest {
         assertThat(arming.advertisingEnabled).isTrue()
         assertThat(sinkCommands).containsExactly(true)
 
-        session.enterMockConnected()
+        session.handle(SessionAction.SetAdvertising(false))
+        check(
+            session.presentConnection(
+                offeredModes = setOf(VideoMode(1920, 1080, 60)),
+                selectedMode = VideoMode(1920, 1080, 60),
+                sourceName = "Staging Source",
+            ),
+        ) { "Fixture must present a connected picture" }
         session.report(OverlayPermissionReport(granted = true))
         session.handle(SessionAction.LeftProjectionToHome)
         assertThat(session.snapshot().showFloatingBall).isTrue()
+        session.handle(SessionAction.SetAdvertising(true))
         session.handle(SessionAction.BeaconFailed)
         val failed = SessionHost.commitAdvertising(session, syncAdvertise, applyEffects, publish, syncSink)
         SessionHost.commitAdvertising(session, syncAdvertise, applyEffects, publish, syncSink)
@@ -361,6 +369,55 @@ class SessionHostAdvertisingTest {
         assertThat(defaultPrompts).isEqualTo(1)
         assertThat(snapshot.advertisingEnabled).isFalse()
         assertThat(snapshot.effects).isEmpty()
+    }
+
+    @Test
+    fun tileTap_withoutOwner_offerable_emitsRequestEffectThroughCommit() {
+        MiraxSession.shizukuAskedThisProcess = false
+        val session = MiraxSession(
+            SessionSettings(advertisingEnabled = false, provisioningConsumed = true),
+            TestConnectionHistory(),
+        )
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        session.handle(SessionAction.TileTap)
+        val seen = mutableListOf<SessionEffect>()
+        val snapshot = SessionHost.commitAdvertising(
+            session = session,
+            syncAdvertise = { true },
+            applyEffects = { seen += it.effects },
+            publish = {},
+            syncSink = {},
+        )
+        assertThat(seen).contains(SessionEffect.RequestShizukuPermission)
+        assertThat(seen).doesNotContain(SessionEffect.ShowShizukuNotOpenToast)
+        assertThat(snapshot.shouldRequestShizukuPermission).isTrue()
+        assertThat(snapshot.effects).contains(SessionEffect.RequestShizukuPermission)
+    }
+
+    @Test
+    fun setAdvertising_withoutOwner_offerable_emitsRequestEffectThroughCommit() {
+        MiraxSession.shizukuAskedThisProcess = false
+        val session = MiraxSession(
+            SessionSettings(advertisingEnabled = false, provisioningConsumed = true),
+            TestConnectionHistory(),
+        )
+        session.report(
+            PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false),
+        )
+        session.handle(SessionAction.SetAdvertising(true))
+        val seen = mutableListOf<SessionEffect>()
+        val snapshot = SessionHost.commitAdvertising(
+            session = session,
+            syncAdvertise = { true },
+            applyEffects = { seen += it.effects },
+            publish = {},
+            syncSink = {},
+        )
+        assertThat(seen).contains(SessionEffect.RequestShizukuPermission)
+        assertThat(snapshot.advertisingEnabled).isFalse()
+        assertThat(snapshot.shouldRequestShizukuPermission).isTrue()
     }
 
     private class CalibrationFixture(

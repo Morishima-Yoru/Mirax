@@ -2,7 +2,7 @@ package me.trinitrix.mirax.broadcast
 
 import android.os.Handler
 import android.os.Looper
-import me.trinitrix.mirax.MainActivity
+import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.session.DisplayPreferences

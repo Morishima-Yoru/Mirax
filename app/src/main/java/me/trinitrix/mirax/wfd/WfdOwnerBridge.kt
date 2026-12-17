@@ -8,9 +8,9 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
-import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.host.HelperClient
 import me.trinitrix.mirax.host.HelperUnavailableException
+import me.trinitrix.mirax.host.RootHelper
 import me.trinitrix.mirax.host.helperPathsAllowed
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.VideoMode
@@ -58,14 +58,13 @@ object WfdOwnerBridge {
     private val helperSyncGeneration = AtomicInteger(0)
     private val pendingHelperTarget = AtomicReference<HelperTarget?>(null)
     private val helperDrainScheduled = AtomicBoolean(false)
-    private val helperGroupAdapter = SocketHelperAdapter()
-    private val groupRoute = OwnerGroupRoute(activeOwner) { owner ->
-        when (owner) {
-            WfdOwner.HELPER -> if (helperPathsAllowed()) helperGroupAdapter else null
-            WfdOwner.SHIZUKU -> shellService.get()?.let { service -> ShizukuOwnerAdapter { service } }
-            WfdOwner.NONE -> null
-        }
-    }
+    private val rootHelperAdapter = RootSocketHelperAdapter()
+    private val manualAdbHelperAdapter = ManualAdbSocketHelperAdapter()
+
+    /** Selects the endpoint for both observation and guarded END. */
+    @Volatile
+    internal var groupTransport: (WfdOwner) -> WfdOwnerTransport? = ::selectTransport
+    private val groupRoute = OwnerGroupRoute(activeOwner) { owner -> groupTransport(owner) }
     private var boundArgs: Shizuku.UserServiceArgs? = null
     private var userServiceConnection: ServiceConnection? = null
     private var pendingShizukuCommand: WfdAdvertiseCommand? = null
@@ -86,6 +85,9 @@ object WfdOwnerBridge {
     internal var armResultConsumer: (Boolean) -> Unit = ::defaultDispatchArmResult
     internal var shizukuAdvertiser: (Context, WfdAdvertiseCommand) -> Boolean = ::advertiseViaShizuku
     internal var shizukuProjectionLauncher: () -> Unit = ::launchProjectionViaShizuku
+    internal var rootHelperActive: () -> Boolean = { RootHelper.availableCached() }
+    internal var hostCommit: (Context) -> Unit = {}
+    internal var connectionEventSink: (Context, SessionAction) -> Unit = { _, _ -> }
 
     /**
      * Reset bridge state and restore production seams for unit tests.
@@ -103,6 +105,7 @@ object WfdOwnerBridge {
         userServiceConnection = null
         pendingShizukuCommand = null
         appContext = null
+        groupTransport = ::selectTransport
         helperExchange = ::defaultExchangeHelper
         ioRunner = { task -> ioScope.launch { task.run() } }
         mainPoster = { task -> mainHandler.post(task) }
@@ -111,6 +114,26 @@ object WfdOwnerBridge {
         armResultConsumer = ::defaultDispatchArmResult
         shizukuAdvertiser = ::advertiseViaShizuku
         shizukuProjectionLauncher = ::launchProjectionViaShizuku
+        rootHelperActive = { RootHelper.availableCached() }
+        hostCommit = {}
+        connectionEventSink = { _, _ -> }
+    }
+
+    /**
+     * Select the transport for one owner without performing IPC.
+     *
+     * @param owner owner requesting a transport
+     * @return its transport, or null when unavailable or disallowed
+     */
+    internal fun selectTransport(owner: WfdOwner): WfdOwnerTransport? {
+        return when (owner) {
+            WfdOwner.SHIZUKU -> shellService.get()?.let { service -> ShizukuOwnerAdapter { service } }
+            WfdOwner.HELPER -> {
+                if (!helperPathsAllowed()) return null
+                if (rootHelperActive()) rootHelperAdapter else manualAdbHelperAdapter
+            }
+            WfdOwner.NONE -> null
+        }
     }
 
     /** @return a distinct binding callback whose identity rejects callbacks from older bindings. */
@@ -135,7 +158,7 @@ object WfdOwnerBridge {
                 }
             }
             // Pending work such as the one-time wm size read can run now.
-            appContext?.let { ctx -> mainHandler.post { SessionHost.commit(ctx) } }
+            appContext?.let { ctx -> mainPoster(Runnable { hostCommit(ctx) }) }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -147,7 +170,7 @@ object WfdOwnerBridge {
             // The new service process has not advertised anything yet.
             lastCommand.set(null)
             cancelArmWatch()
-            appContext?.let { ctx -> mainHandler.post { SessionHost.commit(ctx) } }
+            appContext?.let { ctx -> mainPoster(Runnable { hostCommit(ctx) }) }
         }
     }.also { userServiceConnection = it }
 
@@ -609,7 +632,7 @@ object WfdOwnerBridge {
             } else {
                 SessionAction.BeaconFailed
             }
-        SessionHost.dispatchConnectionEvent(ctx, action)
+        connectionEventSink(ctx, action)
     }
 
     /**
@@ -739,9 +762,5 @@ object WfdOwnerBridge {
     /**
      * Encode modes for the owner wire format (ASCII; not the UI × glyph).
      */
-    fun encodeModes(modes: Set<VideoMode>): String {
-        return modes
-            .sortedWith(compareBy({ it.width }, { it.height }, { it.refreshHz }))
-            .joinToString(",") { "${it.width}x${it.height}@${it.refreshHz}" }
-    }
+    fun encodeModes(modes: Set<VideoMode>): String = WfdOwnerWire.encodeModes(modes)
 }

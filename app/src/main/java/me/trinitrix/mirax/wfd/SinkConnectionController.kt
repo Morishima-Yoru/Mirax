@@ -6,16 +6,18 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import me.trinitrix.mirax.PictureActivity
+import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.session.WfdAdvertiseCommand
 import me.trinitrix.mirax.wfd.rtsp.MpegTsDepacketizer
+import me.trinitrix.mirax.wfd.rtsp.NegotiationTrace
 import me.trinitrix.mirax.wfd.rtsp.RtcpChannel
 import me.trinitrix.mirax.wfd.rtsp.RtspMessageBuffer
 import me.trinitrix.mirax.wfd.rtsp.RtspFailure
 import me.trinitrix.mirax.wfd.rtsp.RtspSinkSession
+import me.trinitrix.mirax.wfd.rtsp.openNegotiationTrace
 import me.trinitrix.mirax.wfd.rtsp.terminalFailureToForward
 import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
 import java.io.OutputStream
@@ -32,6 +34,37 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import me.trinitrix.mirax.session.SinkAttemptSource
+
+/**
+ * Writes one source exchange in wire order. A failed write or flush must not publish an offer.
+ *
+ * @param message Complete inbound control message.
+ * @param output Current connection's control stream.
+ * @param trace Optional observation for this socket's complete exchanges.
+ * @param noteReply Existing diagnostics for each attempted reply.
+ */
+internal inline fun RtspSinkSession.replyAndFlush(
+    message: String,
+    output: OutputStream,
+    trace: NegotiationTrace?,
+    crossinline noteReply: (String) -> Unit,
+) {
+    try {
+        trace?.beginExchange(message)
+        val replies = handle(message)
+        for (reply in replies) {
+            noteReply(reply)
+            output.write(reply.toByteArray(StandardCharsets.US_ASCII))
+        }
+        output.flush()
+        trace?.record(message, replies, messageSelection)
+        trace?.observeState(state)
+    } catch (failure: Throwable) {
+        // A SET may already have been acknowledged before a follow-up SETUP fails.
+        trace?.discard()
+        throw failure
+    }
+}
 
 /**
  * App-process Miracast receive path.
@@ -104,6 +137,7 @@ object SinkConnectionController {
         val deadline: Long,
         var timeoutReported: Boolean = false,
     )
+    @Volatile
     private var rtpSocket: DatagramSocket? = null
     private val audioPlayer = LpcmAudioPlayer()
     private var rtcpChannel: RtcpChannel? = null
@@ -799,7 +833,7 @@ object SinkConnectionController {
                 advertiseBitrate,
             ),
         )
-        val demux = MpegTsDepacketizer()
+        val trace = openNegotiationTrace(appContext, runToken.sequence)
         val buffer = RtspMessageBuffer()
         val chunk = ByteArray(8192)
         val connectedAt = SystemClock.elapsedRealtime()
@@ -816,10 +850,12 @@ object SinkConnectionController {
             } ?: SinkGroupRelation.UNKNOWN
             return when (relation) {
                 SinkGroupRelation.DOWN -> {
+                    trace?.observeState("GROUP_DOWN")
                     onGroupDown()
                     true
                 }
                 SinkGroupRelation.SUPERSEDED -> {
+                    trace?.observeState("SUPERSEDED")
                     onSuperseded()
                     true
                 }
@@ -850,6 +886,7 @@ object SinkConnectionController {
                     }
                     if (!isCurrentRun(runToken)) break@loop
                     if (session.state == "ERROR" || session.checkExchangeTimeout()) {
+                        trace?.observeState("ERROR")
                         note(runToken, "RTSP session ERROR")
                         break@loop
                     }
@@ -869,6 +906,7 @@ object SinkConnectionController {
                     }
                     continue@loop
                 }
+                if (n < 0) trace?.observeState("EOF")
                 if (!isCurrentRun(runToken)) break@loop
                 if (n < 0) {
                     note(runToken, "RTSP closed by source")
@@ -880,21 +918,17 @@ object SinkConnectionController {
                     if (!isCurrentRun(runToken) || groupChanged()) break@loop
                     val message = buffer.next() ?: break
                     noteExchange(runToken, incoming = true, message, offer.preferred)
-                    for (reply in session.handle(message)) {
+                    session.replyAndFlush(message, output, trace) { reply ->
                         noteExchange(runToken, incoming = false, reply, offer.preferred)
-                        output.write(reply.toByteArray(StandardCharsets.US_ASCII))
                     }
-                    output.flush()
                     if (!isCurrentRun(runToken)) break@loop
                     val selected = session.selectedMode
                     if (selected != null && selected != lastSelected) {
                         lastSelected = selected
                         note(runToken, "source selected ${selected.width}x${selected.height}@${selected.refreshHz}")
                         postRunAction(runToken, SessionAction.SourceSelectedMode(selected))
-                        if (offer.touchEnabled) {
-                            postRunEffect(runToken) {
-                                UibcTouchChannel.setPictureSize(selected.width, selected.height)
-                            }
+                        postRunEffect(runToken) {
+                            UibcTouchChannel.setPictureSize(selected.width, selected.height)
                         }
                     }
                     val latencyMode = session.latencyMode
@@ -912,10 +946,9 @@ object SinkConnectionController {
                         }
                     }
                     val uibcDecision = "UIBC decision: uibcNoted=$uibcNoted " +
-                        "uibcPort=${session.uibcPort} uibcEnabled=${session.uibcEnabled} " +
-                        "touchEnabled=${offer.touchEnabled}"
+                        "uibcPort=${session.uibcPort} uibcEnabled=${session.uibcEnabled}"
                     postRunEffect(runToken) { Log.d("MiraxUibc", uibcDecision) }
-                    if (!uibcNoted && session.uibcPort > 0 && offer.touchEnabled) {
+                    if (!uibcNoted && session.uibcPort > 0) {
                         uibcNoted = true
                         val host = (socket.remoteSocketAddress as? java.net.InetSocketAddress)
                             ?.address
@@ -947,7 +980,7 @@ object SinkConnectionController {
                             if (isCurrentRun(runToken)) {
                                 val rtcp = startRtcp(rtcpPort, remoteRtcpPort, runToken)
                                 if (isCurrentRun(runToken)) {
-                                    startRtp(rtpPort, demux, gen, runToken, rtcp)
+                                    startRtp(rtpPort, socket, trace, gen, runToken, rtcp)
                                     if (isCurrentRun(runToken)) startHardwareCursor(runToken)
                                 }
                             }
@@ -964,14 +997,17 @@ object SinkConnectionController {
                 writeIdrIfNeeded(currentState)
             }
         } catch (err: Exception) {
+            trace?.observeState(if (socket.isClosed) "LOCAL_CLOSE" else "EXCEPTION")
             if (alive(gen)) {
                 noteWarn(runToken, "RTSP session ended", err)
             }
         } finally {
+            trace?.observeState(if (socket.isClosed) "LOCAL_CLOSE" else "WORKER_EXIT")
             mainHandler.post {
                 if (activeClient.compareAndSet(socket, null)) resetPlayback()
             }
             closeQuietly(socket)
+            trace?.finish()
         }
         return ServeResult(reachedPlay, lastSelected, offer.touchEnabled, terminalFailureToForward(session, reachedPlay))
     }
@@ -1021,7 +1057,8 @@ object SinkConnectionController {
 
     private fun startRtp(
         port: Int,
-        demux: MpegTsDepacketizer,
+        client: Socket,
+        trace: NegotiationTrace?,
         gen: Int,
         runToken: SinkRunToken,
         rtcp: RtcpChannel?,
@@ -1039,9 +1076,9 @@ object SinkConnectionController {
             if (isCurrentRun(runToken) && eventArbiter.run == runToken && rtpSocket === previousSocket) {
                 stopRtp()
                 rtpSocket = opened
-                audioPlayer.start()
+                val audioInput = audioPlayer.start(trace?.pcmObserver { isCurrentMedia(opened, client, runToken) })
                 note(runToken, "RTP listening on $port")
-                startRtpReader(opened, demux, gen, runToken, rtcp)
+                startRtpReader(opened, client, trace, gen, runToken, rtcp, audioInput)
             } else {
                 closeQuietly(opened)
             }
@@ -1052,14 +1089,22 @@ object SinkConnectionController {
         }
     }
 
+    /** @return Whether this media socket still belongs to the active RTSP connection. */
+    private fun isCurrentMedia(socket: DatagramSocket, client: Socket, runToken: SinkRunToken): Boolean =
+        rtpSocket === socket && !socket.isClosed && activeClient.get() === client && !client.isClosed && isCurrentRun(runToken)
+
     private fun startRtpReader(
         socket: DatagramSocket,
-        demux: MpegTsDepacketizer,
+        client: Socket,
+        trace: NegotiationTrace?,
         gen: Int,
         runToken: SinkRunToken,
         rtcp: RtcpChannel?,
+        audioInput: LpcmAudioPlayer.Input?,
     ) {
         Thread({
+            val peer = if (trace != null) client.inetAddress else null
+            val demux = MpegTsDepacketizer(trace?.avcObserver { isCurrentMedia(socket, client, runToken) })
             val buf = ByteArray(64 * 1024)
             var packets = 0L
             var lastRtpElapsed = 0L
@@ -1068,6 +1113,7 @@ object SinkConnectionController {
             while (alive(gen) && isCurrentRun(runToken) && !socket.isClosed) {
                 try {
                     val packet = DatagramPacket(buf, buf.size)
+                    val beforeReceive = trace?.streamEpoch ?: 0
                     socket.receive(packet)
                     if (!isCurrentRun(runToken)) break
                     val now = SystemClock.elapsedRealtime()
@@ -1087,7 +1133,12 @@ object SinkConnectionController {
                     }
                     lastRtpElapsed = now
                     rtcp?.onRtp(packet.data, packet.length, packet.address)
-                    demux.pushRtp(packet.data, packet.length)
+                    if (trace == null) {
+                        demux.pushRtp(packet.data, packet.length)
+                    } else {
+                        val epoch = trace.packetEpoch(beforeReceive, peer, packet)
+                        demux.pushRtp(packet.data, packet.length, epoch)
+                    }
                     while (true) {
                         val au = demux.poll() ?: break
                         auSinceGap++
@@ -1097,7 +1148,7 @@ object SinkConnectionController {
                     }
                     while (true) {
                         val pcm = demux.pollAudio() ?: break
-                        if (isCurrentRun(runToken) && rtpSocket === socket) audioPlayer.submit(pcm)
+                        if (isCurrentRun(runToken) && rtpSocket === socket) audioInput?.submit(pcm)
                     }
                 } catch (_: Exception) {
                     if (socket.isClosed) {
