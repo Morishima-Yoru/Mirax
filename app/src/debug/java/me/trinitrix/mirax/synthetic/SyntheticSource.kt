@@ -219,7 +219,7 @@ internal class SyntheticSource(
                 peer.soTimeout = TimeUnit.NANOSECONDS.toMillis(remainingNs).toInt().coerceAtLeast(1)
                 val count = input.read(chunk)
                 if (count == -1) return null
-                buffer.append(chunk, count)
+                check(buffer.append(chunk, count)) { "Synthetic RTSP message exceeded buffer bound" }
             }
         }
 

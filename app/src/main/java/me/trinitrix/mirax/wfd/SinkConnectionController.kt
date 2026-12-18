@@ -1078,10 +1078,20 @@ object SinkConnectionController {
                     break
                 }
                 sawData = true
-                buffer.append(chunk, n)
+                if (!buffer.append(chunk, n)) {
+                    noteWarn(runToken, "RTSP control message exceeded buffer bound")
+                    break@loop
+                }
                 while (true) {
                     if (!ownsClient(currentState) || groupChanged()) break@loop
-                    val message = buffer.next() ?: break
+                    val message = buffer.next()
+                    if (message == null) {
+                        if (buffer.failed) {
+                            noteWarn(runToken, "RTSP control message framing rejected")
+                            break@loop
+                        }
+                        break
+                    }
                     noteExchange(runToken, incoming = true, message, offer.preferred)
                     val flushed = session.replyAndFlush(
                         message,
