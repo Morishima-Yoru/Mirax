@@ -374,7 +374,10 @@ class H264SurfaceDecoder internal constructor(
             surfaceEpoch++
             if (videoW > 0) {
                 awaitingKeyframe = true
-                requestKeyframeSoon(reason = "surface_lost")
+                // The initial surface attach is not a loss; a source IDR may already be in flight.
+                if (previous != null && previous !== next) {
+                    requestKeyframeSoon(reason = "surface_lost")
+                }
             }
             drainPending()
         }

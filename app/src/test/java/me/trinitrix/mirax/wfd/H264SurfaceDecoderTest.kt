@@ -16,6 +16,25 @@ import org.junit.Test
 
 class H264SurfaceDecoderTest {
     @Test
+    fun initialSurfaceAttachDoesNotRequestRedundantKeyframe() {
+        val codecs = FakeCodecs()
+        var requests = 0
+        val decoder = decoder(codecs)
+        decoder.onNeedKeyframe = { requests++ }
+        decoder.setFormat(16, 16, 60)
+        assertThat(codecs.opened).isEmpty()
+
+        decoder.attachSurface(FakeSurface())
+        assertThat(requests).isEqualTo(0)
+        val codec = codecs.opened.single()
+        decoder.submitAccessUnit(SPS_1 + PPS_3_TO_1 + IDR_3)
+        assertThat(decoder.isAwaitingKeyframe).isFalse()
+        assertThat(requests).isEqualTo(0)
+        assertThat(codec.input.map { it.flags }).containsExactly(KEY_FRAME)
+        decoder.reset()
+    }
+
+    @Test
     fun selectsVerifiedHardwareInOrderAndKeepsHintRetriesOnTheSelectedName() {
         val codecs = FakeCodecs().apply {
             available = listOf(
