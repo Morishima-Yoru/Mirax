@@ -681,7 +681,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     }
 
     /**
-     * @param snapshot Initial language preference and timestamped-vsync state.
+     * @param snapshot Initial language preference.
      * @return The application page with appearance and language links.
      */
     internal fun buildApp(snapshot: SessionSnapshot): LinearLayout = column().apply {
@@ -692,25 +692,16 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         addView(SettingLink(R.string.settings_language_title, "link-LANGUAGE", languageLabel(snapshot.languagePreference)) {
             activity.navigation.openPage(Page.LANGUAGE)
         })
-        addView(settingsSwitch(
-            R.string.settings_timestamped_vsync,
-            "timestamped-vsync",
-            snapshot.timestampedVsyncEnabled,
-        ) {
-            SessionAction.SetTimestampedVsync(it)
-        })
     }
 
     /**
      * Refreshes the language summary without replacing the link.
      *
      * @param root Existing application page.
-     * @param snapshot Latest language and timestamped-vsync state.
+     * @param snapshot Latest language preference.
      */
     internal fun updateApp(root: View, snapshot: SessionSnapshot) {
-        val column = contentColumn(root)
-        column.findViewWithTag<SettingLink>("link-LANGUAGE")?.updateDetail(languageLabel(snapshot.languagePreference))
-        updateSwitch(column, "timestamped-vsync", snapshot.timestampedVsyncEnabled)
+        contentColumn(root).findViewWithTag<SettingLink>("link-LANGUAGE")?.updateDetail(languageLabel(snapshot.languagePreference))
     }
 
     /** @return Appearance controls backed by the existing media and theme owners. */
@@ -961,7 +952,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
 
     /**
      * @param snapshot Initial picture settings and mode selections.
-     * @return The resolution and bitrate group followed by display and touch controls.
+     * @return The resolution and bitrate group followed by display, touch and experimental vsync controls.
      */
     internal fun buildPicture(snapshot: SessionSnapshot): LinearLayout = column().apply {
         addView(pageTitle(activity.getString(R.string.nav_picture)).apply { isAccessibilityHeading = true })
@@ -991,6 +982,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         addView(settingsSwitch(R.string.control_panel_lock_orientation, "orientation-lock", snapshot.orientationLockEnabled) {
             SessionAction.SetOrientationLock(it)
         })
+        addView(settingsSwitch(
+            R.string.settings_timestamped_vsync,
+            "timestamped-vsync",
+            snapshot.timestampedVsyncEnabled,
+        ) {
+            SessionAction.SetTimestampedVsync(it)
+        })
     }
 
     /**
@@ -1006,6 +1004,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         column.findViewWithTag<SettingLink>("link-scale")?.updateDetail(scaleLabel(snapshot.pictureScale))
         updateSwitch(column, "touch", snapshot.touchEnabled)
         updateSwitch(column, "orientation-lock", snapshot.orientationLockEnabled)
+        updateSwitch(column, "timestamped-vsync", snapshot.timestampedVsyncEnabled)
         val field = column.findViewWithTag<EditText>("max-bitrate") ?: return
         if (field.hasFocus() || field.isFieldInvalid()) return
         val value = StandardVideoModes.maxBitrateKbps(snapshot.maxVideoBitrateBps).toString()
