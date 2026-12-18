@@ -21,37 +21,53 @@ Android 14+ sink for discovery, RTSP, decode, audio playout and UIBC input.
   picture while local touch/panel remain live forwarding gates; an in-flight
   UIBC dial is reused across M15 enable; session diagnostics log access is
   synchronized; Tier 1 synthetic fixture offers and selects 320x240@24.
+- Post-integration playback and ABR: default immediate AVC release fast path
+  (no Vsync gating), release-safe playback telemetry and decoder diagnostics,
+  loss-only runtime bitrate cap/IDR behavior, low-latency Wi-Fi lock, UIBC
+  `touch_to_frame_ms` proxy, `microsoft_format_change_capability`, and the
+  experimental timestamped-vsync setting (default off, moved to the bottom of
+  Picture settings and labeled "Enable Vsync (experimental)").
+- WFD2/no-VUI negotiation: WFD2 48-bit format tables and opt-in 1440p/4K
+  standard modes, classic CEA timing-slot fixes, and M4-selected PLAY-mode
+  binding when stream geometry has no VUI timing.
+- Sink RTSP hardening: bounded control-message framing, Session header echo
+  and SETUP requirement, strict CSeq/method/M4/trigger validation without
+  state side effects, M16 keepalive timeout (negotiated or WFD 60 s default),
+  and no redundant initial surface-loss keyframe request (#181).
 
 ## Verification
 
-- Offline `:app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
-  :wfd-helper:packageHelperJar :app:testDebugUnitTest` on candidate `97f982d`
-  (build tree `4f134c55591b0a198d6ee3c75d7301e6d93a2d49`): BUILD SUCCESSFUL,
-  1815 tests / 0 failures / 0 errors / 0 skipped (exit 0).
-- Release APK SHA-256 `40138d5f903080401df98fe9ed709666965f7fa1e4c3512a140236d1746f3531`;
+- Final code tree candidate `5da41c7` (docs-only release-note follow-up):
+  `:app:testDebugUnitTest` passed 139 suites / 1855 tests / 0 failures /
+  0 errors / 0 skipped; `:app:assembleRelease`, `:app:assembleDebug`,
+  `:app:assembleDebugAndroidTest` and `:wfd-helper:packageHelperJar` all
+  BUILD SUCCESSFUL.
+- Release APK SHA-256 `a89158ab9bc36077a2186782169c9d04fe991e68105fc1ea0c1cbd2ccdb4bc14`;
   aapt2 confirms versionName `0.0.13`, versionCode `13`, no `android:debuggable`;
-  apksigner confirms Android Debug signing certificate (sideload only); 11634
-  DEX classes include `Helper` and `PrimarySinkBeacon`, zero `synthetic` classes.
-- Debug APK SHA-256 `875f1578843030df548514a72b4b1671feb2e653c7e59408bd2b48f03609bfb9`;
-  androidTest APK `19ca1003aa4d8861a3c61af08da3ff70d1b9605fb7353ae247e9729821f30637`;
+  apksigner confirms the Android Debug signing certificate (sideload only);
+  the two DEX files include `Helper` and `PrimarySinkBeacon` with zero
+  `synthetic` classes.
+- Debug APK SHA-256 `1e7d439b24e742a3b812ee4493d34f9f9fae98a3067e9f4c6f28146c8463723f`;
+  androidTest APK `bf2746f8fed48904a4a71e346cae40cbadfb960dbf9077397afd00f790186116`;
   helper jar `22166a35bc50dc1e2a5b383ca9d3321ce6758e5fd89a445db61b94495a929de7`.
-- Device Tier 1 on the final debug APK (clean install, installed SHA MATCH,
-  `logcat -d`, dual uninstall, idle restore): PASS 3/3 on HA1CSQTM (Android 14,
-  `HA1CSQTM-20261217T051211Z`) and FILFVGGQGAF6WSSW (Android 15,
-  `FILFVGGQGAF6WSSW-20261217T051456Z`): synthetic loopback playback with 24 Hz
-  mode, initially-off live touch gate, touch/panel disconnect, RTCP/cursor and
-  LPCM audio start/stop.
+- Earlier 0.0.13 candidate `97f982d` passed device Tier 1 3/3 on HA1CSQTM
+  (Android 14) and FILFVGGQGAF6WSSW (Android 15) with clean installs, installed
+  SHA MATCH, dual uninstall and idle restore. The post-integration playback
+  track (#171) has strict ABBA evidence on FILF/HA1; the final tree's
+  WFD2/no-VUI, RTSP hardening and settings-label changes were verified by JVM
+  tests and build only.
 - Fold 5 was not touched.
 
 ## Known limits / UNKNOWN
 
-- Windows Tier 2 retained harness was not run: the interactive host session
-  held a pre-existing hung `SystemSettings.exe` and the harness guard requires
-  closing it normally without terminating it. Real Windows projection
-  negotiation, audio probe and native input on this candidate remain UNKNOWN.
+- No fresh real-device or Windows Tier 2 run was performed on the final tree;
+  the retained Tier 2 harness was previously blocked by a hung host
+  `SystemSettings.exe`. Real Windows negotiation, audio probe, native input,
+  glass-to-glass latency, panel presentation and acoustic A/V sync remain
+  UNKNOWN. JVM or build results are not platform or visual sign-off.
 - Visual Vsync/tearing, black-screen/display continuity, runtime picture-mode
   switches, real-source latency/bitrate adaptation, controller-level mute on a
   live device stream, and hardware render-callback/presentation timing remain
-  UNKNOWN. JVM or synthetic Tier 1 results are not platform or visual sign-off.
+  UNKNOWN.
 - APK is signed with the Android debug keystore for sideload/testing only, not
   for Play Store distribution.
