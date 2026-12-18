@@ -233,7 +233,7 @@ internal class NegotiationTrace private constructor(
     companion object {
         /** File-based entry point for host tests of the same opt-in and persistence boundary. */
         fun open(cacheDir: File, sequence: Long): NegotiationTrace? = try {
-            val directory = cacheDir.toPath().toAbsolutePath().resolve("mirax-tier2")
+            val directory = cacheDir.toPath().toAbsolutePath().resolve("mirax-windows-e2e")
             if (sequence < 0) null else readNonce(directory)?.let { NegotiationTrace(directory, sequence, it) }
         } catch (_: Exception) {
             Log.w(TAG, "Negotiation trace unavailable")

@@ -1,0 +1,29 @@
+# detekt 1.23.8 static analysis. Existing findings live in detekt-baseline.xml;
+# fix new findings instead of growing the baseline.
+build:
+  maxIssues: 0
+
+config:
+  validation: true
+  warningsAsErrors: false
+
+empty-blocks:
+  EmptyCatchBlock:
+    active: true
+
+exceptions:
+  SwallowedException:
+    active: true
+  TooGenericExceptionCaught:
+    active: false
+
+potential-bugs:
+  UnsafeCallOnNullableType:
+    active: true
+
+style:
+  ForbiddenMethodCall:
+    active: true
+    methods:
+      - value: 'java.lang.Thread.<init>'
+        reason: 'Prefer coroutines, executors, or existing thread factories over raw Thread construction.'

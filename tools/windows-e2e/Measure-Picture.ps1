@@ -1,4 +1,4 @@
-# Scalar picture measurement for the retained Tier 2 pattern. No verdicts.
+# Scalar picture measurement for the retained Windows E2E pattern. No verdicts.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 # Shared PNG file gate. Measure-Picture.ps1 is also loaded standalone, so load Retained.ps1 here.

@@ -5,17 +5,17 @@ import me.trinitrix.mirax.session.VideoMode
 import org.junit.Test
 
 /**
- * Verdict rules for one real-host Tier 2 run, shared live and offline (#138).
+ * Verdict rules for one real-host Windows E2E run, shared live and offline (#138).
  *
- * Seam under test: [Tier2Verdict] over a saved run record. Each case pins one
+ * Seam under test: [WindowsE2eVerdict] over a saved run record. Each case pins one
  * rule from the E2E guide (negotiation, picture, disconnect, independence)
  * against a hand-built observation set. No host, device or connection here.
  */
-class Tier2VerdictTest {
+class WindowsE2eVerdictTest {
     private val offer = setOf(VideoMode(1920, 1080, 60), VideoMode(1280, 720, 60))
     private val query = setOf("wfd_video_formats")
 
-    private fun base(): Tier2Run = Tier2Run(
+    private fun base(): WindowsE2eRun = WindowsE2eRun(
         m3Query = query,
         offer = offer,
         m4Selection = VideoMode(1920, 1080, 60),
@@ -26,7 +26,7 @@ class Tier2VerdictTest {
 
     @Test
     fun negotiation_standardPreferred_matchPasses() {
-        assertThat(Tier2Verdict.negotiation(base())).isEqualTo(Tier2Outcome.PASS)
+        assertThat(WindowsE2eVerdict.negotiation(base())).isEqualTo(WindowsE2eOutcome.PASS)
     }
 
     @Test
@@ -36,21 +36,21 @@ class Tier2VerdictTest {
             streamMode = VideoMode(1920, 1080, 30),
         )
 
-        assertThat(Tier2Verdict.negotiation(run)).isEqualTo(Tier2Outcome.FAIL)
+        assertThat(WindowsE2eVerdict.negotiation(run)).isEqualTo(WindowsE2eOutcome.FAIL)
     }
 
     @Test
     fun negotiation_streamContradictsSelection_fails() {
         val run = base().copy(streamMode = VideoMode(1280, 720, 60))
 
-        assertThat(Tier2Verdict.negotiation(run)).isEqualTo(Tier2Outcome.FAIL)
+        assertThat(WindowsE2eVerdict.negotiation(run)).isEqualTo(WindowsE2eOutcome.FAIL)
     }
 
     @Test
     fun negotiation_missingStream_isUnknown() {
         val run = base().copy(streamMode = null)
 
-        assertThat(Tier2Verdict.negotiation(run)).isEqualTo(Tier2Outcome.UNKNOWN)
+        assertThat(WindowsE2eVerdict.negotiation(run)).isEqualTo(WindowsE2eOutcome.UNKNOWN)
     }
 
     @Test
@@ -60,17 +60,17 @@ class Tier2VerdictTest {
             customOffered = false,
         )
 
-        assertThat(Tier2Verdict.customMode(run)).isEqualTo(Tier2Outcome.WAIVED)
-        assertThat(Tier2Verdict.negotiation(run)).isEqualTo(Tier2Outcome.PASS)
+        assertThat(WindowsE2eVerdict.customMode(run)).isEqualTo(WindowsE2eOutcome.WAIVED)
+        assertThat(WindowsE2eVerdict.negotiation(run)).isEqualTo(WindowsE2eOutcome.PASS)
     }
 
     @Test
     fun negotiation_customMissingEvidence_isUnknown() {
         val run = base().copy(customRequested = VideoMode(2176, 1812, 60))
 
-        assertThat(Tier2Verdict.customMode(run)).isEqualTo(Tier2Outcome.UNKNOWN)
-        assertThat(Tier2Verdict.customMode(run.copy(m3Query = null, customOffered = false)))
-            .isEqualTo(Tier2Outcome.UNKNOWN)
+        assertThat(WindowsE2eVerdict.customMode(run)).isEqualTo(WindowsE2eOutcome.UNKNOWN)
+        assertThat(WindowsE2eVerdict.customMode(run.copy(m3Query = null, customOffered = false)))
+            .isEqualTo(WindowsE2eOutcome.UNKNOWN)
     }
 
     @Test
@@ -81,15 +81,15 @@ class Tier2VerdictTest {
             customOffered = true,
         )
 
-        assertThat(Tier2Verdict.customMode(run)).isEqualTo(Tier2Outcome.FAIL)
+        assertThat(WindowsE2eVerdict.customMode(run)).isEqualTo(WindowsE2eOutcome.FAIL)
     }
 
     @Test
     fun picture_progressAndGeometry_judgedSeparately() {
         val progressing = base().copy(markerAdvanced = true, cornersIntact = false)
 
-        assertThat(Tier2Verdict.pictureProgress(progressing)).isEqualTo(Tier2Outcome.PASS)
-        assertThat(Tier2Verdict.pictureGeometry(progressing)).isEqualTo(Tier2Outcome.FAIL)
+        assertThat(WindowsE2eVerdict.pictureProgress(progressing)).isEqualTo(WindowsE2eOutcome.PASS)
+        assertThat(WindowsE2eVerdict.pictureGeometry(progressing)).isEqualTo(WindowsE2eOutcome.FAIL)
     }
 
     @Test
@@ -98,18 +98,18 @@ class Tier2VerdictTest {
         val lingering = stopped.copy(inputStopped = false)
         val unobserved = stopped.copy(projectionStopped = null)
 
-        assertThat(Tier2Verdict.windowsEnd(base().copy(windowsEnd = stopped))).isEqualTo(Tier2Outcome.PASS)
-        assertThat(Tier2Verdict.windowsEnd(base().copy(windowsEnd = lingering))).isEqualTo(Tier2Outcome.FAIL)
-        assertThat(Tier2Verdict.windowsEnd(base().copy(windowsEnd = unobserved))).isEqualTo(Tier2Outcome.UNKNOWN)
-        assertThat(Tier2Verdict.windowsEnd(base())).isEqualTo(Tier2Outcome.NOT_RUN)
-        assertThat(Tier2Verdict.panelEnd(base().copy(panelEnd = stopped))).isEqualTo(Tier2Outcome.PASS)
+        assertThat(WindowsE2eVerdict.windowsEnd(base().copy(windowsEnd = stopped))).isEqualTo(WindowsE2eOutcome.PASS)
+        assertThat(WindowsE2eVerdict.windowsEnd(base().copy(windowsEnd = lingering))).isEqualTo(WindowsE2eOutcome.FAIL)
+        assertThat(WindowsE2eVerdict.windowsEnd(base().copy(windowsEnd = unobserved))).isEqualTo(WindowsE2eOutcome.UNKNOWN)
+        assertThat(WindowsE2eVerdict.windowsEnd(base())).isEqualTo(WindowsE2eOutcome.NOT_RUN)
+        assertThat(WindowsE2eVerdict.panelEnd(base().copy(panelEnd = stopped))).isEqualTo(WindowsE2eOutcome.PASS)
     }
 
     @Test
     fun dropWatch_unwatched_isUnknown_dropIsGlobalFail() {
-        assertThat(Tier2Verdict.dropWatch(base().copy(dropObserved = false))).isEqualTo(Tier2Outcome.UNKNOWN)
-        assertThat(Tier2Verdict.dropWatch(base())).isEqualTo(Tier2Outcome.PASS)
-        assertThat(Tier2Verdict.dropWatch(base().copy(unexpectedDrop = true))).isEqualTo(Tier2Outcome.FAIL)
+        assertThat(WindowsE2eVerdict.dropWatch(base().copy(dropObserved = false))).isEqualTo(WindowsE2eOutcome.UNKNOWN)
+        assertThat(WindowsE2eVerdict.dropWatch(base())).isEqualTo(WindowsE2eOutcome.PASS)
+        assertThat(WindowsE2eVerdict.dropWatch(base().copy(unexpectedDrop = true))).isEqualTo(WindowsE2eOutcome.FAIL)
     }
 
     @Test
@@ -120,8 +120,8 @@ class Tier2VerdictTest {
             echoAdvanced = false,
         )
 
-        assertThat(Tier2Verdict.inputDelivery(base)).isEqualTo(Tier2Outcome.PASS)
-        assertThat(Tier2Verdict.inputEcho(base)).isEqualTo(Tier2Outcome.FAIL)
+        assertThat(WindowsE2eVerdict.inputDelivery(base)).isEqualTo(WindowsE2eOutcome.PASS)
+        assertThat(WindowsE2eVerdict.inputEcho(base)).isEqualTo(WindowsE2eOutcome.FAIL)
     }
 
     @Test
@@ -131,8 +131,8 @@ class Tier2VerdictTest {
             nativeContacts = listOf(NativeContact(PointerKind.TOUCH, "top-left", observedEpochMs = 1200)),
         )
 
-        assertThat(Tier2Verdict.inputDelivery(base)).isEqualTo(Tier2Outcome.FAIL)
-        assertThat(Tier2Verdict.inputEcho(base)).isEqualTo(Tier2Outcome.NOT_RUN)
+        assertThat(WindowsE2eVerdict.inputDelivery(base)).isEqualTo(WindowsE2eOutcome.FAIL)
+        assertThat(WindowsE2eVerdict.inputEcho(base)).isEqualTo(WindowsE2eOutcome.NOT_RUN)
     }
 
     @Test
@@ -150,11 +150,11 @@ class Tier2VerdictTest {
 
     @Test
     fun audio_judgedOnlyWhenLpcmNegotiated() {
-        assertThat(Tier2Verdict.audioSequence(base())).isEqualTo(Tier2Outcome.NOT_RUN)
-        assertThat(Tier2Verdict.audioSequence(base().copy(lpcmNegotiated = true)))
-            .isEqualTo(Tier2Outcome.UNKNOWN)
-        assertThat(Tier2Verdict.audioSequence(base().copy(lpcmNegotiated = true, audioSequence = true)))
-            .isEqualTo(Tier2Outcome.PASS)
+        assertThat(WindowsE2eVerdict.audioSequence(base())).isEqualTo(WindowsE2eOutcome.NOT_RUN)
+        assertThat(WindowsE2eVerdict.audioSequence(base().copy(lpcmNegotiated = true)))
+            .isEqualTo(WindowsE2eOutcome.UNKNOWN)
+        assertThat(WindowsE2eVerdict.audioSequence(base().copy(lpcmNegotiated = true, audioSequence = true)))
+            .isEqualTo(WindowsE2eOutcome.PASS)
     }
 
     @Test
@@ -168,26 +168,26 @@ class Tier2VerdictTest {
             nativeContacts = listOf(NativeContact(PointerKind.TOUCH, "center", observedEpochMs = 1200)),
             echoAdvanced = true,
         )
-        val live = Tier2Verdict.all(run)
+        val live = WindowsE2eVerdict.all(run)
 
-        val replayed = Tier2Verdict.decodeRun(Tier2Verdict.encodeRun(run)).getOrThrow()
+        val replayed = WindowsE2eVerdict.decodeRun(WindowsE2eVerdict.encodeRun(run)).getOrThrow()
 
         assertThat(replayed).isEqualTo(run)
-        assertThat(Tier2Verdict.all(replayed)).isEqualTo(live)
-        assertThat(live["negotiation"]).isEqualTo(Tier2Outcome.FAIL)
-        assertThat(live["pictureProgress"]).isEqualTo(Tier2Outcome.PASS)
-        assertThat(live["pictureGeometry"]).isEqualTo(Tier2Outcome.UNKNOWN)
-        assertThat(live["inputEcho"]).isEqualTo(Tier2Outcome.PASS)
+        assertThat(WindowsE2eVerdict.all(replayed)).isEqualTo(live)
+        assertThat(live["negotiation"]).isEqualTo(WindowsE2eOutcome.FAIL)
+        assertThat(live["pictureProgress"]).isEqualTo(WindowsE2eOutcome.PASS)
+        assertThat(live["pictureGeometry"]).isEqualTo(WindowsE2eOutcome.UNKNOWN)
+        assertThat(live["inputEcho"]).isEqualTo(WindowsE2eOutcome.PASS)
     }
 
     @Test
     fun replay_rejectsUnknownRuleVersion() {
-        val tampered = Tier2Verdict.encodeRun(base()).replace(
-            "\"ruleVersion\":${Tier2Verdict.RULE_VERSION}",
-            "\"ruleVersion\":${Tier2Verdict.RULE_VERSION + 1}",
+        val tampered = WindowsE2eVerdict.encodeRun(base()).replace(
+            "\"ruleVersion\":${WindowsE2eVerdict.RULE_VERSION}",
+            "\"ruleVersion\":${WindowsE2eVerdict.RULE_VERSION + 1}",
         )
 
-        assertThat(Tier2Verdict.decodeRun(tampered).isFailure).isTrue()
-        assertThat(Tier2Verdict.decodeRun("not json").isFailure).isTrue()
+        assertThat(WindowsE2eVerdict.decodeRun(tampered).isFailure).isTrue()
+        assertThat(WindowsE2eVerdict.decodeRun("not json").isFailure).isTrue()
     }
 }

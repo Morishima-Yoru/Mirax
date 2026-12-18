@@ -61,9 +61,17 @@ Leave the ADB command running while Mirax uses the helper. Stop it before replac
 
 Output: `app/build/outputs/apk/release/`.
 
+## Checks
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :wfd-helper:lintDebug :app:detekt :app:detektDebug
+```
+
+Enable the local pre-commit hook once per clone: `git config core.hooksPath .githooks` (runs `git diff --cached --check` and `:app:detekt`). CI runs unit tests, Android lint and `:app:detektDebug` for pushes and pull requests (`.github/workflows/ci.yml`).
+
 ## Verification
 
-[Tier 1](.agents/e2e-testing.md) uses a synthetic source to test the Android receiver. [Tier 2](tools/tier2/README.md) starts real Windows 11 projection and checks negotiation, the changing picture on the phone and disconnects. Replaying a saved result does not test another APK. After automation, the maintainer tries the same candidate APK before the PR. This playtest does not replace either tier.
+[Synthetic E2E](.agents/e2e-testing.md) uses a synthetic source to test the Android receiver. [Windows E2E](tools/windows-e2e/README.md) starts real Windows 11 projection and checks negotiation, the changing picture on the phone and disconnects. Replaying a saved result does not test another APK. After automation, the maintainer tries the same candidate APK before the PR. This playtest does not replace either E2E suite.
 
 ## Code layout
 
@@ -82,8 +90,8 @@ Output: `app/build/outputs/apk/release/`.
 | [`docs/spec/`](docs/spec/) | As-built protocol and behavior specs |
 | [`docs/research/README.md`](docs/research/README.md) | Active research notes |
 | [`docs/archive/README.md`](docs/archive/README.md) | Historical Fold 5 / Samsung PoC records |
-| [`AGENTS.md`](AGENTS.md) / [`.agents/AGENTS.md`](.agents/AGENTS.md) | Agent working agreements |
+| [`AGENTS.md`](AGENTS.md) | Agent working agreements |
 
 ## For agents
 
-Issues live in `Morishima-Yoru/Mirax`. See [`.agents/AGENTS.md`](.agents/AGENTS.md).
+Issues live in `Morishima-Yoru/Mirax`. See [`AGENTS.md`](AGENTS.md).

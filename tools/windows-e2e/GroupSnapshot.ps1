@@ -41,8 +41,8 @@ identity() {
         }
         directory() { owned "$1" && [ -d "$1" ] && [ -x "$1" ]; }
         regular() { owned "$1" && [ -f "$1" ]; }
-        nonce=cache/mirax-tier2/nonce
-        directory . && directory cache && directory cache/mirax-tier2 && regular "$nonce" || exit 1
+        nonce=cache/mirax-windows-e2e/nonce
+        directory . && directory cache && directory cache/mirax-windows-e2e && regular "$nonce" || exit 1
         size=$(stat -c %s "$nonce")
         [ "$size" = 32 ] || exit 1
         digest=$(sha256sum "$nonce")

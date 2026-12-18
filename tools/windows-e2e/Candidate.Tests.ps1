@@ -12,8 +12,8 @@ $testPath = 'app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk'
 $helperPath = 'wfd-helper/build/outputs/helper/mirax-helper.jar'
 $appApk = "/data/app/~~fixture0==/$pkg-fixture==/base.apk"
 $testApk = "/data/app/~~fixture1==/$pkg.test-fixture==/base.apk"
-$observerPaths = 'tools/tier2/standard.xml', 'tools/tier2/unused.txt', 'tools/tier2/Candidate.Tests.ps1',
-    'tools/tier2/nested/sink_ui.py', 'tools/tier2/Candidate.ps1'
+$observerPaths = 'tools/windows-e2e/standard.xml', 'tools/windows-e2e/unused.txt', 'tools/windows-e2e/Candidate.Tests.ps1',
+    'tools/windows-e2e/nested/sink_ui.py', 'tools/windows-e2e/Candidate.ps1'
 $hashes = @{
     $appPath = 'a' * 64; $testPath = 'b' * 64; $helperPath = 'c' * 64
     $observerPaths[0] = 'd' * 64; $observerPaths[3] = 'e' * 64; $observerPaths[4] = 'f' * 64
@@ -35,7 +35,7 @@ $xml = @'
 '@
 $prefsQuery = "shell run-as $pkg cat shared_prefs/mirax_session.xml"
 $stagedQuery = "diff --cached --quiet $tree --"
-$untrackedQuery = 'ls-files --others -- app/src wfd-helper/src tools/tier2'
+$untrackedQuery = 'ls-files --others -- app/src wfd-helper/src tools/windows-e2e'
 $gitRows = @{
     'rev-parse --show-toplevel' = $root.Replace('\','/'); "cat-file -t $tree" = 'tree'
     $stagedQuery = $null; 'diff --quiet --' = $null; $untrackedQuery = $null
@@ -91,7 +91,7 @@ function Get-FileHash {
 function Get-ChildItem {
     [CmdletBinding()]
     param([string]$LiteralPath, [switch]$File, [switch]$Recurse, [switch]$Force)
-    if ($LiteralPath -cne "$script:root/tools/tier2" -or !$File -or !$Recurse -or !$Force) { throw 'Wrong observer scope.' }
+    if ($LiteralPath -cne "$script:root/tools/windows-e2e" -or !$File -or !$Recurse -or !$Force) { throw 'Wrong observer scope.' }
     foreach ($path in $script:observerPaths) { [IO.FileInfo]::new("$script:root/$path") }
 }
 
@@ -163,7 +163,7 @@ Test-Fixture 'Git diagnostics, wrong tree type, and untracked paths fail closed'
     $gitRows["cat-file -t $tree"] = 'commit'
     Assert-Rejected 'not a Git tree'
     $gitRows["cat-file -t $tree"] = 'tree'
-    $gitRows[$untrackedQuery] = 'tools/tier2/untracked.py'
+    $gitRows[$untrackedQuery] = 'tools/windows-e2e/untracked.py'
     Assert-Rejected 'Untracked candidate files'
 }
 
@@ -298,7 +298,7 @@ function New-ColdAdbRows {
     $rows.Remove("shell pidof $pkg")
     $rows[$psQuery] = @('NAME                       ', 'system_server')
     $rows[$prefsQuery] = $standardXml -split '\r?\n'
-    $rows[$prefsShaQuery] = "$($hashes['tools/tier2/standard.xml'])  shared_prefs/mirax_session.xml"
+    $rows[$prefsShaQuery] = "$($hashes['tools/windows-e2e/standard.xml'])  shared_prefs/mirax_session.xml"
     $rows
 }
 
@@ -354,13 +354,13 @@ Test-Fixture 'cold rejects empty or truncated process inventory' {
         $inputs = $coldInputs.Clone()
         $adbRows = New-ColdAdbRows
     }
-    $script:observerPaths = @($script:observerPaths | Where-Object { $_ -cne 'tools/tier2/standard.xml' })
+    $script:observerPaths = @($script:observerPaths | Where-Object { $_ -cne 'tools/windows-e2e/standard.xml' })
     try {
         $adbRows = New-ColdAdbRows
-        Assert-Rejected 'No SHA-256 for tools/tier2/standard.xml'
+        Assert-Rejected 'No SHA-256 for tools/windows-e2e/standard.xml'
     } finally {
-        $script:observerPaths = 'tools/tier2/standard.xml', 'tools/tier2/unused.txt', 'tools/tier2/Candidate.Tests.ps1',
-            'tools/tier2/nested/sink_ui.py', 'tools/tier2/Candidate.ps1'
+        $script:observerPaths = 'tools/windows-e2e/standard.xml', 'tools/windows-e2e/unused.txt', 'tools/windows-e2e/Candidate.Tests.ps1',
+            'tools/windows-e2e/nested/sink_ui.py', 'tools/windows-e2e/Candidate.ps1'
         $adbRows = New-ColdAdbRows
     }
 }

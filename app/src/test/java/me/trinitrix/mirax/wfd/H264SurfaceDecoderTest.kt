@@ -1246,7 +1246,9 @@ class H264SurfaceDecoderTest {
             codec.failOutputIndex = 63
             output.ready.add(Output(63, badPts))
             output.waitUntil { codec.outputReleases.contains(63 to true) }
-            output.waitUntil { decoder.decoderName == "none" }
+            // decoderName already hides an outputFailed lease; wait for the drain
+            // thread to stop the codec and set the keyframe gate before asserting.
+            output.waitUntil { decoder.decoderName == "none" && decoder.isAwaitingKeyframe }
             assertThat(codec.outputReleases.count { it.first == 63 }).isEqualTo(1)
             assertThat(decoder.isAwaitingKeyframe).isTrue()
             assertThat(codec.lifetime.count { it == "stop" }).isEqualTo(1)

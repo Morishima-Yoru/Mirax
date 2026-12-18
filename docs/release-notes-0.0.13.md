@@ -20,7 +20,7 @@ Android 14+ sink for discovery, RTSP, decode, audio playout and UIBC input.
 - Merge/integration fixes: UIBC endpoint authorization is tied to the visible
   picture while local touch/panel remain live forwarding gates; an in-flight
   UIBC dial is reused across M15 enable; session diagnostics log access is
-  synchronized; Tier 1 synthetic fixture offers and selects 320x240@24.
+  synchronized; Synthetic E2E fixture offers and selects 320x240@24.
 - Post-integration playback and ABR: default immediate AVC release fast path
   (no Vsync gating), release-safe playback telemetry and decoder diagnostics,
   loss-only runtime bitrate cap/IDR behavior, low-latency Wi-Fi lock, UIBC
@@ -50,7 +50,7 @@ Android 14+ sink for discovery, RTSP, decode, audio playout and UIBC input.
 - Debug APK SHA-256 `1e7d439b24e742a3b812ee4493d34f9f9fae98a3067e9f4c6f28146c8463723f`;
   androidTest APK `bf2746f8fed48904a4a71e346cae40cbadfb960dbf9077397afd00f790186116`;
   helper jar `22166a35bc50dc1e2a5b383ca9d3321ce6758e5fd89a445db61b94495a929de7`.
-- Earlier 0.0.13 candidate `97f982d` passed device Tier 1 3/3 on HA1CSQTM
+- Earlier 0.0.13 candidate `97f982d` passed device Synthetic E2E 3/3 on HA1CSQTM
   (Android 14) and FILFVGGQGAF6WSSW (Android 15) with clean installs, installed
   SHA MATCH, dual uninstall and idle restore. The post-integration playback
   track (#171) has strict ABBA evidence on FILF/HA1; the final tree's
@@ -60,8 +60,8 @@ Android 14+ sink for discovery, RTSP, decode, audio playout and UIBC input.
 
 ## Known limits / UNKNOWN
 
-- No fresh real-device or Windows Tier 2 run was performed on the final tree;
-  the retained Tier 2 harness was previously blocked by a hung host
+- No fresh real-device or Windows E2E run was performed on the final tree;
+  the retained Windows E2E harness was previously blocked by a hung host
   `SystemSettings.exe`. Real Windows negotiation, audio probe, native input,
   glass-to-glass latency, panel presentation and acoustic A/V sync remain
   UNKNOWN. JVM or build results are not platform or visual sign-off.

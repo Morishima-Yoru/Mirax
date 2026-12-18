@@ -14,7 +14,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSStyle.OutputRendering = 'PlainText'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$Pattern = "$PSScriptRoot/Show-Tier2Pattern.ps1"
+$Pattern = "$PSScriptRoot/Show-WindowsPattern.ps1"
 . "$PSScriptRoot/WindowsCast.ps1"
 . "$PSScriptRoot/Measure-Link.ps1"
 . "$PSScriptRoot/ConnectedCast.ps1"
@@ -170,9 +170,9 @@ try {
     }
     $nonce = [Guid]::NewGuid().ToString('N')
     $nonce > "$dir/nonce.txt"
-    Sink "run-as $pkg sh -c 'umask 077; mkdir -p cache/mirax-tier2 && test ! -L cache/mirax-tier2 && printf %s $nonce > cache/mirax-tier2/nonce && sha256sum cache/mirax-tier2/nonce'" > "$dir/marker.sha256"
+    Sink "run-as $pkg sh -c 'umask 077; mkdir -p cache/mirax-windows-e2e && test ! -L cache/mirax-windows-e2e && printf %s $nonce > cache/mirax-windows-e2e/nonce && sha256sum cache/mirax-windows-e2e/nonce'" > "$dir/marker.sha256"
     $expected = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($nonce))).ToLowerInvariant()
-    if ((Get-Content -LiteralPath "$dir/marker.sha256") -cne "$expected  cache/mirax-tier2/nonce") { throw 'Private marker did not match' }
+    if ((Get-Content -LiteralPath "$dir/marker.sha256") -cne "$expected  cache/mirax-windows-e2e/nonce") { throw 'Private marker did not match' }
     if ($ObserveGroup) { Measure-LegGroup Before }
     $script:phase = 'cast'
     MarkClock before
@@ -588,7 +588,7 @@ try {
     try {
         adb -s $Serial logcat -d -T "$since.000" -s MiraxSink:V MiraxUibc:V MiraxH264:V MiraxWfdBeacon:V MiraxAudio:V NegotiationTrace:V PictureActivity:V wpa_supplicant:I > "$dir/sink.log"
         $logExit = $LASTEXITCODE
-        adb -s $Serial exec-out run-as $pkg tar -cf - cache/mirax-tier2 > "$dir/trace.tar"
+        adb -s $Serial exec-out run-as $pkg tar -cf - cache/mirax-windows-e2e > "$dir/trace.tar"
         $traceExit = $LASTEXITCODE
         "logcat_exit=$logExit trace_exit=$traceExit"
         if ($ObserveGroup) {

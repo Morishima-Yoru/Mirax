@@ -19,13 +19,13 @@ import java.nio.file.Path
 import java.security.MessageDigest
 
 /** Exercises the saved-record boundary with real evidence files and the shared verdict rules. */
-class Tier2ReplayTest {
+class WindowsE2eReplayTest {
     @get:Rule
     val temp = TemporaryFolder()
 
     private val runDir: Path get() = temp.root.toPath().resolve("run")
     private val mode = VideoMode(1280, 720, 30)
-    private val run = Tier2Run(
+    private val run = WindowsE2eRun(
         m3Query = setOf("wfd_video_formats"),
         offer = setOf(mode),
         m4Selection = mode,
@@ -39,7 +39,7 @@ class Tier2ReplayTest {
         val record = record()
         record.add("results", JsonObject().apply { addProperty("negotiation", "PASS") })
 
-        val json = replayTier2(save(record))
+        val json = replayWindowsE2e(save(record))
         val output = JsonParser.parseString(json).asJsonObject
 
         assertEquals(1, json.lineSequence().count())
@@ -47,7 +47,7 @@ class Tier2ReplayTest {
         assertEquals(record["ruleVersion"], output["ruleVersion"])
         assertEquals(record["binding"], output["binding"])
         assertEquals(record["evidence"], output["evidence"])
-        assertEquals(Gson().toJsonTree(Tier2Verdict.all(run)), output["results"])
+        assertEquals(Gson().toJsonTree(WindowsE2eVerdict.all(run)), output["results"])
     }
 
     @Test
@@ -64,14 +64,14 @@ class Tier2ReplayTest {
             val field = "\"$key\":"
             val duplicate = raw.replaceFirst(field, "$conflict,$field")
             Files.write(path, duplicate.toByteArray())
-            assertThrows(key, JsonParseException::class.java) { replayTier2(path) }
+            assertThrows(key, JsonParseException::class.java) { replayWindowsE2e(path) }
         }
     }
 
     @Test
     fun replay_unsupportedRuleVersion_isRejected() {
         val record = record()
-        record.addProperty("ruleVersion", Tier2Verdict.RULE_VERSION + 1)
+        record.addProperty("ruleVersion", WindowsE2eVerdict.RULE_VERSION + 1)
         assertRejected(record)
     }
 
@@ -93,7 +93,7 @@ class Tier2ReplayTest {
         val binding = record.getAsJsonObject("binding")
         binding.remove("androidTree")
 
-        val output = JsonParser.parseString(replayTier2(save(record))).asJsonObject
+        val output = JsonParser.parseString(replayWindowsE2e(save(record))).asJsonObject
 
         assertEquals(binding, output["binding"])
     }
@@ -103,7 +103,7 @@ class Tier2ReplayTest {
         val record = record()
         val path = save(record)
         Files.write(path, record.toString().replace("\"test-host\"", "test-host").toByteArray())
-        assertThrows(IOException::class.java) { replayTier2(path) }
+        assertThrows(IOException::class.java) { replayWindowsE2e(path) }
     }
 
     @Test
@@ -140,7 +140,7 @@ class Tier2ReplayTest {
     fun replay_missingEvidenceFile_isRejected() {
         val path = save(record())
         Files.delete(runDir.resolve(EVIDENCE_PATH))
-        assertThrows(IOException::class.java) { replayTier2(path) }
+        assertThrows(IOException::class.java) { replayWindowsE2e(path) }
     }
 
     @Test
@@ -195,7 +195,7 @@ class Tier2ReplayTest {
     fun replay_missingTargetInAnOwnedDiscoveryWindow_failsBeforeNegotiation() {
         val record = discoveryRecord()
         val path = save(record)
-        val output = JsonParser.parseString(replayTier2(path)).asJsonObject
+        val output = JsonParser.parseString(replayWindowsE2e(path)).asJsonObject
         assertEquals(record["binding"], output["binding"])
         assertEquals(record["evidence"], output["evidence"])
         val results = output.getAsJsonObject("results")
@@ -281,7 +281,7 @@ class Tier2ReplayTest {
     fun replay_discovery_requiresPrivateMarkerBookingAndCollectorsForThisAttempt() {
         val record = discoveryRecord()
         for ((file, value) in mapOf(
-            "panel/marker.sha256" to "${"e".repeat(64)}  cache/mirax-tier2/nonce",
+            "panel/marker.sha256" to "${"e".repeat(64)}  cache/mirax-windows-e2e/nonce",
             "panel/binding.json" to """{"Host":"test-host","Serial":"test-serial","SinkName":"Test receiver",
                 "Start":"2026-12-13T05:00:00Z","End":"2026-12-13T05:00:15Z"}""",
             "panel.exit" to "0",
@@ -295,7 +295,7 @@ class Tier2ReplayTest {
         val data = Files.readAllBytes(runDir.resolve("candidate.json")).decodeToString()
         val candidate = JsonParser.parseString(data).asJsonObject
         for (identity in listOf(binding, candidate)) {
-            identity.getAsJsonObject("observerSha256").remove("tools/tier2/WindowsCast.ps1")
+            identity.getAsJsonObject("observerSha256").remove("tools/windows-e2e/WindowsCast.ps1")
         }
         storeEvidence(record, "candidate.json", candidate.toString().toByteArray())
         assertEquals("UNKNOWN", replayResults(record)["discovery"].asString)
@@ -310,7 +310,7 @@ class Tier2ReplayTest {
             addProperty("appPid", 37)
             add("observerSha256", JsonObject().apply {
                 for (file in listOf("WindowsCast.ps1", "Invoke-Retained.ps1", "Invoke-Leg.ps1", "sink_ui.py")) {
-                    addProperty("tools/tier2/$file", "d".repeat(64))
+                    addProperty("tools/windows-e2e/$file", "d".repeat(64))
                 }
             })
         }
@@ -321,7 +321,7 @@ class Tier2ReplayTest {
         val nonce = binding["nonce"].asString
         storeEvidence(record, "panel/nonce.txt", "$nonce\r\n".toByteArray())
         val marker = MessageDigest.getInstance("SHA-256").digest(nonce.toByteArray()).toHexString()
-        storeEvidence(record, "panel/marker.sha256", "$marker  cache/mirax-tier2/nonce\r\n".toByteArray())
+        storeEvidence(record, "panel/marker.sha256", "$marker  cache/mirax-windows-e2e/nonce\r\n".toByteArray())
         val booking = """{"Host":"test-host","Serial":"test-serial","SinkName":"Test receiver",
             "Start":"2026-12-13T05:00:00Z","End":"2026-12-13T05:06:00Z"}"""
         storeEvidence(record, "panel/binding.json", booking.toByteArray())
@@ -369,7 +369,7 @@ class Tier2ReplayTest {
         fun replaySample(bytes: ByteArray): String? {
             Files.write(runDir.resolve("panel/group.json"), bytes)
             evidence.addProperty("panel/group.json", java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString())
-            val output = JsonParser.parseString(replayTier2(save(record))).asJsonObject
+            val output = JsonParser.parseString(replayWindowsE2e(save(record))).asJsonObject
             val results = output.getAsJsonObject("results")
             assertEquals("PASS", results["pictureProgress"].asString)
             return results["savedGroupWithEmptyHistory"]?.asString
@@ -408,7 +408,7 @@ class Tier2ReplayTest {
             assertEquals("UNKNOWN", outcome(invalid))
         }
         evidence.remove("panel/group.json")
-        val noSample = JsonParser.parseString(replayTier2(save(record))).asJsonObject
+        val noSample = JsonParser.parseString(replayWindowsE2e(save(record))).asJsonObject
         assertEquals("UNKNOWN", noSample.getAsJsonObject("results")["savedGroupWithEmptyHistory"].asString)
         binding.addProperty("scenario", "retained-windows")
         storeRetainedCandidate(record)
@@ -439,30 +439,30 @@ class Tier2ReplayTest {
     fun replay_retained_requiresDigestBoundWholeCandidate() {
         for (scenario in listOf("retained-panel", "retained-windows", "retained-readiness")) {
             val valid = retainedRecord(readinessRun, scenario)
-            val output = JsonParser.parseString(replayTier2(save(valid))).asJsonObject
+            val output = JsonParser.parseString(replayWindowsE2e(save(valid))).asJsonObject
             assertEquals(scenario, valid["binding"], output["binding"])
             assertEquals(scenario, valid["evidence"], output["evidence"])
-            assertEquals(scenario, Gson().toJsonTree(Tier2Verdict.all(readinessRun)), output.getAsJsonObject("results"))
+            assertEquals(scenario, Gson().toJsonTree(WindowsE2eVerdict.all(readinessRun)), output.getAsJsonObject("results"))
         }
         val legacy = retainedRecord(readinessRun, "retained-panel", withProfile = false)
-        val legacyOutput = JsonParser.parseString(replayTier2(save(legacy))).asJsonObject
+        val legacyOutput = JsonParser.parseString(replayWindowsE2e(save(legacy))).asJsonObject
         assertEquals(legacy["binding"], legacyOutput["binding"])
         assertEquals(legacy["evidence"], legacyOutput["evidence"])
-        assertEquals(Gson().toJsonTree(Tier2Verdict.all(readinessRun)), legacyOutput.getAsJsonObject("results"))
+        assertEquals(Gson().toJsonTree(WindowsE2eVerdict.all(readinessRun)), legacyOutput.getAsJsonObject("results"))
         val positive = retainedRecord(readinessRun, "retained-panel")
         positive.getAsJsonObject("binding").addProperty("inspectInput", true)
         storeRetainedCandidate(positive)
-        val inspectOutput = JsonParser.parseString(replayTier2(save(positive))).asJsonObject
+        val inspectOutput = JsonParser.parseString(replayWindowsE2e(save(positive))).asJsonObject
         assertEquals(positive["binding"], inspectOutput["binding"])
         assertEquals(positive["evidence"], inspectOutput["evidence"])
-        assertEquals(Gson().toJsonTree(Tier2Verdict.all(readinessRun)), inspectOutput.getAsJsonObject("results"))
+        assertEquals(Gson().toJsonTree(WindowsE2eVerdict.all(readinessRun)), inspectOutput.getAsJsonObject("results"))
         val excluded = setOf("scenario", "sessionId", "nonce", "driverExit", "observeGroup", "observeOverlay")
         for (key in positive.getAsJsonObject("binding").keySet().filterNot { it in excluded }) {
             val changed = positive.deepCopy()
             val binding = changed.getAsJsonObject("binding")
             val target = binding.get(key)
             when {
-                key == "observerSha256" -> (target as JsonObject).addProperty("tools/tier2/extra.py", "0".repeat(64))
+                key == "observerSha256" -> (target as JsonObject).addProperty("tools/windows-e2e/extra.py", "0".repeat(64))
                 key == "appPid" -> binding.addProperty(key, 38)
                 key == "inspectInput" -> binding.addProperty(key, false)
                 target is JsonPrimitive && target.isString ->
@@ -486,7 +486,7 @@ class Tier2ReplayTest {
             "duplicate" to raw.replaceFirst("\"serial\":", "\"ser\\u0069al\":null,\"serial\":").toByteArray(),
             "missing field" to template.deepCopy().apply { remove("appSha256") }.toString().toByteArray(),
             "missing observer" to template.deepCopy().apply {
-                getAsJsonObject("observerSha256").remove("tools/tier2/sink_ui.py")
+                getAsJsonObject("observerSha256").remove("tools/windows-e2e/sink_ui.py")
             }.toString().toByteArray(),
         )
         for ((reason, bytes) in payloads) {
@@ -503,7 +503,7 @@ class Tier2ReplayTest {
         assertRejected(missingCandidate)
         val missingObserver = positive.deepCopy()
         missingObserver.getAsJsonObject("binding").getAsJsonObject("observerSha256")
-            .remove("tools/tier2/sink_ui.py")
+            .remove("tools/windows-e2e/sink_ui.py")
         storeRetainedCandidate(missingObserver)
         assertRejected(missingObserver)
         val invalidPid = positive.deepCopy()
@@ -552,7 +552,7 @@ class Tier2ReplayTest {
             record.add("run", Gson().toJsonTree(observed))
             val results = replayResults(record)
             assertEquals("UNKNOWN", results.remove("overlayPixels")?.asString)
-            assertEquals(Gson().toJsonTree(Tier2Verdict.all(observed)), results)
+            assertEquals(Gson().toJsonTree(WindowsE2eVerdict.all(observed)), results)
         }
     }
 
@@ -635,9 +635,9 @@ class Tier2ReplayTest {
                 add("binding", binding)
                 add("ruleVersion", record["ruleVersion"])
                 add("evidence", record["evidence"])
-                add("results", Gson().toJsonTree(Tier2Verdict.all(readinessRun)))
+                add("results", Gson().toJsonTree(WindowsE2eVerdict.all(readinessRun)))
             }
-            assertEquals(Gson().toJson(expected), replayTier2(save(record)))
+            assertEquals(Gson().toJson(expected), replayWindowsE2e(save(record)))
         }
         binding.addProperty("observeOverlay", true)
         for (path in listOf(
@@ -709,7 +709,7 @@ class Tier2ReplayTest {
         storeEvidence(record, "candidate.json", candidate.toString().toByteArray())
     }
 
-    private fun retainedRecord(observed: Tier2Run, scenario: String, withProfile: Boolean = true): JsonObject {
+    private fun retainedRecord(observed: WindowsE2eRun, scenario: String, withProfile: Boolean = true): JsonObject {
         val record = record(observed)
         record.getAsJsonObject("binding").apply {
             addProperty("scenario", scenario)
@@ -719,7 +719,7 @@ class Tier2ReplayTest {
             if (withProfile) addProperty("profile", "standard")
             add("observerSha256", JsonObject().apply {
                 for (file in listOf("WindowsCast.ps1", "Invoke-Retained.ps1", "Invoke-Leg.ps1", "sink_ui.py")) {
-                    addProperty("tools/tier2/$file", "d".repeat(64))
+                    addProperty("tools/windows-e2e/$file", "d".repeat(64))
                 }
             })
         }
@@ -728,7 +728,7 @@ class Tier2ReplayTest {
     }
 
     private fun replayResults(record: JsonObject): JsonObject =
-        JsonParser.parseString(replayTier2(save(record))).asJsonObject.getAsJsonObject("results")
+        JsonParser.parseString(replayWindowsE2e(save(record))).asJsonObject.getAsJsonObject("results")
 
     private fun storeEvidence(record: JsonObject, path: String, bytes: ByteArray): String {
         val file = runDir.resolve(path)
@@ -739,11 +739,11 @@ class Tier2ReplayTest {
         return digest
     }
 
-    private fun record(observed: Tier2Run = run): JsonObject {
+    private fun record(observed: WindowsE2eRun = run): JsonObject {
         val raw = runDir.resolve(EVIDENCE_PATH)
         Files.createDirectories(raw.parent)
         Files.write(raw, "abc".toByteArray())
-        return JsonParser.parseString(Tier2Verdict.encodeRun(observed)).asJsonObject.apply {
+        return JsonParser.parseString(WindowsE2eVerdict.encodeRun(observed)).asJsonObject.apply {
             add("binding", JsonObject().apply {
                 addProperty("host", "test-host")
                 addProperty("serial", "test-serial")
@@ -766,7 +766,7 @@ class Tier2ReplayTest {
 
     private fun assertRejected(record: JsonObject) {
         val path = save(record)
-        assertThrows(RuntimeException::class.java) { replayTier2(path) }
+        assertThrows(RuntimeException::class.java) { replayWindowsE2e(path) }
     }
 
     private fun moveEvidenceBinding(record: JsonObject, path: String) {

@@ -580,7 +580,7 @@ public static class MiraxCastShortcut {
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint pid);
     public static bool AllowPreview(int pid) => pid > 0 && AllowSetForegroundWindow((uint)pid);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string name);
-    public static IntPtr PatternWindow() { return FindWindow(null, "Tier2Pattern"); }
+    public static IntPtr PatternWindow() { return FindWindow(null, "WindowsPattern"); }
     static Input Key(ushort vk, bool up) {
         return new Input { type=1, keys=new Keys {vk=vk, flags=(up?2u:0u)|(vk==91?1u:0u)} };
     }

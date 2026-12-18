@@ -18,7 +18,7 @@ import me.trinitrix.mirax.wfd.MicrosoftCursorPackets
 import me.trinitrix.mirax.wfd.PrimarySinkBeacon
 import me.trinitrix.mirax.wfd.rtsp.RtspMessageBuffer
 
-/** Single-session IPv4 loopback source for Tier 1 RTSP, RTP, RTCP, cursor and UIBC. */
+/** Single-session IPv4 loopback source for synthetic E2E RTSP, RTP, RTCP, cursor and UIBC. */
 internal class SyntheticSource(
     private val accessUnit: ByteArray,
     listenPort: Int = PrimarySinkBeacon.RTSP_CONTROL_PORT,

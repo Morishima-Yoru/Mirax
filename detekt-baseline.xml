@@ -1,0 +1,30 @@
+<?xml version="1.0" ?>
+<SmellBaseline>
+  <ManuallySuppressedIssues/>
+  <CurrentIssues>
+    <ID>ForbiddenMethodCall:H264SurfaceDecoder.kt$H264SurfaceDecoder$Thread(drain@{ while (true) { val batch = active.outputLock.withLock { stageOutputLocked(active) } var armTicket: Long? = null var exit = false // The only nested lock order is decoder monitor -&gt; lease output lock. synchronized(this) { if (codec !== active) { exit = true return@synchronized } if (batch != null) publishOutput(batch, active.outputSurface) if (active.retiring) { stopCodec() drainPending() exit = true return@synchronized } if (active.outputFailed) { stopCodec() pending.clear() awaitingKeyframe = true requestKeyframeSoon(reason = "output_failed") exit = true return@synchronized } armTicket = batch?.armTicket // Input starvation can resolve even when no new RTP or output arrives. drainPending() if (codec !== active) { exit = true return@synchronized } maybeNudgeStalledPipeline() maybeLogStats("drain") } if (exit) return@drain armTicket?.let { postVsync(active, it) } } }, "mirax-h264-out")</ID>
+    <ID>ForbiddenMethodCall:MicrosoftCursorChannel.kt$MicrosoftCursorChannel$Thread({ val buf = ByteArray(64 * 1024) var packets = 0L var parsed = 0L var lastStatsMs = 0L while (running.get() &amp;&amp; !sock.isClosed) { try { val packet = DatagramPacket(buf, buf.size) sock.receive(packet) packets++ if (packets == 1L) { onStatus?.invoke("hardware cursor UDP on $UDP_PORT") Log.i(TAG, "first cursor packet from ${packet.address} len=${packet.length}") logPacketHex(buf, packet.length, "first") } if (handlePacket(buf, packet.length)) { parsed++ } else if (packets &lt;= 5L) { logPacketHex(buf, packet.length, "unparsed#$packets") } val now = SystemClock.uptimeMillis() if (now - lastStatsMs &gt;= 2_000L) { lastStatsMs = now Log.i(TAG, "stats pkts=$packets parsed=$parsed") } } catch (err: Exception) { if (sock.isClosed || !running.get()) { break } Log.w(TAG, "cursor packet receive failed", err) } } }, "mirax-cursor")</ID>
+    <ID>ForbiddenMethodCall:OwnerGroupSnapshot.kt$OwnerGroupRoute$Thread(task, "mirax-owner-v2")</ID>
+    <ID>ForbiddenMethodCall:RootHelper.kt$RootHelper$Thread({ if (!canProbe()) { return@Thread } updateProbeTime() val rooted = available() val previous = rootCached.getAndSet(rooted) var helperChanged = false if (rooted) { helperChanged = ensureStartedBlocking(appContext) } if (previous != rooted || helperChanged) { mainHandler.post(onChanged) } }, "mirax-root")</ID>
+    <ID>ForbiddenMethodCall:RtcpReporter.kt$RtcpChannel$Thread({ receiveRtcp(binding, localPort, remotePort) }, "mirax-rtcp")</ID>
+    <ID>ForbiddenMethodCall:SinkConnectionController.kt$SinkConnectionController$Thread({ val buf = ByteArray(64 * 1024) val packet = DatagramPacket(buf, buf.size) var timeoutMs = 0 try { while (ownsMedia()) { val deadline = reader.nextDeadlineNanos() val remaining = if (deadline == null) 0L else deadline - SystemClock.elapsedRealtimeNanos() if (deadline != null &amp;&amp; remaining &lt;= 0) { reader.onIdle(SystemClock.elapsedRealtimeNanos()) continue } // A zero socket timeout means no pending work, not an immediate wake. val waitMs = ((remaining + 999_999L) / 1_000_000L).toInt() if (waitMs != timeoutMs) { socket.soTimeout = waitMs timeoutMs = waitMs } packet.length = buf.size val beforeReceive = trace?.streamEpoch ?: 0 try { socket.receive(packet) } catch (_: SocketTimeoutException) { if (ownsMedia()) reader.onIdle(SystemClock.elapsedRealtimeNanos()) continue } val arrivalNanos = SystemClock.elapsedRealtimeNanos() if (!ownsMedia()) break if (trace != null &amp;&amp; traceDemux != null) { val epoch = trace.packetEpoch(beforeReceive, state.socket.inetAddress, packet) traceDemux.pushRtp(buf, packet.length, epoch) } reader.receive(buf, packet.length, packet.address, arrivalNanos) } } catch (err: Exception) { if (ownsMedia()) { noteWarn(runToken, "RTP reader failed", err) closeQuietly(state.socket) } } finally { if (videoEvictions != 0L || audioEvictions != 0L) { Log.w(TAG, "Playout evictions video=$videoEvictions audio=$audioEvictions") } } }, "mirax-rtp")</ID>
+    <ID>ForbiddenMethodCall:SinkConnectionController.kt$SinkConnectionController$Thread({ watchGroup(command, gen) }, "mirax-sink")</ID>
+    <ID>ForbiddenMethodCall:SinkDeadlineGroupReader.kt$SinkLiveGroupReader$Thread(task, "mirax-sink-live-group")</ID>
+    <ID>ForbiddenMethodCall:SinkDeadlineGroupReader.kt$SinkOfferGroupReader$Thread(task, "mirax-offer-group")</ID>
+    <ID>ForbiddenMethodCall:SinkWmSizeReader.kt$SinkWmSizeReader$Thread(task, "mirax-wm-size")</ID>
+    <ID>ForbiddenMethodCall:SyntheticSource.kt$SyntheticSource$Thread(serving, "mirax-synthetic-source")</ID>
+    <ID>ForbiddenMethodCall:UibcTouchChannel.kt$UibcTouchChannel$Thread(runnable, "mirax-uibc-write")</ID>
+    <ID>ForbiddenMethodCall:UibcTouchChannel.kt$UibcTouchChannel$Thread(task, "mirax-uibc")</ID>
+    <ID>SwallowedException:AndroidGestureActivationBindings.kt$AndroidGestureActivationBindings.Companion$error: Exception</ID>
+    <ID>SwallowedException:AndroidStandbyMediaValidator.kt$AndroidStandbyMediaValidator$probe: AnimatedProbe</ID>
+    <ID>SwallowedException:BroadcastTileService.kt$BroadcastTileService.Companion$err: IllegalArgumentException</ID>
+    <ID>SwallowedException:GestureLeaseSpawner.kt$_ignored: IllegalArgumentException</ID>
+    <ID>SwallowedException:GestureLeaseUserService.kt$GestureLeaseUserService$_ignored: RemoteException</ID>
+    <ID>SwallowedException:GestureLeaseUserService.kt$GestureLeaseUserService$_ignored: RuntimeException</ID>
+    <ID>SwallowedException:StandbyLocaleResolver.kt$StandbyLocaleResolver$e: RuntimeException</ID>
+    <ID>SwallowedException:StandbyMediaStore.kt$StandbyMediaStore$e: Exception</ID>
+    <ID>SwallowedException:StandbyMediaStore.kt$StandbyMediaStore$e: IOException</ID>
+    <ID>SwallowedException:StandbyMediaStore.kt$StandbyMediaStore$e: IllegalArgumentException</ID>
+    <ID>SwallowedException:WfdOwnerBridge.kt$WfdOwnerBridge$err: Exception</ID>
+  </CurrentIssues>
+</SmellBaseline>

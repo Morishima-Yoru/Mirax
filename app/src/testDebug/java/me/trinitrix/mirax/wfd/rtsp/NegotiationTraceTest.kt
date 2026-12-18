@@ -577,7 +577,7 @@ class NegotiationTraceTest {
     @Test
     fun absentOrInvalidMarker_neverCreatesOptIn() {
         val cache = temp.newFolder()
-        val dir = File(cache, "mirax-tier2")
+        val dir = File(cache, "mirax-windows-e2e")
         assertNull(NegotiationTrace.open(cache, 7))
         assertFalse(dir.exists())
         assertTrue(dir.mkdir())
@@ -593,13 +593,13 @@ class NegotiationTraceTest {
 
     @Test
     fun symbolicOptInPaths_areRejected() {
-        val realDirectory = File(optedInCache(), "mirax-tier2").toPath()
+        val realDirectory = File(optedInCache(), "mirax-windows-e2e").toPath()
         val linkedDirectory = temp.newFolder()
         val linkedMarker = temp.newFolder()
-        val markerDirectory = File(linkedMarker, "mirax-tier2")
+        val markerDirectory = File(linkedMarker, "mirax-windows-e2e")
         assertTrue(markerDirectory.mkdir())
         try {
-            Files.createSymbolicLink(File(linkedDirectory, "mirax-tier2").toPath(), realDirectory)
+            Files.createSymbolicLink(File(linkedDirectory, "mirax-windows-e2e").toPath(), realDirectory)
             Files.createSymbolicLink(File(markerDirectory, "nonce").toPath(), realDirectory.resolve("nonce"))
         } catch (error: IOException) {
             assumeNoException(error)
@@ -629,7 +629,7 @@ class NegotiationTraceTest {
 
         val stale = checkNotNull(NegotiationTrace.open(cache, 7))
         stale.record(M3, listOf(M3_REPLY), null)
-        File(cache, "mirax-tier2/nonce").writeText("1".repeat(32))
+        File(cache, "mirax-windows-e2e/nonce").writeText("1".repeat(32))
         stale.finish()
         assertEquals(2, results(cache).size)
     }
@@ -693,13 +693,13 @@ class NegotiationTraceTest {
     }
 
     private fun optedInCache(): File = temp.newFolder().also { cache ->
-        val dir = File(cache, "mirax-tier2")
+        val dir = File(cache, "mirax-windows-e2e")
         assertTrue(dir.mkdir())
         File(dir, "nonce").writeText(NONCE)
     }
 
     private fun results(cache: File): List<File> =
-        File(cache, "mirax-tier2").listFiles().orEmpty().filter { it.name != "nonce" }
+        File(cache, "mirax-windows-e2e").listFiles().orEmpty().filter { it.name != "nonce" }
 
     private fun parse(file: File): JsonObject = JsonParser.parseString(file.readText()).asJsonObject
 

@@ -5,7 +5,7 @@
 | [0001](0001-standalone-sink.md) | 手機自製 Miracast Sink | 接受 |
 | [0002](0002-visible-picture-axes.md) | 偏好尺寸跟着看見的畫面 | 接受 |
 | [0003](0003-picture-scale.md) | 四種縮放，預設等比 | 接受 |
-| [0004](0004-session-decomposition.md) | Session God Module Decomposition | 接受 |
+| [0004](0004-session-decomposition.md) | Session God Module Decomposition | 部分實現（未達完整拆解；見 ADR 現況校正） |
 | [0005](0005-projection-orientation-lock.md) | 投放期間才套用接收端轉向鎖定 | 接受 |
 | [0006](0006-projection-control-entry.md) | 投放控制面板使用明確入口 | 接受 |
 | [0007](0007-prevent-gesture-exit.md) | 選擇性防止系統手勢退出投放 | 提議 |

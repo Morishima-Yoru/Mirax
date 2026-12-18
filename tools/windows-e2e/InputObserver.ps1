@@ -1,7 +1,7 @@
 param([string]$WorkerPeer)
 
 function Get-MiraxInputObserverTopology {
-    & "$PSScriptRoot/Show-Tier2Pattern.ps1" -ReadTopology
+    & "$PSScriptRoot/Show-WindowsPattern.ps1" -ReadTopology
 }
 
 function Get-MiraxInputObserverReply([string]$Peer, [string]$Request) {
