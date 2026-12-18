@@ -81,6 +81,8 @@ class RtspSinkSession(
     private var presentationUrl: String = ""
     private var sessionId: String = ""
     private var playAccepted = false
+    private var keepAliveTimeoutMs = DEFAULT_KEEPALIVE_TIMEOUT_MS
+    private var lastKeepAliveAtMs: Long = -1L
     private var sourceQueriedBitrate = false
     private var bitrateDisabled = false
     private var requestedBitrateBps = capabilities.advertisedMaxBitrateBps
@@ -219,6 +221,9 @@ class RtspSinkSession(
                 if (options.isNotEmpty()) out.add(options)
             }
             "GET_PARAMETER" -> {
+                if (state == "PLAYING" && playAccepted) {
+                    lastKeepAliveAtMs = clockMs()
+                }
                 out.add(response(cseq, "Content-Type: text/parameters\r\n", getParameterBody(body)))
                 if (state == "INIT" || state == "WAIT_M2") {
                     state = "CAPABILITIES"
@@ -284,33 +289,47 @@ class RtspSinkSession(
     }
 
     /**
-     * Regular exchanges expire as specified by WFD v2.1 section 6.5. A bitrate timeout
+     * Regular exchanges expire as specified by WFD v2.1 section 6.5, and an
+     * active PLAY without a source M16 GET_PARAMETER expires at the negotiated
+     * keep-alive timeout (60 s default per section 6.5.1). A bitrate timeout
      * only disables bitrate control; [handle] or [tick] releases any deferred trigger.
      *
      * @return True only if expiry terminated the session.
      */
     fun checkExchangeTimeout(): Boolean {
-        if (outstandingCseq < 0) return false
-        val bitrate = outstandingKind == BITRATE_REQUEST
-        val timeoutMs = if (bitrate) BITRATE_TIMEOUT_MS else TRANSACTION_TIMEOUT_MS
-        if (outstandingAtMs < 0 || clockMs() - outstandingAtMs < timeoutMs) return false
-        val timedOutMethod = outstandingMethod
-        val timedOutCseq = outstandingCseq
-        val timedOutAtMs = outstandingAtMs
-        clearOutstandingTransaction()
-        if (bitrate) {
-            disableBitrate("response timeout")
-            return false
+        if (outstandingCseq >= 0) {
+            val bitrate = outstandingKind == BITRATE_REQUEST
+            val timeoutMs = if (bitrate) BITRATE_TIMEOUT_MS else TRANSACTION_TIMEOUT_MS
+            if (outstandingAtMs >= 0 && clockMs() - outstandingAtMs >= timeoutMs) {
+                val timedOutMethod = outstandingMethod
+                val timedOutCseq = outstandingCseq
+                val timedOutAtMs = outstandingAtMs
+                clearOutstandingTransaction()
+                if (bitrate) {
+                    disableBitrate("response timeout")
+                } else {
+                    // Evidence only for a genuine pending exchange; state handling is unchanged.
+                    if (terminalFailure == null && state != "ERROR" &&
+                        hasGenuinePending(timedOutCseq, timedOutMethod, timedOutAtMs)
+                    ) {
+                        terminalFailure = RtspFailure.Timeout(timedOutMethod, timedOutCseq)
+                    }
+                    cancelDeferredTrigger("exchange timeout")
+                    state = "ERROR"
+                    Log.w(TAG, "RTSP exchange timeout")
+                    return true
+                }
+            }
         }
-        // Evidence only for a genuine pending exchange; state handling is unchanged.
-        if (terminalFailure == null && state != "ERROR" &&
-            hasGenuinePending(timedOutCseq, timedOutMethod, timedOutAtMs)
-        ) {
-            terminalFailure = RtspFailure.Timeout(timedOutMethod, timedOutCseq)
-        }
-        cancelDeferredTrigger("exchange timeout")
+        return checkKeepAliveTimeout()
+    }
+
+    private fun checkKeepAliveTimeout(): Boolean {
+        if (!playAccepted || state != "PLAYING" || lastKeepAliveAtMs < 0L) return false
+        if (clockMs() - lastKeepAliveAtMs < keepAliveTimeoutMs) return false
+        cancelDeferredTrigger("keepalive timeout")
         state = "ERROR"
-        Log.w(TAG, "RTSP exchange timeout")
+        Log.w(TAG, "RTSP keepalive timeout")
         return true
     }
 
@@ -487,12 +506,14 @@ class RtspSinkSession(
         when (method) {
             "OPTIONS" -> state = "READY"
             "SETUP" -> {
+                val sessionHeader = headerValue(lines, "Session")
                 sessionId = headerToken(lines, "Session")
                 if (sessionId.isEmpty()) {
                     Log.w(TAG, "SETUP response missing Session; aborting before PLAY")
                     state = "ERROR"
                     return
                 }
+                keepAliveTimeoutMs = parseSessionTimeoutMs(sessionHeader)
                 rtcpServerPort = parseServerRtcpPort(headerValue(lines, "Transport"))
                 state = "READY_TO_PLAY"
                 out.add(playRequest())
@@ -500,6 +521,7 @@ class RtspSinkSession(
             "PLAY" -> {
                 playAccepted = true
                 state = "PLAYING"
+                lastKeepAliveAtMs = clockMs()
                 out.add(idrRequest())
             }
             "TEARDOWN" -> state = "TEARDOWN"
@@ -854,6 +876,7 @@ class RtspSinkSession(
     }
 
     companion object {
+        private const val DEFAULT_KEEPALIVE_TIMEOUT_MS = 60_000L
         private const val TRANSACTION_TIMEOUT_MS = 5_000L
         private const val LATENCY_ROLE_REQUEST = "latency-role"
         private const val BITRATE_REQUEST = "runtime-bitrate"
@@ -957,6 +980,20 @@ class RtspSinkSession(
                 return lines[i].substring(colon + 1).trim()
             }
             return ""
+        }
+
+        /**
+         * Parses `timeout=<seconds>` from a Session header value, else WFD's 60 s default.
+         *
+         * @param sessionHeader Raw `Session` header value, without the header name.
+         * @return Keep-alive timeout in milliseconds.
+         */
+        internal fun parseSessionTimeoutMs(sessionHeader: String): Long {
+            val match = Regex("(?:^|;)\\s*timeout=(\\d+)\\s*(?=;|$)", RegexOption.IGNORE_CASE)
+                .find(sessionHeader) ?: return DEFAULT_KEEPALIVE_TIMEOUT_MS
+            val seconds = match.groupValues[1].toLongOrNull() ?: return DEFAULT_KEEPALIVE_TIMEOUT_MS
+            if (seconds !in 1L..86_400L) return DEFAULT_KEEPALIVE_TIMEOUT_MS
+            return seconds * 1_000L
         }
 
         /** @return The RTCP port from a valid Transport `server_port=rtp-rtcp` pair, or -1. */

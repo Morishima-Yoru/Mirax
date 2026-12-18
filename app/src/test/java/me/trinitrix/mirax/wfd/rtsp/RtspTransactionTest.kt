@@ -8,6 +8,52 @@ import org.junit.Test
 /** RTSP slot ownership observed through messages, requests, and an injected clock. */
 class RtspTransactionTest {
     @Test
+    fun sourceKeepAliveTimeoutExpiresPlayingSessionAtNegotiatedOrDefaultLimit() {
+        for ((headers, timeoutMs) in listOf(
+            "Session: mirax-session;timeout=10\r\n" to 10_000L,
+            "Session: mirax-session\r\n" to 60_000L,
+        )) {
+            var now = 0L
+            val session = newSession { now }
+            val play = startPlay(session, setupHeaders = headers)
+            val startupIdr = session.handle(reply(play)).single()
+            session.handle(reply(startupIdr))
+            assertThat(session.state).isEqualTo("PLAYING")
+
+            now = timeoutMs - 1
+            assertThat(session.tick()).isEmpty()
+            assertThat(session.state).isEqualTo("PLAYING")
+            val keepAlive = session.handle(
+                "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\n" +
+                    "CSeq: 80\r\nSession: mirax-session\r\n\r\n",
+            ).single()
+            assertThat(keepAlive).contains("Session: mirax-session\r\n")
+
+            now = timeoutMs * 2 - 2
+            assertThat(session.tick()).isEmpty()
+            assertThat(session.state).isEqualTo("PLAYING")
+            now = timeoutMs * 2 - 1
+            assertThat(session.tick()).isEmpty()
+            assertThat(session.state).isEqualTo("ERROR")
+            assertThat(session.terminalFailure).isNull()
+        }
+
+        var now = 0L
+        val session = newSession { now }
+        val play = startPlay(session)
+        val startupIdr = session.handle(reply(play)).single()
+        session.handle(reply(startupIdr))
+        now = 29_999L
+        assertThat(session.handle("GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 81\r\n\r\n"))
+            .hasSize(1)
+        assertThat(session.state).isEqualTo("PLAYING")
+        now = 59_999L
+        assertThat(session.handle("GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 82\r\n\r\n"))
+            .isEmpty()
+        assertThat(session.state).isEqualTo("ERROR")
+    }
+
+    @Test
     fun malformedCseqUnknownMethodAndInvalidM4AreRejected() {
         val session = newSession()
         val initial = session.handle("OPTIONS * RTSP/1.0\r\n\r\n").single()
