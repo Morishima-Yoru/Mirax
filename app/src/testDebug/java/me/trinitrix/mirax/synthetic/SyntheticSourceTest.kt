@@ -40,7 +40,7 @@ class SyntheticSourceTest {
                         if (message == null) {
                             val count = input.read(chunk)
                             check(count >= 0) { "Source closed RTSP before M15" }
-                            buffer.append(chunk, count)
+                            check(buffer.append(chunk, count)) { "RTSP message exceeded buffer bound" }
                         } else {
                             for (response in session.handle(message) + session.requestUibcEnable()) {
                                 output.write(response.toByteArray(Charsets.US_ASCII))

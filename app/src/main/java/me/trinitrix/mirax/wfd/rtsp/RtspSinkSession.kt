@@ -198,9 +198,9 @@ class RtspSinkSession(
             return out
         }
         if (checkExchangeTimeout()) return out
-        releaseDeferredTrigger(out)
         if (start.startsWith("RTSP/1.0")) {
             handleResponse(start, cseq, lines, out)
+            if (state != "ERROR") releaseDeferredTrigger(out)
             return out
         }
         if (method.isEmpty() || state == "TEARDOWN") return out
@@ -210,6 +210,7 @@ class RtspSinkSession(
         }
         when (method) {
             "OPTIONS" -> {
+                releaseDeferredTrigger(out)
                 out.add(
                     response(
                         cseq,
@@ -221,6 +222,7 @@ class RtspSinkSession(
                 if (options.isNotEmpty()) out.add(options)
             }
             "GET_PARAMETER" -> {
+                releaseDeferredTrigger(out)
                 if (state == "PLAYING" && playAccepted) {
                     lastKeepAliveAtMs = clockMs()
                 }
@@ -229,21 +231,21 @@ class RtspSinkSession(
                     state = "CAPABILITIES"
                 }
             }
-            "SET_PARAMETER" -> {
-                val applied = applyParameters(body)
-                if (!applied.valid) {
+            "SET_PARAMETER" -> when (val applied = applyParameters(body)) {
+                is AppliedParameters.Invalid ->
                     out.add(response(cseq, "", "", "451 Parameter Not Understood"))
-                    return out
-                }
-                val trigger = applied.trigger
-                out.add(response(cseq, "", ""))
-                when {
-                    trigger !in OUTGOING_TRIGGERS -> {
-                        if (!playAccepted && formatChosen) state = "CONFIGURED"
+                is AppliedParameters.Valid -> {
+                    val trigger = applied.trigger
+                    releaseDeferredTrigger(out)
+                    out.add(response(cseq, "", ""))
+                    when {
+                        trigger !in OUTGOING_TRIGGERS -> {
+                            if (!playAccepted && formatChosen) state = "CONFIGURED"
+                        }
+                        outstandingCseq < 0 -> dispatchTrigger(trigger, out)
+                        deferredTrigger == null -> deferredTrigger = trigger
+                        else -> Log.w(TAG, "RTSP trigger dropped, deferral slot busy: $trigger")
                     }
-                    outstandingCseq < 0 -> dispatchTrigger(trigger, out)
-                    deferredTrigger == null -> deferredTrigger = trigger
-                    else -> Log.w(TAG, "RTSP trigger dropped, deferral slot busy: $trigger")
                 }
             }
             else -> out.add(response(cseq, "", "", "501 Not Implemented"))
@@ -510,6 +512,7 @@ class RtspSinkSession(
                 sessionId = headerToken(lines, "Session")
                 if (sessionId.isEmpty()) {
                     Log.w(TAG, "SETUP response missing Session; aborting before PLAY")
+                    cancelDeferredTrigger("SETUP missing Session")
                     state = "ERROR"
                     return
                 }
@@ -636,17 +639,19 @@ class RtspSinkSession(
         return sb.toString()
     }
 
-    private class AppliedParameters(val valid: Boolean, val trigger: String)
+    private sealed class AppliedParameters {
+        data class Valid(val trigger: String) : AppliedParameters()
+        object Invalid : AppliedParameters()
+    }
 
     private fun applyParameters(body: String): AppliedParameters {
-        val parsed = ArrayList<Pair<String, String>>()
-        for (raw in body.split("\n")) {
+        val parsed = body.split("\n").mapNotNull { raw ->
             val line = raw.trim()
-            if (line.isEmpty()) continue
+            if (line.isEmpty()) return@mapNotNull null
             val colon = line.indexOf(':')
             val name = if (colon < 0) line else line.substring(0, colon).trim()
             val value = if (colon < 0) "" else line.substring(colon + 1).trim()
-            parsed.add(name to value)
+            name to value
         }
         val videoFields = parsed
             .filter { it.first in WfdVideoFormatCodec.videoSelectionFields }
@@ -658,13 +663,13 @@ class RtspSinkSession(
         }
         if (videoFields.isNotEmpty() && selectedVideo == null) {
             Log.w(TAG, "Rejecting invalid, conflicting or unoffered M4 video selection")
-            return AppliedParameters(false, "")
+            return AppliedParameters.Invalid
         }
         val rawTrigger = parsed.lastOrNull { it.first == "wfd_trigger_method" }?.second
         val trigger = rawTrigger?.trim()?.uppercase(Locale.US).orEmpty()
         if (trigger.isNotEmpty() && trigger !in OUTGOING_TRIGGERS) {
             Log.w(TAG, "Rejecting unknown wfd_trigger_method: $rawTrigger")
-            return AppliedParameters(false, "")
+            return AppliedParameters.Invalid
         }
         for ((name, value) in parsed) {
             when (name) {
@@ -713,7 +718,7 @@ class RtspSinkSession(
                 runtimeSelectedMode = selectedVideo
             }
         }
-        return AppliedParameters(true, trigger)
+        return AppliedParameters.Valid(trigger)
     }
 
     /**

@@ -20,6 +20,8 @@ class RtspMessageBuffer {
     /**
      * Append [length] bytes from [data].
      *
+     * @param data Source byte array.
+     * @param length Number of bytes from the start of [data] to append.
      * @return false when the buffer already failed or this append exceeded its bound.
      */
     fun append(data: ByteArray, length: Int): Boolean {
@@ -38,8 +40,9 @@ class RtspMessageBuffer {
     }
 
     /**
-     * Returns:
-     *     The next complete message, or null when more bytes are needed or [failed].
+     * Take the next complete message.
+     *
+     * @return Complete message, or null when more bytes are needed or [failed].
      */
     fun next(): String? {
         if (failed) return null

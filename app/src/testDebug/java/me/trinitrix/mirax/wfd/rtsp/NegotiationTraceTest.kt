@@ -325,6 +325,10 @@ class NegotiationTraceTest {
         active = true
         session.replyAndFlush(request("SET_PARAMETER", 5, "wfd_uibc_setting: enable\r\n"), output, trace) {}
         frame()
+        val rejected = session.handle(request("SET_PARAMETER", 6, "microsoft_custom_video_formats: none\r\n")).single()
+        assertTrue(rejected.startsWith("RTSP/1.0 451 Parameter Not Understood\r\nCSeq: 6\r\n"))
+        assertNull(session.messageSelection)
+        assertEquals(mode, session.selectedMode)
         trace.finish()
         assertEquals(0, trace.streamEpoch)
         frame()

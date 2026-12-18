@@ -26,6 +26,7 @@ class RtspAdaptiveBitrateTest {
         val noSession = Peer()
         noSession.query()
         noSession.startPlaying(sessionHeader = "")
+        assertThat(noSession.session.state).isEqualTo("ERROR")
         assertThat(noSession.offer(1)).isFalse()
         assertThat(noSession.writes).isEmpty()
 
@@ -244,6 +245,32 @@ class RtspAdaptiveBitrateTest {
             assertThat(peer.offer(2)).isFalse()
             assertThat(peer.writes).hasSize(1)
         }
+    }
+
+    @Test
+    fun rejectedRequestsAfterBitrateDeadlineDoNotReleaseDeferredPause() {
+        val peer = Peer()
+        peer.query()
+        peer.startPlaying()
+        assertThat(peer.offer(1)).isTrue()
+        assertThat(peer.trigger("PAUSE")).hasSize(1)
+        peer.nowMs = 500L
+
+        assertThat(peer.session.handle("OPTIONS * RTSP/1.0\r\n\r\n").single())
+            .contains("400 Bad Request")
+        assertThat(
+            peer.session.handle(
+                "SET_PARAMETER rtsp://source.invalid/wfd1.0 RTSP/1.0\r\nCSeq: 71\r\n\r\n" +
+                    "microsoft_custom_video_formats: none\r\n",
+            ).single(),
+        ).contains("451 Parameter Not Understood")
+        assertThat(peer.session.handle("ANNOUNCE * RTSP/1.0\r\nCSeq: 72\r\n\r\n").single())
+            .contains("501 Not Implemented")
+
+        val released = peer.session.tick()
+        assertThat(released).hasSize(1)
+        assertThat(released.single()).startsWith("PAUSE ")
+        assertThat(peer.session.state).isEqualTo("PLAYING")
     }
 
     private class Peer(
