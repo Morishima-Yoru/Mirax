@@ -8,8 +8,8 @@ function Assert-Fixture($Condition, [string] $Message) {
 
 $tokens = $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
-    "$PSScriptRoot/Show-Tier2Pattern.ps1", [ref] $tokens, [ref] $parseErrors)
-Assert-Fixture ($parseErrors.Count -eq 0) 'Show-Tier2Pattern.ps1 must parse.'
+    "$PSScriptRoot/Show-WindowsPattern.ps1", [ref] $tokens, [ref] $parseErrors)
+Assert-Fixture ($parseErrors.Count -eq 0) 'Show-WindowsPattern.ps1 must parse.'
 $native = @($ast.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
@@ -20,7 +20,7 @@ Add-Type -TypeDefinition $native[0].Value
 Assert-Fixture ($null -ne ('QdcTargetName' -as [type])) 'Missing QDC target device info packet.'
 Assert-Fixture ([Runtime.InteropServices.Marshal]::SizeOf([type] [QdcTargetName]) -eq 420) 'Invalid QDC target packet size.'
 Assert-Fixture ([Runtime.InteropServices.Marshal]::OffsetOf([QdcTargetName], 'monitorDevicePath').ToInt32() -eq 164) 'Invalid QDC monitor path offset.'
-Write-Host 'PASS: Show-Tier2Pattern parses and QDC target packet compiles with the expected layout; no native calls'
+Write-Host 'PASS: Show-WindowsPattern parses and QDC target packet compiles with the expected layout; no native calls'
 
 # A reused reader must reject cached WinForms bounds after a source move or replacement.
 Assert-Fixture ($ast.ParamBlock.Parameters.Name.VariablePath.UserPath -ccontains 'ReadTopology') 'No reusable topology query.'

@@ -91,7 +91,7 @@ class SyntheticProjectionDeviceTest {
         val original = onMain {
             val snapshot = session.snapshot()
             check(snapshot.wfdOwner == WfdOwner.NONE && !snapshot.advertisingEnabled && !snapshot.showPicture &&
-                !MainActivity.isShowing() && PictureActivity.current() == null) { "Tier 1 needs a cold, idle app" }
+                !MainActivity.isShowing() && PictureActivity.current() == null) { "Synthetic E2E needs a cold, idle app" }
             session.exportSettings()
         }
         val originalWifi = WifiRadio.report(context)
@@ -307,7 +307,7 @@ class SyntheticProjectionDeviceTest {
         check(Files.isDirectory(cache.toPath(), NOFOLLOW_LINKS) && context.cacheDir.canonicalFile == cache) {
             "Invalid target cache directory for Mirax finger request"
         }
-        val directory = cache.toPath().resolve("mirax-tier2")
+        val directory = cache.toPath().resolve("mirax-windows-e2e")
         return FingerRequest(nonce, deadlineMs, directory, armed = mode == "armed")
     }
 
@@ -857,7 +857,7 @@ class SyntheticProjectionDeviceTest {
     }
 
     private companion object {
-        const val TAG = "MiraxTier1Test"
+        const val TAG = "MiraxSyntheticTest"
         const val FINGER_ARG = "miraxFinger"
         const val FINGER_SELECTOR = "me.trinitrix.mirax.synthetic.SyntheticProjectionDeviceTest#loopbackPlayback_initiallyOff_liveTouchGate"
         const val HEX_ID = "([0-9a-f]{32})"

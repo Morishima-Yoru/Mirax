@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+git diff --cached --check
+
+# Fast detekt pass (rules that do not need type resolution). CI also runs
+# :app:detektDebug for the type-resolved rules.
+bash ./gradlew :app:detekt --no-daemon --console=plain --stacktrace

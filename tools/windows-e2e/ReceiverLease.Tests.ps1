@@ -529,7 +529,7 @@ Write-Host 'Receiver: delayed status, short grant, reap and both withdrawal cloc
             }
             [ordered]@{serial='Fixture123';appPid=$(if (!$Cold) { $AppPid });
                 sinkName=$(if ($case -ceq 'candidate-drift' -and $calls.Contains('rebind')) { 'Other Mirax' } else { 'Fake Mirax' });
-                observerSha256=@{'tools/tier2/standard.xml'=('a' * 64)}}
+                observerSha256=@{'tools/windows-e2e/standard.xml'=('a' * 64)}}
         }
         function Start-MiraxInputRead($Tool, $Arguments) {
             if ($Tool -cne 'adb' -or ($Arguments[0..3] -join ' ') -cne '-s Fixture123 shell -n' -or

@@ -186,7 +186,7 @@ class RetainedInputDeviceTest {
         check(Files.isDirectory(cache.toPath(), NOFOLLOW_LINKS) && context.cacheDir.canonicalFile == cache) {
             message
         }
-        return cache.toPath().resolve("mirax-tier2")
+        return cache.toPath().resolve("mirax-windows-e2e")
     }
 
     /**

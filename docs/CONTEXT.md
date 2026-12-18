@@ -119,18 +119,18 @@ _Avoid_: 歷史記錄, LogBuffer
 ## E2E 測試與驗證
 
 **端到端測試 (E2E Test)**:
-Mirax 的自動化測試分兩層：Tier 1 以可控制的合成來源驗證接收端，Tier 2 以真實 Windows 11 來源驗證跨裝置投放。某一層通過，不能推定另一層通過。
+Mirax 的自動化測試分兩層：Synthetic E2E 以可控制的合成來源驗證接收端，Windows E2E 以真實 Windows 11 來源驗證跨裝置投放。某一層通過，不能推定另一層通過。
 _Avoid_: 單元測試, 局部測試
 
 **UI 階層傾印 (UiAutomator Dump)**:
 透過 `adb shell "uiautomator dump /sdcard/dump.xml"` 取得手機當前畫面節點樹 XML，作為視圖節點（如 `DebugOverlayView`）是否存在與可見的客觀真實依據（Ground Truth）。
 _Avoid_: 純日誌推定, 盲測
 
-**合成投射源 (Tier 1 Synthetic Miracast Source)**:
+**合成投射源 (Synthetic E2E Source)**:
 提供可重現的協商與串流輸入，驗證 Android 端的工作階段、解碼與投射畫面；不驗證真實 Windows 或 Wi-Fi Direct 互通。
 _Avoid_: 真實 Win+K 投射, 桌面點擊自動化
 
-**真實來源端到端測試 (Tier 2)**:
+**真實來源端到端測試 (Windows E2E)**:
 由測試設施從真實 Windows 11 來源裝置向指定的 Mirax 發起投放，核對 Miracast 協商與手機上實際呈現的延伸桌面圖樣，並保留可離線重判功能結果的原始觀測。
 _Avoid_: 合成來源, 人工操作清單
 
@@ -144,7 +144,7 @@ _Avoid_: 使用者偏好, 清除 Windows 配對
 
 **PR 前 APK 試玩 (HITL)**:
 單元測試與自動端到端測試結束後、向 `main` 開 PR 前，從同一候選版本編出 APK 交由維護者按日常情境自由使用，找出既有案例沒涵蓋的使用問題。試玩不代跑或簽核自動測項。
-_Avoid_: Tier 2, 人工逐項驗收
+_Avoid_: Windows E2E, 人工逐項驗收
 
 **除錯疊層 (Debug Overlay)**:
 位於 `PictureActivity` 右上角半透明疊層（`DebugOverlayView`），經由節點可見性與非空 bounds 驗證。由 500ms 週期性 Handler 定時觸發 `updateDebugOverlay()`，繪製串流數據（Decoder/Input/Output/Frames/Bitrate）與即時折線圖（FPS, Latency, Bandwidth）。

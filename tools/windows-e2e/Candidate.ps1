@@ -60,7 +60,7 @@ function Confirm-MiraxCandidate {
     }
     if (@(Invoke-CandidateQuery git @gitArgs diff --cached --quiet $ExpectedTree '--').Count -or
         @(Invoke-CandidateQuery git @gitArgs diff --quiet '--').Count) { throw 'Unexpected Git diff output.' }
-    if (@(Invoke-CandidateQuery git @gitArgs ls-files --others '--' app/src wfd-helper/src tools/tier2).Count) {
+    if (@(Invoke-CandidateQuery git @gitArgs ls-files --others '--' app/src wfd-helper/src tools/windows-e2e).Count) {
         throw 'Untracked candidate files.'
     }
 
@@ -86,10 +86,10 @@ function Confirm-MiraxCandidate {
     }
     if ($artifactDigests.appSha256 -ceq $artifactDigests.testSha256) { throw 'Expected distinct app and test APKs.' }
 
-    [string[]]$paths = @(Get-ChildItem -LiteralPath "$Root/tools/tier2" -File -Recurse -Force |
+    [string[]]$paths = @(Get-ChildItem -LiteralPath "$Root/tools/windows-e2e" -File -Recurse -Force |
         Where-Object { $_.Extension -in '.ps1', '.py', '.xml' -and $_.Name -notlike '*.Tests.ps1' } |
         ForEach-Object { [IO.Path]::GetRelativePath($Root, $_.FullName).Replace('\','/') })
-    if (!$paths.Count) { throw 'No Tier 2 observers.' }
+    if (!$paths.Count) { throw 'No Windows E2E observers.' }
     [Array]::Sort($paths, [StringComparer]::Ordinal)
     $observerDigests = [ordered]@{}
     foreach ($path in $paths) { $observerDigests.Add($path, (Get-CandidateHash $path)) }
@@ -128,7 +128,7 @@ function Confirm-MiraxCandidate {
     }
 
     if ($Cold) {
-        $standardPath = 'tools/tier2/standard.xml'
+        $standardPath = 'tools/windows-e2e/standard.xml'
         if (!$observerDigests.Contains($standardPath)) { throw "No SHA-256 for $standardPath." }
         $remotePrefs = @(Invoke-CandidateQuery adb @adbArgs shell run-as $appPackage sha256sum shared_prefs/mirax_session.xml)
         $expectedPrefs = "$($observerDigests[$standardPath])  shared_prefs/mirax_session.xml"

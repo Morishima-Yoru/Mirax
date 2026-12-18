@@ -23,7 +23,7 @@ import java.time.format.DateTimeParseException
 /** Write one JSON verdict per saved record in argument order. */
 fun main(args: Array<String>) {
     require(args.isNotEmpty())
-    for (name in args) println(replayTier2(Paths.get(name)))
+    for (name in args) println(replayWindowsE2e(Paths.get(name)))
 }
 
 /**
@@ -32,8 +32,8 @@ fun main(args: Array<String>) {
  * @param recordPath path to the saved run and its evidence digest list.
  * @return one JSON verdict with the original binding and evidence digests.
  */
-internal fun replayTier2(recordPath: Path): String {
-    require(recordPath.isAbsolute) { "Pass -Ptier2Record=<absolute file>" }
+internal fun replayWindowsE2e(recordPath: Path): String {
+    require(recordPath.isAbsolute) { "Pass -PwindowsE2eRecord=<absolute file>" }
     val path = recordPath.toRealPath()
     require(Files.isRegularFile(path)) { "Expected a saved run file" }
     val text = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(Files.readAllBytes(path))).toString()
@@ -43,8 +43,8 @@ internal fun replayTier2(recordPath: Path): String {
         require(reader.peek() == JsonToken.END_DOCUMENT) { "Unexpected trailing JSON" }
         value
     }
-    require(record["ruleVersion"]?.toString() == Tier2Verdict.RULE_VERSION.toString()) {
-        "Unsupported Tier2 rule version"
+    require(record["ruleVersion"]?.toString() == WindowsE2eVerdict.RULE_VERSION.toString()) {
+        "Unsupported WindowsE2e rule version"
     }
     val binding = requireNotNull(record.getAsJsonObject("binding")) { "Missing binding" }
     for (key in listOf("host", "serial")) binding[key].requireString(key)
@@ -110,7 +110,7 @@ internal fun replayTier2(recordPath: Path): String {
     }
     val verdict = JsonObject().apply {
         add("binding", binding)
-        addProperty("ruleVersion", Tier2Verdict.RULE_VERSION)
+        addProperty("ruleVersion", WindowsE2eVerdict.RULE_VERSION)
         add("evidence", evidence)
     }
     if (discoveryLeg != null) {
@@ -118,21 +118,21 @@ internal fun replayTier2(recordPath: Path): String {
         return gson.toJson(verdict)
     }
     if (retained) verifyRetainedCandidate(binding, observations["candidate.json"])
-    val decoded = Tier2Verdict.decodeRun(text).getOrThrow()
+    val decoded = WindowsE2eVerdict.decodeRun(text).getOrThrow()
     // The v1 collector only inspects consent and devices. It binds no native events or echo markers.
     val run = if (decoded.nativeContacts == null && decoded.echoAdvanced == null) decoded else {
         System.err.println("Ignoring unbound v1 contact and echo summaries")
         decoded.copy(nativeContacts = null, echoAdvanced = null)
     }
     require(run.streamMode == null || (!run.m3Query.isNullOrEmpty() && run.offer.isNotEmpty()))
-    val results = Tier2Verdict.all(run)
-    val saved = Tier2Verdict.decodeRun(Tier2Verdict.encodeRun(run)).getOrThrow()
-    check(saved == run && Tier2Verdict.all(saved) == results)
+    val results = WindowsE2eVerdict.all(run)
+    val saved = WindowsE2eVerdict.decodeRun(WindowsE2eVerdict.encodeRun(run)).getOrThrow()
+    check(saved == run && WindowsE2eVerdict.all(saved) == results)
     return gson.toJson(verdict.apply {
         val output = gson.toJsonTree(results).asJsonObject
         if (binding["observeGroup"] == JsonPrimitive(true)) {
             val observed = group != null && run.panelEnd?.projectionStopped == true &&
-                results["dropWatch"] == Tier2Outcome.PASS && results["pictureProgress"] == Tier2Outcome.PASS &&
+                results["dropWatch"] == WindowsE2eOutcome.PASS && results["pictureProgress"] == WindowsE2eOutcome.PASS &&
                 matchesSavedGroup(group, binding, evidence["panel/trace.tar"])
             output.addProperty("savedGroupWithEmptyHistory", if (observed) "PASS" else "UNKNOWN")
         }
@@ -140,9 +140,9 @@ internal fun replayTier2(recordPath: Path): String {
             // The standard profile uses proportional geometry.
             val observed = overlay != null && binding["scenario"] == JsonPrimitive("retained-readiness") &&
                 binding["profile"] == JsonPrimitive("standard") && binding["driverExit"]?.toString() == "0" &&
-                run.windowsEnd?.projectionStopped == true && Tier2Outcome.FAIL !in results.values &&
-                results["dropWatch"] == Tier2Outcome.PASS && results["pictureProgress"] == Tier2Outcome.PASS &&
-                results["pictureGeometry"] == Tier2Outcome.PASS && !evidence.has(OVERLAY_ERROR_PATH) &&
+                run.windowsEnd?.projectionStopped == true && WindowsE2eOutcome.FAIL !in results.values &&
+                results["dropWatch"] == WindowsE2eOutcome.PASS && results["pictureProgress"] == WindowsE2eOutcome.PASS &&
+                results["pictureGeometry"] == WindowsE2eOutcome.PASS && !evidence.has(OVERLAY_ERROR_PATH) &&
                 Files.notExists(runDir.resolve(OVERLAY_ERROR_PATH), LinkOption.NOFOLLOW_LINKS) &&
                 matchesSavedOverlay(overlay, binding, evidence)
             output.addProperty("overlayPixels", if (observed) "PASS" else "UNKNOWN")
@@ -204,7 +204,7 @@ private fun verifyRetainedCandidate(binding: JsonObject, bytes: ByteArray?) {
 private fun JsonObject.hasCoreObservers(): Boolean {
     val hashes = get("observerSha256") as? JsonObject ?: return false
     return listOf("WindowsCast.ps1", "Invoke-Retained.ps1", "Invoke-Leg.ps1", "sink_ui.py").all {
-        hashes["tools/tier2/$it"].isSha256()
+        hashes["tools/windows-e2e/$it"].isSha256()
     }
 }
 
@@ -219,8 +219,8 @@ private const val DISCOVERY_WINDOW_MS = 22_000
 private const val MAX_INVENTORY_GAP_MS = 1_000
 
 /** Judge a stopped picker search without inventing a socket or inferring absence from a timeout. */
-private fun discoveryResults(binding: JsonObject, files: Map<String, ByteArray>): Map<String, Tier2Outcome> {
-    val results = linkedMapOf("discovery" to Tier2Outcome.UNKNOWN, "negotiation" to Tier2Outcome.UNKNOWN)
+private fun discoveryResults(binding: JsonObject, files: Map<String, ByteArray>): Map<String, WindowsE2eOutcome> {
+    val results = linkedMapOf("discovery" to WindowsE2eOutcome.UNKNOWN, "negotiation" to WindowsE2eOutcome.UNKNOWN)
     fun sample(name: String) = files[name]?.let { readObservation(it, name) }
     val candidate = binding.deepCopy().apply {
         for (key in listOf("scenario", "nonce", "driverExit")) remove(key)
@@ -229,7 +229,7 @@ private fun discoveryResults(binding: JsonObject, files: Map<String, ByteArray>)
     val nonce = binding["nonce"].asString
     val marker = MessageDigest.getInstance("SHA-256").digest(nonce.toByteArray()).toHexString()
     if (sample("candidate.json") != candidate || line("driverExit") != binding["driverExit"].asString ||
-        line("nonce.txt") != nonce || line("marker.sha256") != "$marker  cache/mirax-tier2/nonce"
+        line("nonce.txt") != nonce || line("marker.sha256") != "$marker  cache/mirax-windows-e2e/nonce"
     ) return results
     if (!candidate.hasCoreObservers()) return results
     val booking = sample("binding.json") ?: return results
@@ -242,7 +242,7 @@ private fun discoveryResults(binding: JsonObject, files: Map<String, ByteArray>)
     val picker = data["picker"] as? JsonObject ?: return results
     val state = picker["state"] as? JsonPrimitive ?: return results
     if (!state.isString || state.asString !in setOf("WindowEnded", "Ambiguous", "Incomplete")) return results
-    results["negotiation"] = Tier2Outcome.NOT_RUN
+    results["negotiation"] = WindowsE2eOutcome.NOT_RUN
     if (state.asString != "WindowEnded" || data["idleAfter"] != JsonPrimitive(true)) return results
     val before = sample("ready.jsonl") ?: return results
     val after = sample("ready-after.jsonl") ?: return results
@@ -256,7 +256,7 @@ private fun discoveryResults(binding: JsonObject, files: Map<String, ByteArray>)
     if (opened > first || first > start || last < end || last >= closed ||
         Duration.between(opened, closed) > Duration.ofMinutes(6) || !picker.observedAbsence(Duration.between(start, end))
     ) return results
-    results["discovery"] = Tier2Outcome.FAIL
+    results["discovery"] = WindowsE2eOutcome.FAIL
     return results
 }
 

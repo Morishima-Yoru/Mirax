@@ -6,9 +6,9 @@ import com.google.gson.JsonParser
 import me.trinitrix.mirax.session.VideoMode
 
 /**
- * One functional verdict for a real-host Tier 2 observation set.
+ * One functional verdict for a real-host Windows E2E observation set.
  */
-enum class Tier2Outcome {
+enum class WindowsE2eOutcome {
     PASS,
     FAIL,
     UNKNOWN,
@@ -17,7 +17,7 @@ enum class Tier2Outcome {
 }
 
 /**
- * Raw observations bound to one Tier 2 run, usable live and offline.
+ * Raw observations bound to one Windows E2E run, usable live and offline.
  *
  * @param m3Query parameter names the host asked for in M3, or null when
  * the M3 exchange was not captured.
@@ -42,7 +42,7 @@ enum class Tier2Outcome {
  * @param audioSequence the sound/silence/sound verdict at the software
  * playback output, or null when unobserved.
  */
-data class Tier2Run(
+data class WindowsE2eRun(
     val m3Query: Set<String>?,
     val offer: Set<VideoMode>,
     val m4Selection: VideoMode?,
@@ -162,13 +162,13 @@ data class TouchStimulus(
 )
 
 /**
- * Shared Tier 2 verdict rules for one saved run record (#138).
+ * Shared Windows E2E verdict rules for one saved run record (#138).
  *
  * The live harness and the offline replay call the same functions over the
  * same record shape, so a disputed verdict is recomputed without another
  * connection. Missing evidence yields UNKNOWN, never a pass or a waiver.
  */
-object Tier2Verdict {
+object WindowsE2eVerdict {
     /**
      * Judge the standard preferred-mode negotiation.
      *
@@ -177,13 +177,13 @@ object Tier2Verdict {
      * preferred width, height and refresh rate; FAIL on any contradiction;
      * UNKNOWN when the selection or stream is missing.
      */
-    fun negotiation(run: Tier2Run): Tier2Outcome {
-        val selected = run.m4Selection ?: return Tier2Outcome.UNKNOWN
-        val stream = run.streamMode ?: return Tier2Outcome.UNKNOWN
-        if (run.preferredMode !in run.offer) return Tier2Outcome.FAIL
-        if (selected != run.preferredMode) return Tier2Outcome.FAIL
-        if (stream != selected) return Tier2Outcome.FAIL
-        return Tier2Outcome.PASS
+    fun negotiation(run: WindowsE2eRun): WindowsE2eOutcome {
+        val selected = run.m4Selection ?: return WindowsE2eOutcome.UNKNOWN
+        val stream = run.streamMode ?: return WindowsE2eOutcome.UNKNOWN
+        if (run.preferredMode !in run.offer) return WindowsE2eOutcome.FAIL
+        if (selected != run.preferredMode) return WindowsE2eOutcome.FAIL
+        if (stream != selected) return WindowsE2eOutcome.FAIL
+        return WindowsE2eOutcome.PASS
     }
 
     /**
@@ -196,18 +196,18 @@ object Tier2Verdict {
      * the custom evidence is missing. NOT_RUN when no custom mode was
      * requested for this run.
      */
-    fun customMode(run: Tier2Run): Tier2Outcome {
-        val requested = run.customRequested ?: return Tier2Outcome.NOT_RUN
-        val query = run.m3Query ?: return Tier2Outcome.UNKNOWN
-        val offered = run.customOffered ?: return Tier2Outcome.UNKNOWN
+    fun customMode(run: WindowsE2eRun): WindowsE2eOutcome {
+        val requested = run.customRequested ?: return WindowsE2eOutcome.NOT_RUN
+        val query = run.m3Query ?: return WindowsE2eOutcome.UNKNOWN
+        val offered = run.customOffered ?: return WindowsE2eOutcome.UNKNOWN
         if ("microsoft_custom_video_formats" !in query || !offered) {
-            return Tier2Outcome.WAIVED
+            return WindowsE2eOutcome.WAIVED
         }
-        val selected = run.m4Selection ?: return Tier2Outcome.UNKNOWN
-        val stream = run.streamMode ?: return Tier2Outcome.UNKNOWN
-        if (selected != requested) return Tier2Outcome.FAIL
-        if (stream != selected) return Tier2Outcome.FAIL
-        return Tier2Outcome.PASS
+        val selected = run.m4Selection ?: return WindowsE2eOutcome.UNKNOWN
+        val stream = run.streamMode ?: return WindowsE2eOutcome.UNKNOWN
+        if (selected != requested) return WindowsE2eOutcome.FAIL
+        if (stream != selected) return WindowsE2eOutcome.FAIL
+        return WindowsE2eOutcome.PASS
     }
 
     /**
@@ -217,10 +217,10 @@ object Tier2Verdict {
      * @return PASS when the marker moved; FAIL when it stayed stale;
      * UNKNOWN when the observation is missing.
      */
-    fun pictureProgress(run: Tier2Run): Tier2Outcome = when (run.markerAdvanced) {
-        true -> Tier2Outcome.PASS
-        false -> Tier2Outcome.FAIL
-        null -> Tier2Outcome.UNKNOWN
+    fun pictureProgress(run: WindowsE2eRun): WindowsE2eOutcome = when (run.markerAdvanced) {
+        true -> WindowsE2eOutcome.PASS
+        false -> WindowsE2eOutcome.FAIL
+        null -> WindowsE2eOutcome.UNKNOWN
     }
 
     /**
@@ -230,10 +230,10 @@ object Tier2Verdict {
      * @return PASS when all four corner marks are intact and oriented;
      * FAIL on crop or misorientation; UNKNOWN when unobserved.
      */
-    fun pictureGeometry(run: Tier2Run): Tier2Outcome = when (run.cornersIntact) {
-        true -> Tier2Outcome.PASS
-        false -> Tier2Outcome.FAIL
-        null -> Tier2Outcome.UNKNOWN
+    fun pictureGeometry(run: WindowsE2eRun): WindowsE2eOutcome = when (run.cornersIntact) {
+        true -> WindowsE2eOutcome.PASS
+        false -> WindowsE2eOutcome.FAIL
+        null -> WindowsE2eOutcome.UNKNOWN
     }
 
     /**
@@ -244,7 +244,7 @@ object Tier2Verdict {
      * sink is ready again; FAIL when anything kept running; UNKNOWN when
      * the stop state was not observed. NOT_RUN when this path did not run.
      */
-    fun windowsEnd(run: Tier2Run): Tier2Outcome = disconnectPath(run.windowsEnd)
+    fun windowsEnd(run: WindowsE2eRun): WindowsE2eOutcome = disconnectPath(run.windowsEnd)
 
     /**
      * Judge the panel end-and-confirm path.
@@ -254,15 +254,15 @@ object Tier2Verdict {
      * sink is ready again; FAIL when anything kept running; UNKNOWN when
      * the stop state was not observed. NOT_RUN when this path did not run.
      */
-    fun panelEnd(run: Tier2Run): Tier2Outcome = disconnectPath(run.panelEnd)
+    fun panelEnd(run: WindowsE2eRun): WindowsE2eOutcome = disconnectPath(run.panelEnd)
 
-    private fun disconnectPath(path: DisconnectPath?): Tier2Outcome {
-        if (path == null) return Tier2Outcome.NOT_RUN
-        val stopped = path.projectionStopped ?: return Tier2Outcome.UNKNOWN
-        val inputStopped = path.inputStopped ?: return Tier2Outcome.UNKNOWN
-        val ready = path.sinkReady ?: return Tier2Outcome.UNKNOWN
-        if (!stopped || !inputStopped || !ready) return Tier2Outcome.FAIL
-        return Tier2Outcome.PASS
+    private fun disconnectPath(path: DisconnectPath?): WindowsE2eOutcome {
+        if (path == null) return WindowsE2eOutcome.NOT_RUN
+        val stopped = path.projectionStopped ?: return WindowsE2eOutcome.UNKNOWN
+        val inputStopped = path.inputStopped ?: return WindowsE2eOutcome.UNKNOWN
+        val ready = path.sinkReady ?: return WindowsE2eOutcome.UNKNOWN
+        if (!stopped || !inputStopped || !ready) return WindowsE2eOutcome.FAIL
+        return WindowsE2eOutcome.PASS
     }
 
     /**
@@ -273,9 +273,9 @@ object Tier2Verdict {
      * when the watch ran clean; UNKNOWN when the watch did not run. A FAIL
      * here is GLOBAL FAIL for the entire run.
      */
-    fun dropWatch(run: Tier2Run): Tier2Outcome {
-        if (!run.dropObserved) return Tier2Outcome.UNKNOWN
-        return if (run.unexpectedDrop) Tier2Outcome.FAIL else Tier2Outcome.PASS
+    fun dropWatch(run: WindowsE2eRun): WindowsE2eOutcome {
+        if (!run.dropObserved) return WindowsE2eOutcome.UNKNOWN
+        return if (run.unexpectedDrop) WindowsE2eOutcome.FAIL else WindowsE2eOutcome.PASS
     }
 
     /**
@@ -287,13 +287,13 @@ object Tier2Verdict {
      * stimulus or the contact list is missing. NOT_RUN when no stimulus
      * was sent.
      */
-    fun inputDelivery(run: Tier2Run): Tier2Outcome {
-        val stimulus = run.touchStimulus ?: return Tier2Outcome.NOT_RUN
-        val contacts = run.nativeContacts ?: return Tier2Outcome.UNKNOWN
+    fun inputDelivery(run: WindowsE2eRun): WindowsE2eOutcome {
+        val stimulus = run.touchStimulus ?: return WindowsE2eOutcome.NOT_RUN
+        val contacts = run.nativeContacts ?: return WindowsE2eOutcome.UNKNOWN
         if (contacts.any { it.kind == stimulus.kind && it.region == stimulus.region }) {
-            return Tier2Outcome.PASS
+            return WindowsE2eOutcome.PASS
         }
-        return Tier2Outcome.FAIL
+        return WindowsE2eOutcome.FAIL
     }
 
     /**
@@ -304,13 +304,13 @@ object Tier2Verdict {
      * passed but no marker returned; UNKNOWN when the echo was unobserved.
      * NOT_RUN when no stimulus was sent.
      */
-    fun inputEcho(run: Tier2Run): Tier2Outcome {
-        if (run.touchStimulus == null) return Tier2Outcome.NOT_RUN
-        if (inputDelivery(run) != Tier2Outcome.PASS) return Tier2Outcome.NOT_RUN
+    fun inputEcho(run: WindowsE2eRun): WindowsE2eOutcome {
+        if (run.touchStimulus == null) return WindowsE2eOutcome.NOT_RUN
+        if (inputDelivery(run) != WindowsE2eOutcome.PASS) return WindowsE2eOutcome.NOT_RUN
         return when (run.echoAdvanced) {
-            true -> Tier2Outcome.PASS
-            false -> Tier2Outcome.FAIL
-            null -> Tier2Outcome.UNKNOWN
+            true -> WindowsE2eOutcome.PASS
+            false -> WindowsE2eOutcome.FAIL
+            null -> WindowsE2eOutcome.UNKNOWN
         }
     }
 
@@ -322,12 +322,12 @@ object Tier2Verdict {
      * sequence; FAIL on mismatch; UNKNOWN when unobserved. NOT_RUN when
      * this session did not negotiate LPCM.
      */
-    fun audioSequence(run: Tier2Run): Tier2Outcome {
-        if (!run.lpcmNegotiated) return Tier2Outcome.NOT_RUN
+    fun audioSequence(run: WindowsE2eRun): WindowsE2eOutcome {
+        if (!run.lpcmNegotiated) return WindowsE2eOutcome.NOT_RUN
         return when (run.audioSequence) {
-            true -> Tier2Outcome.PASS
-            false -> Tier2Outcome.FAIL
-            null -> Tier2Outcome.UNKNOWN
+            true -> WindowsE2eOutcome.PASS
+            false -> WindowsE2eOutcome.FAIL
+            null -> WindowsE2eOutcome.UNKNOWN
         }
     }
 
@@ -340,7 +340,7 @@ object Tier2Verdict {
      * @param run bound observations for this run.
      * @return stable JSON carrying the record plus [RULE_VERSION].
      */
-    fun encodeRun(run: Tier2Run): String = Gson().toJson(
+    fun encodeRun(run: WindowsE2eRun): String = Gson().toJson(
         mapOf("ruleVersion" to RULE_VERSION, "run" to run),
     )
 
@@ -351,14 +351,14 @@ object Tier2Verdict {
      * @return success with the run, or failure preserving the cause. A
      * version mismatch or malformed text never reuses old verdicts.
      */
-    fun decodeRun(json: String): Result<Tier2Run> = runCatching {
+    fun decodeRun(json: String): Result<WindowsE2eRun> = runCatching {
         val root = JsonParser.parseString(json).asJsonObject
         if (!root.has("ruleVersion") || root.get("ruleVersion").asInt != RULE_VERSION) {
-            throw IllegalArgumentException("Unsupported Tier2 rule version")
+            throw IllegalArgumentException("Unsupported WindowsE2e rule version")
         }
-        Gson().fromJson(root.getAsJsonObject("run"), Tier2Run::class.java)
+        Gson().fromJson(root.getAsJsonObject("run"), WindowsE2eRun::class.java)
     }.onFailure { err ->
-        Log.w(TAG, "Tier2 run record rejected", err)
+        Log.w(TAG, "WindowsE2e run record rejected", err)
     }
 
     /**
@@ -367,7 +367,7 @@ object Tier2Verdict {
      * @param run bound observations for this run.
      * @return verdicts in a stable case order.
      */
-    fun all(run: Tier2Run): Map<String, Tier2Outcome> = linkedMapOf(
+    fun all(run: WindowsE2eRun): Map<String, WindowsE2eOutcome> = linkedMapOf(
         "negotiation" to negotiation(run),
         "customMode" to customMode(run),
         "pictureProgress" to pictureProgress(run),
@@ -380,5 +380,5 @@ object Tier2Verdict {
         "dropWatch" to dropWatch(run),
     )
 
-    private const val TAG = "Tier2Verdict"
+    private const val TAG = "WindowsE2eVerdict"
 }

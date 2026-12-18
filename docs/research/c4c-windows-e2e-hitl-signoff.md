@@ -1,6 +1,6 @@
-# C4c 歷史紀錄：Windows 11 互通觀測項目與 Tier 1 收據
+# C4c 歷史紀錄：Windows 11 互通觀測項目與 Synthetic E2E 收據
 
-**Tier 2：UNKNOWN，C4c 沒有執行真實 Windows 投放。** 以下保留 [#128](https://github.com/Morishima-Yoru/Mirax/issues/128) 當時提出的步驟與 [#73](https://github.com/Morishima-Yoru/Mirax/issues/73) 原始證據參考，供追溯；它們不是現行執行指示，也不要求維護者按清單操作或簽核。現行定義見[端到端測試與 PR 前試玩](../CONTEXT.md#e2e-測試與驗證)。
+**Windows E2E：UNKNOWN，C4c 沒有執行真實 Windows 投放。** 以下保留 [#128](https://github.com/Morishima-Yoru/Mirax/issues/128) 當時提出的步驟與 [#73](https://github.com/Morishima-Yoru/Mirax/issues/73) 原始證據參考，供追溯；它們不是現行執行指示，也不要求維護者按清單操作或簽核。現行定義見[端到端測試與 PR 前試玩](../CONTEXT.md#e2e-測試與驗證)。
 
 **Probe：** [`tools/pointer-probe/MultiTouchProbe.cs`](../../tools/pointer-probe/MultiTouchProbe.cs)，SHA-256 `1FBE529B6C2288E0B1F105E8063DACDBF641B1F86C9FD6DE78D25111D00DA5F5`。用於收集 Win32 原生指筆證據，不是投放所需的 Windows 服務或驅動。
 
@@ -16,7 +16,7 @@
 
 ## 歷史清單預期的產物（不是實測收據）
 
-將原始資料置於 `C:/Users/User/AppData/Local/Temp/opencode/mirax/c4c-tier2-<UTC>/`，不寫入工作樹：
+將原始資料置於 `C:/Users/User/AppData/Local/Temp/opencode/mirax/c4c-windows-e2e-<UTC>/`，不寫入工作樹：
 
 | 類別 | 檔案 |
 | --- | --- |
@@ -24,19 +24,19 @@
 | Windows | `probe-build.log`、`probe-selfcheck.log`、`touch-events-input-off.log`、`touch-events-input-on.log`、`cast-input-off.png`、`cast-input-on.png` |
 | Android | `projection.png`、`panel-open.png`、`panel-collapsed.png`、`statusbar-{active,panel,rearmed,disconnect}.txt`、`adb-logcat.log`、`cleanup.log` |
 
-## C4c Tier 1 證據（非 Tier 2 簽核）
+## C4c Synthetic E2E 證據（非 Windows E2E 簽核）
 
-以下目錄位於 `C:/Users/User/AppData/Local/Temp/opencode/mirax/`；`c4c-isolated1` 與 `c4c-isolated2` 的 HEAD 均為 `fee3c354730e5d803211aa352961b2cbba0cb402`，後者含 run2 的 Tier 1 測試修正。
+以下目錄位於 `C:/Users/User/AppData/Local/Temp/opencode/mirax/`；`c4c-isolated1` 與 `c4c-isolated2` 的 HEAD 均為 `fee3c354730e5d803211aa352961b2cbba0cb402`，後者含 run2 的 Synthetic E2E 測試修正。
 
 - `c4c-gate-isolated1/`：原始 `gradle.exit=1`，107 suites／1557 tests／1F/0E/0S，`SyntheticSourceTest` 2/2。未執行完的 lint／APK 任務另存 `remaining-tasks.log`（exit 0，lint 0E/245W），三個 SHA-256 在 `host-apks.sha256`。
 - `c4c-flake-standby1/`：僅重跑 `StandbyThemeMigrationTest`，5 tests／1F/0E/0S，exit 1；兩次皆為 Windows JUnit 暫存檔 atomic move 的 `AccessDeniedException`。
 - `c4c-gate-isolated2/`：原始 `gradle.exit=1`，107 suites／1557 tests／2F/0E/0S。`StandbyThemeMigrationTest` 回報 `AccessDeniedException`；`HelperWmSizeTest` 的子程序輸出混入 `JAVA_TOOL_OPTIONS` 訊息。未到達 lint／APK 任務；`retained-outputs.txt` 記錄保留的舊產物。
 - `c4c-gate-isolated3/`：`gradle.exit=0`，107 suites／1557 tests／0F/0E/0S，lint 0E/245W；`SyntheticSourceTest` 2/2、`StandbyThemeMigrationTest` 5/5、`HelperWmSizeTest` 4/4。暫存環境見 `env.txt`，APK SHA-256 見 `host-apks.sha256`。
-- `c4c-tier1-run1/`：乾淨安裝且 debug／AndroidTest 裝置 SHA-256 與主機一致。`instrumentation.log` 顯示 1 test／1 failure：RTSP listener `accept` 逾時，未到 PLAY。`run-cases.exit=0` 是 adb 退出碼，不代表測試通過。原始 `logcat.log`、`run.timing`、`final-cleanup.txt`、`pid-reconciliation.log` 均保留；兩個目標套件已卸載、PID 30051 已消失。本輪未驗證實機 loopback 播放或輸入。
-- `c4c-tier1-run2/`：debug／AndroidTest APK SHA-256 與裝置一致；`instrumentation.log` 為 `OK (1 test)`、`run-cases.exit=0`、PID 30909。實測 `127.0.0.1` RTP 播放、指觸和面板開啟／中斷；RTCP 未協商，游標只有廣告、未收包；筆、面板收合未斷言。兩個目標套件已卸載、PID 消失、Wi-Fi 恢復，見 `final-packages.log`、`final-ps.log`、`wifi-restored.txt`。
+- `c4c-synthetic-run1/`：乾淨安裝且 debug／AndroidTest 裝置 SHA-256 與主機一致。`instrumentation.log` 顯示 1 test／1 failure：RTSP listener `accept` 逾時，未到 PLAY。`run-cases.exit=0` 是 adb 退出碼，不代表測試通過。原始 `logcat.log`、`run.timing`、`final-cleanup.txt`、`pid-reconciliation.log` 均保留；兩個目標套件已卸載、PID 30051 已消失。本輪未驗證實機 loopback 播放或輸入。
+- `c4c-synthetic-run2/`：debug／AndroidTest APK SHA-256 與裝置一致；`instrumentation.log` 為 `OK (1 test)`、`run-cases.exit=0`、PID 30909。實測 `127.0.0.1` RTP 播放、指觸和面板開啟／中斷；RTCP 未協商，游標只有廣告、未收包；筆、面板收合未斷言。兩個目標套件已卸載、PID 消失、Wi-Fi 恢復，見 `final-packages.log`、`final-ps.log`、`wifi-restored.txt`。
 - `c4c-gate-isolated4/`：`gradle.exit=1`，`c4c-isolated3` 的 `:app:compileDebugKotlin` 遇到游標封包 `ByteBuffer.position` 回傳型別問題；`gradle.log:206–207,427` 保留原錯誤。未取得本輪 JVM／Lint／APK 結果。
 - `c4c-gate-isolated5/`：`c4c-isolated4` 修正後 `gradle.exit=0`，107 suites／1557 tests／0F/0E/0S，lint 0E/245W。隔離樹只套用四個 synthetic 測試檔的差異；`source.patch`、JUnit XML、APK SHA-256 皆保留。
-- `c4c-tier1-run3/`：兩個 APK 雜湊吻合。主機 Bash 在 instrumentation 命令前遇到 EOF（`launch-driver-error.txt`），測試未啟動；兩包均卸載、Wi-Fi 恢復，無實測 PID 可核對。
-- `c4c-tier1-run4/`：沿用 gate5 APK，兩個裝置 `base.apk` 雜湊吻合；`instrumentation.log` 為 `OK (1 test)`、`run-cases.exit=0`。`HA1CSQTM` Wi-Fi 關閉、無 P2P 群組、`127.0.0.1` 五路；RTCP RR 回傳 SR 的 LSR、游標收到並解析、UIBC 指觸與筆 `DOWN → MOVE → UP`、面板收合仍 CONNECTED 且解碼繼續。PID 32237 已消失，兩包均卸載、Wi-Fi radio 已重啟（未驗證 AP 重連）。見 `key-logcat-lines.log`、`apk-binding.txt`、`run.timing`、`pid-reconciliation.log`、`final-cleanup.txt`。
+- `c4c-synthetic-run3/`：兩個 APK 雜湊吻合。主機 Bash 在 instrumentation 命令前遇到 EOF（`launch-driver-error.txt`），測試未啟動；兩包均卸載、Wi-Fi 恢復，無實測 PID 可核對。
+- `c4c-synthetic-run4/`：沿用 gate5 APK，兩個裝置 `base.apk` 雜湊吻合；`instrumentation.log` 為 `OK (1 test)`、`run-cases.exit=0`。`HA1CSQTM` Wi-Fi 關閉、無 P2P 群組、`127.0.0.1` 五路；RTCP RR 回傳 SR 的 LSR、游標收到並解析、UIBC 指觸與筆 `DOWN → MOVE → UP`、面板收合仍 CONNECTED 且解碼繼續。PID 32237 已消失，兩包均卸載、Wi-Fi radio 已重啟（未驗證 AP 重連）。見 `key-logcat-lines.log`、`apk-binding.txt`、`run.timing`、`pid-reconciliation.log`、`final-cleanup.txt`。
 - `c4c-gate-isolated1/release-audit/`：兩個 DEX 共 11,398 descriptors；`BuildConfig.DEBUG` 原始碼 0 命中。原始名稱掃描 3 命中、`audit.exit=1`，全部為兩個編譯器產生的 throw helper 與一個 Kotlin 註記，分類後 0 個 harness class。
 - `c4c-gate-isolated5/release-audit/`：本輪 release APK 兩個 DEX 共 11,398 descriptors；工具執行成功，`BuildConfig.DEBUG` 0 命中。保留原始名稱掃描 `audit.exit=1`；3 個命中仍是兩個 throw helper 與一個 Kotlin 註記，分類後 0 個 harness class。原始輸出與逐行分類見 `audit-summary.log`、`descriptor-triage.txt`；最終裁決由 parent 與 oracle 負責。

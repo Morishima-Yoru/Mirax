@@ -1,6 +1,8 @@
 # ADR 0004: Session God Module Decomposition
 
-狀態：接受。
+狀態：部分實現（2026-12-18 校正：原「接受」的完整拆解未達成）。
+
+> **現況校正（2026-12-18）**：`MiraxSession` 仍是大型 facade，直接持有與路由多數 session 狀態；`SessionSnapshot` 與 `SessionAction` 仍是寬介面；`DisplayPreferences` 仍是欄位級 getter/setter，且同一設定仍有多份表示。`AdvertisingState`、`CapsAndProvisioning`、`ConnectionDiagnosticsRepository` 已存在，但未把 facade 縮到本 ADR 的目標。此 ADR 保留為歷史決定；後續拆分需另立決策／修訂，不得再以本 ADR 宣稱已完成。
 
 ## 背景
 
@@ -19,8 +21,8 @@
    - `DisplayPreferences`：管理懸浮球、畫面縮放及投放面板入口等 UI 偏好。依 [ADR 0006](0006-projection-control-entry.md)，面板入口為邊緣把手或長按音量鍵，取代底部操作區。
 3. **萃取連線診斷**：由 `ConnectionDiagnosticsRepository` 具體類別管理連線診斷日誌與暫存紀錄，將日誌拼接移出核心連線狀態。
 
-## 後果
+## 後果（原預期；實際完成度見現況校正）
 
-- `MiraxSession` 變得很淺，但它隱藏的內部模組變得很深且高度聚焦，提升了程式碼的局部性。
+- 原預期 `MiraxSession` 變得很淺，內部模組很深且高度聚焦，提升程式碼局部性；實際上 facade 與寬介面仍存在。
 - 新增功能時，若不屬於現有分類，可能需要建立新的內部領域模組。
-- `SessionSnapshot` 變成了由外觀層向各子模組查詢後組裝而成的投影 (projection)。
+- 原預期 `SessionSnapshot` 是由外觀層向各子模組查詢後組裝的投影；實際上 snapshot 仍由 facade 直接組裝寬欄位。

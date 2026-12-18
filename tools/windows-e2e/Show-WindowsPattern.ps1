@@ -1,8 +1,8 @@
-<# Tier2 retained Miracast topology observer and bounded pattern.
+<# Windows E2E retained Miracast topology observer and bounded pattern.
 Inspect: read-only QueryDisplayConfig active topology, no mutation.
 Show: only one confirmed extended Miracast screen from this run, bounded WinForms pattern, auto cleanup.
 Usage:
-  pwsh -NoProfile -File Show-Tier2Pattern.ps1 -Inspect
+  pwsh -NoProfile -File Show-WindowsPattern.ps1 -Inspect
   Show is invoked by Invoke-Leg only after binding the sink and active extended screen.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Inspect')]
@@ -317,7 +317,7 @@ $bounds = $target.Bounds
 Write-Output "SHOW result=START gdi=$($target.DeviceName) bounds=$($bounds.X),$($bounds.Y),$($bounds.Width),$($bounds.Height) seconds=$Seconds utc=$([DateTime]::UtcNow.ToString('o'))"
 
 $form = if ($InputMonitorSha256) { [MiraxPreviewForm]::new() } else { [Windows.Forms.Form]::new() }
-$form.Text = 'Tier2Pattern'
+$form.Text = 'WindowsPattern'
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $form.Bounds = $bounds
@@ -381,7 +381,7 @@ $timer.Add_Tick({
         $script:state.sampled = $true
         $readback = [bool]$script:state.pending -or ($script:channel -and !$first)
         $checkOutput = {
-            $live = & "$PSScriptRoot/Show-Tier2Pattern.ps1" -ReadTopology
+            $live = & "$PSScriptRoot/Show-WindowsPattern.ps1" -ReadTopology
             $null = Get-MiraxInputScreen $live $script:gdi $script:previewTarget
         }
         $ready = $script:form.Handle -eq $script:previewHandle -and (Test-MiraxPointerWindow `

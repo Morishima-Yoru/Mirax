@@ -72,7 +72,7 @@ set -ef -o pipefail
 {0}
 test "$(pidof me.trinitrix.mirax)" = {1}
 read -r now rest < /proc/uptime; test "${{now%%.*}}" -lt {6}
-run-as me.trinitrix.mirax sh -ec 'umask 077; set -C; test ! -L cache; test ! -L cache/mirax-tier2; cd cache/mirax-tier2
+run-as me.trinitrix.mirax sh -ec 'umask 077; set -C; test ! -L cache; test ! -L cache/mirax-windows-e2e; cd cache/mirax-windows-e2e
     test -f retained-{2}.used; test ! -L retained-{2}.used; test ! -s retained-{2}.used
     {3}
     test ! -e {4}.release; test ! -L {4}.release; test ! -e {4}.{5}; test ! -L {4}.{5}
@@ -140,12 +140,12 @@ set -ef -o pipefail
 {1}
 run-as me.trinitrix.mirax sh -ec 'umask 077; set -C; test ! -L shared_prefs; test ! -L shared_prefs/mirax_session.xml
     test ! -e shared_prefs/mirax_session.xml.bak; test "$(sha256sum shared_prefs/mirax_session.xml)" = "{2}  shared_prefs/mirax_session.xml"
-    test ! -L cache; mkdir -p cache; mkdir cache/mirax-tier2; printf %s {3} > cache/mirax-tier2/nonce'
+    test ! -L cache; mkdir -p cache; mkdir cache/mirax-windows-e2e; printf %s {3} > cache/mirax-windows-e2e/nonce'
 {1}
 read -r now rest < /proc/uptime; test "${{now%%.*}}" -lt {4}
 exec am instrument -w -r --user 0 -e class me.trinitrix.mirax.ui.projection.RetainedInputDeviceTest#holdRetainedReceiver -e miraxRetained {3}:{5} me.trinitrix.mirax.test/androidx.test.runner.AndroidJUnitRunner
 '@
-    $profile = $cold.observerSha256['tools/tier2/standard.xml']
+    $profile = $cold.observerSha256['tools/windows-e2e/standard.xml']
     $start = $start.Replace("`r`n","`n") -f $lease.Idle,$absent,$profile,$lease.Nonce,([long]$Matches[1]+10),$lease.DeadlineMs
     $start | Out-File -NoClobber "$Dir/start.command"
     try {

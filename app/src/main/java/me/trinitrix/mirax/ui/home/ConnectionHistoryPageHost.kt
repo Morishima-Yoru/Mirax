@@ -19,6 +19,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.appcompat.widget.AppCompatTextView
 import androidx.core.view.OneShotPreDrawListener
 import androidx.core.view.doOnPreDraw
 import java.text.SimpleDateFormat
@@ -716,7 +717,7 @@ internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
         if (modes.moreCount == 0) return factText(modes.preview)
         val more = activity.getString(R.string.history_standard_modes_more, modes.moreCount)
         val extra = factText(modes.extra)
-        val toggle = object : TextView(activity) {
+        val toggle = object : AppCompatTextView(activity) {
             /** @return The button class name exposed to accessibility services for the mode disclosure. */
             override fun getAccessibilityClassName(): CharSequence = Button::class.java.name
         }.apply {

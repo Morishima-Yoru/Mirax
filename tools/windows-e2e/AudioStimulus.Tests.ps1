@@ -13,7 +13,7 @@ function Assert-Rejected([scriptblock]$Action, [string]$Message) {
     Assert-Fact ($rejection -ceq $Message) "Expected rejection: $Message"
 }
 
-$native = [MiraxTier2AudioStimulusNative]
+$native = [MiraxAudioStimulusNative]
 $staticPrivate = [Reflection.BindingFlags]'NonPublic, Static'
 $readFormat = $native.GetMethod('ReadFrameBytes', $staticPrivate)
 $generate = $native.GetMethod('BuildSequence', $staticPrivate)

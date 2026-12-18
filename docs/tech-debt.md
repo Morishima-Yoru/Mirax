@@ -1,131 +1,51 @@
 # Technical Debt Documentation
 
-## DisplayPreferences / SessionSettings Tech Debt
+Current truth as of 2026-12-18 (release 0.0.13). Values and APIs below live in code; verify the referenced source and tests instead of copying volatile constants or line numbers into this document.
 
-### 1. Aggressive Default for `broadcastAutoStopMinutes`
+## DisplayPreferences / SessionSettings
 
-**File:** `app/src/main/java/me/trinitrix/mirax/session/SessionTypes.kt` (line ~315)
+### 1. Auto-stop default policy is split by build type and source
+- `SessionTypes.kt` and `DisplayPreferences.kt` declare the release default (five minutes); the debug source set overrides `AutoStopDefaults.DEFAULT_MINUTES` to disabled (`0`) so lab sessions do not expire.
+- The policy is expressed in more than one place. If the default changes, update the policy owner and tests instead of patching individual screens.
 
-**Issue:** Default value is `1` minute:
-```kotlin
-/** Minutes of advertising before it turns itself off. Default one minute. */
-val broadcastAutoStopMinutes: Int = 1,
-```
+### 2. `cameraCutoutAffectsLayout` default behavior
+- Defaults to `false`, so dashboard content can sit under a punch-hole/notch unless the user opts in.
+- Consider a `DisplayCutout`-aware or per-device default, and KDoc/tests for the chosen policy.
 
-**Impact:** Very aggressive auto-stop may interfere with legitimate use cases (presentations, demos, testing). Users must manually extend it each session.
+### 3. No settings schema version or migration
+- `SessionPreferences.load` reads every key with hand-written fallbacks; there is no schema version or migration step.
+- Adding or renaming a persistent setting requires a compatible fallback and a test. Session-only state such as `showDebugOverlay` must stay out of `SharedPreferences`.
+- Consider a migration/version hook if preference keys or encodings change.
 
-**Consideration:** 
-- Default of 1 minute might be intentional for battery/privacy
-- Could be increased to 5-10 minutes as more reasonable default
-- Or make it configurable on first run
+### 4. Persistence granularity and multiple write paths
+- `SessionPreferences` exposes field-level saves plus bulk `saveResolutionSettings`, and callers (`SessionHost`, settings UI, gateways) write through different paths.
+- This risks partial writes and two sources of truth. The settings single-owner refactor is the relevant architecture candidate.
 
----
-
-### 2. `cameraCutoutAffectsLayout` Default Behavior
-
-**File:** `app/src/main/java/me/trinitrix/mirax/session/SessionTypes.kt` (line ~317)
-
-**Issue:** Default is `false`:
-```kotlin
-/**
- * When true, dashboard padding also clears the punch-hole / notch. Default false
- * so the cutout does not shift the layout.
- */
-val cameraCutoutAffectsLayout: Boolean = false,
-```
-
-**Impact:** On devices with punch-hole cameras or notches, the dashboard content may be obscured by the cutout when this is `false`.
-
-**Consideration:** 
-- Could detect device cutout at runtime and default to `true` for affected devices
-- Or provide a "smart default" based on `DisplayCutout` API
-
----
-
-### 3. No Migration Path for Settings Schema Changes
-
-**File:** `app/src/main/java/me/trinitrix/mirax/SessionPreferences.kt`
-
-**Issue:** No versioning or migration logic for `SharedPreferences` schema changes. Adding new persistent fields requires manual default handling; `showDebugOverlay` is intentionally session-only.
-
-**Impact:** Settings corruption or loss when app updates add new preference fields.
-
-**Fix:** Add schema version tracking and migration logic.
-
----
-
-### 4. Inconsistent Persistence Granularity
-
-**File:** `app/src/main/java/me/trinitrix/mirax/SessionPreferences.kt`
-
-**Issue:** Multiple fine-grained save methods (`saveBottomHandleEnabled`, `saveFloatingBallEnabled`, `savePictureScale`) plus a bulk `saveResolutionSettings`. This can lead to partial saves and inconsistency.
-
-**Impact:** Race conditions between individual saves and bulk saves; potential for settings to get out of sync.
-
-**Consideration:** Consolidate to single save method or use transactional approach.
-
----
-
-### 5. DisplayPreferences Class Not Using Persistence Directly
-
-**File:** `app/src/main/java/me/trinitrix/mirax/session/DisplayPreferences.kt`
-
-**Issue:** `DisplayPreferences` is an in-memory class with private setters. It doesn't directly interact with `SessionPreferences`. The persistence happens at `MiraxSession.exportSettings()` → `SessionPreferences.saveResolutionSettings()`.
-
-**Impact:** 
-- Two sources of truth: in-memory `DisplayPreferences` vs persisted `SessionSettings`
-- Potential for divergence if `DisplayPreferences` is modified without calling export/save
-- Testing complexity: need to mock both layers
-
-**Consideration:** 
-- Make `DisplayPreferences` observe `SessionPreferences` changes
-- Or make `DisplayPreferences` a pure projection of `SessionSettings`
-- Consider DataStore migration for better reactivity
-
----
+### 5. `DisplayPreferences` is a shallow field bag with duplicate state
+- `DisplayPreferences` holds mutable per-field getters/setters; `SessionSettings` and `SessionSnapshot` repeat the same fields; `MiraxSession.exportSettings()` copies values back.
+- Consider making one settings module own schema/defaults/persistence/commit and making snapshot/export projections of it. A persistence layer now exists (`SessionPreferences`); the old claim that preferences were memory-only is obsolete.
 
 ## Other Tech Debt Items
 
-### 6. MiraxSession God Class Tendency
+### 6. `MiraxSession` facade still owns too much
+- Helpers such as `AdvertisingState`, `CapsAndProvisioning` and `ConnectionDiagnosticsRepository` exist, but `MiraxSession` remains a large facade for action routing, snapshot composition, settings export and effect emission.
+- See the status correction in [ADR 0004](adr/0004-session-decomposition.md); any further split needs its own decision/ADR.
 
-**File:** `app/src/main/java/me/trinitrix/mirax/session/MiraxSession.kt`
-
-**Issue:** Despite deep module extraction (Tickets 01-03), `MiraxSession` remains a large facade (~400+ lines) handling:
-- Action routing
-- Snapshot composition
-- Settings export
-- Effect emission
-- Module lifecycle coordination
-
-**Consideration:** Further decompose into `SessionController` (action routing) + `SessionSnapshotProvider` (snapshot composition) + `SessionSettingsManager`.
-
----
-
-### 7. Limited Connected-Device Automation
-
-**Directory:** `app/src/androidTest/`, `tools/pointer-probe/`
-
-**Issue:** Android instrumentation covers UI and input injection, but live Windows Miracast acceptance still requires an external source and native Windows pointer probe; it is not part of CI.
-
-**Impact:** JVM and Android instrumentation alone cannot detect every Windows receiver, Wi-Fi Display, or audio playback regression.
-
-**Priority:** HIGH - Critical for regression prevention
-
----
+### 7. Connected-device verification is not in CI
+- JVM tests and Android instrumentation do not cover a live Windows Miracast source, Windows input or audio delivery. The Windows E2E harness in `tools/windows-e2e/` needs a host and assigned devices and produces triggered evidence, not a per-commit CI signal.
+- Treat JVM/build results as neither platform sign-off nor acceptance evidence; use `.agents/e2e-testing.md` and the candidate's acceptance contract.
 
 ## Summary by Priority
 
 | Priority | Item | Effort | Risk |
 |----------|------|--------|------|
-| 🔴 HIGH | Live Windows Miracast coverage outside CI | High | Hardware regression risk |
-| 🟡 MEDIUM | `broadcastAutoStopMinutes` default too aggressive | Low | UX friction |
+| 🔴 HIGH | Live Windows Miracast coverage outside CI | High | Hardware/regression blind spot |
+| 🟡 MEDIUM | Auto-stop default split across sources/build types | Low | UX drift |
 | 🟡 MEDIUM | `cameraCutoutAffectsLayout` default on cutout devices | Medium | Layout issues |
-| 🟢 LOW | Settings schema migration | Medium | Future-proofing |
-| 🟢 LOW | Persistence granularity inconsistency | Medium | Race conditions |
-| 🟢 LOW | DisplayPreferences / SessionSettings duality | High | Architecture |
-| 🟢 LOW | MiraxSession further decomposition | High | Maintainability |
-
----
+| 🟢 LOW | Settings schema migration | Medium | Future compatibility |
+| 🟢 LOW | Persistence granularity / multiple write paths | Medium | Partial or duplicate writes |
+| 🟢 LOW | `DisplayPreferences`/`SessionSettings` duplicate state | High | Architecture/maintainability |
+| 🟢 LOW | `MiraxSession` further decomposition | High | Maintainability |
 
 ## Related Files
 
@@ -133,4 +53,4 @@ val cameraCutoutAffectsLayout: Boolean = false,
 - `app/src/main/java/me/trinitrix/mirax/session/SessionTypes.kt`
 - `app/src/main/java/me/trinitrix/mirax/SessionPreferences.kt`
 - `app/src/main/java/me/trinitrix/mirax/session/MiraxSession.kt`
-- `app/src/test/java/me/trinitrix/mirax/session/MiraxSessionTest.kt` (unit tests only)
+- `app/src/main/java/me/trinitrix/mirax/SessionHost.kt`

@@ -6,12 +6,12 @@ function Read-MiraxTrace($Dir) {
     $tar = [System.Formats.Tar.TarReader]::new([IO.File]::OpenRead("$Dir/trace.tar"))
     try {
         while ($entry = $tar.GetNextEntry()) {
-            if ($entry.Name -cnotmatch '^cache/mirax-tier2/negotiation-[0-9]+-[0-9a-f-]{36}\.json$') { continue }
+            if ($entry.Name -cnotmatch '^cache/mirax-windows-e2e/negotiation-[0-9]+-[0-9a-f-]{36}\.json$') { continue }
             if ($entry.Length -lt 1 -or $entry.Length -gt 65536 -or $entry.EntryType -notin 'RegularFile','V7RegularFile') { throw 'Invalid trace entry' }
             $text = [IO.StreamReader]::new($entry.DataStream)
             try { $item = $text.ReadToEnd() | ConvertFrom-Json -DateKind String } finally { $text.Dispose() }
             if ($item.nonce -cne $nonce) { continue }
-            if ($found -or !$item.complete -or $entry.Name -cne "cache/mirax-tier2/negotiation-$($item.sequence)-$($item.sessionId).json") {
+            if ($found -or !$item.complete -or $entry.Name -cne "cache/mirax-windows-e2e/negotiation-$($item.sequence)-$($item.sessionId).json") {
                 throw 'Missing or ambiguous socket identity'
             }
             $found = $item

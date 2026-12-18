@@ -176,7 +176,7 @@ foreach ($name in $legs.Keys) {
         $receipt = [ordered]@{ruleVersion=1;binding=$bound;evidence=$evidence;run=$leg.Run}
     }
     $receipt | ConvertTo-Json -Depth 10 | Out-File -NoClobber $record
-    & "$root/gradlew.bat" -p $root -q :app:replayTier2 "-Ptier2Record=$record" --offline --stacktrace --console plain `
+    & "$root/gradlew.bat" -p $root -q :app:replayWindowsE2e "-PwindowsE2eRecord=$record" --offline --stacktrace --console plain `
         > "$dest/$name.verdict.json" 2> "$dest/$name.verdict.err"
     if ($LASTEXITCODE) { throw "Verdict runner failed for $name" }
     $result = Get-Content -LiteralPath "$dest/$name.verdict.json" -Raw | ConvertFrom-Json -DateKind String

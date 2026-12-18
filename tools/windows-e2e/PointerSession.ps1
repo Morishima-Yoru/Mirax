@@ -164,7 +164,7 @@ function Start-MiraxPreview($Target, $Guard) {
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     $info.StandardInputEncoding = [Text.Encoding]::ASCII
-    foreach ($arg in @('-NoProfile','-NonInteractive','-STA','-File',"$PSScriptRoot/Show-Tier2Pattern.ps1",'-Show','-Seconds','3',
+    foreach ($arg in @('-NoProfile','-NonInteractive','-STA','-File',"$PSScriptRoot/Show-WindowsPattern.ps1",'-Show','-Seconds','3',
         '-ExpectedScreen',$Target.Screen,'-Nonce',[Guid]::NewGuid().ToString('N'),'-InputMonitorSha256',$Target.MonitorSha256,
         '-InputPane',($Guard.Connection | ConvertTo-Json -Compress),'-InputUntil',$Guard.EndUtc.AddSeconds(-45).ToString('o'),
         '-InputBounds',"px:$($Target.Left),$($Target.Top),$($Target.Width),$($Target.Height)")) {

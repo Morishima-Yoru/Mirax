@@ -1,5 +1,5 @@
 function Initialize-MiraxAudioStimulusNative {
-    if ('MiraxTier2AudioStimulusNative' -as [type]) { return }
+    if ('MiraxAudioStimulusNative' -as [type]) { return }
     Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Buffers.Binary;
@@ -7,7 +7,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-public static class MiraxTier2AudioStimulusNative
+public static class MiraxAudioStimulusNative
 {
     private const int SampleRate = 48000;
     private const int FirstHz = 750;
@@ -339,7 +339,7 @@ function Invoke-MiraxAudioStimulusWorker {
         if (-not (Test-MiraxAudioStimulusEndpointId $endpointId)) { throw $failure }
 
         $failure = 'The audio stimulus worker failed unexpectedly.'
-        $result = [MiraxTier2AudioStimulusNative]::Render($endpointId, $deadline)
+        $result = [MiraxAudioStimulusNative]::Render($endpointId, $deadline)
         if ($null -eq $result) { return 1 }
         [Console]::WriteLine(('OK', $result.StartUtc, $result.EndUtc, $result.AHz, $result.BHz, $result.Rate,
             $result.ToneFrames, $result.QuietFrames, $result.RenderedFrames, $result.Succeeded -join ' '))

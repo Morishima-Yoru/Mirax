@@ -86,10 +86,11 @@ class FloatingBallService : Service() {
         val edgeY = verticalEdgeMargin()
         val screen = screenSize()
 
-        trashRoot = FrameLayout(this).apply {
+        val root = FrameLayout(this).apply {
             visibility = View.GONE
             setBackgroundColor(0x66000000)
         }
+        trashRoot = root
         trashIcon = TextView(this).apply {
             text = "×"
             contentDescription = getString(R.string.end_connection_confirm_action)
@@ -102,7 +103,7 @@ class FloatingBallService : Service() {
             }
         }
         val lowerHalfTop = resources.displayMetrics.heightPixels / 2
-        trashRoot!!.addView(
+        root.addView(
             trashIcon,
             FrameLayout.LayoutParams(trashSize, trashSize, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 // Keep the X in the lower half of the screen.
@@ -114,7 +115,7 @@ class FloatingBallService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             Gravity.TOP or Gravity.START,
         )
-        wm.addView(trashRoot, trashParams)
+        wm.addView(root, trashParams)
 
         val ball = object : AppCompatImageView(this) {
             override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {

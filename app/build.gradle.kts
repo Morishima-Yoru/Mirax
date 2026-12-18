@@ -4,6 +4,7 @@ val trialShizukuOnlyBuild: Boolean = providers.gradleProperty("miraxTrialShizuku
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("io.gitlab.arturbosch.detekt")
 }
 
 android {
@@ -59,6 +60,21 @@ kotlin {
     }
 }
 
+detekt {
+    source.setFrom(
+        "src/main/java",
+        "src/debug/java",
+        "src/release/java",
+    )
+    config.setFrom(rootProject.file("detekt.yml"))
+    baseline = rootProject.file("detekt-baseline.xml")
+    parallel = true
+}
+
+tasks.withType<io.gitlab.arturbosch.detekt.Detekt>().configureEach {
+    jvmTarget = "17"
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
@@ -88,12 +104,12 @@ dependencies {
     androidTestImplementation("junit:junit:4.13.2")
 }
 
-tasks.register<JavaExec>("replayTier2") {
+tasks.register<JavaExec>("replayWindowsE2e") {
     // Reuse the test inputs without depending on test execution.
     classpath(tasks.named<Test>("testDebugUnitTest").get().classpath)
-    mainClass.set("me.trinitrix.mirax.wfd.rtsp.Tier2ReplayKt")
-    val record = providers.gradleProperty("tier2Record")
+    mainClass.set("me.trinitrix.mirax.wfd.rtsp.WindowsE2eReplayKt")
+    val record = providers.gradleProperty("windowsE2eRecord")
     argumentProviders.add(org.gradle.process.CommandLineArgumentProvider {
-        listOf(record.orNull ?: throw GradleException("Pass -Ptier2Record=<absolute file>"))
+        listOf(record.orNull ?: throw GradleException("Pass -PwindowsE2eRecord=<absolute file>"))
     })
 }
