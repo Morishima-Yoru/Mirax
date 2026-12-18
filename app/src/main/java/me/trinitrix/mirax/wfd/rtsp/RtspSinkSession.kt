@@ -462,6 +462,7 @@ class RtspSinkSession(
         if (cseq != outstandingCseq) return
         if (outstandingCseq < 0) {
             // The target treats a missing CSeq with no pending exchange as an error without evidence.
+            cancelDeferredTrigger("unexpected response")
             state = "ERROR"
             return
         }
@@ -555,7 +556,7 @@ class RtspSinkSession(
     }
 
     private fun releaseDeferredTrigger(out: MutableList<String>) {
-        if (outstandingCseq >= 0 || state == "TEARDOWN") return
+        if (outstandingCseq >= 0 || state == "TEARDOWN" || state == "ERROR") return
         val trigger = deferredTrigger ?: return
         deferredTrigger = null
         dispatchTrigger(trigger, out)

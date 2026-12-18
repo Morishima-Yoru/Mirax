@@ -273,6 +273,21 @@ class RtspAdaptiveBitrateTest {
         assertThat(peer.session.state).isEqualTo("PLAYING")
     }
 
+    @Test
+    fun missingCseqResponseAfterBitrateDeadlineCancelsDeferredTrigger() {
+        val peer = Peer()
+        peer.query()
+        peer.startPlaying()
+        assertThat(peer.offer(1)).isTrue()
+        assertThat(peer.trigger("PAUSE")).hasSize(1)
+        peer.nowMs = 500L
+
+        assertThat(peer.session.handle("RTSP/1.0 200 OK\r\n\r\n")).isEmpty()
+        assertThat(peer.session.state).isEqualTo("ERROR")
+        assertThat(peer.session.tick()).isEmpty()
+        assertThat(peer.session.state).isEqualTo("ERROR")
+    }
+
     private class Peer(
         touchEnabled: Boolean = true,
         ceiling: Long = 20_000_000L,
