@@ -67,6 +67,8 @@ public final class Helper {
     static final int PROCESS_OUTPUT_LIMIT_BYTES = 8 * 1024;
     /** Bounded wait for one privileged subprocess before the child is killed. */
     static final int PROCESS_TIMEOUT_MS = 3000;
+    /** Bounded wait for a killed child to be reaped before returning. */
+    static final int PROCESS_KILL_WAIT_MS = 500;
     /** Poll step while waiting for staged pipe bytes or child exit. */
     static final int PROCESS_POLL_MS = 20;
     /** Client worker threads; SynchronousQueue gives zero queueing and fast reject. */
@@ -618,9 +620,7 @@ public final class Helper {
                     Thread.sleep(PROCESS_POLL_MS);
                 }
             } finally {
-                if (process.isAlive()) {
-                    process.destroyForcibly();
-                }
+                destroyAndWait(process);
             }
         }
         if (timedOut) {
@@ -632,6 +632,25 @@ public final class Helper {
             tail--;
         }
         return text.substring(0, tail);
+    }
+
+    /**
+     * Forcibly terminates a live subprocess and waits briefly for it to be reaped.
+     *
+     * @param process subprocess to terminate
+     */
+    private static void destroyAndWait(Process process) {
+        if (!process.isAlive()) {
+            return;
+        }
+        process.destroyForcibly();
+        try {
+            if (!process.waitFor(PROCESS_KILL_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                Log.w(TAG, "subprocess still alive after forced kill");
+            }
+        } catch (InterruptedException err) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static void stopProcess() {
