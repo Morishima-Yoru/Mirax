@@ -371,9 +371,11 @@ sealed interface SessionEffect {
     data object ShowShizukuNotOpenToast : SessionEffect
 
     /**
-     * Open the Shizuku authorization dialog after an explicit user broadcast
-     * action found Shizuku offerable (service running, unauthorized).
-     * The host calls the platform permission request exactly once per emission.
+     * Open the Shizuku authorization dialog after an allowed request decision
+     * (release launch after initialization, Quick Settings tile, the
+     * broadcast-unavailable dialog action, or broadcast start) found Shizuku
+     * offerable (service running, unauthorized). The host calls the platform
+     * permission request exactly once per emission.
      */
     data object RequestShizukuPermission : SessionEffect
 
@@ -565,6 +567,13 @@ sealed interface SessionAction {
     /** App process opened the Mirax UI for this stay. */
     data object OpenApp : SessionAction
 
+    /**
+     * User tapped the broadcast-unavailable dialog's Shizuku authorization
+     * action. Emits [SessionEffect.RequestShizukuPermission] only when the
+     * active policy allows requests and none was made this process.
+     */
+    data object RequestShizukuAuthorization : SessionAction
+
     /** User tapped retry on the frozen waiting screen. */
     data object Retry : SessionAction
 
@@ -591,11 +600,12 @@ sealed interface SessionAction {
      * Quick Settings tile click after the host refreshed [PrivilegeReport].
      *
      * With a WFD owner, toggles advertising. With no owner (gray tile) and
-     * Shizuku offerable, emits [SessionEffect.RequestShizukuPermission];
-     * otherwise emits [SessionEffect.ShowShizukuNotOpenToast] without
-     * requesting authorization. A gray-tile probe that finds Shizuku ready
-     * is handled by the host via [SetAdvertising] `(true)` after the
-     * privilege report, not by this action alone.
+     * Shizuku offerable under the active policy, emits
+     * [SessionEffect.RequestShizukuPermission] (debug never requests); when
+     * Shizuku is not running, emits [SessionEffect.ShowShizukuNotOpenToast].
+     * A gray-tile probe that finds Shizuku ready is handled by the host via
+     * [SetAdvertising] `(true)` after the privilege report, not by this
+     * action alone.
      */
     data object TileTap : SessionAction
 

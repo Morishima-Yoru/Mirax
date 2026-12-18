@@ -32,7 +32,6 @@ import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
-import me.trinitrix.mirax.host.SessionPlatformBinding
 import me.trinitrix.mirax.session.AppLanguage
 import me.trinitrix.mirax.session.PrePlayFailureCause
 import me.trinitrix.mirax.session.PrePlayFailureEpisodeOwner
@@ -715,7 +714,10 @@ internal class StandbyHomeHost(private val activity: MainActivity) {
             .setNeutralButton(R.string.frozen_open_shizuku) { _, _ ->
                 val current = MiraxApp.instance.session.snapshot()
                 if (current.phase == ScreenPhase.FROZEN && current.canOfferShizukuPermission) {
-                    SessionPlatformBinding.platform.requestShizukuPermission(activity)
+                    MiraxApp.instance.session.handle(
+                        me.trinitrix.mirax.session.SessionAction.RequestShizukuAuthorization,
+                    )
+                    SessionHost.commit(activity)
                 }
             }
         builder.setOnCancelListener {

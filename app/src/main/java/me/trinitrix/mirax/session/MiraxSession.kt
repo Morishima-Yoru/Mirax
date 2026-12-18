@@ -17,6 +17,7 @@ import me.trinitrix.mirax.data.history.ConnectionHistory
 class MiraxSession(
     initialSettings: SessionSettings = SessionSettings(),
     private val connectionHistory: ConnectionHistory,
+    private val shizukuRequestPolicy: ShizukuRequestPolicy = ShizukuRequestDefaults.POLICY,
 ) {
     /** Notifies the dashboard when an initial history read finishes without a session action. */
     val historyLoadState = connectionHistory.loadState
@@ -65,13 +66,16 @@ class MiraxSession(
     private var overlayCanPrompt: Boolean = true
     private var permissionRequestedThisStay: Boolean = false
     private var pendingPermissionRequest: Boolean = false
+    private var privilegeReported: Boolean = false
+    private var pendingLaunchShizukuRequest: Boolean = false
     private var pendingEffects: List<SessionEffect> = emptyList()
 
     internal companion object {
         private const val TAG = "MiraxSession"
 
-        // Ask Shizuku at most once per process from explicit user broadcast
-        // actions only; cold launch never asks. Later actions skip.
+        // Ask Shizuku at most once per process. Release asks after the first
+        // privilege report following OpenApp; explicit fallback actions skip
+        // once asked. Debug never asks (ADR 0012).
         @Volatile
         internal var shizukuAskedThisProcess: Boolean = false
 
@@ -88,6 +92,7 @@ class MiraxSession(
         val nextOwner = resolveOwner(report)
         val prevOwner = resolveOwner(privilege)
         privilege = report
+        privilegeReported = true
         if (nextOwner == WfdOwner.NONE) {
             advertisingState.onOwnerNone()
             clearConnectionEphemerals()
@@ -101,6 +106,7 @@ class MiraxSession(
                 advertisingState.onOwnerAvailable()
             }
         }
+        maybeRequestLaunchShizuku()
     }
 
     fun report(report: SystemLocaleReport) {
@@ -143,6 +149,7 @@ class MiraxSession(
     fun handle(action: SessionAction) {
         when (action) {
             SessionAction.OpenApp -> onOpenApp()
+            SessionAction.RequestShizukuAuthorization -> requestShizukuIfOfferable()
             SessionAction.Retry, SessionAction.AutoWait -> {
                 pendingPermissionRequest = false
                 maybeRequestProvisioningRead()
@@ -348,7 +355,8 @@ class MiraxSession(
             widgetStatus = resolveWidget(owner, phase),
             advertisingEnabled = advertisingState.advertisingEnabledState,
             shouldRequestShizukuPermission = pendingPermissionRequest,
-            canOfferShizukuPermission = privilege.shizukuServiceRunning && !privilege.shizukuAuthorized,
+            canOfferShizukuPermission = shizukuRequestPolicy.requestsPermission &&
+                privilege.shizukuServiceRunning && !privilege.shizukuAuthorized,
             canReadWmSize = canRead,
             showCompatibilityNotice = phase == ScreenPhase.FROZEN || advertisingState.isDeniedByPrivilege(),
             rootAvailable = privilege.rootAvailable,
@@ -435,11 +443,14 @@ class MiraxSession(
     }
 
     private fun onOpenApp() {
-        // Never ask Shizuku on launch: a helper owner already works, and an
-        // unsolicited dialog steals focus from UI suites. The user-triggered
-        // broadcast path requests authorization only when no owner exists.
+        // Release asks once after initialization reports privilege; debug never
+        // asks. Explicit broadcast actions remain fallback entry points (ADR 0012).
         pendingPermissionRequest = false
         maybeRequestProvisioningRead()
+        if (shizukuRequestPolicy.requestsPermission) {
+            pendingLaunchShizukuRequest = true
+            if (privilegeReported) maybeRequestLaunchShizuku()
+        }
     }
 
     private fun onRequestOverlayPermission() {
@@ -483,7 +494,7 @@ class MiraxSession(
         val owner = resolveOwner(privilege)
         if (owner == WfdOwner.NONE) {
             requestShizukuIfOfferable()
-            if (!pendingPermissionRequest) {
+            if (!privilege.shizukuServiceRunning) {
                 pendingEffects = pendingEffects + SessionEffect.ShowShizukuNotOpenToast
             }
             return
@@ -509,14 +520,26 @@ class MiraxSession(
     }
 
     /**
-     * Requests Shizuku authorization only from an explicit user broadcast action.
-     *
-     * Fires at most once per process while the service runs unauthorized. Only
-     * paths with no WFD owner reach here; a helper or authorized-Shizuku owner
-     * resolves before NONE.
+     * Release launch request: evaluated once on the first privilege report after
+     * OpenApp (or immediately when privilege was already reported). Skips when
+     * any WFD owner resolves so an existing helper or authorization wins.
+     */
+    private fun maybeRequestLaunchShizuku() {
+        if (!pendingLaunchShizukuRequest) return
+        pendingLaunchShizukuRequest = false
+        if (resolveOwner(privilege) != WfdOwner.NONE) return
+        requestShizukuIfOfferable()
+    }
+
+    /**
+     * Requests Shizuku authorization when the active policy allows it and the
+     * service runs unauthorized, at most once per stay and once per process.
+     * Only paths with no WFD owner reach here; a helper or authorized-Shizuku
+     * owner resolves before NONE. Debug never requests (ADR 0012).
      */
     private fun requestShizukuIfOfferable() {
-        if (!privilege.shizukuServiceRunning || privilege.shizukuAuthorized ||
+        if (!shizukuRequestPolicy.requestsPermission ||
+            !privilege.shizukuServiceRunning || privilege.shizukuAuthorized ||
             permissionRequestedThisStay || shizukuAskedThisProcess
         ) {
             pendingPermissionRequest = false

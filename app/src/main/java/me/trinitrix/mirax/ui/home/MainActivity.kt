@@ -18,7 +18,6 @@ import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.databinding.ActivityMainBinding
 import me.trinitrix.mirax.host.HostEnvironment
-import me.trinitrix.mirax.host.SessionPlatformBinding
 import me.trinitrix.mirax.session.AppLanguage
 import me.trinitrix.mirax.session.DeviceNameReport
 import me.trinitrix.mirax.session.MiraxDisplayReport
@@ -134,7 +133,6 @@ class MainActivity : AppCompatActivity() {
         session.handle(SessionAction.OpenApp)
         refreshPrivilege()
         justCreated = true
-        maybeRequestShizuku(session.snapshot())
         navigation.render(session.snapshot())
         lifecycleScope.launch {
             session.historyLoadState.collect {
@@ -238,12 +236,6 @@ class MainActivity : AppCompatActivity() {
 
     internal fun refreshPrivilege() {
         SessionHost.refreshPrivilegeAndSurfaces(this)
-    }
-
-    private fun maybeRequestShizuku(snapshot: SessionSnapshot) {
-        if (snapshot.shouldRequestShizukuPermission) {
-            SessionPlatformBinding.platform.requestShizukuPermission(this)
-        }
     }
 
     internal val navState: StandbyNavigationState get() = navigation.navState

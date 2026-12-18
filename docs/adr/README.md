@@ -13,3 +13,4 @@
 | [0009](0009-c-standby-gyroscope-parallax.md) | C 待機主題以前後景共同視差保留內容可讀性 | 接受（Prototype） |
 | [0010](0010-standby-theme-names-and-localization.md) | Standby Formal Theme Names and Localization Policy | Accepted （native locale/layout acceptance pending） |
 | [0011](0011-settings-native-material-style.md) | Keep Mirax's native Material style when reorganizing settings | Accepted |
+| [0012](0012-shizuku-request-policy.md) | Shizuku request policy, debug adb commands, and the adb-shell Helper debug path | Accepted |
