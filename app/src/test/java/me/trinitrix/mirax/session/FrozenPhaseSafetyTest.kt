@@ -216,22 +216,45 @@ class FrozenPhaseSafetyTest {
     }
 
     @Test
-    fun frozenInfoDialogShizukuPromptFollowsPrivilegeState() {
+    fun debugFrozenDialog_neverOffersShizukuPrompt() {
         val session = MiraxSession(SessionSettings(), TestConnectionHistory())
         session.report(PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false))
         session.handle(SessionAction.OpenApp)
         val frozen = session.snapshot()
         assertThat(frozen.phase).isEqualTo(ScreenPhase.FROZEN)
         assertThat(frozen.shouldRequestShizukuPermission).isFalse()
-        assertThat(frozen.canOfferShizukuPermission).isTrue()
+        assertThat(frozen.canOfferShizukuPermission).isFalse()
         assertThat(frozen.effects).isEmpty()
 
         session.handle(SessionAction.TileTap)
-        assertThat(session.snapshot().shouldRequestShizukuPermission).isTrue()
+        session.handle(SessionAction.RequestShizukuAuthorization)
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+    }
+
+    @Test
+    fun frozenInfoDialogShizukuPromptFollowsPrivilegeState() {
+        val session = MiraxSession(
+            SessionSettings(),
+            TestConnectionHistory(),
+            ShizukuRequestPolicy.RELEASE,
+        )
+        session.handle(SessionAction.OpenApp)
+        assertThat(session.snapshot().canOfferShizukuPermission).isFalse()
+
+        session.report(PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = false))
+        val frozen = session.snapshot()
+        assertThat(frozen.phase).isEqualTo(ScreenPhase.FROZEN)
+        assertThat(frozen.shouldRequestShizukuPermission).isTrue()
+        assertThat(frozen.canOfferShizukuPermission).isTrue()
+
+        session.handle(SessionAction.Retry)
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
+        session.handle(SessionAction.RequestShizukuAuthorization)
+        assertThat(session.snapshot().shouldRequestShizukuPermission).isFalse()
 
         session.report(PrivilegeReport(shizukuServiceRunning = true, shizukuAuthorized = true))
-        session.handle(SessionAction.TileTap)
         assertThat(session.snapshot().canOfferShizukuPermission).isFalse()
+        assertThat(session.snapshot().phase).isEqualTo(ScreenPhase.READY)
     }
 
 }

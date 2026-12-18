@@ -10,6 +10,7 @@
 - Android 14 的 AOSP 將此權限定義為 `signature|knownSigner`；額外受信憑證清單預設為空。`com.android.shell` 宣告此權限且使用平台憑證簽署，因此 shell UID 2000 可使用。平台 XML 為 CTS Wi-Fi 測試列出這項權限，但該列不是簽章權限的授予條件。見[權限原始碼](research/daemon-privilege.md)。
 - 一般 Play 或 sideload 安裝的 APK 無法直接呼叫；提權路徑經 shell UID 2000 或 UID 0，無 GMS 需求、無 `UiAutomation` 參與。
 - 產品優先使用已授權的 Shizuku（依啟動方式為 UID 2000 或 UID 0），其次為 root helper（UID 0），最後是手動 ADB helper（UID 2000）。未 root 裝置的偵錯路徑需要韌體授予 shell 此權限；Mirax 不以側載 APK 自己的 UID 廣播。
+- Shizuku 授權請求政策（release 初始化後請求一次；debug 永不請求，改走 adb-shell Helper）與 debug 驗證指令邊界見 [ADR 0012](adr/0012-shizuku-request-policy.md)。
 
 ## 已定
 
