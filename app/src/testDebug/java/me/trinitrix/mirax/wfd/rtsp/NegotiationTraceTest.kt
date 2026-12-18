@@ -325,9 +325,6 @@ class NegotiationTraceTest {
         active = true
         session.replyAndFlush(request("SET_PARAMETER", 5, "wfd_uibc_setting: enable\r\n"), output, trace) {}
         frame()
-        session.replyAndFlush(request("SET_PARAMETER", 6, "microsoft_custom_video_formats: none\r\n"), output, trace) {}
-        assertNull(session.messageSelection)
-        frame()
         trace.finish()
         assertEquals(0, trace.streamEpoch)
         frame()

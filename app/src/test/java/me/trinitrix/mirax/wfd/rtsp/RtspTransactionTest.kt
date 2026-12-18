@@ -8,6 +8,34 @@ import org.junit.Test
 /** RTSP slot ownership observed through messages, requests, and an injected clock. */
 class RtspTransactionTest {
     @Test
+    fun malformedCseqUnknownMethodAndInvalidM4AreRejected() {
+        val session = newSession()
+        val initial = session.handle("OPTIONS * RTSP/1.0\r\n\r\n").single()
+        assertThat(initial).startsWith("RTSP/1.0 400 Bad Request\r\n\r\n")
+        assertThat(session.state).isEqualTo("INIT")
+
+        val unknown = session.handle("ANNOUNCE * RTSP/1.0\r\nCSeq: 5\r\n\r\n").single()
+        assertThat(unknown).startsWith("RTSP/1.0 501 Not Implemented\r\nCSeq: 5\r\n")
+        val lowercase = session.handle("options * RTSP/1.0\r\nCSeq: 6\r\n\r\n").single()
+        assertThat(lowercase).startsWith("RTSP/1.0 501 Not Implemented\r\nCSeq: 6\r\n")
+        assertThat(session.state).isEqualTo("INIT")
+
+        val invalidVideo = session.handle(
+            "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 7\r\n\r\n" +
+                "wfd_video_formats: 00 00 02 40 00000100 00000000 00000000 00 0000 0000 00 none none\r\n" +
+                "wfd_presentation_URL: rtsp://source.invalid/wfd1.0/streamid=0 none\r\n" +
+                "wfd_trigger_method: SETUP\r\n",
+        ).single()
+        assertThat(invalidVideo).startsWith("RTSP/1.0 451 Parameter Not Understood\r\nCSeq: 7\r\n")
+        assertThat(session.selectedMode).isNull()
+        assertThat(session.state).isEqualTo("INIT")
+
+        val invalidTrigger = session.handle(trigger("REBOOT", 8)).single()
+        assertThat(invalidTrigger).startsWith("RTSP/1.0 451 Parameter Not Understood\r\nCSeq: 8\r\n")
+        assertThat(session.state).isEqualTo("INIT")
+    }
+
+    @Test
     fun negotiatedSessionIsEchoedOnSinkRequestsAndResponses() {
         val session = newSession()
         val play = startPlay(session)

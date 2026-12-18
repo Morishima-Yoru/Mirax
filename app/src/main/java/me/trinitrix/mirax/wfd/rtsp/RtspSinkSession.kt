@@ -185,6 +185,10 @@ class RtspSinkSession(
         val sp2 = if (sp1 < 0) -1 else start.indexOf(' ', sp1 + 1)
         val method = if (sp2 < 0) "" else start.substring(0, sp1)
         if (method == "TEARDOWN") {
+            if (cseq < 0) {
+                out.add(response(0, "", "", "400 Bad Request", includeCSeq = false))
+                return out
+            }
             out.add(response(cseq, "", ""))
             clearOutstandingTransaction()
             cancelDeferredTrigger("source TEARDOWN")
@@ -198,6 +202,10 @@ class RtspSinkSession(
             return out
         }
         if (method.isEmpty() || state == "TEARDOWN") return out
+        if (cseq < 0) {
+            out.add(response(0, "", "", "400 Bad Request", includeCSeq = false))
+            return out
+        }
         when (method) {
             "OPTIONS" -> {
                 out.add(
@@ -217,7 +225,12 @@ class RtspSinkSession(
                 }
             }
             "SET_PARAMETER" -> {
-                val trigger = applyParameters(body)
+                val applied = applyParameters(body)
+                if (!applied.valid) {
+                    out.add(response(cseq, "", "", "451 Parameter Not Understood"))
+                    return out
+                }
+                val trigger = applied.trigger
                 out.add(response(cseq, "", ""))
                 when {
                     trigger !in OUTGOING_TRIGGERS -> {
@@ -228,7 +241,7 @@ class RtspSinkSession(
                     else -> Log.w(TAG, "RTSP trigger dropped, deferral slot busy: $trigger")
                 }
             }
-            else -> out.add(response(cseq, "", ""))
+            else -> out.add(response(cseq, "", "", "501 Not Implemented"))
         }
         return out
     }
@@ -601,19 +614,38 @@ class RtspSinkSession(
         return sb.toString()
     }
 
-    private fun applyParameters(body: String): String {
-        var trigger = ""
-        val videoFields = mutableListOf<Pair<String, String>>()
+    private class AppliedParameters(val valid: Boolean, val trigger: String)
+
+    private fun applyParameters(body: String): AppliedParameters {
+        val parsed = ArrayList<Pair<String, String>>()
         for (raw in body.split("\n")) {
             val line = raw.trim()
-            if (line.isEmpty()) {
-                continue
-            }
+            if (line.isEmpty()) continue
             val colon = line.indexOf(':')
             val name = if (colon < 0) line else line.substring(0, colon).trim()
             val value = if (colon < 0) "" else line.substring(colon + 1).trim()
+            parsed.add(name to value)
+        }
+        val videoFields = parsed
+            .filter { it.first in WfdVideoFormatCodec.videoSelectionFields }
+            .map { it.first to it.second }
+        val selectedVideo = if (videoFields.isNotEmpty()) {
+            capabilities.selectVideoMode(videoFields)
+        } else {
+            null
+        }
+        if (videoFields.isNotEmpty() && selectedVideo == null) {
+            Log.w(TAG, "Rejecting invalid, conflicting or unoffered M4 video selection")
+            return AppliedParameters(false, "")
+        }
+        val rawTrigger = parsed.lastOrNull { it.first == "wfd_trigger_method" }?.second
+        val trigger = rawTrigger?.trim()?.uppercase(Locale.US).orEmpty()
+        if (trigger.isNotEmpty() && trigger !in OUTGOING_TRIGGERS) {
+            Log.w(TAG, "Rejecting unknown wfd_trigger_method: $rawTrigger")
+            return AppliedParameters(false, "")
+        }
+        for ((name, value) in parsed) {
             when (name) {
-                in WfdVideoFormatCodec.videoSelectionFields -> videoFields.add(name to value)
                 "wfd_presentation_URL" -> {
                     val tokens = value.split(Regex("\\s+"))
                     if (tokens.isNotEmpty() && tokens[0].startsWith("rtsp://")) {
@@ -633,7 +665,6 @@ class RtspSinkSession(
                         activeRtpPort = port
                     }
                 }
-                "wfd_trigger_method" -> trigger = value.trim().uppercase(Locale.US)
                 "wfd_uibc_capability" -> applyUibc(value)
                 "microsoft_latency_management_capability" -> {
                     val role = PlaybackLatencyRole.fromWire(value)
@@ -652,18 +683,15 @@ class RtspSinkSession(
                 }
             }
         }
-        if (videoFields.isNotEmpty()) {
-            val mode = capabilities.selectVideoMode(videoFields)
-            if (mode == null) {
-                Log.w(TAG, "Ignoring invalid, conflicting or unoffered M4 video selection")
-            } else if (!playAccepted) {
-                selectedMode = mode
+        if (selectedVideo != null) {
+            if (!playAccepted) {
+                selectedMode = selectedVideo
                 formatChosen = true
             } else {
-                runtimeSelectedMode = mode
+                runtimeSelectedMode = selectedVideo
             }
         }
-        return trigger
+        return AppliedParameters(true, trigger)
     }
 
     /**

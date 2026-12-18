@@ -90,7 +90,11 @@ class AvcOfferTest {
                 val body = ordered.joinToString("\r\n", postfix = "\r\n")
                 val replies = session.handle(request("SET_PARAMETER", body))
 
-                assertThat(replies.single()).startsWith("RTSP/1.0 200 OK\r\n")
+                if (expected == null) {
+                    assertThat(replies.single()).startsWith("RTSP/1.0 451 Parameter Not Understood\r\n")
+                } else {
+                    assertThat(replies.single()).startsWith("RTSP/1.0 200 OK\r\n")
+                }
                 assertWithMessage("M4 for %s", ordered).that(session.selectedMode).isEqualTo(expected)
                 assertThat(session.formatChosen).isEqualTo(expected != null)
             }
