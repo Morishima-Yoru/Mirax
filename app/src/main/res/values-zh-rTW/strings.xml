@@ -50,7 +50,7 @@
     <string name="standard_modes_label">標準模式</string>
     <string name="modes_all_refresh_rates">全部更新率</string>
     <string name="settings_language_title">語言</string>
-    <string name="settings_timestamped_vsync">實驗性：時間戳 vsync 呈現（關閉＝立即）</string>
+    <string name="settings_timestamped_vsync">啟用 Vsync（實驗性）</string>
     <string name="language_follow_system">跟隨系統</string>
     <string name="language_traditional_chinese">繁體中文</string>
     <string name="language_english">英文</string>
