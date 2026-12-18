@@ -189,7 +189,9 @@ class RtspAdaptiveBitrateTest {
         peer.startPlaying()
         assertThat(peer.offer(1)).isTrue()
         val decrease = peer.writes.single()
-        assertThat(peer.trigger("PAUSE")).containsExactly("RTSP/1.0 200 OK\r\nCSeq: 32\r\n\r\n")
+        assertThat(peer.trigger("PAUSE")).containsExactly(
+            "RTSP/1.0 200 OK\r\nCSeq: 32\r\nSession: mirax-session\r\n\r\n",
+        )
 
         val released = peer.reply(decrease, "451 Parameter Not Understood")
         assertThat(released).hasSize(1)
@@ -218,7 +220,9 @@ class RtspAdaptiveBitrateTest {
             peer.startPlaying()
             assertThat(peer.offer(1)).isTrue()
             val decrease = peer.writes.single()
-            assertThat(peer.trigger("PAUSE")).containsExactly("RTSP/1.0 200 OK\r\nCSeq: 32\r\n\r\n")
+            assertThat(peer.trigger("PAUSE")).containsExactly(
+                "RTSP/1.0 200 OK\r\nCSeq: 32\r\nSession: mirax-session\r\n\r\n",
+            )
 
             for (time in listOf(100L, 300L, 499L)) {
                 peer.nowMs = time
@@ -270,7 +274,9 @@ class RtspAdaptiveBitrateTest {
             )).last()
             val transport = "Transport: RTP/AVP/UDP;unicast" +
                 (serverPorts?.let { ";server_port=$it" } ?: "") + "\r\n"
-            val play = reply(setup, headers = sessionHeader + transport).single()
+            val playReplies = reply(setup, headers = sessionHeader + transport)
+            if (playReplies.isEmpty()) return
+            val play = playReplies.single()
             val startupIdr = reply(play).single()
             reply(startupIdr)
         }

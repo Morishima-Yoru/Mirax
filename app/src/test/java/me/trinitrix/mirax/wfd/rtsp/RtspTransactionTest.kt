@@ -8,6 +8,33 @@ import org.junit.Test
 /** RTSP slot ownership observed through messages, requests, and an injected clock. */
 class RtspTransactionTest {
     @Test
+    fun negotiatedSessionIsEchoedOnSinkRequestsAndResponses() {
+        val session = newSession()
+        val play = startPlay(session)
+        val startupIdr = session.handle(reply(play)).single()
+        assertThat(startupIdr).startsWith("SET_PARAMETER ")
+        assertThat(startupIdr).contains("Session: mirax-session\r\n")
+        assertThat(startupIdr).endsWith("wfd_idr_request\r\n")
+        assertThat(session.handle(reply(startupIdr))).isEmpty()
+
+        val refresh = session.requestIdr()
+        assertThat(refresh).contains("Session: mirax-session\r\n")
+        assertThat(session.handle(reply(refresh))).isEmpty()
+        val m15 = session.requestUibcEnable()
+        assertThat(m15).contains("Session: mirax-session\r\n")
+        assertThat(m15).endsWith("wfd_uibc_setting: enable\r\n")
+        assertThat(session.handle(reply(m15))).isEmpty()
+
+        val keepAlive = session.handle(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\n" +
+                "CSeq: 80\r\nSession: mirax-session\r\n\r\n" +
+                "wfd_video_formats\r\n",
+        ).single()
+        assertThat(keepAlive).contains("CSeq: 80\r\n")
+        assertThat(keepAlive).contains("Session: mirax-session\r\n")
+    }
+
+    @Test
     fun peerOptionsDoesNotReplacePendingOptions() {
         val session = newSession()
         val initial = session.handle(options(31))
@@ -45,7 +72,8 @@ class RtspTransactionTest {
         var now = 0L
         val session = newSession { now }
         val play = startPlay(session)
-        assertThat(session.handle(trigger("PAUSE", 51))).containsExactly(ack(51))
+        assertThat(session.handle(trigger("PAUSE", 51)))
+            .containsExactly(ack(51, "mirax-session"))
 
         val startupIdr = session.handle(reply(play)).single()
         assertThat(startupIdr).endsWith("wfd_idr_request\r\n")
@@ -78,7 +106,8 @@ class RtspTransactionTest {
         val enable = session.requestUibcEnable()
         assertThat(enable).endsWith("wfd_uibc_setting: enable\r\n")
         assertThat(session.requestIdr()).isEmpty()
-        assertThat(session.handle(trigger("PAUSE", 51))).containsExactly(ack(51))
+        assertThat(session.handle(trigger("PAUSE", 51)))
+            .containsExactly(ack(51, "mirax-session"))
 
         val released = session.handle(reply(enable, "403 Forbidden"))
         assertThat(released).hasSize(1)
@@ -102,12 +131,13 @@ class RtspTransactionTest {
         session.handle(reply(startupIdr))
         val enable = session.requestUibcEnable()
         assertThat(enable).isNotEmpty()
-        assertThat(session.handle(trigger("PAUSE", 51))).containsExactly(ack(51))
+        assertThat(session.handle(trigger("PAUSE", 51)))
+            .containsExactly(ack(51, "mirax-session"))
 
         now = 5_000L
         val teardown = "TEARDOWN rtsp://source.invalid/wfd1.0/streamid=0 RTSP/1.0\r\n" +
             "CSeq: 52\r\nSession: mirax-session\r\n\r\n"
-        assertThat(session.handle(teardown)).containsExactly(ack(52))
+        assertThat(session.handle(teardown)).containsExactly(ack(52, "mirax-session"))
         assertThat(session.checkExchangeTimeout()).isFalse()
         assertThat(session.handle(reply(enable))).isEmpty()
         assertThat(session.handle(trigger("PLAY", 53))).isEmpty()
@@ -179,9 +209,11 @@ class RtspTransactionTest {
         assertThat(session.terminalFailure).isNull()
 
         val noSessionId = newSession()
-        val idrWithoutSession = noSessionId.handle(reply(startPlay(noSessionId, setupHeaders = ""))).single()
-        noSessionId.handle(reply(idrWithoutSession))
-        assertThat(noSessionId.state).isEqualTo("PLAYING")
+        val options = noSessionId.handle(options(31)).last()
+        noSessionId.handle(reply(options))
+        val setup = noSessionId.handle(trigger("SETUP", 48)).last()
+        assertThat(noSessionId.handle(reply(setup, headers = ""))).isEmpty()
+        assertThat(noSessionId.state).isEqualTo("ERROR")
         assertThat(noSessionId.requestLocalTeardown()).isEmpty()
     }
 
@@ -382,7 +414,9 @@ class RtspTransactionTest {
 
     private fun options(cseq: Int): String = "OPTIONS * RTSP/1.0\r\nCSeq: $cseq\r\n\r\n"
 
-    private fun ack(cseq: Int): String = "RTSP/1.0 200 OK\r\nCSeq: $cseq\r\n\r\n"
+    private fun ack(cseq: Int, session: String? = null): String =
+        "RTSP/1.0 200 OK\r\nCSeq: $cseq\r\n" +
+            (session?.let { "Session: $it\r\n" } ?: "") + "\r\n"
 
     private fun trigger(method: String, cseq: Int, parameters: String = ""): String =
         "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: $cseq\r\n\r\n" +

@@ -345,7 +345,7 @@ class RtspSinkSession(
         val message = request(
             "SET_PARAMETER",
             presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" },
-            "Session: $sessionId\r\nContent-Type: text/parameters\r\n",
+            "Content-Type: text/parameters\r\n",
             "$MAX_BITRATE_PARAMETER: $target\r\n",
             kind = BITRATE_REQUEST,
         )
@@ -388,11 +388,10 @@ class RtspSinkSession(
         val role = PlaybackLatencyRole.fromWire(mode) ?: return ""
         pendingLatencyRole = role
         val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0" }
-        val session = if (sessionId.isEmpty()) "" else "Session: $sessionId\r\n"
         return request(
             "SET_PARAMETER",
             url,
-            session + "Content-Type: text/parameters\r\n",
+            "Content-Type: text/parameters\r\n",
             "microsoft_latency_management_capability: ${role.wireValue}\r\n",
             kind = LATENCY_ROLE_REQUEST,
         )
@@ -476,6 +475,11 @@ class RtspSinkSession(
             "OPTIONS" -> state = "READY"
             "SETUP" -> {
                 sessionId = headerToken(lines, "Session")
+                if (sessionId.isEmpty()) {
+                    Log.w(TAG, "SETUP response missing Session; aborting before PLAY")
+                    state = "ERROR"
+                    return
+                }
                 rtcpServerPort = parseServerRtcpPort(headerValue(lines, "Transport"))
                 state = "READY_TO_PLAY"
                 out.add(playRequest())
@@ -507,8 +511,7 @@ class RtspSinkSession(
             }
             "PAUSE" -> {
                 val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
-                val extra = if (sessionId.isEmpty()) "" else "Session: $sessionId\r\n"
-                out.add(request("PAUSE", url, extra, ""))
+                out.add(request("PAUSE", url, "", ""))
             }
         }
     }
@@ -528,14 +531,12 @@ class RtspSinkSession(
 
     private fun playRequest(): String {
         val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
-        val extra = if (sessionId.isEmpty()) "" else "Session: $sessionId\r\n"
-        return request("PLAY", url, extra, "")
+        return request("PLAY", url, "", "")
     }
 
     private fun teardownRequest(): String {
         val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0/streamid=0" }
-        val extra = if (sessionId.isEmpty()) "" else "Session: $sessionId\r\n"
-        return request("TEARDOWN", url, extra, "")
+        return request("TEARDOWN", url, "", "")
     }
 
     private fun idrRequest(): String {
@@ -781,8 +782,40 @@ class RtspSinkSession(
         val sb = StringBuilder()
         sb.append(method).append(' ').append(url).append(" RTSP/1.0\r\n")
         sb.append("CSeq: ").append(cseq).append("\r\n")
+        if (sessionId.isNotEmpty()) {
+            sb.append("Session: ").append(sessionId).append("\r\n")
+        }
         sb.append(extraHeaders)
         if (body.isNotEmpty()) {
+            sb.append("Content-Length: ")
+                .append(body.toByteArray(StandardCharsets.US_ASCII).size)
+                .append("\r\n")
+        }
+        sb.append("\r\n")
+        sb.append(body)
+        return sb.toString()
+    }
+
+    private fun response(
+        cseq: Int,
+        extraHeaders: String,
+        body: String,
+        status: String = "200 OK",
+        includeCSeq: Boolean = true,
+    ): String {
+        val sb = StringBuilder()
+        sb.append("RTSP/1.0 ").append(status).append("\r\n")
+        if (includeCSeq) {
+            sb.append("CSeq: ").append(cseq).append("\r\n")
+        }
+        if (sessionId.isNotEmpty()) {
+            sb.append("Session: ").append(sessionId).append("\r\n")
+        }
+        sb.append(extraHeaders)
+        if (body.isNotEmpty()) {
+            if (!extraHeaders.contains("Content-Type:")) {
+                sb.append("Content-Type: text/parameters\r\n")
+            }
             sb.append("Content-Length: ")
                 .append(body.toByteArray(StandardCharsets.US_ASCII).size)
                 .append("\r\n")
@@ -829,24 +862,6 @@ class RtspSinkSession(
                 }
             }
             return -1
-        }
-
-        private fun response(cseq: Int, extraHeaders: String, body: String): String {
-            val sb = StringBuilder()
-            sb.append("RTSP/1.0 200 OK\r\n")
-            sb.append("CSeq: ").append(cseq).append("\r\n")
-            sb.append(extraHeaders)
-            if (body.isNotEmpty()) {
-                if (!extraHeaders.contains("Content-Type:")) {
-                    sb.append("Content-Type: text/parameters\r\n")
-                }
-                sb.append("Content-Length: ")
-                    .append(body.toByteArray(StandardCharsets.US_ASCII).size)
-                    .append("\r\n")
-            }
-            sb.append("\r\n")
-            sb.append(body)
-            return sb.toString()
         }
 
         private fun statusCode(start: String): Int {

@@ -82,7 +82,9 @@ class RtspPlaybackRoleTest {
         startPlaying(session)
         val proposal = session.requestLatencyMode("low")
         assertThat(session.handle(setParameter(32, "wfd_trigger_method: PAUSE\r\n")))
-            .containsExactly("RTSP/1.0 200 OK\r\nCSeq: 32\r\n\r\n")
+            .containsExactly(
+                "RTSP/1.0 200 OK\r\nCSeq: 32\r\nSession: mirax-session\r\n\r\n",
+            )
 
         val released = session.handle(reply(proposal, "406 Not Acceptable"))
         assertThat(released).hasSize(1)

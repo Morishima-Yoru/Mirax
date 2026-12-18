@@ -526,7 +526,9 @@ class NegotiationTraceTest {
         session.replyAndFlush(request("SET_PARAMETER", 3, "wfd_trigger_method: SETUP\r\n"), output, trace) {}
         val firstTransport =
             "RTP/AVP/UDP;unicast;client_port=19000-19001;server_port=5000-5001;ssrc=abc1232a"
-        session.replyAndFlush(response(1, "Transport: $firstTransport\r\n"), output, trace) {}
+        val firstReply = "RTSP/1.0 200 OK\r\nCSeq: 1\r\nSession: 12345678\r\n" +
+            "Transport: $firstTransport\r\n\r\n"
+        session.replyAndFlush(firstReply, output, trace) {}
         assertEquals("READY_TO_PLAY", session.state)
         session.replyAndFlush(response(2, ""), output, trace) {}
         session.replyAndFlush(response(3, ""), output, trace) {}
@@ -535,7 +537,8 @@ class NegotiationTraceTest {
         session.replyAndFlush(request("SET_PARAMETER", 4, "wfd_trigger_method: SETUP\r\n"), output, trace) {}
         val secondTransport =
             "RTP/AVP/UDP;unicast;client_port=19000-19001;server_port=5002-5003;ssrc=abc1232a"
-        val padded = " \tRTSP/1.0 200 OK\r\nCSeq: 4\r\nTransport: $secondTransport\r\n\r\n"
+        val padded = " \tRTSP/1.0 200 OK\r\nCSeq: 4\r\nSession: 12345678\r\n" +
+            "Transport: $secondTransport\r\n\r\n"
         session.replyAndFlush(padded, output, trace) {}
         session.replyAndFlush(response(5, ""), output, trace) {}
         assertEquals("PLAYING", session.state)
