@@ -45,9 +45,11 @@ internal class ActiveConnectionState {
     val connectionAdvertisedModes: Set<VideoMode>?
         get() = connectionAdvertisedModesInternal
 
-    private var connectionPreferredModeInternal: VideoMode? = null
+    val frozenOffer: FrozenAvcOffer?
+        get() = connectionAdvertisedModesInternal as? FrozenAvcOffer
+
     val connectionPreferredMode: VideoMode?
-        get() = connectionPreferredModeInternal
+        get() = frozenOffer?.preferredMode
 
     var awayOnHomeScreen: Boolean = false
         private set
@@ -83,19 +85,12 @@ internal class ActiveConnectionState {
         }
     }
 
-    fun freezeOffer(
-        offeredModes: Set<VideoMode>,
-        preferredMode: VideoMode?,
-        touchEnabled: Boolean,
-        rotationDegrees: Int,
-    ) {
-        if (_phase == ConnectionPhase.ENDED) {
-            return
-        }
+    /** Freezes the wire offer once per run. A preferred hint is not a source selection. */
+    fun freezeOffer(offeredModes: Set<VideoMode>, preferredMode: VideoMode?, touchEnabled: Boolean) {
+        if (frozenOffer != null || _phase == ConnectionPhase.PLAYING || _phase == ConnectionPhase.ENDED) return
         _phase = ConnectionPhase.OFFER_FROZEN
-        connectionPreferredModeInternal = preferredMode
-        connectionAdvertisedModesInternal = offeredModes
-        _selectedMode = preferredMode
+        connectionAdvertisedModesInternal = FrozenAvcOffer.prepare(offeredModes, preferredMode, touchEnabled)
+        _selectedMode = null
     }
 
     fun onPlayStarted() {
@@ -115,16 +110,18 @@ internal class ActiveConnectionState {
         awayOnHomeScreen = false
         _selectedMode = null
         connectionAdvertisedModesInternal = null
-        connectionPreferredModeInternal = null
     }
 
+    /** Requires frozen membership for RTSP runs, preserving direct legacy input without an M3 offer. */
     fun onSourceSelectedMode(mode: VideoMode, fallbackModes: Set<VideoMode>) {
-        freezeConnectionAdvertisedModes(fallbackModes)
-        _selectedMode = mode
-        val allowed = connectionAdvertisedModesInternal
-        if (allowed != null && mode !in allowed) {
-            connectionAdvertisedModesInternal = allowed + mode
+        val offer = frozenOffer
+        if (offer == null) {
+            connectionAdvertisedModesInternal = (connectionAdvertisedModesInternal ?: fallbackModes) + mode
+        } else if (mode !in offer) {
+            Log.w(TAG, "Ignoring selection outside the frozen offer: ${mode.format()}")
+            return
         }
+        _selectedMode = mode
     }
 
     fun enterPlay(): Boolean {

@@ -99,7 +99,8 @@ class NegotiationTraceTest {
         val cache = optedInCache()
         val trace = checkNotNull(NegotiationTrace.open(cache, 7))
         val mode = VideoMode(320, 240, 15)
-        val session = RtspSinkSession(WfdCapabilityTable(setOf(mode), mode, FRIENDLY_NAME))
+        val reselected = VideoMode(1600, 1200, 60)
+        val session = RtspSinkSession(WfdCapabilityTable(setOf(mode, reselected), mode, FRIENDLY_NAME))
         val body = "wfd_presentation_URL: $PRIVATE_URL none\r\n" +
             "microsoft_custom_video_formats: 0140 00F0 000F\r\n" +
             "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 19000 0 mode=play\r\n" +
@@ -139,7 +140,9 @@ class NegotiationTraceTest {
         val cache = optedInCache()
         val trace = checkNotNull(NegotiationTrace.open(cache, 7))
         val firstMode = VideoMode(320, 240, 15)
-        val session = RtspSinkSession(WfdCapabilityTable(setOf(firstMode), firstMode, FRIENDLY_NAME))
+        val session = RtspSinkSession(
+            WfdCapabilityTable(setOf(firstMode, VideoMode(1600, 1200, 60)), firstMode, FRIENDLY_NAME),
+        )
         val first = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
         trace.record(first, session.handle(first), session.messageSelection)
         assertEquals(firstMode, session.messageSelection)
@@ -163,7 +166,9 @@ class NegotiationTraceTest {
         val cache = optedInCache()
         val trace = checkNotNull(NegotiationTrace.open(cache, 7))
         val firstMode = VideoMode(320, 240, 15)
-        val session = RtspSinkSession(WfdCapabilityTable(setOf(firstMode), firstMode, FRIENDLY_NAME))
+        val session = RtspSinkSession(
+            WfdCapabilityTable(setOf(firstMode, VideoMode(1600, 1200, 60)), firstMode, FRIENDLY_NAME),
+        )
         val first = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
         trace.record(first, session.handle(first), session.messageSelection)
         assertEquals(firstMode, session.messageSelection)
@@ -320,9 +325,10 @@ class NegotiationTraceTest {
         active = true
         session.replyAndFlush(request("SET_PARAMETER", 5, "wfd_uibc_setting: enable\r\n"), output, trace) {}
         frame()
-        session.replyAndFlush(request("SET_PARAMETER", 6, "microsoft_custom_video_formats: none\r\n"), output, trace) {}
+        val rejected = session.handle(request("SET_PARAMETER", 6, "microsoft_custom_video_formats: none\r\n")).single()
+        assertTrue(rejected.startsWith("RTSP/1.0 451 Parameter Not Understood\r\nCSeq: 6\r\n"))
         assertNull(session.messageSelection)
-        frame()
+        assertEquals(mode, session.selectedMode)
         trace.finish()
         assertEquals(0, trace.streamEpoch)
         frame()
@@ -518,16 +524,24 @@ class NegotiationTraceTest {
         val session = RtspSinkSession(WfdCapabilityTable(setOf(mode), mode, FRIENDLY_NAME))
         val output = ByteArrayOutputStream()
         session.replyAndFlush(M3, output, trace) {}
-        for ((index, prefix) in listOf("", " \t").withIndex()) {
-            val setup = request("SET_PARAMETER", 3 + index, "wfd_trigger_method: SETUP\r\n")
-            session.replyAndFlush(setup, output, trace) {}
-            val port = 5000 + index * 2
-            val transport = "RTP/AVP/UDP;unicast;client_port=19000-19001;server_port=$port-${port + 1};ssrc=abc1232a"
-            val reply = "${prefix}RTSP/1.0 200 OK\r\nCSeq: ${1 + index * 2}\r\nTransport: $transport\r\n\r\n"
-            session.replyAndFlush(reply, output, trace) {}
-            assertEquals("READY_TO_PLAY", session.state)
-        }
-        session.replyAndFlush(response(4, ""), output, trace) {}
+        session.replyAndFlush(request("SET_PARAMETER", 3, "wfd_trigger_method: SETUP\r\n"), output, trace) {}
+        val firstTransport =
+            "RTP/AVP/UDP;unicast;client_port=19000-19001;server_port=5000-5001;ssrc=abc1232a"
+        val firstReply = "RTSP/1.0 200 OK\r\nCSeq: 1\r\nSession: 12345678\r\n" +
+            "Transport: $firstTransport\r\n\r\n"
+        session.replyAndFlush(firstReply, output, trace) {}
+        assertEquals("READY_TO_PLAY", session.state)
+        session.replyAndFlush(response(2, ""), output, trace) {}
+        session.replyAndFlush(response(3, ""), output, trace) {}
+        assertEquals("PLAYING", session.state)
+
+        session.replyAndFlush(request("SET_PARAMETER", 4, "wfd_trigger_method: SETUP\r\n"), output, trace) {}
+        val secondTransport =
+            "RTP/AVP/UDP;unicast;client_port=19000-19001;server_port=5002-5003;ssrc=abc1232a"
+        val padded = " \tRTSP/1.0 200 OK\r\nCSeq: 4\r\nSession: 12345678\r\n" +
+            "Transport: $secondTransport\r\n\r\n"
+        session.replyAndFlush(padded, output, trace) {}
+        session.replyAndFlush(response(5, ""), output, trace) {}
         assertEquals("PLAYING", session.state)
         trace.receiveAudio()
         val tone = toneWindow(750)
@@ -660,7 +674,9 @@ class NegotiationTraceTest {
 
     private fun replyToSetupReselection(trace: NegotiationTrace, output: OutputStream) {
         val firstMode = VideoMode(320, 240, 15)
-        val session = RtspSinkSession(WfdCapabilityTable(setOf(firstMode), firstMode, FRIENDLY_NAME))
+        val session = RtspSinkSession(
+            WfdCapabilityTable(setOf(firstMode, VideoMode(1600, 1200, 60)), firstMode, FRIENDLY_NAME),
+        )
         try {
             val first = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
             session.replyAndFlush(first, ByteArrayOutputStream(), trace) {}

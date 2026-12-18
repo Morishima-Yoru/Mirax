@@ -42,6 +42,7 @@ class MiraxSession(
         initialControlPanelEntry = initialSettings.controlPanelEntry,
         initialOrientationLockEnabled = initialSettings.orientationLockEnabled,
         initialPreventGestureExit = initialSettings.preventGestureExit,
+        initialTimestampedVsyncEnabled = initialSettings.timestampedVsyncEnabled,
     )
     private var activeConnection = ActiveConnectionState()
     private val diagnostics = ConnectionDiagnosticsRepository()
@@ -56,6 +57,8 @@ class MiraxSession(
     /** Invalidates pending display calibration when the user edits the preferred mode. */
     internal var preferredModeGeneration: Long = 0L
         private set
+    // Keep the automatic instance distinct from a manual commit of the same geometry.
+    private var provisionedPreferredMode: VideoMode? = null
     private var miraxDisplayId: Int = 0
     private var pictureRotationDegrees: Int = 0
     private var overlayGranted: Boolean = false
@@ -175,6 +178,7 @@ class MiraxSession(
                 endConnectionState(emitDrop = false)
             }
             is SessionAction.BeginConnectionRun -> {
+                if (activeConnection.frozenOffer != null) activeConnection = ActiveConnectionState()
                 sourceDeviceName = action.sourceDeviceName?.trim()?.ifEmpty { null }
                 activeConnection.onPrePlayProgress(caps.resolveNextAdvertisementModes())
                 diagnostics.beginRun(action.remoteHost, configurationBackup())
@@ -303,6 +307,9 @@ class MiraxSession(
             is SessionAction.SetPreventGestureExit -> {
                 display.setPreventGestureExit(action.enabled)
             }
+            is SessionAction.SetTimestampedVsync -> {
+                display.setTimestampedVsyncEnabled(action.enabled)
+            }
             is SessionAction.SetSourceDeviceName -> {
                 sourceDeviceName = action.name
             }
@@ -390,6 +397,7 @@ class MiraxSession(
             orientationLockEnabled = display.orientationLockEnabled,
             sourceDeviceName = sourceDeviceName,
             preventGestureExit = display.preventGestureExit,
+            timestampedVsyncEnabled = display.timestampedVsyncEnabled,
             handshakeLog = if (phase == ScreenPhase.CONNECTING && display.showDebugMessages) {
                 diagnostics.currentHandshakeLog()
             } else {
@@ -422,6 +430,7 @@ class MiraxSession(
             controlPanelEntry = display.controlPanelEntry,
             orientationLockEnabled = display.orientationLockEnabled,
             preventGestureExit = display.preventGestureExit,
+            timestampedVsyncEnabled = display.timestampedVsyncEnabled,
         )
     }
 
@@ -566,18 +575,12 @@ class MiraxSession(
         } else {
             null
         }
-        val finalOfferedModes = if (caps.autoAddWmSizeOnConnect && injectedMode != null) {
-            savedModes + injectedMode
-        } else {
-            savedModes
-        }
-        val preferredMode = injectedMode ?: caps.customModes.firstOrNull() ?: caps.preferredMode
-        activeConnection.freezeOffer(
-            offeredModes = finalOfferedModes,
-            preferredMode = preferredMode,
-            touchEnabled = display.touchEnabled,
-            rotationDegrees = pictureRotationDegrees,
-        )
+        val offeredModes = savedModes + listOfNotNull(injectedMode)
+        val savedPreference = caps.preferredMode
+        val explicitPreference = savedPreference?.takeUnless { it === provisionedPreferredMode }
+        val preferredMode = (listOfNotNull(explicitPreference, injectedMode) + caps.customModes +
+            listOfNotNull(savedPreference)).firstOrNull { it in offeredModes && FrozenAvcOffer.isOfferable(it) }
+        activeConnection.freezeOffer(offeredModes, preferredMode, display.touchEnabled)
     }
 
     private fun modeFromWmSize(reading: WmSizeReading?, touchEnabled: Boolean, pictureRotationDegrees: Int): VideoMode? {
@@ -635,7 +638,6 @@ class MiraxSession(
             offeredModes = offeredModes,
             preferredMode = selectedMode,
             touchEnabled = true,
-            rotationDegrees = 0,
         )
         handle(SessionAction.SourceSelectedMode(selectedMode))
         activeConnection.enterPlay()
@@ -651,6 +653,7 @@ class MiraxSession(
     private fun applyProvisioningWmSize(reading: WmSizeReading) {
         if (resolveOwner(privilege) == WfdOwner.NONE) return
         if (caps.applyProvisioningWmSize(reading, pictureRotationDegrees)) {
+            provisionedPreferredMode = caps.preferredMode
             pendingEffects = pendingEffects.filterNot {
                 it is SessionEffect.ReadPlainWmSizeForProvisioning
             }

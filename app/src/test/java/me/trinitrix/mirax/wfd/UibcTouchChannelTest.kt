@@ -226,12 +226,12 @@ class UibcTouchChannelTest {
                 socket.soTimeout = 2_000
                 val input = DataInputStream(socket.getInputStream())
                 UibcTouchChannel.setPictureSize(1920, 1080)
-                repeat(UibcPackets.MAX_CONTACTS + 2) { queuedWrites.poll(2, TimeUnit.SECONDS).run() }
+                repeat(3) { queuedWrites.poll(2, TimeUnit.SECONDS).run() }
                 readPacket(input)
                 repeat(UibcPackets.MAX_CONTACTS + 1) { readPacket(input) }
 
                 UibcTouchChannel.submit(listOf(UibcContact(0, 100, 200, tip = true)))
-                repeat(UibcPackets.MAX_CONTACTS) { queuedWrites.poll(2, TimeUnit.SECONDS).run() }
+                queuedWrites.poll(2, TimeUnit.SECONDS).run()
                 repeat(UibcPackets.MAX_CONTACTS) { readPacket(input) }
                 UibcTouchChannel.submitPen(UibcPenContact(100, 200, tip = true, inRange = true, pressure = 800))
                 queuedWrites.poll(2, TimeUnit.SECONDS).run()
@@ -343,7 +343,8 @@ class UibcTouchChannelTest {
         ServerSocket(0).use { listening ->
             listening.soTimeout = 3_000
             UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_MULTI_TOUCH)
-            assertThat(UibcTouchChannel.touchSlotLimit()).isEqualTo(2)
+            assertThat(UibcTouchChannel.touchSlotLimit())
+                .isEqualTo(UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH))
             listening.accept().use { socket ->
                 socket.soTimeout = 2_000
                 UibcTouchChannel.setPictureSize(1920, 1080)
@@ -567,7 +568,9 @@ class UibcTouchChannelTest {
                     UibcPackets.hidcPacket(
                         UibcPackets.HID_MULTI_TOUCH,
                         UibcPackets.USAGE_REPORT_DESCRIPTOR,
-                        UibcPackets.touchDescriptor(1920, 1080, 2),
+                        UibcPackets.touchDescriptor(
+                            1920, 1080, UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH),
+                        ),
                     ),
                 )
                 assertTouchReport(input, emptyList())
@@ -614,7 +617,9 @@ class UibcTouchChannelTest {
                     UibcPackets.hidcPacket(
                         UibcPackets.HID_MULTI_TOUCH,
                         UibcPackets.USAGE_REPORT_DESCRIPTOR,
-                        UibcPackets.touchDescriptor(1920, 1080, 2),
+                        UibcPackets.touchDescriptor(
+                            1920, 1080, UibcPackets.maxContacts(UibcPackets.HID_MULTI_TOUCH),
+                        ),
                     ),
                 )
                 assertTouchReport(input, emptyList())
@@ -941,6 +946,102 @@ class UibcTouchChannelTest {
                 UibcTouchChannel.submit(listOf(moved), current)
                 assertTouchReport(input, listOf(moved))
             }
+        }
+    }
+
+    @Test
+    fun successfulInputReportWriteNotifiesTouchTimestampAndFailedWriteDoesNot() {
+        val previousObserver = UibcTouchChannel.onTouchSent
+        val previousClock = UibcTouchChannel.elapsedRealtimeMs
+        val previousFactory = UibcTouchChannel.socketFactory
+        val previousOpenRunner = UibcTouchChannel.openRunner
+        val timestamps = mutableListOf<Long>()
+        var nowMs = 12_000L
+        var failWrites = false
+        UibcTouchChannel.onTouchSent = { timestamps.add(it) }
+        UibcTouchChannel.elapsedRealtimeMs = { nowMs }
+        UibcTouchChannel.openRunner = { it.run() }
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { it.run() }
+        UibcTouchChannel.socketFactory = {
+            object : Socket() {
+                override fun getOutputStream(): java.io.OutputStream {
+                    if (failWrites) throw IOException("injected write failure")
+                    return super.getOutputStream()
+                }
+            }
+        }
+        try {
+            ServerSocket(0).use { listening ->
+                listening.soTimeout = 3_000
+                UibcTouchChannel.open("127.0.0.1", listening.localPort, UibcPackets.HID_MULTI_TOUCH)
+                listening.accept().use { socket ->
+                    socket.soTimeout = 2_000
+                    val input = DataInputStream(socket.getInputStream())
+                    UibcTouchChannel.setPictureSize(1920, 1080)
+                    readPacket(input)
+                    assertThat(readPacket(input)).isNotEmpty()
+                    timestamps.clear()
+
+                    nowMs = 20_000L
+                    val contacts = listOf(UibcContact(id = 0, x = 10, y = 20, tip = true))
+                    UibcTouchChannel.submit(contacts)
+                    assertTouchReport(input, contacts)
+                    assertThat(timestamps).containsExactly(20_000L)
+
+                    failWrites = true
+                    nowMs = 21_000L
+                    UibcTouchChannel.submit(listOf(contacts.single().copy(x = 30)))
+                    assertThat(timestamps).containsExactly(20_000L)
+                }
+            }
+        } finally {
+            UibcTouchChannel.onTouchSent = previousObserver
+            UibcTouchChannel.elapsedRealtimeMs = previousClock
+            UibcTouchChannel.socketFactory = previousFactory
+            UibcTouchChannel.openRunner = previousOpenRunner
+        }
+    }
+
+    @Test
+    fun timestampNotifiesMouseButNotKeyboardOrNeutralReports() {
+        val previousObserver = UibcTouchChannel.onTouchSent
+        val previousClock = UibcTouchChannel.elapsedRealtimeMs
+        val previousFactory = UibcTouchChannel.socketFactory
+        val previousOpenRunner = UibcTouchChannel.openRunner
+        val timestamps = mutableListOf<Long>()
+        UibcTouchChannel.onTouchSent = { timestamps.add(it) }
+        UibcTouchChannel.elapsedRealtimeMs = { 30_000L }
+        UibcTouchChannel.openRunner = { it.run() }
+        previousRunner = UibcTouchChannel.writeRunner
+        UibcTouchChannel.writeRunner = { it.run() }
+        UibcTouchChannel.socketFactory = { Socket() }
+        try {
+            ServerSocket(0).use { listening ->
+                listening.soTimeout = 3_000
+                UibcTouchChannel.open(
+                    "127.0.0.1",
+                    listening.localPort,
+                    hidType = null,
+                    desktopHidTypes = setOf(UibcPackets.HID_KEYBOARD, UibcPackets.HID_MOUSE),
+                )
+                listening.accept().use {
+                    UibcTouchChannel.setPictureSize(1920, 1080)
+                    assertThat(timestamps).isEmpty()
+                    val generation = UibcTouchChannel.inputGeneration()
+                    assertThat(UibcTouchChannel.submitKey(0x04, down = true, generation)).isTrue()
+                    assertThat(timestamps).isEmpty()
+                    assertThat(
+                        UibcTouchChannel.submitMouse(UibcMouseInput(buttons = 0, dx = 1, dy = 0), generation),
+                    ).isTrue()
+                    assertThat(timestamps).containsExactly(30_000L)
+                }
+            }
+        } finally {
+            UibcTouchChannel.onTouchSent = previousObserver
+            UibcTouchChannel.elapsedRealtimeMs = previousClock
+            UibcTouchChannel.socketFactory = previousFactory
+            UibcTouchChannel.openRunner = previousOpenRunner
         }
     }
 

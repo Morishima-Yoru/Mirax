@@ -134,7 +134,7 @@ internal class SyntheticSource(
         }
         rtsp.request("SET_PARAMETER $parametersUrl", body =
             "wfd_presentation_URL: $streamUrl none\r\n" +
-                "microsoft_custom_video_formats: 0140 00F0 000F\r\n" +
+                "microsoft_custom_video_formats: 0140 00F0 0018\r\n" +
                 "wfd_client_rtp_ports: RTP/AVP/UDP;unicast $rtpPort 0 mode=play\r\n" +
                 "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=SingleTouch/USB; port=${uibcListener.localPort}\r\n",
         )
@@ -219,7 +219,7 @@ internal class SyntheticSource(
                 peer.soTimeout = TimeUnit.NANOSECONDS.toMillis(remainingNs).toInt().coerceAtLeast(1)
                 val count = input.read(chunk)
                 if (count == -1) return null
-                buffer.append(chunk, count)
+                check(buffer.append(chunk, count)) { "Synthetic RTSP message exceeded buffer bound" }
             }
         }
 

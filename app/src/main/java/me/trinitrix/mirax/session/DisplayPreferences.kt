@@ -17,6 +17,7 @@ internal class DisplayPreferences(
     initialControlPanelEntry: ControlPanelEntry = ControlPanelEntry.FLOATING_BUTTON,
     initialOrientationLockEnabled: Boolean = false,
     initialPreventGestureExit: Boolean = false,
+    initialTimestampedVsyncEnabled: Boolean = false,
 ) {
 
     var floatingBallEnabled: Boolean = initialFloatingBallEnabled
@@ -51,6 +52,10 @@ internal class DisplayPreferences(
 
     /** User request only. On is not proof that protection is active. */
     var preventGestureExit: Boolean = initialPreventGestureExit
+        private set
+
+    /** Experimental timestamped-vsync release; off preserves immediate presentation. */
+    var timestampedVsyncEnabled: Boolean = initialTimestampedVsyncEnabled
         private set
 
     fun setFloatingBallEnabled(enabled: Boolean) {
@@ -99,6 +104,11 @@ internal class DisplayPreferences(
     /** Record the prevent-gesture-exit request without activating protection. */
     fun setPreventGestureExit(enabled: Boolean) {
         preventGestureExit = enabled
+    }
+
+    /** Record the experimental timestamped-vsync release preference. */
+    fun setTimestampedVsyncEnabled(enabled: Boolean) {
+        timestampedVsyncEnabled = enabled
     }
 
     companion object {

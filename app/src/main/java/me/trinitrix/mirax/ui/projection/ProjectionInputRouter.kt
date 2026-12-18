@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceView
@@ -19,9 +20,12 @@ import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.ProjectionControlButton
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureContactState
+import me.trinitrix.mirax.session.PictureMouseState
+import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.PictureTouchMap
 import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.session.VideoMode
+import me.trinitrix.mirax.session.pictureKeyboardUsage
 import me.trinitrix.mirax.wfd.DebugOverlayView
 import me.trinitrix.mirax.wfd.MicrosoftCursorChannel
 import me.trinitrix.mirax.wfd.UibcContact
@@ -46,6 +50,7 @@ internal class ProjectionInputRouter(
     private val controlButton: () -> ProjectionControlButton?,
     private val debugOverlay: () -> DebugOverlayView?,
     private val onVolumeEntryChanged: () -> Unit,
+    private val appliedFrame: (VideoMode?, PictureScale) -> PictureTouchMap.AppliedFrame?,
 ) {
     private lateinit var surfaceView: SurfaceView
     private lateinit var cursorView: ImageView
@@ -60,6 +65,8 @@ internal class ProjectionInputRouter(
     private var cursorHotspotY: Int = 0
     private var cursorBitmapW: Int = 0
     private var cursorBitmapH: Int = 0
+    private val mouse = PictureMouseState()
+    private var desktopGeneration: Long? = null
     private val inputManager by lazy { activity.getSystemService(InputManager::class.java) }
     private var inputDevicesObserved = false
     private val inputDevices = object : InputManager.InputDeviceListener {
@@ -72,13 +79,14 @@ internal class ProjectionInputRouter(
     fun bindPictureTouch(surfaceView: SurfaceView) {
         this.surfaceView = surfaceView
         surfaceView.setOnTouchListener { _, event ->
-            forwardPictureTouch(event)
+            if (isMouseEvent(event)) forwardPictureMouse(event) else forwardPictureTouch(event)
             true
         }
         surfaceView.setOnHoverListener { _, event ->
-            forwardPictureHover(event)
+            if (isMouseEvent(event)) forwardPictureMouse(event) else forwardPictureHover(event)
             true
         }
+        surfaceView.setOnGenericMotionListener { _, event -> isMouseEvent(event) && forwardPictureMouse(event) }
     }
 
     /** Mounts the non-interactive cursor directly above video. */
@@ -98,11 +106,15 @@ internal class ProjectionInputRouter(
     fun startCursorUpdates() {
         if (WfdCapabilityTable.ADVERTISE_HARDWARE_CURSOR) {
             MicrosoftCursorChannel.onPosition = { x, y ->
-                cursorPictureX = x
-                cursorPictureY = y
-                layoutCursor()
+                if (PictureActivity.current() === activity) {
+                    cursorPictureX = x
+                    cursorPictureY = y
+                    layoutCursor()
+                }
             }
-            MicrosoftCursorChannel.onBitmap = ::applyCursorBitmap
+            MicrosoftCursorChannel.onBitmap = { bitmap, hotspotX, hotspotY ->
+                if (PictureActivity.current() === activity) applyCursorBitmap(bitmap, hotspotX, hotspotY)
+            }
         }
     }
 
@@ -114,12 +126,87 @@ internal class ProjectionInputRouter(
         }
     }
 
+    private fun currentFrame(snapshot: SessionSnapshot): PictureTouchMap.AppliedFrame? =
+        appliedFrame(snapshot.selectedMode, snapshot.pictureScale)
+
+    private fun admitDesktop(hidType: Int): Long? {
+        val snapshot = MiraxApp.instance.session.snapshot()
+        val frame = currentFrame(snapshot)
+        if (!activity.hasWindowFocus() || isPanelVisible() || isProtectionWaiting() ||
+            snapshot.controlPanelExpanded || snapshot.selectedMode == null || frame == null ||
+            !snapshot.touchEnabled || !snapshot.showPicture
+        ) {
+            endDesktop()
+            return null
+        }
+        val generation = UibcTouchChannel.inputGeneration()
+        if (desktopGeneration != generation) {
+            mouse.reset()
+            desktopGeneration = generation
+        }
+        return generation.takeIf { UibcTouchChannel.canForwardInput(hidType, generation) }
+    }
+
+    private fun endDesktop(mouseOnly: Boolean = false) {
+        mouse.reset()
+        desktopGeneration?.let { UibcTouchChannel.releaseDesktopInput(it, mouseOnly) }
+        if (!mouseOnly) desktopGeneration = null
+    }
+
+    /** Forward one hardware key only after local controls declined it. */
+    fun forwardHardwareKey(event: KeyEvent): Boolean {
+        if (!event.isFromSource(InputDevice.SOURCE_KEYBOARD)) return false
+        if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
+        val usage = pictureKeyboardUsage(event.keyCode) ?: return false
+        val generation = admitDesktop(UibcPackets.HID_KEYBOARD) ?: return false
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount > 0) return true
+        val down = event.action == KeyEvent.ACTION_DOWN
+        return UibcTouchChannel.submitKey(usage, down, generation)
+    }
+
+    private fun isMouseEvent(event: MotionEvent): Boolean =
+        event.pointerCount == 1 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+
+    /** Forward mouse samples without allocating finger or pen slots. */
+    private fun forwardPictureMouse(event: MotionEvent): Boolean {
+        val generation = admitDesktop(UibcPackets.HID_MOUSE) ?: return false
+        val action = event.actionMasked
+        val x = event.x
+        val y = event.y
+        if (action == MotionEvent.ACTION_HOVER_EXIT || action == MotionEvent.ACTION_CANCEL ||
+            !x.isFinite() || !y.isFinite() || !isInsideVisiblePicture(x, y)
+        ) {
+            endDesktop(mouseOnly = true)
+            return true
+        }
+        val held = when (action) {
+            MotionEvent.ACTION_UP -> 0
+            MotionEvent.ACTION_BUTTON_RELEASE -> event.buttonState and event.actionButton.inv()
+            else -> event.buttonState
+        } and UibcPackets.MOUSE_BUTTON_MASK
+        val pressed = when (action) {
+            MotionEvent.ACTION_DOWN -> held
+            MotionEvent.ACTION_BUTTON_PRESS -> held and event.actionButton
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_BUTTON_RELEASE, MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_SCROLL,
+            -> 0
+            else -> return false
+        }
+        val wheel = if (action == MotionEvent.ACTION_SCROLL) event.getAxisValue(MotionEvent.AXIS_VSCROLL) else 0f
+        val pan = if (action == MotionEvent.ACTION_SCROLL) event.getAxisValue(MotionEvent.AXIS_HSCROLL) else 0f
+        return UibcTouchChannel.submitMouse(
+            mouse.sample(x, y, held, pressed, if (wheel.isFinite()) wheel else 0f, if (pan.isFinite()) pan else 0f),
+            generation,
+        )
+    }
+
     /** Reconciles contact ownership after the session or waiting cover changes. */
     fun updateInputAdmission(snapshot: SessionSnapshot) {
         val generation = observeInputIdentity().generation
         val inputAllowed = canForwardPictureInput(snapshot, generation)
         if (!inputAllowed) {
             endPictureContacts()
+            endDesktop()
         }
         lastInputAllowed = inputAllowed
     }
@@ -129,6 +216,7 @@ internal class ProjectionInputRouter(
         val dispatcher = protectedTouchDispatcher
         protectedTouchDispatcher = null
         endPictureContacts()
+        endDesktop()
         dispatcher?.cancelLocalContacts()
     }
 
@@ -365,6 +453,7 @@ internal class ProjectionInputRouter(
      */
     private fun canForwardPictureInput(snapshot: SessionSnapshot, generation: Long): Boolean =
         snapshot.touchEnabled && snapshot.showPicture && snapshot.selectedMode != null &&
+            !snapshot.controlPanelExpanded && currentFrame(snapshot) != null &&
             UibcTouchChannel.canForwardInput(generation) && !isProtectionWaiting()
 
     /** @return all visible phone control bounds in picture-view coordinates */
@@ -387,6 +476,7 @@ internal class ProjectionInputRouter(
     fun endCoveredContacts() {
         val bounds = phoneControlBounds()
         if (bounds.isEmpty()) return
+        if (mouse.isCovered { x, y -> bounds.any { it.contains(x, y) } }) endDesktop(mouseOnly = true)
         val ended = pictureContacts.endCovered { x, y -> bounds.any { it.contains(x, y) } }
         if (ended.touchSlots.isNotEmpty() || ended.pen) {
             UibcTouchChannel.releaseCovered(ended.touchSlots, ended.pen, lastInputGeneration)
@@ -417,7 +507,7 @@ internal class ProjectionInputRouter(
             cursorBitmapW = 0
             cursorBitmapH = 0
             cursorView.setImageDrawable(null)
-            cursorView.visibility = View.GONE
+            cursorView.visibility = View.INVISIBLE
             return
         }
         cursorHotspotX = hotspotX
@@ -440,21 +530,23 @@ internal class ProjectionInputRouter(
         if (cursorView.visibility != View.VISIBLE || cursorBitmapW <= 0 || cursorBitmapH <= 0) {
             return
         }
-        val mode = MiraxApp.instance.session.snapshot().selectedMode ?: return
-        val pictureW = mode.width
-        val pictureH = mode.height
-        val surfaceW = surfaceView.width
-        val surfaceH = surfaceView.height
-        if (pictureW <= 0 || pictureH <= 0 || surfaceW <= 0 || surfaceH <= 0) {
+        val snapshot = MiraxApp.instance.session.snapshot()
+        val frame = currentFrame(snapshot)
+        if (frame == null) {
+            cursorView.visibility = View.INVISIBLE
             return
         }
-        val scaleX = surfaceW.toFloat() / pictureW.toFloat()
-        val scaleY = surfaceH.toFloat() / pictureH.toFloat()
+        val stage = cursorView.parent as? View
+        val stagePaddingLeft = stage?.paddingLeft ?: 0
+        val stagePaddingTop = stage?.paddingTop ?: 0
+        val mode = frame.mode
+        val scaleX = frame.width.toFloat() / mode.width.toFloat()
+        val scaleY = frame.height.toFloat() / mode.height.toFloat()
         val width = maxOf(1, (cursorBitmapW * scaleX).roundToInt())
         val height = maxOf(1, (cursorBitmapH * scaleY).roundToInt())
-        val left = surfaceView.left +
+        val left = frame.left - stagePaddingLeft +
             (cursorPictureX * scaleX - cursorHotspotX * scaleX).roundToInt()
-        val top = surfaceView.top +
+        val top = frame.top - stagePaddingTop +
             (cursorPictureY * scaleY - cursorHotspotY * scaleY).roundToInt()
         val params = cursorView.layoutParams as? FrameLayout.LayoutParams
             ?: FrameLayout.LayoutParams(width, height, Gravity.TOP or Gravity.START)
@@ -479,12 +571,13 @@ internal class ProjectionInputRouter(
         }
         val snapshot = MiraxApp.instance.session.snapshot()
         val mode = snapshot.selectedMode
+        val frame = currentFrame(snapshot)
         val inputAllowed = canForwardPictureInput(snapshot, generation)
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
         }
         lastInputAllowed = inputAllowed
-        if (!inputAllowed || mode == null || isPanelVisible()) {
+        if (!inputAllowed || mode == null || frame == null || isPanelVisible()) {
             endPictureContacts()
             return
         }
@@ -506,8 +599,9 @@ internal class ProjectionInputRouter(
                     releaseOutsideContacts(generation)
                     return
                 }
-                val x = PictureTouchMap.clampedPixel(event.getX(index), surfaceView.width, mode.width) ?: return
-                val y = PictureTouchMap.clampedPixel(event.getY(index), surfaceView.height, mode.height) ?: return
+                val pixel = frame.pixelAt(event.getX(index), event.getY(index)) ?: return
+                val x = pixel.first
+                val y = pixel.second
                 UibcTouchChannel.submitPen(
                     expectedGeneration = generation,
                     pen = UibcPenContact(
@@ -526,8 +620,9 @@ internal class ProjectionInputRouter(
                 if (!wasHovering) {
                     return
                 }
-                val x = PictureTouchMap.clampedPixel(event.getX(index), surfaceView.width, mode.width) ?: 0
-                val y = PictureTouchMap.clampedPixel(event.getY(index), surfaceView.height, mode.height) ?: 0
+                val pixel = frame.pixelAt(event.getX(index), event.getY(index))
+                val x = pixel?.first ?: 0
+                val y = pixel?.second ?: 0
                 UibcTouchChannel.submitPen(
                     expectedGeneration = generation,
                     pen = UibcPenContact(
@@ -555,13 +650,14 @@ internal class ProjectionInputRouter(
         if (event.actionMasked == MotionEvent.ACTION_DOWN) pictureContacts.beginGesture()
         val snapshot = MiraxApp.instance.session.snapshot()
         val mode = snapshot.selectedMode
+        val frame = currentFrame(snapshot)
         val inputAllowed = canForwardPictureInput(snapshot, generation)
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
         }
         lastInputAllowed = inputAllowed
         Log.d("MiraxTouch", "forwardPictureTouch: action=${event.actionMasked} inputAllowed=$inputAllowed mode=$mode")
-        if (!inputAllowed || mode == null || isPanelVisible()) {
+        if (!inputAllowed || mode == null || frame == null || isPanelVisible()) {
             endPictureContacts()
             finishPictureGesture(event)
             return
@@ -585,7 +681,7 @@ internal class ProjectionInputRouter(
                     pictureContacts.penDown(pointerId, insidePicture)
                 }
                 if (pictureContacts.penMove(pointerId, insidePicture, event.getX(index), event.getY(index))) {
-                    forwardStylusTouch(event, mode, index, generation)
+                    forwardStylusTouch(event, mode, index, generation, frame)
                 }
                 if (isTarget && (event.actionMasked == MotionEvent.ACTION_UP ||
                         event.actionMasked == MotionEvent.ACTION_POINTER_UP)) {
@@ -609,25 +705,32 @@ internal class ProjectionInputRouter(
                         UibcTouchChannel.touchSlotLimit(generation),
                     )
                 }
-                submitContacts(event, mode, generation, liftingPointerId = null)
+                submitContacts(event, mode, generation, liftingPointerId = null, frame = frame)
             }
-            MotionEvent.ACTION_MOVE -> submitContacts(event, mode, generation, liftingPointerId = null)
+            MotionEvent.ACTION_MOVE -> submitContacts(event, mode, generation, liftingPointerId = null, frame = frame)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val pointerId = event.getPointerId(event.actionIndex)
-                submitContacts(event, mode, generation, liftingPointerId = pointerId)
+                submitContacts(event, mode, generation, liftingPointerId = pointerId, frame = frame)
                 pictureContacts.touchUp(pointerId)
                 finishPictureGesture(event)
             }
         }
     }
 
-    private fun forwardStylusTouch(event: MotionEvent, mode: VideoMode, index: Int, generation: Long) {
+    private fun forwardStylusTouch(
+        event: MotionEvent,
+        mode: VideoMode,
+        index: Int,
+        generation: Long,
+        frame: PictureTouchMap.AppliedFrame,
+    ) {
         val tool = event.getToolType(index)
         val isEraser = tool == MotionEvent.TOOL_TYPE_ERASER
         val barrel = (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
             (event.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
-        val x = PictureTouchMap.clampedPixel(event.getX(index), surfaceView.width, mode.width)
-        val y = PictureTouchMap.clampedPixel(event.getY(index), surfaceView.height, mode.height)
+        val pixel = frame.pixelAt(event.getX(index), event.getY(index))
+        val x = pixel?.first
+        val y = pixel?.second
 
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
             UibcTouchChannel.submitPen(
@@ -711,7 +814,13 @@ internal class ProjectionInputRouter(
         }
     }
 
-    private fun submitContacts(event: MotionEvent, mode: VideoMode, generation: Long, liftingPointerId: Int?) {
+    private fun submitContacts(
+        event: MotionEvent,
+        mode: VideoMode,
+        generation: Long,
+        liftingPointerId: Int?,
+        frame: PictureTouchMap.AppliedFrame,
+    ) {
         val contacts = ArrayList<UibcContact>()
         for (index in 0 until event.pointerCount) {
             if (isStylus(event, index)) {
@@ -721,8 +830,9 @@ internal class ProjectionInputRouter(
             val insidePicture = isInsideVisiblePicture(event.getX(index), event.getY(index))
             val slot = pictureContacts.touchMove(pointerId, insidePicture, event.getX(index), event.getY(index))
                 ?: continue
-            val x = PictureTouchMap.clampedPixel(event.getX(index), surfaceView.width, mode.width) ?: continue
-            val y = PictureTouchMap.clampedPixel(event.getY(index), surfaceView.height, mode.height) ?: continue
+            val pixel = frame.pixelAt(event.getX(index), event.getY(index)) ?: continue
+            val x = pixel.first
+            val y = pixel.second
             contacts.add(
                 UibcContact(
                     id = slot,

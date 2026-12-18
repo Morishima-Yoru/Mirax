@@ -74,8 +74,8 @@ object PicturePlacement {
                 height = panelHeight,
             )
             PictureScale.ACTUAL -> Rect(
-                left = 0,
-                top = 0,
+                left = (panelWidth - pictureWidth) / 2,
+                top = (panelHeight - pictureHeight) / 2,
                 width = pictureWidth,
                 height = pictureHeight,
             )

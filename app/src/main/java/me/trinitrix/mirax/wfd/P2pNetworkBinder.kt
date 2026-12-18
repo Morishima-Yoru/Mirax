@@ -12,6 +12,7 @@ import java.io.FileDescriptor
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.DatagramSocket
 import java.net.Socket
 
 /**
@@ -119,6 +120,15 @@ object P2pNetworkBinder {
                 Log.w(TAG, "bind to local P2P address failed", err)
             }
         }
+        // UDP sockets are already bound to their port; binding to the local P2P
+        // address is the unprivileged equivalent of SO_BINDTODEVICE.
+        if (local != null && socket is DatagramSocket && socket.isBound &&
+            socket.localAddress == local
+        ) {
+            Log.i(TAG, "socket already bound to local P2P address $local")
+            bindConnectivityManager(context, socket)
+            return true
+        }
 
         val p2pIface = getActiveP2pInterface() ?: run {
             Log.w(TAG, "no active p2p interface found")
@@ -181,6 +191,20 @@ object P2pNetworkBinder {
             Log.i(TAG, "Network.bindSocket to P2P network")
         } catch (err: Exception) {
             Log.d(TAG, "ConnectivityManager.bindSocket unavailable", err)
+        }
+    }
+
+    private fun bindConnectivityManager(context: Context?, socket: DatagramSocket) {
+        if (context == null) {
+            return
+        }
+        try {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+            val network = findP2pNetwork(cm) ?: return
+            network.bindSocket(socket)
+            Log.i(TAG, "Network.bindSocket (UDP) to P2P network")
+        } catch (err: Exception) {
+            Log.d(TAG, "ConnectivityManager.bindSocket unavailable for UDP", err)
         }
     }
 

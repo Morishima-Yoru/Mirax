@@ -1,10 +1,12 @@
 package me.trinitrix.mirax.session
 
 /**
- * CEA, VESA, and HH modes from the Wi-Fi Display resolution bitmaps.
+ * CEA, VESA, and HH modes from the Wi-Fi Display resolution bitmaps, including
+ * the WFD2 48-bit extended entries (2560×1440/1600, 3840×2160, 4096×2160).
  *
  * One row per distinct width/height/refresh. Modes larger than the panel are kept.
- * The list is filtered by H.264 level 5.1 and [BITRATE_CAP_BPS].
+ * The list is filtered by H.264 level 5.1 and [BITRATE_CAP_BPS] (WFD2-only modes
+ * use the opt-in Level 5.1 policy described on [catalog]).
  *
  * Tables follow the older receiver [VideoModes] evidence in this repo.
  */
@@ -65,6 +67,26 @@ object StandardVideoModes {
         VideoMode(1920, 1200, 30), VideoMode(1920, 1200, 60),
     )
 
+    private val CEA_WFD2_EXTENDED: List<VideoMode> = listOf(
+        VideoMode(3840, 2160, 24),
+        VideoMode(3840, 2160, 25),
+        VideoMode(3840, 2160, 30),
+        VideoMode(3840, 2160, 50),
+        VideoMode(3840, 2160, 60),
+        VideoMode(4096, 2160, 24),
+        VideoMode(4096, 2160, 25),
+        VideoMode(4096, 2160, 30),
+        VideoMode(4096, 2160, 50),
+        VideoMode(4096, 2160, 60),
+    )
+
+    private val VESA_WFD2_EXTENDED: List<VideoMode> = listOf(
+        VideoMode(2560, 1440, 30),
+        VideoMode(2560, 1440, 60),
+        VideoMode(2560, 1600, 30),
+        VideoMode(2560, 1600, 60),
+    )
+
     private val HH: List<VideoMode> = listOf(
         VideoMode(800, 480, 30), VideoMode(800, 480, 60),
         VideoMode(854, 480, 30), VideoMode(854, 480, 60),
@@ -74,8 +96,12 @@ object StandardVideoModes {
         VideoMode(848, 480, 30), VideoMode(848, 480, 60),
     )
 
+    /** Modes only representable in WFD2's 48-bit bitmaps (Tables 71-72). */
+    private val WFD2_ONLY: Set<VideoMode> =
+        (CEA_WFD2_EXTENDED + VESA_WFD2_EXTENDED).toSet()
+
     private val ALL_UNIQUE: List<VideoMode> =
-        (CEA + VESA + HH).distinct()
+        (CEA + VESA + HH + CEA_WFD2_EXTENDED + VESA_WFD2_EXTENDED).distinct()
 
     private val DEFAULT_CHECKED_SIZES = listOf(
         1920 to 1080,
@@ -104,15 +130,19 @@ object StandardVideoModes {
      */
     fun catalog(bitrateCapBps: Long = BITRATE_CAP_BPS): List<VideoMode> {
         return ALL_UNIQUE.filter { mode ->
-            H264Level51.fits(mode) && estimatedBitrateBps(mode) <= bitrateCapBps
+            H264Level51.fits(mode) &&
+                (mode in WFD2_ONLY || estimatedBitrateBps(mode) <= bitrateCapBps)
         }
     }
 
     /**
-     * Peak bitrate estimate used only to filter the standard list.
+     * Peak bitrate estimate used only to filter classic-bitmap standard modes.
      *
      * Uses 1/4 bit per pixel per frame — keeps default-checked 1080p60 under
      * [BITRATE_CAP_BPS] while still excluding pathological sizes if the cap drops.
+     * WFD2-only high-resolution modes follow the same opt-in policy as Microsoft
+     * modes: H.264 Level 5.1 bounds them, and the negotiated max bitrate is a
+     * ceiling rather than a hidden-mode filter.
      */
     fun estimatedBitrateBps(mode: VideoMode): Long {
         return mode.width.toLong() * mode.height * mode.refreshHz / 4L

@@ -405,6 +405,18 @@ internal class SinkEventArbiter(
     fun isRun(token: SinkRunToken): Boolean = current == token
 
     /**
+     * Handles the pump's PLAY response on main.
+     * @param token Originating run.
+     * @param bindMedia Starts the required media route for that run.
+     * @return Whether the PLAY action was accepted for the current run.
+     */
+    fun admitPlay(token: SinkRunToken, bindMedia: () -> Boolean): Boolean {
+        checkMainThread()
+        if (run != token || !isRun(token) || !bindMedia()) return false
+        return action(token, SessionAction.EnteredPlay) && run == token
+    }
+
+    /**
      * Dispatches a current run's non-history action.
      *
      * @param token Originating run.

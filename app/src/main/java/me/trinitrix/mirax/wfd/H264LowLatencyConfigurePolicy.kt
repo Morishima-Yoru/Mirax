@@ -52,6 +52,13 @@ internal object H264LowLatencyConfigurePolicy {
         Phase.WITHOUT_LOW_LATENCY -> "omitted"
     }
 
+    /** MediaFormat keys applied by [phase], for decoder configuration diagnostics. */
+    fun lowLatencyKeysLabel(phase: Phase): String = when (phase) {
+        Phase.WITH_LOW_LATENCY -> "KEY_LOW_LATENCY=1"
+        Phase.WITH_VENDOR_LOW_LATENCY -> "$VENDOR_LOW_LATENCY_KEY=1"
+        Phase.WITHOUT_LOW_LATENCY -> "none"
+    }
+
     /**
      * Human-readable reason for retrying after [phase] failed, or null when
      * the ladder is exhausted.

@@ -22,7 +22,6 @@ class ActiveConnectionStateTest {
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
             touchEnabled = true,
-            rotationDegrees = 0
         )
         state.onPlayStarted()
     }
@@ -48,7 +47,6 @@ class ActiveConnectionStateTest {
             offeredModes = setOf(VideoMode(1920, 1080, 60), VideoMode(1280, 720, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
             touchEnabled = true,
-            rotationDegrees = 0
         )
         assertThat(state.phase).isEqualTo(ConnectionPhase.OFFER_FROZEN)
     }
@@ -61,7 +59,6 @@ class ActiveConnectionStateTest {
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = null,
             touchEnabled = false,
-            rotationDegrees = 90
         )
         assertThat(state.phase).isEqualTo(ConnectionPhase.OFFER_FROZEN)
     }
@@ -74,7 +71,6 @@ class ActiveConnectionStateTest {
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
             touchEnabled = true,
-            rotationDegrees = 0
         )
         state.onPlayStarted()
         assertThat(state.phase).isEqualTo(ConnectionPhase.PLAYING)
@@ -88,7 +84,6 @@ class ActiveConnectionStateTest {
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
             touchEnabled = true,
-            rotationDegrees = 0
         )
         state.onPlayStarted()
         state.onConnectionEnded()
@@ -110,7 +105,6 @@ class ActiveConnectionStateTest {
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
             touchEnabled = true,
-            rotationDegrees = 0
         )
         state.onPlayStarted()
         state.onConnectionEnded()
@@ -119,7 +113,6 @@ class ActiveConnectionStateTest {
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
             touchEnabled = true,
-            rotationDegrees = 0
         )
         assertThat(state.phase).isEqualTo(ConnectionPhase.ENDED)
     }
@@ -132,7 +125,6 @@ class ActiveConnectionStateTest {
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
             touchEnabled = true,
-            rotationDegrees = 0
         )
         state.onPlayStarted()
         state.onConnectionEnded()
@@ -148,7 +140,6 @@ class ActiveConnectionStateTest {
             offeredModes = emptySet(),
             preferredMode = null,
             touchEnabled = true,
-            rotationDegrees = 0
         )
         assertThat(state.phase).isEqualTo(ConnectionPhase.OFFER_FROZEN)
     }

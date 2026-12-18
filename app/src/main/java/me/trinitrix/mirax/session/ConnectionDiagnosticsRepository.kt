@@ -7,6 +7,7 @@ internal class ConnectionDiagnosticsRepository {
     private var openConnectionRun: OpenConnectionRun? = null
     private val connectionRuns: ArrayDeque<ConnectionRun> = ArrayDeque()
 
+    @Synchronized
     fun beginRun(remoteHost: String, configuration: List<ConnectionRunFact>) {
         if (openConnectionRun != null) {
             finishRun(
@@ -21,6 +22,7 @@ internal class ConnectionDiagnosticsRepository {
         )
     }
 
+    @Synchronized
     fun appendLog(line: String) {
         val run = openConnectionRun ?: return
         val text = line.trim()
@@ -31,6 +33,7 @@ internal class ConnectionDiagnosticsRepository {
         run.lines.add(text)
     }
 
+    @Synchronized
     fun finishRun(succeeded: Boolean, metadata: List<ConnectionRunFact>) {
         val run = openConnectionRun ?: return
         openConnectionRun = null
@@ -50,8 +53,10 @@ internal class ConnectionDiagnosticsRepository {
         }
     }
 
+    @Synchronized
     fun currentHandshakeLog(): String = openConnectionRun?.lines?.joinToString("\n").orEmpty()
 
+    @Synchronized
     fun runs(): List<ConnectionRun> = connectionRuns.toList()
 
     private class OpenConnectionRun(
