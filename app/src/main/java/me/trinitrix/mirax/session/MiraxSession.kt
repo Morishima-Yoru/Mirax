@@ -592,16 +592,17 @@ class MiraxSession(
             return
         }
         val savedModes = caps.resolveNextAdvertisementModes()
+        val fixtureModes = ProjectionFixtureDefaults.offeredModes
         val injectedMode = if (caps.autoAddWmSizeOnConnect) {
             modeFromWmSize(reading, display.touchEnabled, pictureRotationDegrees)
                 ?.takeIf { !MicrosoftVideoModes.contains(it) || it in savedModes }
         } else {
             null
         }
-        val offeredModes = savedModes + listOfNotNull(injectedMode)
+        val offeredModes = savedModes + listOfNotNull(injectedMode) + fixtureModes
         val savedPreference = caps.preferredMode
         val explicitPreference = savedPreference?.takeUnless { it === provisionedPreferredMode }
-        val preferredMode = (listOfNotNull(explicitPreference, injectedMode) + caps.customModes +
+        val preferredMode = (listOfNotNull(explicitPreference, injectedMode) + fixtureModes + caps.customModes +
             listOfNotNull(savedPreference)).firstOrNull { it in offeredModes && FrozenAvcOffer.isOfferable(it) }
         activeConnection.freezeOffer(offeredModes, preferredMode, display.touchEnabled)
     }

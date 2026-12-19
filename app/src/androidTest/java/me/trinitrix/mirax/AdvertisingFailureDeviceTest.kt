@@ -8,23 +8,31 @@ import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
+import me.trinitrix.mirax.baseline.Preconditions
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.TileState
 import me.trinitrix.mirax.session.WidgetStatus
 import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.wfd.UibcTouchChannel
 import me.trinitrix.mirax.wfd.WfdOwnerBridge
-import org.junit.Assume.assumeTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /** Requires an orchestrator-owned device and an external Windows cast; ordinary suites skip it. */
 @RunWith(AndroidJUnit4::class)
 class AdvertisingFailureDeviceTest {
+    @get:Rule
+    val baseline = DeviceBaselineRule("advertising-failure")
+
     /** Injects a beacon failure during real playback and verifies the Android host's final state. */
     @Test(timeout = 90_000)
     fun beaconFailure_during_external_playback_persists_off_and_closes_input(): Unit = runBlocking {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("reliabilityTestMode") == "advertisingFailure")
+        Preconditions.require(
+            InstrumentationRegistry.getArguments().getString("reliabilityTestMode") == "advertisingFailure",
+            "reliabilityTestMode=advertisingFailure required",
+        )
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

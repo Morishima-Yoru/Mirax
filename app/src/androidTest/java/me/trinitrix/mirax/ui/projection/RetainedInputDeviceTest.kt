@@ -15,6 +15,7 @@ import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.FutureTask
 import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.VideoMode
@@ -22,12 +23,16 @@ import me.trinitrix.mirax.session.WfdOwner
 import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.wfd.UibcTouchChannel
 import org.junit.Assume
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /** Binds an opt-in cold preload or retained receiver lease to the target PID. */
 @RunWith(AndroidJUnit4::class)
 class RetainedInputDeviceTest {
+    @get:Rule
+    val baseline = DeviceBaselineRule("retained")
+
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
 
     /** Establishes cold idle binding and waits once for the parent acknowledgement. */

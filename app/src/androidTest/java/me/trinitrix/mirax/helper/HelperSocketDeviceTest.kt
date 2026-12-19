@@ -13,10 +13,12 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.host.HelperClient
 import me.trinitrix.mirax.host.HelperCommandRendezvousProvider
+import me.trinitrix.mirax.baseline.Preconditions
 import me.trinitrix.mirax.host.HelperUnavailableException
 import me.trinitrix.mirax.host.PrivilegeProbe
-import org.junit.Assume.assumeTrue
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import org.junit.Assert.assertThrows
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.IOException
@@ -30,9 +32,12 @@ import java.util.concurrent.TimeUnit
 /** Opt-in tests for the production transports on isolated or explicitly provisioned devices. */
 @RunWith(AndroidJUnit4::class)
 class HelperSocketDeviceTest {
+    @get:Rule
+    val baseline = DeviceBaselineRule("helper-socket")
+
     @Test(timeout = 5_000)
     fun absentListener_is_classified_at_connect_before_any_command() {
-        assumeTrue(testMode() == "isolated")
+        Preconditions.require(testMode() == "isolated", "helperTestMode=isolated required")
         assertThrows(HelperUnavailableException::class.java) {
             HelperClient.exchange("UID", timeoutMs = 1_000)
         }
@@ -40,7 +45,7 @@ class HelperSocketDeviceTest {
 
     @Test(timeout = 5_000)
     fun untrustedUnixListener_receives_no_command_and_no_fallback() {
-        assumeTrue(testMode() == "isolated")
+        Preconditions.require(testMode() == "isolated", "helperTestMode=isolated required")
         LocalServerSocket(Helper.SOCKET_NAME).use { server ->
             val worker = Executors.newSingleThreadExecutor()
             try {
@@ -61,7 +66,7 @@ class HelperSocketDeviceTest {
 
     @Test(timeout = 5_000)
     fun squat_times_out_and_fake_uid_does_not_prove_readiness() {
-        assumeTrue(testMode() == "squat")
+        Preconditions.require(testMode() == "squat", "helperTestMode=squat required")
         val start = SystemClock.elapsedRealtime()
         assertThat(PrivilegeProbe.helperUid(250)).isNull()
         val elapsed = SystemClock.elapsedRealtime() - start
@@ -76,7 +81,7 @@ class HelperSocketDeviceTest {
 
     @Test(timeout = 15_000)
     fun partialWakes_expire_without_starving_UID() {
-        assumeTrue(testMode() == "live")
+        Preconditions.require(testMode() == "live", "helperTestMode=live required")
         openWake("ab").use { first ->
             openWake("be").use { second ->
                 val start = SystemClock.elapsedRealtime()
@@ -93,7 +98,7 @@ class HelperSocketDeviceTest {
 
     @Test(timeout = 12_000)
     fun binder_rejects_wrong_nonce_frame_expiry_replay_and_dropped_wake() {
-        assumeTrue(testMode() == "live")
+        Preconditions.require(testMode() == "live", "helperTestMode=live required")
         withOffer { wake, nonce, deadline, endpoint ->
             assertThrows(SecurityException::class.java) { transact(endpoint, "0".repeat(32), deadline, "UID\n") }
             assertThrows(SecurityException::class.java) { transact(endpoint, nonce, deadline, "UID") }
@@ -117,7 +122,7 @@ class HelperSocketDeviceTest {
 
     @Test(timeout = 10_000)
     fun helperDeath_after_publication_leaves_no_command() {
-        assumeTrue(testMode() == "drop")
+        Preconditions.require(testMode() == "drop", "helperTestMode=drop required")
         withOffer { wake, nonce, deadline, endpoint ->
             val died = CountDownLatch(1)
             val death = IBinder.DeathRecipient(died::countDown)
@@ -139,7 +144,7 @@ class HelperSocketDeviceTest {
 
     @Test(timeout = 35_000)
     fun liveWfdCommands_preserve_probe_group_and_stop_barrier() {
-        assumeTrue(testMode() == "live")
+        Preconditions.require(testMode() == "live", "helperTestMode=live required")
         repeat(12) {
             val start = SystemClock.elapsedRealtime()
             assertThat(PrivilegeProbe.helperUid(250)).isEqualTo(2000)
@@ -169,13 +174,13 @@ class HelperSocketDeviceTest {
 
     @Test(timeout = 5_000)
     fun rootUnix_reports_UID_zero() {
-        assumeTrue(testMode() == "root")
+        Preconditions.require(testMode() == "root", "helperTestMode=root required")
         assertThat(PrivilegeProbe.helperUid(250)).isEqualTo(0)
     }
 
     @Test(timeout = 7_000)
     fun stop_replies_before_helper_exit() {
-        assumeTrue(testMode() == "stop")
+        Preconditions.require(testMode() == "stop", "helperTestMode=stop required")
         assertThat(HelperClient.exchange("STOP")).isEqualTo("OK")
     }
 

@@ -39,6 +39,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
+import me.trinitrix.mirax.baseline.Preconditions
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.gesture.GestureLeaseUserService
 import me.trinitrix.mirax.gesture.internal.GestureProtectionController
@@ -46,7 +48,7 @@ import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Retiremen
 import me.trinitrix.mirax.gesture.internal.GestureProtectionController.RetirementTrace.Point
 import me.trinitrix.mirax.gesture.internal.GestureProtectionController.State
 import me.trinitrix.mirax.host.PrivilegeProbe
-import org.junit.Assume.assumeTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.lsposed.hiddenapibypass.HiddenApiBypass
@@ -64,6 +66,9 @@ import rikka.shizuku.Shizuku
  */
 @RunWith(AndroidJUnit4::class)
 class GestureProtectionCapabilityDeviceTest {
+    @get:Rule
+    val baseline = DeviceBaselineRule("gesture-capability")
+
     /** Reads real declarations under ordinary App UID without creating a controller, root, or lease. */
     @Test
     fun platformSessionDeclarationsMatchSupportedSdk() {
@@ -97,7 +102,7 @@ class GestureProtectionCapabilityDeviceTest {
         }
         "root-helper" -> {
             val uid = PrivilegeProbe.helperUid()
-            assumeTrue("No live Helper fixture for the root-only case", uid != null)
+            Preconditions.require(uid != null, "No live Helper fixture for the root-only case")
             assertThat(uid).isEqualTo(0)
             assertThat(Shizuku.pingBinder()).isFalse()
             Log.i(TAG, "verified_watchdog_mode=ROOT_HELPER shizukuBinder=false uid=$uid")

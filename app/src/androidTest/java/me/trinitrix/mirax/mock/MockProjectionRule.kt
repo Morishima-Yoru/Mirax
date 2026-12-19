@@ -9,6 +9,7 @@ import java.util.concurrent.TimeUnit
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.awaitActivityAction
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.ui.projection.PictureActivity
@@ -110,8 +111,8 @@ class MockProjectionRule(
         }
     }
 
-    override fun apply(base: Statement, description: Description): Statement =
-        object : Statement() {
+    override fun apply(base: Statement, description: Description): Statement {
+        val evaluated = object : Statement() {
             override fun evaluate() {
                 try {
                     base.evaluate()
@@ -127,4 +128,6 @@ class MockProjectionRule(
                 }
             }
         }
+        return DeviceBaselineRule().apply(evaluated, description)
+    }
 }

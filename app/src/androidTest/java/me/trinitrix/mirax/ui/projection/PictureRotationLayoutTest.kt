@@ -21,6 +21,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
+import me.trinitrix.mirax.baseline.DeviceBaseline
 import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.session.ControlPanelEntry
@@ -97,7 +98,7 @@ class PictureRotationLayoutTest {
         val preferences = app.getSharedPreferences("mirax_session", Context.MODE_PRIVATE)
         val persisted = preferences.all.toMap()
         val displayRotation = TestDisplayRotation(app)
-        val artifacts = File(app.cacheDir, "picture-rotation-${System.currentTimeMillis()}")
+        val artifacts = File(DeviceBaseline.evidenceDir(app), "picture-rotation-${SystemClock.elapsedRealtime()}")
         check(artifacts.isDirectory || artifacts.mkdirs()) { "Cannot create $artifacts" }
         val timeline = File(artifacts, "timeline.txt")
         val painter = StaticPicture(timeline)

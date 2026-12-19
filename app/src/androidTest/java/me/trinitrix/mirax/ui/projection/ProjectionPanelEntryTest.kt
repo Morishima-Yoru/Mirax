@@ -29,6 +29,8 @@ import com.google.common.truth.Truth.assertWithMessage
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.MiraxUi
 import me.trinitrix.mirax.awaitActivityAction
+import me.trinitrix.mirax.baseline.DeviceBaseline
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.ProjectionControlButton
@@ -42,6 +44,7 @@ import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.wfd.DebugOverlayView
 import java.io.File
 import org.junit.Assert.assertThrows
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -98,6 +101,9 @@ internal fun ActivityScenario<PictureActivity>.pressPanelBack() {
 /** Exercises projection entry points through the actual Android view hierarchy. */
 @RunWith(AndroidJUnit4::class)
 class ProjectionPanelEntryTest {
+    @get:Rule
+    val baseline = DeviceBaselineRule("projection-panel")
+
     /** The expanded panel still owns focus but is not a valid handle-drag target. */
     @Test
     fun expandedPanel_rejectsHandleInputWithoutSendingAGesture() {
@@ -244,7 +250,7 @@ class ProjectionPanelEntryTest {
         val device = UiDevice.getInstance(instrumentation)
         val automation = checkNotNull(instrumentation.getUiAutomation(Configurator.getInstance().uiAutomationFlags))
         val original = app.session.snapshot()
-        val artifacts = File(app.cacheDir, "handle-continuous-drag").apply { mkdirs() }
+        val artifacts = File(DeviceBaseline.evidenceDir(app), "handle-continuous-drag").apply { mkdirs() }
         val viewport = Rect()
         val handle = Rect()
         val downTime = SystemClock.uptimeMillis()
@@ -360,7 +366,7 @@ class ProjectionPanelEntryTest {
         val automation = checkNotNull(instrumentation.getUiAutomation(Configurator.getInstance().uiAutomationFlags))
         val originalScale = app.session.snapshot().pictureScale
         val originalDebug = app.session.snapshot().showDebugOverlay
-        val artifacts = File(app.cacheDir, "handle-compositor-regression").apply { mkdirs() }
+        val artifacts = File(DeviceBaseline.evidenceDir(app), "handle-compositor-regression").apply { mkdirs() }
         fun requireVisibleHandleBounds(): Rect {
             val bounds = Rect()
             scenario.requirePictureFocus { activity ->
