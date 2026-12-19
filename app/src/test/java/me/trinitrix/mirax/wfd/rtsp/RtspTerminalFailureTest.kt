@@ -71,7 +71,7 @@ class RtspTerminalFailureTest {
         assertThat(triggered).hasSize(2)
         val pending = cseqOf(triggered[1])
         assertThat(pending).isGreaterThan(0)
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.terminalFailure).isNull()
         return Pair(session, pending)
     }
 
@@ -80,9 +80,10 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(0L)
         val (session, pending) = startM2(now)
         now[0] = 5_000L
-        assertThat(session.checkExchangeTimeout()).isTrue()
-        assertThat(session.state).isEqualTo("ERROR")
-        val failure = session.terminalFailure
+        val ended = session.tick().effects.filterIsInstance<RtspEffect.SessionEnded>().single()
+        assertThat(ended.reason).isEqualTo(RtspEndReason.ERROR)
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
+        val failure = ended.failure
         assertThat(failure).isInstanceOf(RtspFailure.Timeout::class.java)
         val timeout = failure as RtspFailure.Timeout
         assertThat(timeout.method).isEqualTo("OPTIONS")
@@ -95,8 +96,8 @@ class RtspTerminalFailureTest {
         val (session, pending) = startM2(now)
         now[0] = 5_001L
         session.handle("RTSP/1.0 200 OK\r\nCSeq: $pending\r\n\r\n")
-        assertThat(session.state).isEqualTo("ERROR")
-        val failure = session.terminalFailure
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
+        val failure = session.snapshot.terminalFailure
         assertThat(failure).isInstanceOf(RtspFailure.Timeout::class.java)
         val timeout = failure as RtspFailure.Timeout
         assertThat(timeout.method).isEqualTo("OPTIONS")
@@ -108,8 +109,8 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(0L)
         val (session, pending) = driveToSetupPending(now)
         session.handle("RTSP/1.0 404 Not Found\r\nCSeq: $pending\r\n\r\n")
-        assertThat(session.state).isEqualTo("ERROR")
-        val failure = session.terminalFailure
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
+        val failure = session.snapshot.terminalFailure
         assertThat(failure).isInstanceOf(RtspFailure.Rejected::class.java)
         val rejected = failure as RtspFailure.Rejected
         assertThat(rejected.method).isEqualTo("SETUP")
@@ -122,9 +123,9 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(0L)
         val (session, pending) = startM2(now)
         session.handle("RTSP/1.0 404 Not Found\r\nCSeq: ${pending + 100}\r\n\r\n")
-        assertThat(session.state).isEqualTo("WAIT_M2")
-        assertThat(session.terminalFailure).isNull()
-        assertThat(session.checkExchangeTimeout()).isFalse()
+        assertThat(session.snapshot.state).isEqualTo("WAIT_M2")
+        assertThat(session.snapshot.terminalFailure).isNull()
+        assertThat(session.tick().effects).isEmpty()
     }
 
     @Test
@@ -132,8 +133,8 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(0L)
         val (session, pending) = startM2(now)
         session.handle("RTSP/1.0 BOGUS\r\nCSeq: $pending\r\n\r\n")
-        assertThat(session.state).isEqualTo("ERROR")
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 
     @Test
@@ -141,8 +142,8 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(0L)
         val (session, pending) = startM2(now)
         session.handle("RTSP/1.0 100 Trying\r\nCSeq: $pending\r\n\r\n")
-        assertThat(session.state).isEqualTo("ERROR")
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 
     @Test
@@ -153,8 +154,8 @@ class RtspTerminalFailureTest {
             "RTSP/1.0 200 OK\r\nCSeq: $pending\r\n" +
                 "Public: org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER\r\n\r\n",
         )
-        assertThat(session.state).isEqualTo("READY")
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("READY")
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 
     @Test
@@ -162,8 +163,8 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(10_000L)
         val session = RtspSinkSession(caps(), clockMs = { now[0] })
         session.handle("RTSP/1.0 403 Forbidden\r\n\r\n")
-        assertThat(session.state).isEqualTo("ERROR")
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 
     @Test
@@ -171,8 +172,8 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(0L)
         val session = startM2(now).first
         session.handle("RTSP/1.0 404 Not Found\r\n\r\n")
-        assertThat(session.state).isEqualTo("WAIT_M2")
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("WAIT_M2")
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 
     @Test
@@ -180,8 +181,8 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(0L)
         val (session, pending) = startM2(now)
         session.handle("RTSP/1.0BAD 404 Not Found\r\nCSeq: $pending\r\n\r\n")
-        assertThat(session.state).isEqualTo("ERROR")
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 
     @Test
@@ -189,8 +190,8 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(0L)
         val (session, pending) = startM2(now)
         session.handle("RTSP/1.0 0404 Not Found\r\nCSeq: $pending\r\n\r\n")
-        assertThat(session.state).isEqualTo("ERROR")
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 
     @Test
@@ -198,8 +199,8 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(0L)
         val (session, pending) = startM2(now)
         session.handle("RTSP/1.0 +404 Not Found\r\nCSeq: $pending\r\n\r\n")
-        assertThat(session.state).isEqualTo("ERROR")
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 
     @Test
@@ -207,8 +208,8 @@ class RtspTerminalFailureTest {
         val now = longArrayOf(0L)
         val session = RtspSinkSession(caps(), clockMs = { now[0] })
         session.handle("TEARDOWN rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 9\r\nSession: abc\r\n\r\n")
-        assertThat(session.state).isEqualTo("TEARDOWN")
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("TEARDOWN")
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 
     @Test
@@ -250,7 +251,7 @@ class RtspTerminalFailureTest {
         val afterPlay = session.handle(
             "RTSP/1.0 200 OK\r\nCSeq: $playCseq\r\nSession: 12345678\r\n\r\n",
         )
-        assertThat(session.state).isEqualTo("PLAYING")
+        assertThat(session.snapshot.state).isEqualTo("PLAYING")
         val idrCseq = cseqOf(afterPlay[0])
         assertThat(idrCseq).isGreaterThan(0)
         session.handle("RTSP/1.0 200 OK\r\nCSeq: $idrCseq\r\n\r\n")
@@ -258,8 +259,8 @@ class RtspTerminalFailureTest {
         assertThat(m15).isNotEmpty()
         val m15Cseq = cseqOf(m15)
         session.handle("RTSP/1.0 403 Forbidden\r\nCSeq: $m15Cseq\r\n\r\n")
-        assertThat(session.state).isEqualTo("PLAYING")
-        assertThat(session.uibcEnabled).isFalse()
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("PLAYING")
+        assertThat(session.snapshot.uibcEnabled).isFalse()
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 }

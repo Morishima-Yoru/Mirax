@@ -1130,8 +1130,8 @@ class MiraxSessionTest {
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
                 "microsoft_custom_video_formats: 0880 0714 001E\r\n",
         )
-        assertThat(rtsp.selectedMode).isEqualTo(fallback)
-        session.handle(SessionAction.SourceSelectedMode(requireNotNull(rtsp.selectedMode)))
+        assertThat(rtsp.snapshot.selectedMode).isEqualTo(fallback)
+        session.handle(SessionAction.SourceSelectedMode(requireNotNull(rtsp.snapshot.selectedMode)))
 
         session.handle(SessionAction.SetStandardModeChecked(uncheckedSibling, checked = true))
         session.handle(SessionAction.FreezeConnectionOffer(null))
@@ -1139,7 +1139,7 @@ class MiraxSessionTest {
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n\r\n" +
                 "microsoft_video_formats: 000000000008\r\n",
         )
-        assertThat(rtsp.selectedMode).isEqualTo(fallback)
+        assertThat(rtsp.snapshot.selectedMode).isEqualTo(fallback)
         session.handle(SessionAction.SourceSelectedMode(uncheckedSibling))
         session.handle(SessionAction.EnteredPlay)
         val active = session.snapshot()

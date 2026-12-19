@@ -14,9 +14,13 @@ import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.rtsp.MpegTsDepacketizer
 import me.trinitrix.mirax.wfd.rtsp.NegotiationTrace
+import me.trinitrix.mirax.wfd.rtsp.RtspEffect
+import me.trinitrix.mirax.wfd.rtsp.RtspEndReason
 import me.trinitrix.mirax.wfd.rtsp.RtspFailure
 import me.trinitrix.mirax.wfd.rtsp.RtspMessageBuffer
+import me.trinitrix.mirax.wfd.rtsp.RtspOutcome
 import me.trinitrix.mirax.wfd.rtsp.RtspSinkSession
+import me.trinitrix.mirax.wfd.rtsp.RtspUibcState
 import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
 import me.trinitrix.mirax.wfd.rtsp.WfdRtpReader
 import me.trinitrix.mirax.wfd.rtsp.terminalFailureToForward
@@ -29,7 +33,7 @@ import me.trinitrix.mirax.wfd.rtsp.terminalFailureToForward
  * @param trace Optional observation for this socket's complete exchanges.
  * @param stillOwned Whether this connection still owns the write path.
  * @param noteReply Existing diagnostics for each attempted reply.
- * @return True when every reply was written and flushed while ownership held.
+ * @return The applied outcome, or null when ownership or a write failed.
  */
 internal inline fun RtspSinkSession.replyAndFlush(
     message: String,
@@ -37,14 +41,14 @@ internal inline fun RtspSinkSession.replyAndFlush(
     trace: NegotiationTrace?,
     stillOwned: () -> Boolean = { true },
     crossinline noteReply: (String) -> Unit,
-): Boolean {
+): RtspOutcome? {
     try {
         trace?.beginExchange(message)
-        val replies = handle(message)
-        for (reply in replies) {
+        val outcome = handle(message)
+        for (reply in outcome.replies) {
             if (!stillOwned()) {
                 trace?.discard()
-                return false
+                return null
             }
             noteReply(reply)
             output.write(reply.toByteArray(StandardCharsets.US_ASCII))
@@ -52,11 +56,19 @@ internal inline fun RtspSinkSession.replyAndFlush(
         output.flush()
         if (!stillOwned()) {
             trace?.discard()
-            return false
+            return null
         }
-        trace?.record(message, replies, messageSelection)
-        trace?.observeState(state)
-        return true
+        trace?.record(message, outcome.replies, outcome.acceptedMode)
+        for (effect in outcome.effects) {
+            when (effect) {
+                is RtspEffect.PlaybackStarted -> trace?.observeState("PLAYING")
+                is RtspEffect.SessionEnded -> trace?.observeState(
+                    if (effect.reason == RtspEndReason.TEARDOWN) "TEARDOWN" else "ERROR",
+                )
+                else -> Unit
+            }
+        }
+        return outcome
     } catch (failure: Throwable) {
         // A SET may already have been acknowledged before a follow-up SETUP fails.
         trace?.discard()
@@ -98,6 +110,14 @@ internal class PlaybackRun(
         var uibcEnableSent = false
         var lowRoleSent = false
         @Volatile var media: MediaRoute? = null
+        @Volatile var selectedMode: VideoMode? = null
+        @Volatile var latencyRole: PlaybackLatencyRole = PlaybackLatencyRole.NORMAL
+        @Volatile var uibc: RtspUibcState = RtspUibcState.NONE
+        @Volatile var audioMuted: Boolean = false
+        @Volatile var playing: Boolean = false
+        @Volatile var reachedPlay: Boolean = false
+        @Volatile var ended: RtspEndReason? = null
+        @Volatile var endFailure: RtspFailure? = null
         val lastTouchIdleIdrMs = AtomicInteger(0)
         val lastUibcActivityMs = AtomicInteger(0)
         @Volatile var end: LocalEnd? = null
@@ -158,7 +178,6 @@ internal class PlaybackRun(
             )
         }
         val session = RtspSinkSession(capabilities, telemetry = adapters.telemetry)
-        var lastAudioMuted = session.audioMuted
         val trace = host.openTrace(runToken.sequence)
         val buffer = RtspMessageBuffer()
         val chunk = ByteArray(8192)
@@ -167,9 +186,6 @@ internal class PlaybackRun(
         var poked = false
         var uibcAdmitted = false
         val uibcHost = socket.remoteAddress?.hostAddress
-        var reachedPlay = false
-        var lastSelected: VideoMode? = null
-        var lastLatencyRole = PlaybackLatencyRole.NORMAL
         var pump: PlayState? = null
         fun groupChanged(): Boolean {
             val relation = groupWatch.poll(host.nowMs()) ?: return false
@@ -199,7 +215,8 @@ internal class PlaybackRun(
             }
             fun reconcileUibc() {
                 if (!ownsClient(currentState)) return
-                val port = session.uibcPort
+                val current = currentState.uibc
+                val port = current.port
                 if (port <= 0) {
                     if (uibcAdmitted) {
                         adapters.uibc.withdrawEndpoint()
@@ -214,23 +231,23 @@ internal class PlaybackRun(
                 if (!uibcAdmitted && !authorized) return
                 if (!uibcAdmitted) {
                     note(
-                        "UIBC endpoint port=$port hidType=${session.uibcHidType} " +
-                            "desktop=${session.uibcDesktopHidTypes}",
+                        "UIBC endpoint port=$port hidType=${current.hidType} " +
+                            "desktop=${current.desktopHidTypes}",
                     )
                     adapters.uibc.onStatus = { line -> note(line) }
                 }
                 val endpoint = UibcTouchChannel.Endpoint(
                     host = hostAddress,
                     port = port,
-                    hidType = session.uibcHidType,
-                    desktopHidTypes = session.uibcDesktopHidTypes,
+                    hidType = current.hidType,
+                    desktopHidTypes = current.desktopHidTypes,
                     physicalSize = offer.displaySize,
                 )
-                if (!adapters.uibc.admitEndpoint(endpoint, session.uibcEnabled, authorized, offer.displaySize)) {
+                if (!adapters.uibc.admitEndpoint(endpoint, current.enabled, authorized, offer.displaySize)) {
                     return
                 }
                 uibcAdmitted = true
-                session.selectedMode?.let { adapters.uibc.setPictureSize(it.width, it.height) }
+                currentState.selectedMode?.let { adapters.uibc.setPictureSize(it.width, it.height) }
             }
             loop@ while (ownsClient(currentState)) {
                 if (groupChanged()) break@loop
@@ -270,7 +287,7 @@ internal class PlaybackRun(
                         break
                     }
                     noteExchange(incoming = true, message = message, preferred = offer.preferred)
-                    val flushed = session.replyAndFlush(
+                    val outcome = session.replyAndFlush(
                         message,
                         output,
                         trace,
@@ -278,44 +295,10 @@ internal class PlaybackRun(
                     ) { reply ->
                         noteExchange(incoming = false, message = reply, preferred = offer.preferred)
                     }
-                    if (!flushed) break@loop
-                    if (session.audioMuted != lastAudioMuted) {
-                        lastAudioMuted = session.audioMuted
-                        note("source audio muted=${session.audioMuted}")
-                        adapters.audio.setMuted(session.audioMuted)
-                    }
-                    val selected = session.selectedMode
-                    if (selected != null && selected != lastSelected) {
-                        lastSelected = selected
-                        note("source selected ${selected.width}x${selected.height}@${selected.refreshHz}")
-                        postRunEffect(currentState) {
-                            host.dispatchRunAction(runToken, SessionAction.SourceSelectedMode(selected))
-                        }
-                    }
-                    val role = session.latencyRole
-                    if (role != lastLatencyRole) {
-                        lastLatencyRole = role
-                        note("receiver latency role ${role.wireValue}")
-                        postRunEffect(currentState) {
-                            synchronized(adapters.decoder.monitor) {
-                                currentState.media?.let { adapters.decoder.updateLatencyRole(role) }
-                            }
-                        }
-                    }
+                    if (outcome == null) break@loop
+                    applyChangeEffects(currentState, outcome.effects)
                     reconcileUibc()
-                    if (session.state == "PLAYING" && !reachedPlay) {
-                        if (selected == null || !admitPlayback(currentState, selected, trace)) {
-                            noteWarn("PLAY rejected locally: missing mode or media route")
-                            break@loop
-                        }
-                        reachedPlay = true
-                        note("playback started")
-                        startPlaybackPower(currentState)
-                    }
-                    if (session.state == "TEARDOWN" || session.state == "ERROR") {
-                        note("RTSP session ${session.state}")
-                        break@loop
-                    }
+                    if (!applyPlaybackEffects(currentState, outcome.effects, trace)) break@loop
                 }
                 // A partial frame and a busy peer must not starve the same control slot.
                 if (!serviceControl(currentState, offer.touchEnabled, trace)) break@loop
@@ -327,18 +310,19 @@ internal class PlaybackRun(
             }
         } finally {
             trace?.observeState(if (socket.isClosed) "LOCAL_CLOSE" else "WORKER_EXIT")
-            if (reachedPlay) pump?.let(::sendLocalEnd)
+            if (pump?.reachedPlay == true) pump?.let(::sendLocalEnd)
             host.postMain {
                 if (host.clearActiveRun(this)) resetPlayback()
             }
             closeQuietly(socket)
             trace?.finish()
         }
+        val reachedPlay = pump?.reachedPlay == true
         return PlaybackResult(
             reachedPlay,
-            lastSelected,
+            pump?.selectedMode,
             offer.touchEnabled,
-            terminalFailureToForward(session, reachedPlay),
+            terminalFailureToForward(pump?.endFailure, reachedPlay),
         )
     }
 
@@ -417,14 +401,14 @@ internal class PlaybackRun(
     private fun serviceControl(state: PlayState, touchEnabled: Boolean, trace: NegotiationTrace?): Boolean {
         val session = state.session
         if (!ownsClient(state)) return false
-        for (message in session.tick()) {
+        val tick = session.tick()
+        for (message in tick.replies) {
             if (!writeRequest(state, message, "deferred ${message.substringBefore(' ')}")) return false
         }
-        if (session.state == "ERROR" || session.state == "TEARDOWN") {
-            if (session.state == "ERROR") trace?.observeState("ERROR")
-            return false
-        }
-        if (session.state != "PLAYING") return true
+        applyChangeEffects(state, tick.effects)
+        if (!applyPlaybackEffects(state, tick.effects, trace)) return false
+        if (!drainCommandEffects(state, trace)) return false
+        if (!state.playing) return true
         val media = state.media ?: return false
         if (!ownsMedia(state, media)) return false
         if (state.power?.mustEnd == true) {
@@ -442,14 +426,17 @@ internal class PlaybackRun(
                     if (ownsMedia(state, media)) adapters.decoder.markIdrRequested(attempt)
                 }
             }
+            if (!drainCommandEffects(state, trace)) return false
         }
         if (!state.uibcEnableSent) {
             state.uibcEnableSent = writeRequest(state, session.requestUibcEnable(), "M15 UIBC enable")
+            if (!drainCommandEffects(state, trace)) return false
         }
-        if (touchEnabled && session.uibcEnabled && session.uibcPort > 0 &&
-            !state.lowRoleSent && session.latencyRole == PlaybackLatencyRole.HIGH
+        if (touchEnabled && state.uibc.enabled && state.uibc.port > 0 &&
+            !state.lowRoleSent && state.latencyRole == PlaybackLatencyRole.HIGH
         ) {
             state.lowRoleSent = writeRequest(state, session.requestLatencyMode("low"), "receiver role low")
+            if (!drainCommandEffects(state, trace)) return false
         }
         val rtcp = media.rtcp
         val feedback = rtcp?.latestFeedback()
@@ -459,8 +446,99 @@ internal class PlaybackRun(
                 ownsMedia(state, media) && rtcp.latestFeedback() === feedback &&
                     writeRequest(state, message, "runtime bitrate cap")
             }
+            if (!drainCommandEffects(state, trace)) return false
         }
-        return session.state != "ERROR"
+        return state.ended == null
+    }
+
+    private fun drainCommandEffects(state: PlayState, trace: NegotiationTrace?): Boolean {
+        val queued = state.session.takeQueuedEffects()
+        if (queued.isEmpty()) return true
+        applyChangeEffects(state, queued)
+        return applyPlaybackEffects(state, queued, trace) && state.ended == null
+    }
+
+    /** Applies applied-state effects in order before UIBC reconciliation and playback transitions. */
+    private fun applyChangeEffects(state: PlayState, effects: List<RtspEffect>) {
+        for (effect in effects) {
+            when (effect) {
+                is RtspEffect.ModeSelected -> {
+                    state.selectedMode = effect.mode
+                    note("source selected ${effect.mode.width}x${effect.mode.height}@${effect.mode.refreshHz}")
+                    postRunEffect(state) {
+                        host.dispatchRunAction(runToken, SessionAction.SourceSelectedMode(effect.mode))
+                    }
+                }
+                is RtspEffect.AudioMuteChanged -> {
+                    state.audioMuted = effect.muted
+                    note("source audio muted=${effect.muted}")
+                    adapters.audio.setMuted(effect.muted)
+                }
+                is RtspEffect.LatencyRoleChanged -> {
+                    state.latencyRole = effect.role
+                    note("receiver latency role ${effect.role.wireValue}")
+                    postRunEffect(state) {
+                        synchronized(adapters.decoder.monitor) {
+                            state.media?.let { adapters.decoder.updateLatencyRole(effect.role) }
+                        }
+                    }
+                }
+                is RtspEffect.UibcChanged -> {
+                    state.uibc = effect.endpoint
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    /** Applies PLAY admission/pause/end effects after replies flushed and UIBC reconciled. */
+    private fun applyPlaybackEffects(
+        state: PlayState,
+        effects: List<RtspEffect>,
+        trace: NegotiationTrace?,
+    ): Boolean {
+        for (effect in effects) {
+            when (effect) {
+                is RtspEffect.PlaybackStarted -> {
+                    if (state.reachedPlay) {
+                        state.playing = true
+                        continue
+                    }
+                    state.latencyRole = effect.latencyRole
+                    val mode = effect.mode
+                    if (mode == null || !admitPlayback(
+                            state,
+                            mode,
+                            effect.localRtpPort,
+                            effect.localRtcpPort,
+                            effect.sourceRtcpPort,
+                            trace,
+                        )
+                    ) {
+                        noteWarn("PLAY rejected locally: missing mode or media route")
+                        return false
+                    }
+                    state.playing = true
+                    state.reachedPlay = true
+                    note("playback started")
+                    startPlaybackPower(state)
+                }
+                RtspEffect.PlaybackPaused -> {
+                    state.playing = false
+                }
+                is RtspEffect.SessionEnded -> {
+                    state.ended = effect.reason
+                    state.endFailure = effect.failure
+                    state.playing = false
+                    val label = if (effect.reason == RtspEndReason.ERROR) "ERROR" else "TEARDOWN"
+                    trace?.observeState(label)
+                    note("RTSP session $label")
+                    return false
+                }
+                else -> Unit
+            }
+        }
+        return true
     }
 
     /** @return True only after the current socket accepted the whole request. */
@@ -505,28 +583,34 @@ internal class PlaybackRun(
     }
 
     /** Bind on the pump, then let main claim the route before reporting a successful PLAY. */
-    private fun admitPlayback(state: PlayState, mode: VideoMode, trace: NegotiationTrace?): Boolean {
+    private fun admitPlayback(
+        state: PlayState,
+        mode: VideoMode,
+        rtpPort: Int,
+        rtcpPort: Int,
+        sourceRtcpPort: Int,
+        trace: NegotiationTrace?,
+    ): Boolean {
         val token = state.runToken
-        val port = state.session.rtpPort()
         val request = SinkOfferRequest<Boolean>()
         val ready = CountDownLatch(1)
         var admitted = false
         var socket: PlaybackUdpSocket? = null
         try {
-            val opened = adapters.network.openRtp(port)
+            val opened = adapters.network.openRtp(rtpPort)
             if (opened == null) {
-                noteWarn("RTP P2P bind failed on $port")
+                noteWarn("RTP P2P bind failed on $rtpPort")
                 return false
             }
             socket = opened
-            note("RTP listening on $port receiveBuffer=${opened.receiveBufferSize}")
+            note("RTP listening on $rtpPort receiveBuffer=${opened.receiveBufferSize}")
             if (!host.postMain {
                 try {
                     if (!request.start() || !ownsClient(state) || stateRef.get() !== state ||
                         !request.beginCommit()
                     ) return@postMain
                     val started = host.admitPlay(token) {
-                        val rtcp = startRtcp(state.session.rtcpPort(), state.session.rtcpServerPort)
+                        val rtcp = startRtcp(rtcpPort, sourceRtcpPort)
                         if (!ownsClient(state) || stateRef.get() !== state || opened.isClosed || state.media != null) {
                             rtcp?.close()
                             return@admitPlay false
@@ -539,14 +623,14 @@ internal class PlaybackRun(
                             mode.width,
                             mode.height,
                             mode.refreshHz,
-                            state.session.latencyRole,
+                            state.latencyRole,
                             resolveRuntimeMode = { width, height ->
                                 state.session.runtimeSelectedModeFor(width, height)
                             },
-                        ) { candidate ->
-                            ownsClient(state) && ownsMedia(state, media) &&
-                                state.session.acceptsAvcPictureMode(candidate)
-                        }
+                            allowedModeUpdate = decoderModeUpdate(state) {
+                                ownsClient(state) && ownsMedia(state, media)
+                            },
+                        )
                         if (!ownsMedia(state, media)) return@admitPlay false
                         startRtpReader(media, mode, state, trace)
                         startHardwareCursor()
@@ -569,13 +653,26 @@ internal class PlaybackRun(
             admitted = result is SinkOfferDecision.Completed && result.offer
             return admitted
         } catch (err: Exception) {
-            noteWarn("RTP startup failed on $port", err)
+            noteWarn("RTP startup failed on $rtpPort", err)
             return false
         } finally {
             if (!admitted) {
                 request.cancel()
                 closeQuietly(socket)
             }
+        }
+    }
+
+    /** Adapter for decoder-bound modes: apply the accepted mode through the same effect path. */
+    private fun decoderModeUpdate(state: PlayState, owns: () -> Boolean): (VideoMode) -> Boolean = { candidate ->
+        if (!owns()) {
+            false
+        } else {
+            val decision = state.session.acceptsAvcPictureMode(candidate)
+            if (decision.accepted) {
+                decision.effect?.let { effect -> applyChangeEffects(state, listOf(effect)) }
+            }
+            decision.accepted
         }
     }
 
@@ -594,7 +691,7 @@ internal class PlaybackRun(
                 if (ownsMedia()) {
                     adapters.audio.start(trace?.pcmObserver { ownsMedia() })
                     audioSessionId = adapters.audio.sessionId()
-                    adapters.audio.setMuted(state.session.audioMuted)
+                    adapters.audio.setMuted(state.audioMuted)
                 }
             }
         }
@@ -655,13 +752,12 @@ internal class PlaybackRun(
                                 mode.width,
                                 mode.height,
                                 mode.refreshHz,
-                                state.session.latencyRole,
+                                state.latencyRole,
                                 resolveRuntimeMode = { width, height ->
                                     state.session.runtimeSelectedModeFor(width, height)
                                 },
-                            ) { candidate ->
-                                ownsMedia() && state.session.acceptsAvcPictureMode(candidate)
-                            }
+                                allowedModeUpdate = decoderModeUpdate(state) { ownsMedia() },
+                            )
                         }
                     }
                     if (ownsMedia()) startAudio()

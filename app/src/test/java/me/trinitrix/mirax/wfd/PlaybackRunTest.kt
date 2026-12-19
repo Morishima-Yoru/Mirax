@@ -4,6 +4,7 @@ import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.DatagramPacket
@@ -156,12 +157,67 @@ class PlaybackRunTest {
         assertThat(run.onDecoderNeedKeyframe()).isFalse()
     }
 
-    private class FakeSocket(initial: ByteArray, private val events: MutableList<String>) : PlaybackSocket {
+    @Test
+    fun failedReplyFlush_doesNotApplyEffectsOrStartPlayback() {
+        val socket = FakeSocket(exchange.toByteArray(), events, failFlushAt = 2)
+        val host = FakeHost(events, notes)
+        val run = PlaybackRun(
+            runToken = SinkRunToken(SinkAttemptSource(1, 1L), 9L),
+            socket = socket,
+            offerProvider = { offer },
+            adapters = PlaybackAdapters(
+                telemetry = PlaybackTelemetry(),
+                decoder = FakeDecoder(events),
+                audio = FakeAudio(events),
+                uibc = FakeUibc(events),
+                cursor = FakeCursor(events),
+                network = FakeNetwork(events, FakeUdpSocket(events), FakeRtcp(events)),
+                preferences = FakePreferences,
+                powerFactory = object : PlaybackPowerFactory {
+                    override fun create(): PlaybackPower = FakePower(events)
+                },
+            ),
+            host = host,
+            groupWatch = object : PlaybackGroupWatch {
+                override fun poll(nowMs: Long): SinkGroupRelation? = null
+            },
+            signals = PlaybackSignals(onGroupDown = {}, onSuperseded = {}),
+        )
+
+        val result = run.execute()
+
+        assertThat(result.reachedPlay).isFalse()
+        assertThat(result.selected).isNull()
+        assertThat(events).containsNoneOf("session:SourceSelectedMode", "session:EnteredPlay")
+        assertThat(notes).contains("W:RTSP session ended")
+    }
+
+    private class FakeSocket(
+        initial: ByteArray,
+        private val events: MutableList<String>,
+        failFlushAt: Int? = null,
+    ) : PlaybackSocket {
         private val inputBytes = ByteArrayInputStream(initial)
         private val outputBytes = ByteArrayOutputStream()
+        private var flushes = 0
+        private val outputStream = object : OutputStream() {
+            override fun write(byte: Int) {
+                outputBytes.write(byte)
+            }
+
+            override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                outputBytes.write(bytes, offset, length)
+            }
+
+            override fun flush() {
+                flushes++
+                if (flushes == failFlushAt) throw IOException("flush failed")
+                outputBytes.flush()
+            }
+        }
         override val remoteAddress: InetAddress? = InetAddress.getByName("192.0.2.10")
         override val input: InputStream get() = inputBytes
-        override val output: OutputStream get() = outputBytes
+        override val output: OutputStream get() = outputStream
         override var tcpNoDelay: Boolean = false
         override var soTimeoutMs: Int = 0
         private var closed = false

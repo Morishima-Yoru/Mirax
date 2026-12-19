@@ -66,7 +66,7 @@ sealed interface RtspFailure {
  *
  * @param clockMs Monotonic elapsed time in milliseconds.
  */
-class RtspSinkSession(
+internal class RtspSinkSession(
     private val capabilities: WfdCapabilityTable,
     private val rtpPort: Int = WfdVideoFormatCodec.RTP_PORT,
     private val clockMs: () -> Long = SystemClock::elapsedRealtime,
@@ -93,89 +93,149 @@ class RtspSinkSession(
     @Volatile
     private var runtimeSelectedMode: VideoMode? = null
 
-    /**
-     * Immutable terminal failure evidence once the session reaches `ERROR`.
-     *
-     * Stays null for non-terminal states and for ERROR paths without a
-     * genuine exchange cause (no pending request, mismatched CSeq, malformed
-     * or non-strict status line, provisional, cancelled, EOF/group-loss,
-     * source TEARDOWN, accepted 2xx, and the special `uibc-enable`
-     * rejection). Callers must ignore this after playback has started.
-     */
-    var terminalFailure: RtspFailure? = null
-        private set
-    var state: String = "INIT"
-        private set
-    /** Format accepted by the latest handle call, even if unchanged from a previous selection. */
-    internal var messageSelection: VideoMode? = null
-        private set
-    var selectedMode: VideoMode? = null
-        private set(value) {
-            field = value
-            messageSelection = value
-        }
-    var formatChosen: Boolean = false
-        private set
+    /** Immutable terminal failure evidence once the session reaches `ERROR`, else null. */
+    private var terminalFailure: RtspFailure? = null
+    private var state: String = "INIT"
+    private var selectedMode: VideoMode? = null
+    private var formatChosen: Boolean = false
     /** TCP port the source asked this sink to dial for UIBC, or -1. */
-    var uibcPort: Int = -1
-        private set
+    private var uibcPort: Int = -1
 
     /** Latest source microsoft_audio_mute state; true silences audio, capability tokens stay false. */
-    var audioMuted: Boolean = false
-        private set
+    private var audioMuted: Boolean = false
     private var uibcSettingEnabled = false
     private var sourceUibcSettingReceived = false
     private var uibcEndpointGeneration = 0L
     private var requestedUibcEnableGeneration = -1L
 
-    /** Whether the source enabled UIBC; endpoint admission still requires a positive [uibcPort]. */
-    val uibcEnabled: Boolean
-        get() = uibcSettingEnabled
-
-    /**
-     * HIDC type the source selected: 2 single touch, 3 multi touch.
-     * Meaningful only when [uibcPort] is positive.
-     */
-    var uibcHidType: Int? = null
-        private set
+    /** HIDC type the source selected: 2 single touch, 3 multi touch. */
+    private var uibcHidType: Int? = null
 
     /** USB keyboard/mouse types explicitly selected by the source. */
-    var uibcDesktopHidTypes: Set<Int> = emptySet()
-        private set
+    private var uibcDesktopHidTypes: Set<Int> = emptySet()
 
     /** Applied receiver role, Normal until a selection or a confirmed proposal. */
-    internal var latencyRole: PlaybackLatencyRole = PlaybackLatencyRole.NORMAL
-        private set
+    private var latencyRole: PlaybackLatencyRole = PlaybackLatencyRole.NORMAL
     private var pendingLatencyRole: PlaybackLatencyRole? = null
 
-    /** Wire token for the applied receiver role. */
-    val latencyMode: String
-        get() = latencyRole.wireValue
-
-    /**
-     * Source RTCP UDP port from SETUP Transport `server_port=rtp-rtcp`, or -1
-     * when RTCP was not negotiated.
-     */
-    var rtcpServerPort: Int = -1
-        private set
+    /** Source RTCP UDP port from SETUP Transport `server_port=rtp-rtcp`, or -1. */
+    private var rtcpServerPort: Int = -1
 
     private var activeRtpPort: Int = rtpPort
+    private val queuedEffects = ArrayList<RtspEffect>()
 
-    fun rtpPort(): Int = activeRtpPort
+    /** Read-only protocol view for diagnostics and protocol tests; never used by the pump. */
+    internal val snapshot: RtspSessionSnapshot
+        get() = RtspSessionSnapshot(
+            state = state,
+            selectedMode = selectedMode,
+            formatChosen = formatChosen,
+            latencyMode = latencyRole.wireValue,
+            uibcPort = uibcPort,
+            uibcHidType = uibcHidType,
+            uibcDesktopHidTypes = uibcDesktopHidTypes,
+            uibcEnabled = uibcSettingEnabled,
+            rtcpServerPort = rtcpServerPort,
+            audioMuted = audioMuted,
+            terminalFailure = terminalFailure,
+        )
 
-    fun rtcpPort(): Int = activeRtpPort + 1
+    private data class SessionView(
+        val state: String,
+        val selectedMode: VideoMode?,
+        val audioMuted: Boolean,
+        val latencyRole: PlaybackLatencyRole,
+        val uibc: RtspUibcState,
+        val terminalFailure: RtspFailure?,
+    )
 
-    fun presentationUrl(): String = presentationUrl
+    private fun view() = SessionView(
+        state = state,
+        selectedMode = selectedMode,
+        audioMuted = audioMuted,
+        latencyRole = latencyRole,
+        uibc = RtspUibcState(uibcPort, uibcHidType, uibcDesktopHidTypes, uibcSettingEnabled),
+        terminalFailure = terminalFailure,
+    )
 
-    fun sessionId(): String = sessionId
-
-    /** Messages to write, in order, after receiving one complete RTSP message. */
-    fun handle(message: String?): List<String> {
-        messageSelection = null
-        val out = ArrayList<String>()
-        if (message == null || state == "ERROR" || (state == "TEARDOWN" && outstandingCseq < 0)) {
-            return out
+    private fun effectsSince(before: SessionView): List<RtspEffect> = buildList {
+        if (before.audioMuted != audioMuted) add(RtspEffect.AudioMuteChanged(audioMuted))
+        val mode = selectedMode
+        if (mode != null && before.selectedMode != mode) add(RtspEffect.ModeSelected(mode))
+        if (before.latencyRole != latencyRole) add(RtspEffect.LatencyRoleChanged(latencyRole))
+        val uibc = RtspUibcState(uibcPort, uibcHidType, uibcDesktopHidTypes, uibcSettingEnabled)
+        if (before.uibc != uibc) add(RtspEffect.UibcChanged(uibc))
+        val becamePlaying = before.state != "PLAYING" && state == "PLAYING" && playAccepted
+        if (becamePlaying) {
+            add(
+                RtspEffect.PlaybackStarted(
+                    mode = selectedMode,
+                    localRtpPort = activeRtpPort,
+                    localRtcpPort = activeRtpPort + 1,
+                    sourceRtcpPort = rtcpServerPort,
+                    latencyRole = latencyRole,
+                ),
+            )
         }
+        if (before.state == "PLAYING" && state == "PAUSED") add(RtspEffect.PlaybackPaused)
+        if (before.state != "ERROR" && before.state != "TEARDOWN" &&
+            (state == "ERROR" || state == "TEARDOWN")
+        ) {
+            add(
+                RtspEffect.SessionEnded(
+                    reason = if (state == "TEARDOWN") RtspEndReason.TEARDOWN else RtspEndReason.ERROR,
+                    failure = if (state == "ERROR") terminalFailure else null,
+                ),
+            )
+        }
+    }
+
+    private fun queueTerminalEffects(before: SessionView) {
+        if (before.state == "ERROR" || before.state == "TEARDOWN") return
+        effectsSince(before).filterTo(queuedEffects) {
+            it is RtspEffect.SessionEnded && it.reason == RtspEndReason.ERROR
+        }
+    }
+
+    private inline fun <T> recordingTransition(block: () -> T): T {
+        val before = view()
+        val result = block()
+        queueTerminalEffects(before)
+        return result
+    }
+
+    private fun outcome(before: SessionView, replies: List<String>, acceptedMode: VideoMode? = null): RtspOutcome {
+        val effects = ArrayList<RtspEffect>(queuedEffects.size + 1)
+        effects.addAll(queuedEffects)
+        queuedEffects.clear()
+        effects.addAll(effectsSince(before))
+        return RtspOutcome(replies, effects, acceptedMode)
+    }
+
+    /**
+     * Drains terminal effects queued by a command that expired the exchange
+     * deadline after the last exchange outcome.
+     */
+    internal fun takeQueuedEffects(): List<RtspEffect> =
+        if (queuedEffects.isEmpty()) emptyList() else queuedEffects.toList().also { queuedEffects.clear() }
+
+    /**
+     * Messages to write, in order, and ordered effects after receiving one
+     * complete RTSP message.
+     */
+    fun handle(message: String?): RtspOutcome {
+        val before = view()
+        val out = ArrayList<String>()
+        val accepted = if (message == null || state == "ERROR" || (state == "TEARDOWN" && outstandingCseq < 0)) {
+            null
+        } else {
+            process(message, out)
+        }
+        return outcome(before, out, accepted)
+    }
+
+    private fun process(message: String, out: MutableList<String>): VideoMode? {
+        var selectedByMessage: VideoMode? = null
         val normalized = message.replace("\r\n", "\n")
         val split = normalized.indexOf("\n\n")
         val head = if (split >= 0) normalized.substring(0, split) else normalized
@@ -189,24 +249,24 @@ class RtspSinkSession(
         if (method == "TEARDOWN") {
             if (cseq < 0) {
                 out.add(response(0, "", "", "400 Bad Request", includeCSeq = false))
-                return out
+                return null
             }
             out.add(response(cseq, "", ""))
             clearOutstandingTransaction()
             cancelDeferredTrigger("source TEARDOWN")
             state = "TEARDOWN"
-            return out
+            return null
         }
-        if (checkExchangeTimeout()) return out
+        if (checkExchangeTimeout()) return null
         if (start.startsWith("RTSP/1.0")) {
             handleResponse(start, cseq, lines, out)
             if (state != "ERROR") releaseDeferredTrigger(out)
-            return out
+            return null
         }
-        if (method.isEmpty() || state == "TEARDOWN") return out
+        if (method.isEmpty() || state == "TEARDOWN") return null
         if (cseq < 0) {
             out.add(response(0, "", "", "400 Bad Request", includeCSeq = false))
-            return out
+            return null
         }
         when (method) {
             "OPTIONS" -> {
@@ -236,6 +296,7 @@ class RtspSinkSession(
                     out.add(response(cseq, "", "", "451 Parameter Not Understood"))
                 is AppliedParameters.Valid -> {
                     val trigger = applied.trigger
+                    selectedByMessage = applied.acceptedMode
                     releaseDeferredTrigger(out)
                     out.add(response(cseq, "", ""))
                     when {
@@ -250,7 +311,7 @@ class RtspSinkSession(
             }
             else -> out.add(response(cseq, "", "", "501 Not Implemented"))
         }
-        return out
+        return selectedByMessage
     }
 
     /**
@@ -269,25 +330,33 @@ class RtspSinkSession(
      *
      * @return TEARDOWN message, or empty when not PLAYING, missing a Session, or busy.
      */
-    fun requestLocalTeardown(): String {
-        if (state != "PLAYING" || sessionId.isEmpty() || hasOutstandingTransaction()) return ""
-        val teardown = teardownRequest()
-        clearOutstandingTransaction()
-        state = "TEARDOWN"
-        return teardown
-    }
-
-    fun requestIdr(): String {
-        if (state != "PLAYING" || hasOutstandingTransaction()) {
-            return ""
+    fun requestLocalTeardown(): String = recordingTransition {
+        if (state != "PLAYING" || sessionId.isEmpty() || hasOutstandingTransaction()) {
+            ""
+        } else {
+            val teardown = teardownRequest()
+            clearOutstandingTransaction()
+            state = "TEARDOWN"
+            teardown
         }
-        return idrRequest()
     }
 
-    /** @return Any deferred source request released by servicing the RTSP deadline. */
-    internal fun tick(): List<String> {
-        if (checkExchangeTimeout() || deferredTrigger == null || outstandingCseq >= 0) return emptyList()
-        return buildList { releaseDeferredTrigger(this) }
+    fun requestIdr(): String = recordingTransition {
+        if (state != "PLAYING" || hasOutstandingTransaction()) {
+            ""
+        } else {
+            idrRequest()
+        }
+    }
+
+    /** @return Reply and effects for servicing the RTSP deadline or a deferred trigger. */
+    internal fun tick(): RtspOutcome {
+        val before = view()
+        val out = ArrayList<String>()
+        if (!checkExchangeTimeout() && deferredTrigger != null && outstandingCseq < 0) {
+            releaseDeferredTrigger(out)
+        }
+        return outcome(before, out)
     }
 
     /**
@@ -298,7 +367,7 @@ class RtspSinkSession(
      *
      * @return True only if expiry terminated the session.
      */
-    fun checkExchangeTimeout(): Boolean {
+    internal fun checkExchangeTimeout(): Boolean {
         if (outstandingCseq >= 0) {
             val bitrate = outstandingKind == BITRATE_REQUEST
             val timeoutMs = if (bitrate) BITRATE_TIMEOUT_MS else TRANSACTION_TIMEOUT_MS
@@ -344,6 +413,17 @@ class RtspSinkSession(
      * @return True when the flushed decrease was triggered by poor packet loss.
      */
     internal fun offerFeedback(report: RtcpReporter.Feedback, nowNanos: Long, send: (String) -> Boolean): Boolean {
+        val before = view()
+        val result = offerFeedbackInternal(report, nowNanos, send)
+        queueTerminalEffects(before)
+        return result
+    }
+
+    private fun offerFeedbackInternal(
+        report: RtcpReporter.Feedback,
+        nowNanos: Long,
+        send: (String) -> Boolean,
+    ): Boolean {
         if (!canOfferBitrate() || nowNanos - report.snapshotTimeNanos !in 0L..MAX_FEEDBACK_AGE_NANOS) return false
         val previous = lastBitrateFeedback
         if (previous != null && (report.sourceEpoch < previous.sourceEpoch ||
@@ -417,18 +497,25 @@ class RtspSinkSession(
      * @param mode Requested wire token: low, normal or high.
      * @return SET_PARAMETER or empty unless the role is valid and PLAY has a free slot.
      */
-    fun requestLatencyMode(mode: String): String {
-        if (state != "PLAYING" || hasOutstandingTransaction()) return ""
-        val role = PlaybackLatencyRole.fromWire(mode) ?: return ""
-        pendingLatencyRole = role
-        val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0" }
-        return request(
-            "SET_PARAMETER",
-            url,
-            "Content-Type: text/parameters\r\n",
-            "microsoft_latency_management_capability: ${role.wireValue}\r\n",
-            kind = LATENCY_ROLE_REQUEST,
-        )
+    fun requestLatencyMode(mode: String): String = recordingTransition {
+        if (state != "PLAYING" || hasOutstandingTransaction()) {
+            ""
+        } else {
+            val role = PlaybackLatencyRole.fromWire(mode)
+            if (role == null) {
+                ""
+            } else {
+                pendingLatencyRole = role
+                val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0" }
+                request(
+                    "SET_PARAMETER",
+                    url,
+                    "Content-Type: text/parameters\r\n",
+                    "microsoft_latency_management_capability: ${role.wireValue}\r\n",
+                    kind = LATENCY_ROLE_REQUEST,
+                )
+            }
+        }
     }
 
     /**
@@ -440,22 +527,23 @@ class RtspSinkSession(
      * once PLAY is active and the source has advertised its UIBC port. The
      * channel dials asynchronously; a TCP connection is not an M15 precondition.
      */
-    fun requestUibcEnable(): String {
+    fun requestUibcEnable(): String = recordingTransition {
         if (state != "PLAYING" || hasOutstandingTransaction() || uibcPort <= 0 ||
-            sourceUibcSettingReceived || uibcEnabled
+            sourceUibcSettingReceived || uibcSettingEnabled
         ) {
-            return ""
+            ""
+        } else {
+            val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0" }
+            Log.i(TAG, "requesting sink M15 enable port=$uibcPort")
+            requestedUibcEnableGeneration = uibcEndpointGeneration
+            request(
+                "SET_PARAMETER",
+                url,
+                "Content-Type: text/parameters\r\n",
+                "wfd_uibc_setting: enable\r\n",
+                kind = "uibc-enable",
+            )
         }
-        val url = presentationUrl.ifEmpty { "rtsp://localhost/wfd1.0" }
-        Log.i(TAG, "requesting sink M15 enable port=$uibcPort")
-        requestedUibcEnableGeneration = uibcEndpointGeneration
-        return request(
-            "SET_PARAMETER",
-            url,
-            "Content-Type: text/parameters\r\n",
-            "wfd_uibc_setting: enable\r\n",
-            kind = "uibc-enable",
-        )
     }
 
     private fun handleResponse(start: String, cseq: Int, lines: List<String>, out: MutableList<String>) {
@@ -641,7 +729,7 @@ class RtspSinkSession(
     }
 
     private sealed class AppliedParameters {
-        data class Valid(val trigger: String) : AppliedParameters()
+        data class Valid(val trigger: String, val acceptedMode: VideoMode?) : AppliedParameters()
         object Invalid : AppliedParameters()
     }
 
@@ -685,7 +773,7 @@ class RtspSinkSession(
                         sourceUibcSettingReceived = true
                         uibcSettingEnabled = value == "enable"
                     }
-                    Log.i(TAG, "uibc setting=$value enabled=$uibcEnabled port=$uibcPort")
+                    Log.i(TAG, "uibc setting=$value enabled=$uibcSettingEnabled port=$uibcPort")
                 }
                 "wfd_client_rtp_ports" -> {
                     val port = firstPort(value)
@@ -711,15 +799,17 @@ class RtspSinkSession(
                 }
             }
         }
+        var acceptedMode: VideoMode? = null
         if (selectedVideo != null) {
             if (!playAccepted) {
                 selectedMode = selectedVideo
                 formatChosen = true
+                acceptedMode = selectedVideo
             } else {
                 runtimeSelectedMode = selectedVideo
             }
         }
-        return AppliedParameters.Valid(trigger)
+        return AppliedParameters.Valid(trigger, acceptedMode)
     }
 
     /**
@@ -737,14 +827,15 @@ class RtspSinkSession(
     /**
      * @return whether a picture-bound runtime mode may replace the active PLAY mode
      */
-    fun acceptsAvcPictureMode(mode: VideoMode): Boolean {
+    fun acceptsAvcPictureMode(mode: VideoMode): RtspModeDecision {
         if (state != "PLAYING" || !playAccepted || mode.refreshHz !in 1..60 ||
             !me.trinitrix.mirax.session.H264Level51.fits(mode) || !capabilities.admitsFrozenMode(mode)
-        ) return false
+        ) return RtspModeDecision(false)
+        val changed = selectedMode != mode
         selectedMode = mode
         formatChosen = true
         if (runtimeSelectedMode == mode) runtimeSelectedMode = null
-        return true
+        return RtspModeDecision(true, if (changed) RtspEffect.ModeSelected(mode) else null)
     }
 
     /** Select only the USB HIDC types that both ends offered. */
@@ -791,7 +882,7 @@ class RtspSinkSession(
         uibcPort = nextPort
         uibcHidType = hidType
         uibcDesktopHidTypes = desktop
-        Log.i(TAG, "uibc capability port=$uibcPort hidType=$uibcHidType desktop=$desktop enabled=$uibcEnabled")
+        Log.i(TAG, "uibc capability port=$uibcPort hidType=$uibcHidType desktop=$desktop enabled=$uibcSettingEnabled")
     }
 
     /**

@@ -35,7 +35,7 @@ class SyntheticSourceTest {
                     val output = control.getOutputStream()
                     val buffer = RtspMessageBuffer()
                     val chunk = ByteArray(8192)
-                    while (!session.uibcEnabled) {
+                    while (!session.snapshot.uibcEnabled) {
                         val message = buffer.next()
                         if (message == null) {
                             val count = input.read(chunk)
@@ -48,10 +48,10 @@ class SyntheticSourceTest {
                             output.flush()
                         }
                     }
-                    assertThat(session.state).isEqualTo("PLAYING")
-                    assertThat(session.selectedMode).isEqualTo(mode)
-                    assertThat(session.rtcpServerPort).isEqualTo(source.rtcpServerPort)
-                    assertThat(session.uibcHidType).isEqualTo(UibcPackets.HID_SINGLE_TOUCH)
+                    assertThat(session.snapshot.state).isEqualTo("PLAYING")
+                    assertThat(session.snapshot.selectedMode).isEqualTo(mode)
+                    assertThat(session.snapshot.rtcpServerPort).isEqualTo(source.rtcpServerPort)
+                    assertThat(session.snapshot.uibcHidType).isEqualTo(UibcPackets.HID_SINGLE_TOUCH)
                     val demux = MpegTsDepacketizer()
                     var nextSequence = 0
                     for (pts in listOf(0, 90_000 / SyntheticRtp.FRAME_RATE)) {

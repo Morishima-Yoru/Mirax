@@ -22,19 +22,19 @@ class RtspPlaybackRoleTest {
     fun sourceSelectionOnlyAppliesRecognizedRoles() {
         val session = newSession()
         session.handle(setParameter(31, "microsoft_latency_management_capability: HiGh\r\n"))
-        assertThat(session.latencyMode).isEqualTo("high")
+        assertThat(session.snapshot.latencyMode).isEqualTo("high")
 
         session.handle(setParameter(32, "microsoft_latency_management_capability: high, low\r\n"))
-        assertThat(session.latencyMode).isEqualTo("high")
+        assertThat(session.snapshot.latencyMode).isEqualTo("high")
 
         startPlaying(session)
         session.handle(setParameter(33, "microsoft_latency_management_capability: LoW\r\n"))
-        assertThat(session.latencyMode).isEqualTo("low")
+        assertThat(session.snapshot.latencyMode).isEqualTo("low")
         session.handle(setParameter(34, "microsoft_latency_management_capability: supported\r\n"))
-        assertThat(session.latencyMode).isEqualTo("low")
+        assertThat(session.snapshot.latencyMode).isEqualTo("low")
         session.handle(setParameter(35, "microsoft_latency_management_capability: nOrMaL\r\n"))
-        assertThat(session.latencyMode).isEqualTo("normal")
-        assertThat(newSession().latencyMode).isEqualTo("normal")
+        assertThat(session.snapshot.latencyMode).isEqualTo("normal")
+        assertThat(newSession().snapshot.latencyMode).isEqualTo("normal")
     }
 
     @Test
@@ -45,23 +45,23 @@ class RtspPlaybackRoleTest {
         assertThat(session.requestLatencyMode("normal low")).isEmpty()
         val low = session.requestLatencyMode("lOw")
         assertThat(low).endsWith("microsoft_latency_management_capability: low\r\n")
-        assertThat(session.latencyMode).isEqualTo("normal")
+        assertThat(session.snapshot.latencyMode).isEqualTo("normal")
         assertThat(session.requestIdr()).isEmpty()
 
         session.handle("RTSP/1.0 200 OK\r\nCSeq: 99\r\n\r\n")
         session.handle(reply(low, "+200 Invalid"))
         session.handle(setParameter(33, "microsoft_latency_management_capability: bogus\r\n"))
-        assertThat(session.latencyMode).isEqualTo("normal")
+        assertThat(session.snapshot.latencyMode).isEqualTo("normal")
 
         nowMs = 4_999L
         session.handle(reply(low))
-        assertThat(session.latencyMode).isEqualTo("low")
+        assertThat(session.snapshot.latencyMode).isEqualTo("low")
 
         val high = session.requestLatencyMode("high")
         assertThat(high).isNotEmpty()
         nowMs = 9_999L
         session.handle(reply(high))
-        assertThat(session.latencyMode).isEqualTo("low")
+        assertThat(session.snapshot.latencyMode).isEqualTo("low")
     }
 
     @Test
@@ -73,7 +73,7 @@ class RtspPlaybackRoleTest {
         session.handle(setParameter(32, "microsoft_latency_management_capability: High\r\n"))
         session.handle(reply(low))
 
-        assertThat(session.latencyMode).isEqualTo("high")
+        assertThat(session.snapshot.latencyMode).isEqualTo("high")
     }
 
     @Test
@@ -89,9 +89,9 @@ class RtspPlaybackRoleTest {
         val released = session.handle(reply(proposal, "406 Not Acceptable"))
         assertThat(released).hasSize(1)
         assertThat(released.single()).startsWith("PAUSE ")
-        assertThat(session.state).isEqualTo("PLAYING")
-        assertThat(session.latencyMode).isEqualTo("normal")
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.state).isEqualTo("PLAYING")
+        assertThat(session.snapshot.latencyMode).isEqualTo("normal")
+        assertThat(session.snapshot.terminalFailure).isNull()
     }
 
     private fun startPlaying(session: RtspSinkSession) {

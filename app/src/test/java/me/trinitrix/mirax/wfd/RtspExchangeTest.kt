@@ -24,11 +24,11 @@ class RtspExchangeTest {
             val output = ByteArrayOutputStream()
             val request = "SET_PARAMETER * RTSP/1.0\r\nCSeq: ${index + 1}\r\nContent-Length: ${body.length}\r\n\r\n$body"
             val replies = mutableListOf<String>()
-            session.replyAndFlush(request, output, null) { replies += it }
+            val outcome = session.replyAndFlush(request, output, null) { replies += it }
             assertThat(replies.single()).isEqualTo(output.toString(Charsets.US_ASCII.name()))
             assertThat(replies.single()).contains("CSeq: ${index + 1}\r\n")
-            selections += session.messageSelection
-            assertThat(session.selectedMode).isEqualTo(mode)
+            selections += outcome?.acceptedMode
+            assertThat(session.snapshot.selectedMode).isEqualTo(mode)
         }
         assertThat(selections).containsExactly(mode, null, mode, null).inOrder()
     }

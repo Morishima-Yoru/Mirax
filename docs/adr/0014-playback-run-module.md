@@ -38,7 +38,9 @@ driven in JVM tests without Android runtime and real sockets.
 5. Behavior is preserved: the RTSP/session exchange, UIBC admission, thermal
    policy, local-end window and reset ordering are moved without protocol or
    UI changes. `RtspSinkSession`'s mutable field bag and pump-side field
-   diffing are deliberately left for the next architecture slice.
+   diffing were delivered by [ADR 0015](0015-rtsp-session-ordered-effects.md):
+   the session now returns ordered domain effects and the pump consumes only
+   those effects.
 
 ## Consequences
 

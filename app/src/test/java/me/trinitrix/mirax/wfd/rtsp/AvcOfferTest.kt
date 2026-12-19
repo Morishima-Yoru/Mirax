@@ -95,8 +95,8 @@ class AvcOfferTest {
                 } else {
                     assertThat(replies.single()).startsWith("RTSP/1.0 200 OK\r\n")
                 }
-                assertWithMessage("M4 for %s", ordered).that(session.selectedMode).isEqualTo(expected)
-                assertThat(session.formatChosen).isEqualTo(expected != null)
+                assertWithMessage("M4 for %s", ordered).that(session.snapshot.selectedMode).isEqualTo(expected)
+                assertThat(session.snapshot.formatChosen).isEqualTo(expected != null)
             }
         }
     }
@@ -123,9 +123,9 @@ class AvcOfferTest {
         val advisory = "microsoft_custom_video_formats: 0880 0714 001E\r\n"
         val ack = session.handle(request("SET_PARAMETER", advisory + "wfd_uibc_setting: enable\r\n", 3)).single()
         assertThat(ack).startsWith("RTSP/1.0 200 OK\r\n")
-        assertThat(session.selectedMode).isEqualTo(startup)
-        assertThat(session.state).isEqualTo("PLAYING")
-        assertThat(session.uibcEnabled).isTrue()
+        assertThat(session.snapshot.selectedMode).isEqualTo(startup)
+        assertThat(session.snapshot.state).isEqualTo("PLAYING")
+        assertThat(session.snapshot.uibcEnabled).isTrue()
         assertThat(session.requestIdr()).isEmpty()
 
         session.handle("RTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n")
@@ -133,8 +133,8 @@ class AvcOfferTest {
         assertThat(pause).startsWith("PAUSE ")
         session.handle("RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n")
         session.handle(request("SET_PARAMETER", advisory, 5))
-        assertThat(session.selectedMode).isEqualTo(startup)
-        assertThat(session.state).isEqualTo("PAUSED")
+        assertThat(session.snapshot.selectedMode).isEqualTo(startup)
+        assertThat(session.snapshot.state).isEqualTo("PAUSED")
     }
 
     private fun request(method: String, body: String, cseq: Int = 2): String =

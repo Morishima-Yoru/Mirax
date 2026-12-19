@@ -76,7 +76,7 @@ class RtspTerminalPropagationTest {
         assertThat(triggered).hasSize(2)
         val pending = cseqOf(triggered[1])
         assertThat(pending).isGreaterThan(0)
-        assertThat(session.terminalFailure).isNull()
+        assertThat(session.snapshot.terminalFailure).isNull()
         return Pair(session, pending)
     }
 
@@ -85,8 +85,10 @@ class RtspTerminalPropagationTest {
         val now = longArrayOf(0L)
         val (session, pending) = startM2(now)
         now[0] = 5_001L
-        assertThat(session.checkExchangeTimeout()).isTrue()
-        val forwarded = terminalFailureToForward(session, reachedPlay = false)
+        val forwarded = terminalFailureToForward(
+            session.tick().effects.filterIsInstance<RtspEffect.SessionEnded>().single().failure,
+            reachedPlay = false,
+        )
         assertThat(forwarded).isInstanceOf(RtspFailure.Timeout::class.java)
         val timeout = forwarded as RtspFailure.Timeout
         assertThat(timeout.method).isEqualTo("OPTIONS")
@@ -100,9 +102,10 @@ class RtspTerminalPropagationTest {
     fun explicitRejectionForwardsAsEstablishmentFailed() {
         val now = longArrayOf(0L)
         val (session, pending) = driveToSetupPending(now)
-        session.handle("RTSP/1.0 503 Service Unavailable\r\nCSeq: $pending\r\n\r\n")
-        assertThat(session.state).isEqualTo("ERROR")
-        val forwarded = terminalFailureToForward(session, reachedPlay = false)
+        val rejectedOutcome = session.handle("RTSP/1.0 503 Service Unavailable\r\nCSeq: $pending\r\n\r\n")
+        val ended = rejectedOutcome.effects.filterIsInstance<RtspEffect.SessionEnded>().single()
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
+        val forwarded = terminalFailureToForward(ended.failure, reachedPlay = false)
         assertThat(forwarded).isInstanceOf(RtspFailure.Rejected::class.java)
         val rejected = forwarded as RtspFailure.Rejected
         assertThat(rejected.method).isEqualTo("SETUP")
@@ -121,9 +124,9 @@ class RtspTerminalPropagationTest {
             "RTSP/1.0 200 OK\r\nCSeq: $pending\r\n" +
                 "Public: org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER\r\n\r\n",
         )
-        assertThat(session.state).isEqualTo("READY")
-        assertThat(session.terminalFailure).isNull()
-        assertThat(terminalFailureToForward(session, reachedPlay = false)).isNull()
+        assertThat(session.snapshot.state).isEqualTo("READY")
+        assertThat(session.snapshot.terminalFailure).isNull()
+        assertThat(terminalFailureToForward(session.snapshot.terminalFailure, reachedPlay = false)).isNull()
         assertThat(terminalOutcome(attempt, null)).isNull()
     }
 
@@ -132,7 +135,8 @@ class RtspTerminalPropagationTest {
         val now = longArrayOf(0L)
         val (session, _) = startM2(now)
         now[0] = 5_001L
-        assertThat(session.checkExchangeTimeout()).isTrue()
-        assertThat(terminalFailureToForward(session, reachedPlay = true)).isNull()
+        val ended = session.tick().effects.filterIsInstance<RtspEffect.SessionEnded>().single()
+        assertThat(ended.failure).isNotNull()
+        assertThat(terminalFailureToForward(ended.failure, reachedPlay = true)).isNull()
     }
 }
