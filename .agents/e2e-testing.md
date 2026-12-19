@@ -1,139 +1,311 @@
 # E2E Testing & Verification Guide
 
-> **Automated E2E:** Synthetic E2E checks the Android receiver with a synthetic source. Windows E2E requires a reusable automated harness driving real Windows 11 projection. The [C4c record](../docs/research/c4c-windows-e2e-hitl-signoff.md) documents Synthetic E2E and observation points, not a completed Windows E2E harness or run. Windows E2E remains **UNKNOWN** without attributable automated evidence. **HITL** means giving the owner the tested candidate as an APK for exploratory use after unit and E2E tests finish, before opening a PR to `main`. See the [domain definitions](../docs/CONTEXT.md#e2e-測試與驗證).
+Mirax has two automated E2E layers plus a separate minimal Shizuku check. CI is
+JVM/lint only (`.github/workflows/ci.yml`: `:app:testDebugUnitTest`,
+`:app:lintDebug`, `:wfd-helper:lintDebug`, `:app:detektDebug`); it never runs a
+device or Windows host.
 
-This guide covers Android-side `adb` and `UiAutomator` procedures for both E2E suites.
+- **Windows host E2E (unattended):** the single entry
+  `tools/windows-e2e/Invoke-HostE2e.ps1` on the assigned host, phone and sink.
+  It owns reset/preflight, clean install and seed, Helper/advertising launch,
+  the three retained projection legs (`panel`, `windows`, `readiness`), cleanup,
+  evidence sealing and the offline aggregate verdict. Exact command, options,
+  host reset authority and troubleshooting are in the
+  [Windows E2E guide](../tools/windows-e2e/README.md).
+- **Android instrumentation E2E:** cold Synthetic quick case plus local/device
+  regression cases on the assigned phones. Evidence lives under the run-scoped
+  external files directory, with per-case structured records and an offline
+  verifier. Windows E2E uses the debug APK and the adb-shell Helper path, not
+  Shizuku.
+- **Shizuku verification:** separate minimal `ShizukuAssistanceDeviceTest`;
+  see §7.
 
----
+Map #184 owns this refactor; B9 #190 is the terminal unattended-rerun proof and
+is not claimed complete by this guide. **#138 was closed superseded, not
+completed.** Its five descoped follow-up items — native contact + echo,
+one-sided input negatives, same-session Touch on/off, peer-scoped fresh pairing
+and overlay pixels — remain follow-up coverage and are never claimed complete.
+**#139** (0.1.1 performance/quality evaluation harness) remains valid, reuses
+this harness later and is not part of the B9 gate. **HITL** means giving the
+owner the tested candidate APK for exploratory use after automated checks,
+before opening a PR; the owner waived HITL for map #184 PRs. See the
+[domain definitions](../docs/CONTEXT.md#e2e-測試與驗證).
 
-## 1. Core Toolchain & Prerequisites
+## 1. Assigned environment, baseline and reset boundaries
 
-To perform device-side App UI testing, we recommend setting up one of the following testing frameworks:
-- **Python UIAutomator2 (Recommended for Agentic flow)**: run a script with `uv run --no-project --python 3.14 --with uiautomator2 python path/to/script.py`.
-- **AndroidX UiAutomator**: `androidx.test.uiautomator:uiautomator` (for native instrumentation tests)
+- **Assigned hardware only:** phones `HA1CSQTM` (Vanilla Android 14) and
+  `FILFVGGQGAF6WSSW` (TCL Android 15), and the assigned Windows 11 host
+  (`DESKTOP-2JHJLHH`, session 1). Never touch an unassigned device or display.
+- **Phone baseline:** exact `adb get-serialno` match, user 0, awake/unlocked
+  display, launcher foreground, English locale (`en`/`en-*`), Wi-Fi Direct idle,
+  no foreign dialog, and explicit privilege state. Unattended E2E uses the debug
+  APK with the adb-shell Helper (`tools/adb-helper/mirax-adb-helper.ps1`, owner
+  `HELPER`); Shizuku is separate.
+- **Windows baseline:** unlocked interactive active console session, no
+  LogonUI, `zh-TW` UI, Miracast/Extend available, no stale
+  `SystemSettings`/Cast/pattern window, and a single identifiable assigned
+  sink. The Windows host driver uses Traditional Chinese selectors/labels and
+  English phone controls; preflight asserts that selector/label baseline before
+  dispatch and stops early on drift with `preflight.json`/`phone-preflight.json`.
+- **Clean install and binding:** derive the reviewed Git tree from a clean
+  checkout (`git rev-parse 'HEAD^{tree}'`), bind it with the candidate APK/test
+  APK/Helper hashes in `artifacts.sha256`, clean-uninstall both Mirax packages,
+  install both APKs and compare installed hashes. Seed
+  `shared_prefs/mirax_session.xml` from `standard.xml`/`custom.xml` only on the
+  newly installed app via `run-as` and verify its hash; require empty history
+  absence before launch where applicable. Never clear all system peers.
+- **Logs and preservation:** never run `logcat -c`. Use `logcat -d` for
+  diagnosis and supporting evidence; JUnit assertions/structured verdicts, not
+  log text, decide pass/fail. Preserve raw failures untouched.
+- **Host reset authority (owner override for map #184, 2026-12-19):** on the
+  assigned host/session the harness may stop assigned-session `SystemSettings`,
+  close visible Cast/pattern windows and verify residual state on every run,
+  recording actions/final states in `host-reset.jsonl`. It refuses the wrong
+  host/session, LogonUI/interactivity violations, or active Miracast topology
+  (`tech=15`) when restoration is unavailable. Unrelated apps/documents and
+  other devices/displays are out of scope. Details:
+  [Windows E2E guide](../tools/windows-e2e/README.md).
+- **No retry:** a leg/case is dispatched once; bounded waits inside a case are
+  allowed, but never re-dispatch a failed leg/case or rerun the whole run to get
+  green. A required failure or missing/ambiguous evidence can never become PASS.
 
-**Key Verification Targets**:
-- **View Hierarchy (UiAutomator)**: Checks exposed Android nodes for visibility and non-empty bounds.
-- **Logcat (ADB)**: Provides diagnostic context for codec, session, and P2P state.
+## 2. Unattended flows
 
----
+### Windows retained projection
 
-## 2. Test Environment Setup
+Run the single host entry `tools/windows-e2e/Invoke-HostE2e.ps1` as documented in
+the [Windows E2E guide](../tools/windows-e2e/README.md). It owns reset/preflight,
+clean install and seed, Helper/advertising launch, the retained driver (three
+legs `panel`, `windows`, `readiness`), cleanup and sealing. The final readiness
+leg is followed by a `ready-after-end.jsonl` probe proving the listening
+dashboard, so the last leg is not structurally UNKNOWN; an incomplete probe or
+other missing proof still yields `UNKNOWN`, never `PASS`. Early
+preflight/install failures stop before any retained manifest, and requested
+option profiles follow the trigger table below.
 
-1. **Verify ADB Connection**:
-   ```pwsh
-   adb devices
-   ```
-2. **Preserve Logs**: Use `adb logcat -d` to collect logs without clearing the device buffer.
-   * **Output location**: Write every experiment artifact — logcat dumps, probe logs, UI screenshots — into a single per-run directory under the durable store (`C:/Users/User/.local/share/opencode/artifacts/mirax/<run-name>/`). Never scatter logs or screenshots into the repo root or working tree. Bind receipts to the candidate commit/tree and artifact SHA-256, and cite repo-relative paths, not temp absolute paths.
+### Android cold Synthetic quick case
 
----
+With an assigned, unlocked phone whose launcher is foreground and `<run-id>` a
+new run identifier, clean-install both candidate APKs and run the cold quick
+case:
 
-## 3. End-to-End Execution Flow
-
-### Step A: E2E Suite Setup
-- **Synthetic E2E:** Start `SyntheticProjectionDeviceTest` with Mirax cold and idle. Do not launch Mirax first: `MainActivity` must not be showing, `PictureActivity` must not exist, advertising and projection must be off, and there must be no active WFD owner. The test starts the synthetic source and opens `PictureActivity` after PLAY.
-- **Windows E2E:** On an authorized host and sink, the harness must initiate native Windows projection to that sink. A manually connected display does not verify initiation. If the harness is unavailable or the target is ambiguous, do not touch another display; mark the affected case NOT RUN and continue independent cases.
-- **Discovery:** Find the designated advertising sink in Windows Cast. A remembered entry is sufficient when it connects to that sink in this run. With sink advertising and Windows discovery confirmed, absence of the target throughout the observation window is a discovery FAIL; negotiation remains NOT RUN. If same-name entries cannot be distinguished, record ambiguous identity and do not select one.
-- **Extended output:** Capture negotiation from the start. Before displaying any pattern, resolve the current Mirax display output and ensure Windows is in Extend mode. Set Extend only if needed and leave it set afterward. The display number may change between sessions. If the output cannot be confirmed, do not show patterns; dependent cases remain NOT RUN.
-
-### Step A1: Shizuku authorization dialog (standing pre-authorization)
-The user has granted standing pre-authorization for future Mirax device tests: when a Shizuku authorization dialog appears, handle it via adb without waiting for the user. Use `adb -s <serial>` with the user-specified serial; confirm via UiAutomator dump that the foreground dialog is Shizuku's `Allow <AppLabel> to access Shizuku?` prompt (app label only, no package name in the dialog); attribute the requester to the Mirax package under test via launch context, foreground app, or activity task/caller info, never from dialog text alone. If the requester cannot be confirmed as the current Mirax test package, do not tap; record that check NOT RUN, continue independent work, and report it in the handoff. Tap `Allow` at its actual reported bounds, never hardcoded coordinates; then verify the dialog is gone, the Mirax test app is foreground again, and record the handling. Other devices, apps, permissions, WFD prompts, or data changes are out of scope: do not touch them; record the affected case NOT RUN and continue independent work.
-
-### Step B: Assert Outcomes and Collect Diagnostics
-Synthetic E2E passes on deterministic assertions: the session reaches the expected state, the decoder produces frames, and the projection UI is visible (including the Debug Overlay when enabled).
-
-- **Negotiation:** Compare the host's M3 query, the sink's offer, the host's M4 selection and the actual stream. A standard preferred mode must match width, height and negotiated refresh rate. For a requested `microsoft_custom_video_formats` mode, waive that mode case only if the host negotiation shows no support; do not infer support from a Windows build or the sink's own response. If the host supports the extension and the sink correctly offered the target, choosing another mode fails the specified-mode case. An actual stream that contradicts an explicit selection fails. Missing evidence is UNKNOWN, not a waiver.
-- **Picture:** Show every pattern on the target extended output. Patterns can share a session while pairing, negotiation and target are unchanged. On the phone, check this run's advancing marker separately from completeness and orientation: in proportional mode, all four distinct corner marks belong in their expected positions; letterboxing is valid.
-- **Audio:** In a real projection session that negotiates LPCM, Windows plays a known sound, silence, then sound sequence. Check for that sequence in the PCM samples accepted by Mirax's Android `AudioTrack` in the same session. Record audio separately from picture. Run on the final PR candidate, or earlier after changes to audio playback, the RTP reader or the shared demultiplexer.
-- **Touch:** All test touch input is simulated via ADB on the receiving device, for both finger and stylus. The short test targets a relative region of the pattern. Record the Windows native event; change the marker only if its tool type and region match the stimulus. Check event delivery and the matching marker returning to the phone separately. Keep the timestamps bound to the stimulus and its echo for functional replay.
-- **Initial touch-off regression (required behavior):** Start with Mirax Touch off. Its M3 UIBC capability answer must still advertise HIDC. With Windows allow-input on and a negotiated UIBC port, verify that the phone forwards no new contacts while off. Turn Mirax Touch on during playback and repeat the ADB stimulus: require the correct Windows event and matching marker on the phone in the same projection session, without reconnecting. Turning it off again must end active contacts and block new ones while playback continues. Windows consent remains independent.
-- **Scope:** [#138](https://github.com/Morishima-Yoru/Mirax/issues/138) (completed) established the functional E2E harness and offline verdict replay after the [debug Mock Device](https://github.com/Morishima-Yoru/Mirax/issues/137). Preserve raw observations needed for each functional verdict. The dedicated projection performance and quality evaluation harness is [#139 (0.1.1)](https://github.com/Morishima-Yoru/Mirax/issues/139), separate from functional acceptance. Older experiments are reference material only.
-
-Use logcat for diagnosis and supporting evidence only; log messages do not determine pass or fail.
-```pwsh
-adb logcat -d -t 60 -s MiraxWfdBridge:V MiraxPrivilege:V MiraxSession:V MiraxSink:V MiraxH264:V MiraxAudio:V MiraxUibc:V
+```powershell
+$serial = '<assigned-serial>'
+$runId = '<new-run-id>'
+$runDir = '<new-absolute-durable-run-dir>'
+adb -s $serial uninstall me.trinitrix.mirax
+adb -s $serial uninstall me.trinitrix.mirax.test
+adb -s $serial install -r app/build/outputs/apk/debug/app-debug.apk
+adb -s $serial install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s $serial shell input keyevent KEYCODE_WAKEUP
+adb -s $serial shell wm dismiss-keyguard
+adb -s $serial shell input keyevent KEYCODE_HOME
+adb -s $serial shell am instrument -w -r -e miraxRunId $runId `
+    -e class 'me.trinitrix.mirax.synthetic.SyntheticProjectionDeviceTest#loopbackPlayback_touch_panelDisconnect' `
+    me.trinitrix.mirax.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-### Step C: Disconnect verdict
+The case starts cold/idle: no `MainActivity`, `PictureActivity`, advertising,
+projection or WFD owner. The test starts the synthetic source and opens
+`PictureActivity` after PLAY; assertions cover deterministic session state,
+decoded frames and projection UI. `DeviceBaseline.evidenceDir` writes under the
+target app's external files directory (`.../files/mirax-evidence/<miraxRunId>/`),
+never `app.cacheDir`. Pull that run directory into the durable store before
+uninstalling both packages:
 
-Test two intentional endings separately: Windows stops projection, or ADB drives the Mirax panel's end-and-confirm action. Record the action actually issued and verify projection and input have stopped and the sink can accept a new projection, before harness cleanup. A drop before the requested action is not evidence that the action worked.
-
-An unexpected projection disconnect is **GLOBAL FAIL** for the entire run. Stop dispatching cases, leave unstarted cases NOT RUN and preserve prior results. Before cleanup, capture the active case/step and timestamps, Windows display topology, last RTSP exchange, last observed pattern/input marker, device state and `adb -s <serial> logcat -d` from the assigned sink. Then clean up owned resources. Reconnecting or retrying cannot turn the failed run green.
-
-### Step D: Independent cases and offline verdicts
-
-If an assertion fails but projection remains connected, preserve the FAIL. Leave cases that require the failed condition NOT RUN; continue independent cases only while their own preconditions still hold. For example, a 60 Hz preference negotiated at 30 Hz fails the specified-mode case, but does not by itself invalidate a correctly targeted input echo. The run cannot pass after a required case fails.
-
-Use the same verdict rules live and offline. Bind each result to the original run, candidate, rule version and raw observations so it can be recomputed without another connection. Missing evidence stays UNKNOWN. Offline replay is not another execution and cannot credit a different APK.
-
----
-
-## 4. UI Component Assertions (UiAutomator)
-
-When the stream is active and `PictureActivity` is in the foreground, check the enabled Debug Overlay's visibility and bounds. Use an in-process view assertion if the hierarchy does not expose the custom view. Use a screenshot to verify Canvas pixels; text selectors cannot read the drawn labels.
-
-### Via direct ADB Dump (Fallback)
-```pwsh
-adb shell "uiautomator dump /sdcard/dump.xml && cat /sdcard/dump.xml" | Select-String "DebugOverlayView"
-```
-*Expected*: If exposed, the `DebugOverlayView` (or expected debug-overlay) node has visible, non-empty bounds. Never assert hardcoded single-device pixel bounds.
-
-### Via Python UIAutomator2 (Preferred)
-Example foreground check:
-```python
-import uiautomator2 as u2
-d = u2.connect() # connects via adb
-assert d.app_current()['package'] == "<mirax.package.name>"
+```powershell
+adb -s $serial pull "/sdcard/Android/data/me.trinitrix.mirax/files/mirax-evidence/$runId/." $runDir
+adb -s $serial shell am force-stop me.trinitrix.mirax
+adb -s $serial uninstall me.trinitrix.mirax.test
+adb -s $serial uninstall me.trinitrix.mirax
 ```
 
----
+### Android structured per-case records and offline replay
 
-## 5. Typical Troubleshooting
+Opt-in `DeviceBaselineRule(prefix, structured = true)` (class-level rule on
+`SyntheticProjectionDeviceTest` and `ProjectionPanelEntryTest`) stores sealed
+per-case evidence in the same run-scoped directory. Every executed method in
+those classes writes a record; the quick and two panel-drag cases populate
+actions/assertions:
 
-| Issue | Check | Where to look |
-|---|---|---|
-| Connection not initiated | Synthetic E2E: source fixture startup. Windows E2E: Win+K target selection, WFD privilege, and Wi-Fi Direct group. | `adb logcat -d -t 50 -s MiraxWfdBridge:V MiraxPrivilege:V MiraxP2pBinder:V` |
-| `PictureActivity` does not open | Session state and `BringProjectionToFront` effect | `MiraxSession.enterPlay()` and `SessionHost` effect handling |
-| Overlay not updating | `showDebugOverlay` and `showPicture` while projection is active | `ProjectionDebugOverlayController.startUpdates()` and decoder stats |
-| Overlay node missing from dump | Overlay disabled or not exposed in the hierarchy | Check `DebugOverlayView` visibility and bounds in-process; use a screenshot for drawn content |
+- `cases/<label>/record.json`: rule version, class/method, outcome, start time,
+  duration, pre/post baseline references and hashes, timed `actions`, named
+  `assertions`, bounded `logcat.txt` slice hash/bytes and final screenshot
+  hash/bytes; write errors are recorded without hiding the original failure.
+- `baseline-<label>-pre.json` / `baseline-<label>-post.json` (long labels are
+  truncated; read exact paths from `record.json`): device/session/prefs/history
+  snapshots (`stateSha256`) using the shared baseline rule (`-post` is the final
+  state).
+- `cases/<label>/logcat.txt`: raw tail captured with `logcat -d -v threadtime -t
+  1200` (never clears the buffer) and `screenshot.png` from `UiDevice`.
+- `PASS` requires the recorded `junit.completed` marker and all assertions to
+  pass, valid pre/post baselines, non-empty logcat/screenshot slices and no
+  errors; JUnit assumption skips become explicit `NOT_RUN` with a reason; other
+  failures stay `FAIL`. Missing/forged records recompute `UNKNOWN`/`FAIL`, never
+  `PASS`.
 
-## 6. Proposed E2E cadence
+Seal and verify offline (stdlib-only; no Gradle/device/network):
 
-The E2E suite identifies the source; cadence identifies when to run a case. Both sink-side fresh pairing and ordinary reconnect are required behaviors. Windows keeps its record of the phone in both cases. A debug control sets a precondition; it does not prove which pairing path actually ran.
+```powershell
+$runDir = '<absolute-run-dir>'
+$commit = '<40-hex-commit>'
+$tree = '<40-hex-tree>'
+$serial = '<assigned-serial>'
+$checkout = '<clean-checkout>'
+python -B tools/android-e2e/evidence.py seal `
+    --run-dir $runDir --commit $commit --tree $tree --serial $serial `
+    --app-apk app/build/outputs/apk/debug/app-debug.apk `
+    --test-apk app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+# Repeat --required <case-label> to mark only that label required.
+python -B tools/android-e2e/evidence.py verify `
+    --run-dir $runDir --expected-tree $tree --checkout $checkout
+```
 
-| When | Case and required observation | What triggers the run |
+`seal` writes canonical `manifest.json` (commit/tree/serial/APK hashes, required
+labels, evidence and record hashes) and `verdict.json`. Without `--required`,
+every sealed case label is required; pass `--required <label>` to mark the
+declared B9/gate subset. `verify` recomputes per-case and aggregate outcomes; a
+forged or contradictory per-case claim recomputes to `UNKNOWN`/`FAIL` with exit
+0 (never `PASS`). Byte-mismatched existing `verdict.json`, tampered/extra/missing
+or linked files, duplicate keys and wrong tree/checkout/APK hashes fail with
+exit 2; integrity-valid output with `FAIL`/`UNKNOWN` exits 0. The verdict
+carries `required`, `changeTriggered` and `notRun` matrices, including the five
+`#138/#189` follow-ups explicitly `NOT_RUN` (never claimed complete).
+
+## 3. Declared matrix, triggers and timing
+
+| Lane | Cases | Role / trigger |
 | --- | --- | --- |
-| Development loop | Cold Synthetic E2E `SyntheticProjectionDeviceTest#loopbackPlayback_touch_panelDisconnect`: PLAY, fresh decode, input, panel and confirmed teardown. A repeated synthetic frame cannot prove a changing Windows desktop. | Default quick check for receiver behavior changes. If the full cycle exceeds the quick budget, require it for changes to RTSP/transport, decoder, input, or projection/session lifecycle. |
-| Essential real-host case | With the pair retained and the session disconnected, Windows initiates projection to the assigned sink. Compare M3 offer, M4 selection and actual stream; read this run's advancing pattern at the sink; disconnect cleanly. | Promote to the development loop when affordable. Until then: changes to advertising/owner selection, `P2pNetworkBinder.bind`, RTSP offer/selection, RTP/decode/render, session teardown, or the Windows casting/topology driver. |
-| Pairing cases | With no app-side host history, verify projection while the system pairing remains usable. Separately, with the sink unable to reuse the test peer's pairing, require evidence of fresh pairing and successful projection. The first result is not proof of the second. Never clear all peers to set up the latter. | App-state case: changes to `ConnectionHistory` storage/restore or source identity. Fresh-pair case: changes to `PrimarySinkBeacon` persistent-group discovery, peer admission/WPS, `SavedP2pGroups`, or the debug APK/Helper control for this condition. Pairing-path changes also trigger the retained-pair control. |
-| Native input | Run the short positive with Windows allow-input and Mirax Touch both on. For each negative, turn off just one of the two and repeat the same ADB input. In both negatives the picture keeps advancing, with no matching Windows contact or new input marker. A both-off case adds no independent check. | Changes to `UibcTouchChannel`/HIDC reports, `ProjectionInputRouter`, `PictureTouchMap`/placement, pointer capture, or the shared P2P socket binding. |
-| Functional media | Inspect the current run's advancing picture and, when negotiated, its known LPCM sequence at the software playback output. | Changes to `MpegTsDepacketizer` or the RTP reader trigger both video and audio checks; changes limited to `H264SurfaceDecoder` or `LpcmAudioPlayer` trigger the affected leg. |
-| Pre-PR routine | On the final candidate, run the agreed secondary combinations once: e.g. alternate panel entry and return, non-default scale/geometry and display-mode combinations on the assigned devices. Use Android UI tests where a real Windows source adds no evidence. | Not per edit. Run on the final PR candidate; repeat only invalidated evidence. The release APK/Helper debug-control isolation audit also belongs here (an artifact check, not an E2E case); run it earlier if build types, manifests, source sets or Helper packaging change. |
+| **B9 gate (`E2E_GATE`)** | Cold Synthetic quick (`SyntheticProjectionDeviceTest#loopbackPlayback_touch_panelDisconnect`); Windows retained 3 legs (`panel`, `windows`, `readiness`) through `Invoke-HostE2e.ps1` with only requested profile options; host-driven cold receiver lease check (`RetainedInputDeviceTest#holdRetainedReceiver` via `Invoke-Retained.ps1 -CheckReceiver`) | Declared reduced gate for B9 #190. Explicit `UNKNOWN`/`NOT_RUN` never counts as `PASS`. Cold Synthetic alone cannot prove Windows behavior. |
+| **Change-triggered profiles** | Windows options `-CustomMode`, `-AudioProbe`, `-InspectInput`, `-ObserveGroup`, `-ObserveOverlay` | Run only for affected code or when chosen. Requested `-CustomMode`/`-AudioProbe` add required `customMode`/`audioSequence` leg results; requested `-ObserveGroup`/`-ObserveOverlay` add optional `PASS`/`UNKNOWN` proof states; `-InspectInput` adds no contact/echo result; unrequested `-CustomMode`/`-AudioProbe`/`-ObserveGroup`/`-ObserveOverlay` appear in `changeTriggered` as `NOT_RUN`. None closes the five descoped #138 follow-ups. |
+| **Local/device regression** | Remaining `LOCAL_UI_REGRESSION` and `CHANGE_TRIGGERED` `androidTest` classes; full class triage in B3 #204 (`b3-20261219/lane-matrix.md` in the durable store) | Not the automatic B9 gate; run when the affected area changes or for a full candidate regression on assigned phones. |
+| **JVM/CI** | `:app:testDebugUnitTest` (including moved `ConnectionHistoryLimitTest`), lint and detekt as in `.github/workflows/ci.yml` | Every PR; no device/host execution in CI. |
 
-**Cost and reuse:** Proposed quick budget: two minutes from ready artifacts through clean install, identity checks, assertions, evidence capture and restored device state, unattended and without a retry to get green. Track build time and host/device queue time separately; a case that routinely needs a booked Windows host is change-triggered even if its assertions are fast. Measure actual wall time and first-attempt failures before promoting a case. A known failure is not a stable pre-PR-only case. Changes to a case's fixture, observer, host/driver or device baseline invalidate that case's evidence. An untriggered case is not a new PASS; the active candidate's acceptance requirements still apply. The owner's APK playtest follows the automated checks.
+Recheck the Windows retained path after changes to advertising, routing,
+negotiation, video, teardown or Cast; pairing/input/media changes trigger the
+corresponding functional observations below. `#139` remains available for
+performance/quality measurement using the same harness, separate from functional
+acceptance.
+
+**Timing is measured, not asserted.** The cold Synthetic quick path keeps the
+B2 target of ≤2 minutes from ready artifacts through clean install, identity
+checks, assertions, evidence capture and restored state, unattended and without
+retry; record actual wall time, build time and first-attempt failures separately.
+Windows legs use bounded discovery/wait windows and three sequential
+connections, recording host/device wall-clock separately from build/queue time;
+there is no evidenced 2-minute Windows claim. Per-case Android records include
+measured duration; Windows evidence keeps leg timestamps. Changes to a
+fixture/observer/driver/device baseline invalidate that case's prior evidence;
+untriggered evidence is not a new PASS.
+
+## 4. Functional observation and verdict rules
+
+- **Negotiation:** compare host M3 query, sink offer, host M4 selection and the
+  actual stream. A standard preferred mode must match width, height and
+  negotiated refresh rate. For `microsoft_custom_video_formats`, waive only if
+  complete host negotiation shows no extension support; fallback and stream
+  consistency are never waived. Missing evidence is `UNKNOWN`, not a waiver.
+- **Picture:** record the run's advancing marker separately from corner/geometry
+  completeness. In proportional mode all four distinct corner marks belong in
+  their expected positions; letterboxing is valid.
+- **Audio:** when LPCM is negotiated, play a known sound/silence/sound sequence
+  and check that sequence in PCM accepted by Android `AudioTrack`; record audio
+  separately from picture.
+- **Input observation:** the current harness sends no ADB contact stimulus and
+  the v1 Windows collector binds no Windows native event or returned marker
+  (`inputDelivery`/`inputEcho` stay `NOT_RUN`). `-InspectInput` only observes
+  Windows consent and digitizer mapping. Native contact/echo, one-sided
+  negatives and live Touch switching remain the descoped #138 follow-up
+  coverage; timestamps and independent delivery/echo checks are required when
+  that follow-up is implemented.
+- **Ending / disconnect:** test Windows-initiated stop and phone panel end
+  separately. Record the actual action; verify projection/input stopped and the
+  sink can accept a new projection (`next PLAY` readiness or the final
+  `ready-after-end.jsonl` dashboard proof). A stop before the requested action
+  is not evidence the action worked. An unexpected drop is **GLOBAL FAIL**:
+  stop dispatch, leave unstarted cases `NOT_RUN`, preserve active step/timestamps,
+  topology, RTSP/UIBC state, picture/marker evidence and `logcat -d`, then clean
+  up owned resources; reconnecting/retrying cannot make it green.
+- **Nonfatal failure:** preserve `FAIL`; only independent cases whose own
+  preconditions still hold may continue. Any required failure or missing
+  evidence excludes `PASS`.
+- **UI component checks:** with the stream active and `PictureActivity` in front,
+  check the Debug Overlay's semantic/visible bounds via UiAutomator or an
+  in-process assertion when the custom view is not exposed; use a composed
+  screenshot for drawn canvas pixels, never hardcoded single-device bounds.
+
+## 5. Evidence store, offline replay and durable memory
+
+- New evidence lives only under
+  `C:/Users/User/.local/share/opencode/artifacts/mirax/<run-name>/` (or another
+  durable store explicitly assigned by the task). Old
+  `C:/Users/User/AppData/Local/Temp/opencode/mirax/...` paths are historical and
+  irretrievable; never cite temp paths as evidence. Bind receipts/resolution
+  comments to the candidate commit/tree and durable artifact paths.
+- A run resolution (`<run-name>/*-resolution.md`) is the authoritative summary
+  with exact commands, exit statuses, evidence paths and limits. Raw logs/JSON,
+  sealed manifests and per-run `verdict.json` are frozen evidence; do not edit,
+  rerun or rewrite them for bookkeeping.
+- **Windows offline replay:** standalone `python -B
+  tools/windows-e2e/verify_evidence.py <run-dir> --expected-tree <tree>
+  --checkout <clean-checkout>` (no Gradle/device/network) validates the sealed
+  manifest/rule version/all evidence/record/observer/APK/binding hashes, checks
+  the candidate checkout when supplied, recomputes per-leg and aggregate
+  verdicts deterministically, and emits byte-identical canonical JSON; missing,
+  tampered or wrong-candidate evidence fails closed (`exit 2`) or recomputes
+  `UNKNOWN`, never `PASS`. See the [Windows E2E guide](../tools/windows-e2e/README.md)
+  for sealed tree contents and verdict matrix semantics.
+- **Android offline replay:** `tools/android-e2e/evidence.py verify` (above)
+  recomputes from sealed baseline/record/slice evidence with no Gradle, device
+  or network.
+- **Map and compact memory:** live map #184 and its child tickets are canonical.
+  Resume by reading open children in locked order, claiming the first unblocked
+  ticket and keeping its concise resolution comment; `artifacts/mirax/INDEX.md`
+  is the compact evidence index (one line per run, no hash dumps) and
+  `.scratch/goal-contract.md` in the active worktree is the short resume state.
+  Open raw logs only for a named failure.
+
+## 6. Troubleshooting and handoff
+
+| Area | Inspect first | Rule / handoff |
+| --- | --- | --- |
+| Android case/setup | `cases/<label>/record.json`, baseline pre/post JSON, captured logcat/screenshot, `MiraxBaseline`/`MiraxCaseEvidence` logs | Unconfirmed preconditions become `NOT_RUN`; missing slices/errors recompute `UNKNOWN`, never `PASS`; re-prepare a clean baseline rather than mutating stored peers. |
+| Binding mismatch | `candidate.json`, `artifacts.sha256`, `--checkout`/`--expected-tree` verification | Rebuild/bind the reviewed candidate; never patch a manifest or credit a different APK/tree. |
+| Windows host/leg issues | See the Windows guide's troubleshooting table | Preflight/reset/Helper/discovery failures stop closed or stay `UNKNOWN`; never retry the same run to green. |
 
 ## 7. Minimal Shizuku-scoped device test (ADR 0012)
 
-Separate from universal E2E (which uses debug + the adb-shell Helper), `me.trinitrix.mirax.shizuku.ShizukuAssistanceDeviceTest` verifies that authorized Shizuku resolves as the WFD owner and that the production owner path reaches confirmed listening (`ScreenPhase.ADVERTISING`) through the shell-UID Shizuku user service while the app itself does not hold `CONFIGURE_WIFI_DISPLAY`. Run it only on an assigned device, after clean-installing the candidate debug and test APKs:
+Separate from unattended E2E (which uses the debug APK + adb-shell Helper),
+`me.trinitrix.mirax.shizuku.ShizukuAssistanceDeviceTest` verifies that
+authorized Shizuku resolves as WFD owner and reaches confirmed listening
+(`ScreenPhase.ADVERTISING`) through the shell-UID Shizuku user service while the
+app does not hold `CONFIGURE_WIFI_DISPLAY`. Run only on an assigned device after
+clean-uninstalling/installing both candidate APKs. With
+`$serial = '<assigned-serial>'` and candidate APK paths from a clean build:
 
 ```powershell
-adb -s <serial> uninstall me.trinitrix.mirax
-adb -s <serial> install -r app/build/outputs/apk/debug/app-debug.apk
-adb -s <serial> install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-adb -s <serial> shell am start -n me.trinitrix.mirax/.ui.home.MainActivity
-
-# Deterministic debug trigger (ADR 0012 item 3).
-adb -s <serial> shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command shizuku-request
-adb -s <serial> logcat -d -s MiraxDebugCmd:I
+adb -s $serial uninstall me.trinitrix.mirax
+adb -s $serial uninstall me.trinitrix.mirax.test
+adb -s $serial install -r app/build/outputs/apk/debug/app-debug.apk
+adb -s $serial install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s $serial shell am start -n me.trinitrix.mirax/.ui.home.MainActivity
+adb -s $serial shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command shizuku-request
+adb -s $serial shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command status
+adb -s $serial shell am instrument -w -e class me.trinitrix.mirax.shizuku.ShizukuAssistanceDeviceTest me.trinitrix.mirax.test/androidx.test.runner.AndroidJUnitRunner
+adb -s $serial logcat -d -s MiraxShizukuTest:I MiraxShellService:I MiraxWfdBridge:V MiraxDebugCmd:I
 ```
 
-If a Shizuku `Allow Mirax to access Shizuku?` dialog appears, handle it only per Step A1 above (confirm attribution to the Mirax package under test, tap `Allow` at its reported bounds, verify the dialog is gone and Mirax is foreground, record the handling). Confirm authorization with the debug status command (`result command=status status=accepted owner=SHIZUKU ... shizukuAuthorized=true ...`), then run the test and capture its logcat tag `MiraxShizukuTest`:
+The debug status command prints deterministic `result command=status ...` lines
+(including `owner=SHIZUKU ... shizukuAuthorized=true` when authorized).
 
-```powershell
-adb -s <serial> shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command status
-adb -s <serial> shell am instrument -w -e class me.trinitrix.mirax.shizuku.ShizukuAssistanceDeviceTest me.trinitrix.mirax.test/androidx.test.runner.AndroidJUnitRunner
-adb -s <serial> logcat -d -s MiraxShizukuTest:I MiraxShellService:I MiraxWfdBridge:V MiraxDebugCmd:I
-```
-
-Missing Shizuku service or an ungranted permission skips the test (`UNKNOWN`/`NOT RUN`; never `PASS`). Never treat an unattributed dialog as authorization and never run Shizuku operations on devices outside the ticket assignment.
+**Step A1 — Shizuku authorization dialog:** a Shizuku authorization dialog may
+be handled only under standing pre-authorization: use `adb -s $serial`, verify
+via UiAutomator dump that the foreground dialog is Shizuku's
+`Allow <AppLabel> to access Shizuku?` prompt, and attribute the requester to the
+Mirax package under test via launch context, foreground app or activity
+task/caller info — never dialog text alone. If attribution is not confirmed, do
+not tap; record that check `NOT RUN`, continue independent work and report it.
+Tap `Allow` only at actual reported bounds, then verify the dialog is gone and
+Mirax is foreground again. Never touch other devices, apps, permissions or data.
+Missing Shizuku service or ungranted permission skips the test as
+`UNKNOWN`/`NOT RUN`, never `PASS`.

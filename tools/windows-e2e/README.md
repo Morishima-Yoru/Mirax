@@ -1,56 +1,212 @@
 # Windows 11 projection checks
 
-Use **`Invoke-Retained.ps1`** from the root of the isolated candidate. It starts Windows Cast itself. Do not preconnect the display, run `Invoke-Leg.ps1` directly, or use the pointer probe's desktop-wide `Main` as a driver. This is a development test on an assigned, disposable sink and an exclusive Windows console, not a prerequisite for using Mirax.
+`Invoke-HostE2e.ps1` is the single unattended Windows E2E entry for the assigned
+host, phone and sink. It owns host reset and preflight, clean install and seed,
+cold launch/advertising, the three retained projection legs (`panel`, `windows`,
+`readiness`), cleanup, evidence sealing and the offline aggregate verdict. It is
+not run by CI; CI stays JVM/lint only. Device baseline and functional observation
+rules are in the [device E2E guide](../../.agents/e2e-testing.md).
 
-## Prepare a run
+Do not preconnect the display, run `Invoke-Leg.ps1` directly, or use the pointer
+probe's desktop-wide `Main` as a driver. `Invoke-Retained.ps1` is the leg driver
+invoked by the host entry (and remains available for operator-only fallback).
+Map #184 owns the refactor; B9 #190 is the terminal proof and is not claimed
+complete by this guide.
 
-- Use an unlocked, interactive Windows 11 console with Miracast available, no projection, no open Cast pane or test window, and a single identifiable advertising target. The current connected-page selectors require the Traditional Chinese Windows labels and the phone controls require English. Leave Extend selected. Do not change displays during a run. Close your own Windows Settings normally before starting. If a `SystemSettings` process remains in this session, stop; do not terminate it or bypass the guard.
-- Use PowerShell 7.5+ in STA, Git, ADB, the project's Android SDK and JDK, and `uv` with CPython 3.14 and `uiautomator2==3.10.2` available offline. Gradle must also be ready offline.
-- Bind a reviewed Git **tree**, not a commit ID, to the built APKs and Helper. For a clean committed tree use `git rev-parse 'HEAD^{tree}'`; for an intentionally staged candidate use its reviewed `git write-tree` value. The index must match, with no unstaged source drift or untracked files under the checked source and observer directories. Keep all evidence outside the checkout.
-- Use the approved `artifacts.sha256` from that build. Format: lowercase SHA-256, space, `*`, repository-relative path (`sha256sum -b` in Git Bash). Required paths: `app/build/outputs/apk/debug/app-debug.apk`, `app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` and `wfd-helper/build/outputs/helper/mirax-helper.jar`. Do not create a new manifest to explain away a mismatch. A matching JAR is not proof it ran.
-- Record the assigned serial, firmware, foreground, rotation, privilege owner, Wi-Fi and idle Wi-Fi Direct state. Uninstall the existing test and app packages first. Clean-install both APKs on that serial and compare each installed `base.apk` SHA-256 to its build entry. Resolve each path with `adb -s <serial> shell pm path <package>` and require one base APK. Stop on an unconfirmed uninstall or mismatched hash.
-- Before first launch clear auto-restored data for **only those two newly installed packages** on the disposable sink. Use `run-as me.trinitrix.mirax` to provision `shared_prefs/mirax_session.xml` from `tools/windows-e2e/standard.xml` or `custom.xml` and check the device file hash. For the empty-history case verify `files/datastore/connection_history.preferences_pb` is absent before launch and again before Cast. This does **not** erase system pairings or prove which pairing path ran. Never clear all peers.
-- For a **cold receiver check** only, stop preparation here. Use the command below with `-CheckReceiver` **instead of** `-AppPid $appPid`, without any profile options. Use a clean `standard.xml` install with `RetainedInputDeviceTest#holdRetainedReceiver` in the verified test APK, an unlocked default launcher and idle Wi-Fi Direct. Android stops the app when instrumentation starts and ends. Never run this against a running receiver. Check `runner.log` for matching READY and ACKED, `markers.log` for ACK and RELEASE, and `retired.log` for PID retirement. No activity, broadcast, Cast, contact or projection verdict is requested. If the driver fails, check the actual phone state independently before removing either package. Clean-install again before a separate run.
-- To check **broadcast without projection**, call the same script from PowerShell with `-CheckReceiver -PrepareDashboard $prepare`. Supply a trusted, time-bounded script block, never a string. After ACKED it receives `(serial, appPid)` once. It must launch the ordinary dashboard on that PID, handle only attributed permissions, verify the named dashboard with broadcast **off** and return only `$true`. The harness then checks the original foreground, starts broadcast once, observes the named waiting screen, stops that broadcast and verifies Off before RELEASE. Inspect `dashboard-*.jsonl` and the runner terminal. On lost ownership or a failed action, preserve the failure and independently inspect the original phone before any cleanup. Never kill a busy receiver or repeat an uncertain tap.
-- For projection, cold-launch Mirax with the assigned privilege path. Follow the [device guide](../../.agents/e2e-testing.md) for attributed dialogs. Check the exact visible receiver name, app PID, unlocked Mirax foreground and idle group. Start advertising with `uv run --offline --no-project --python 3.14 --with uiautomator2==3.10.2 python tools/windows-e2e/sink_ui.py <serial> <pid> '<name>' start`. Do not approve unrelated prompts or use another sink.
+`#138` was closed **superseded**, not completed. Its five uncovered follow-up
+items — native contact + echo, one-sided input negatives, same-session Touch
+on/off, peer-scoped fresh pairing and overlay pixels — remain descoped follow-up
+coverage and are never claimed complete. `#139` (0.1.1 performance/quality
+harness) remains valid and reuses this harness later; it is not part of the B9
+gate.
 
-## Run one profile
+## Assigned baseline and reset authority
 
-Set `$serial`, `$appPid`, `$sinkName`, `$sourceHost`, `$tree` and `$manifest` to the verified assignment and candidate. `$run` is a **new** directory under the durable store, for example `C:/Users/User/.local/share/opencode/artifacts/mirax/c4c-windows-e2e-<UTC>/real`. Save stdout, stderr, exit status and preparation/cleanup evidence in its parent, never inside the receipt directory. Keep receipts bound to the candidate commit/tree and repo-relative artifact paths, never ephemeral temp paths.
+- **Host:** assigned Windows 11 host (`DESKTOP-2JHJLHH`), `zh-TW` UI, interactive
+  active console session, unlocked, no LogonUI, Miracast/Extend available. Run
+  from an unlocked console in that session; other locales/builds are out of
+  scope.
+- **Phone:** only an assigned serial (`HA1CSQTM` Android 14 or
+  `FILFVGGQGAF6WSSW` TCL Android 15), English UI (`en`/`en-*`), user 0,
+  unlocked with launcher foreground, Wi-Fi Direct idle. Serial is checked with
+  `get-serialno` on every leg.
+- **Sink:** the assigned phone's currently advertised Mirax receiver name
+  (`TrebleDroid vanilla` on `HA1CSQTM`). Never touch an unassigned display,
+  device or foreground app.
+- **Machine-checked preflight:** `Invoke-MiraxHostReset` runs first, then the
+  host preflight writes `preflight.json` (host identity, Windows, interactive,
+  active console session, no LogonUI, `zh-TW` locale, no stale
+  `SystemSettings`/`ControlCenterWindow`/pattern window, nonzero foreground, and
+  the selector/label baseline extracted from the Windows/phone driver scripts).
+  `HostPipeline.ps1` writes `phone-preflight.json` (`en`/`en-*` locale). Drift
+  or an unmet precondition stops before dispatch; do not bypass it.
+- **Reset authority (owner override, 2026-12-19, map #184):** on the assigned
+  host/session the harness may stop assigned-session `SystemSettings`
+  processes, close visible `ControlCenterWindow`/`WindowsPattern` windows and
+  verify no residual state, recording every action and final state in
+  `host-reset.jsonl`. It refuses the wrong host/session, interactive/LogonUI
+  violations, or an active Miracast topology (`tech=15`) with no restorer.
+  Unrelated foreground apps/documents and other devices/displays are untouched.
+  Reset runs before preflight and again after cleanup.
+- **Toolchain:** PowerShell 7.5+ STA, Git, ADB, Android SDK/JDK, offline Gradle,
+  and offline `uv` with CPython 3.14 and `uiautomator2==3.10.2`.
+- **Candidate binding:** bind the clean committed reviewed Git tree
+  (`git rev-parse 'HEAD^{tree}'`); the index must match and no unstaged changes
+  or untracked files may exist under checked source/observer directories.
+  Sealing records `HEAD` commit/tree and `--checkout` replay requires the
+  checkout `HEAD`/tree to match, so a staged-only `git write-tree` cannot pass
+  checkout replay. Use an absolute `artifacts.sha256` with lowercase SHA-256,
+  space, `*`, repo-relative path for
+  `app/build/outputs/apk/debug/app-debug.apk`,
+  `app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` and
+  `wfd-helper/build/outputs/helper/mirax-helper.jar`. Never edit the manifest
+  to explain a mismatch.
+- **Evidence store:** pass a **new** RunDir under
+  `C:/Users/User/.local/share/opencode/artifacts/mirax/<run-name>/`. Save the
+  host invocation's stdout/stderr and exit status beside that RunDir in the
+  same artifact parent, not inside the checkout. Old Temp evidence is
+  historical/irretrievable.
+
+## Unattended run
 
 ```powershell
-pwsh -NoProfile -NonInteractive -STA -File tools/windows-e2e/Invoke-Retained.ps1 `
-    -Serial $serial -AppPid $appPid -SinkName $sinkName -SourceHost $sourceHost `
-    -ExpectedTree $tree -ArtifactManifest $manifest -RunDir $run
+$serial = '<assigned-serial>'
+$sinkName = '<advertised-receiver-name>'
+$sourceHost = '<assigned-host>'
+$manifest = '<absolute-path>/artifacts.sha256'
+$runDir = '<new-durable-run-dir>'
+$tree = git rev-parse 'HEAD^{tree}'
+pwsh -NoProfile -NonInteractive -STA -File tools/windows-e2e/Invoke-HostE2e.ps1 `
+    -Serial $serial -SinkName $sinkName -SourceHost $sourceHost `
+    -ExpectedTree $tree -ArtifactManifest $manifest -RunDir $runDir
 ```
 
-| Option | What the run exercises |
+The pipeline performs, in order:
+
+1. Host reset ledger, host preflight and phone locale preflight.
+2. Clean uninstall of exactly `me.trinitrix.mirax` and `me.trinitrix.mirax.test`
+   and install both candidate APKs. The retained driver's
+   `Confirm-MiraxCandidate` then checks the exact installed `base.apk` SHA-256
+   for both packages via `pm path`/`sha256sum` before each leg.
+3. Seed only the new app's `shared_prefs/mirax_session.xml` from
+   `tools/windows-e2e/standard.xml` (or `custom.xml` with `-CustomMode`) via
+   `run-as`, verify its device hash, and require absent
+   `files/datastore/connection_history.preferences_pb` before launch.
+4. Launch the receiver, verify PID and foreground `MainActivity`, start the
+   adb-shell Helper (`tools/adb-helper/mirax-adb-helper.ps1`, owner `HELPER`),
+   and start advertising through `sink_ui.py start`.
+5. Run the retained driver with `-DeferSeal`: legs `panel` (phone-panel end),
+   `windows` (Windows Cast end) and `readiness` (PLAY after the previous stop
+   proves the prior sink retired; end from Windows, then the follow-up
+   `ready-after-end.jsonl` probe proves the listening dashboard with
+   `sinkReady=true`, or leaves that proof `UNKNOWN`).
+6. In `finally`, stop advertising, stop the Helper and archive its logs until
+   after stop, stop the receiver, uninstall both packages and run host reset.
+   Write `cleanup.json`, `run-actions.json` and `host-error.log` on failure.
+7. Seal the complete run tree (`manifest.json` + `verdict.json`) whenever the
+   retained driver produced pending metadata; cleanup/sealing failures propagate
+   non-zero. Early preflight/install failures stop before any retained manifest.
+
+**Options** (unrequested `-CustomMode`/`-AudioProbe`/`-ObserveGroup`/`-ObserveOverlay`
+appear in `matrix.changeTriggered` as `NOT_RUN`; requested `-CustomMode`/
+`-AudioProbe` add required results on retained legs, while requested
+`-ObserveGroup`/`-ObserveOverlay` add optional `PASS`/`UNKNOWN` proof states):
+
+| Option | Effect and checks |
 | --- | --- |
-| None | Standard `1280x720@30`, proportional picture. The phone is turned to landscape relative to its natural orientation. |
-| `-CustomMode` | Use `custom.xml` for every leg. Offer `1536x960@30` with `1280x720@30` as the only standard fallback. A waiver needs complete host negotiation showing no support; it does not waive fallback or stream consistency. |
-| `-AudioProbe` | Play a short sound, silence, sound sequence only on the associated Windows endpoint. Check PCM accepted by Android playback, not speaker volume. May accompany `-CustomMode`. |
-| `-InspectInput` | Standard only, without audio. Observe consent and mapped digitizers. On a dedicated desktop that started without digitizers, an attributed Off → On can admit a passive preview. Reinspect after focus changes and restore only our own change on the same link. Never interpret this as a delivered contact or echo. |
-| `-ObserveGroup` | Without `-InspectInput`. On the first leg, check for an absent history file before Cast and the same saved group before, during and after PLAY. `panel/group.json` contains per-run digests, not raw group identifiers. `savedGroupWithEmptyHistory` does not establish which handshake ran or prove fresh pairing. An incomplete observation stays UNKNOWN; check `panel/group-error.log`. No pairings are removed. |
-| `-ObserveOverlay` | Use alone with `standard.xml` and Windows input already off. Only the final `readiness` connection uses a 60-second pattern and a narrower 64-bit tag. After five ordinary geometry samples it opens the phone panel, selects Other settings → Show debug info and closes the panel. The verified Windows stop ends this last leg. No interaction with the Windows input setting. |
+| none | Standard `standard.xml`, `1280x720@30` with standard fallback, proportional picture. |
+| `-CustomMode` | Use `custom.xml`; offer `1536x960@30` with `1280x720@30` only as a standard fallback. Waive the custom case only when complete host negotiation shows no extension support; fallback/stream consistency still fail explicitly. |
+| `-AudioProbe` | First leg plays a short sound/silence/sound sequence; check PCM accepted by Mirax's Android `AudioTrack`, not speaker volume. May combine with `-CustomMode`. Only the first leg is probed, while requested audio adds required `audioSequence` results on every retained leg, so a live probe run can stay `UNKNOWN`. |
+| `-InspectInput` | Standard profile, no audio, not with `-ObserveGroup`/`-ObserveOverlay`; requires a dedicated console with empty initial digitizer routes. Observes Windows input consent and mapped digitizers on the first leg and restores only its own change on the same link. It never sends contacts and cannot prove contact, echo, one-sided negatives or live Touch switching. |
+| `-ObserveGroup` | First (`panel`) leg; `-InspectInput` disallowed; may combine with `-CustomMode`/`-AudioProbe`. Checks empty app history and saved-group snapshots (`panel/group.json` digests, not raw identifiers). It does not prove which pairing path ran; an incomplete observation stays `UNKNOWN` (`group-error.log`). |
+| `-ObserveOverlay` | Standard profile alone with Windows input consent already `Off`; only the final readiness connection uses a 60-second pattern and opens the panel to Other settings → Show debug info. `overlayPixels` requires a drawn frame-counter change and FPS-line growth with stable label pixels and advancing source tags (it does not grade performance or prove input); missing/altered layout or incomplete observation stays `UNKNOWN` (`overlay-error.log`). |
 
-For `-ObserveOverlay`, inspect `readiness/panel-open.png`, `overlay-{1,2}.png`, `overlay-ui.jsonl`, `overlay-captures.jsonl` and `overlay.json`. `overlayPixels` looks for a change in the drawn frame counter and growth of the FPS line with stable label pixels and advancing source tags. It does not read the numbers, grade performance, prove native input or use covered corners to judge geometry. There is no scroll or tap fallback. Missing controls, altered layout or incomplete observations leave this check UNKNOWN; retain `overlay-error.log` if present.
+Option validation: `-InspectInput` requires the standard profile without audio
+and is not combined with `-ObserveGroup`/`-ObserveOverlay`; `-ObserveOverlay`
+requires the standard profile alone; `-AudioProbe` may accompany
+`-CustomMode`. An invalid combination stops before dispatch.
 
-The three connections are `panel`, `windows` and `readiness`. Each resolves its own extended output, observes the offer, selection, actual AVC mode and returning pattern, then requests an end. The next PLAY, not merely a closed socket, proves the previous sink was ready. The last connection's own readiness normally remains UNKNOWN. Inspect `input-error.log` and `audio-error.log` when present: a successful process exit does not make every requested observation successful.
+**Discovery:** a leg stops before dispatch when the bounded search ends without
+a unique target. A verified absence after the full search (complete sampling, no
+gap over one second and listening/home evidence on both sides) records
+`discovery-<leg>` with discovery `FAIL` and negotiation `NOT_RUN`; ambiguous
+duplicates, incomplete sampling or missing listening evidence record a discovery
+`UNKNOWN` with negotiation `NOT_RUN`. Opener failure before the picker was
+identified writes no discovery record and fails the leg. In the host pipeline
+that failed/ambiguous retained exit is a control failure, so the aggregate is
+`FAIL` (never `PASS`). Never retry the leg, dismiss an unverified pane or treat
+an unopened picker as evidence of absence.
 
-If the verified Cast list never offers a unique target, the driver stops. A `discovery-<leg>` record uses the attempt nonce, **not** an RTSP session ID. Inspect `discovery.json`, the redacted inventory counts and `ready.jsonl` / `ready-after.jsonl`. Discovery fails only after a full 22-second search, no exact matches, no sampling gap over one second and the same named English Matter home visibly waiting on both sides. A checked switch alone can mean startup. Duplicate names, incomplete sampling or missing listening evidence stay UNKNOWN. Negotiation is NOT_RUN for a verified pre-dispatch stop. An opener failure before the picker was identified is not evidence of an absent sink. Do not retry the leg or dismiss an unverified pane.
+**No retries:** a leg/case is dispatched once. Bounded waits/polls inside a case
+are allowed, but a failed leg/case or whole run is never re-dispatched to get
+green; preserve the failure and hand off. An unexpected projection disconnect is
+**GLOBAL FAIL** and stops dispatch. A nonfatal assertion failure is preserved;
+only independent cases whose own preconditions still hold may continue. Missing
+or ambiguous evidence stays `UNKNOWN`/`NOT_RUN`, never `PASS`. Timing is
+measured per run; there is no evidenced fixed two-minute Windows budget.
 
-## Verify and retire
+## Evidence and offline replay
 
-For a saved `panel.v1.json` (or the other two records), set `$record` to its absolute path. The following does not connect to the phone or desktop. Compare its JSON output with the corresponding `.verdict.json`. Keep the original evidence tree intact; changing a referenced file, losing the session binding or using a different APK cannot earn credit.
+The sealed run tree contains `manifest.json`, canonical `verdict.json`,
+per-leg `<leg>.v1.json`/`<leg>.verdict.json`/`<leg>.verdict.err`, raw `panel/`,
+`windows/` and `readiness/` observations (including `readiness/ready-after-end.jsonl`),
+`preflight.json`, `phone-preflight.json`, `host-reset.jsonl`, `receiver.json`,
+`run-actions.json`, `cleanup.json`, helper/advertise logs, `artifacts.sha256`,
+`candidate.json` and `retained.exit`.
+
+- `manifest.json` (`ruleVersion` 1) seals the whole run tree: candidate
+  commit/tree, host/serial/sink/profile/PID, app/test APK and Helper hashes,
+  artifact manifest hash, all observer hashes, options, every non-output file
+  hash, per-leg records and per-leg verdict/error hashes. The manifest itself
+  and output verdicts are excluded from the evidence map. `kind` is
+  `windows-host-retained` for the host pipeline and `windows-retained` for a
+  direct driver run.
+- `verdict.json` (`mirax-windows-evidence-verdict-v1`) contains per-leg case
+  results, explicit `required`, `changeTriggered`, `waived`, `notRun` (the five
+  #138/#189 follow-ups are always `NOT_RUN` with reason) and `controlFailures`
+  matrices, plus one `aggregate`: `FAIL` on any control failure or `FAIL` result
+  in a leg; `UNKNOWN` on missing legs, required `UNKNOWN`/`NOT_RUN`, requested
+  optional `UNKNOWN` or no passing required result; `PASS` only when all
+  required results pass (or a mode waiver is valid) and controls pass.
+- **Standalone offline replay** needs no Gradle, device or network:
 
 ```powershell
-./gradlew.bat -q :app:replayWindowsE2e "-PwindowsE2eRecord=$record" --offline --stacktrace --console plain --max-workers=1
+$runDir = '<absolute-run-dir>'
+$tree = '<40-hex-tree>'
+$checkout = '<clean-checkout>'
+python -B tools/windows-e2e/verify_evidence.py $runDir --expected-tree $tree --checkout $checkout
 ```
 
-On a drop stop all dispatch, preserve the original diagnostics and mark the run GLOBAL FAIL. On a nonfatal assertion preserve the failure; only independent cases with valid prerequisites can continue. Do not resume a failed leg. Missing evidence is not a pass. Before cleanup record topology, RTSP/UIBC state, the active step, picture and marker evidence, sink state and `adb -s <serial> logcat -d`. If still connected, end only the independently revalidated original projection through its own phone panel. Never toggle an unverified permission, disconnect another display, or count cleanup as an intentional stop test.
+It rejects duplicate JSON keys, unsafe/link paths, extra/unaccounted files,
+missing or tampered evidence, wrong observer/artifact/candidate bindings,
+contradictory sealed verdict files and checkout/tree mismatches. Exit `0`
+means integrity is valid (even when the recomputed aggregate is `FAIL` or
+`UNKNOWN`); exit `2` means integrity/binding/checkout failure. Success prints
+canonical sorted single-line JSON plus newline and must match `verdict.json`
+byte-for-byte across repeats. Missing/tampered/wrong-candidate tests fail closed
+or recompute `UNKNOWN`, never `PASS`.
 
-Verify no projection, test window, owned picker, projection digitizer mappings or peer flows remain. Preserve local input devices; only the passive preview requires an empty digitizer baseline. With the same idle Mirax PID and receiver name, use the preparation command with `stop` instead of `start` if still advertising. Confirm both installed hashes before uninstalling the test and app packages. Check package/process removal, original rotation, launcher, Wi-Fi, group and privilege service. Record every failure, unknown and unstarted case in `SUMMARY.md` beside the run.
+Per-leg grading still runs through
+`./gradlew.bat -q :app:replayWindowsE2e "-PwindowsE2eRecord=<absolute-record-path>" --offline --stacktrace --console plain`
+during sealing to create each sealed `<leg>.verdict.json`; the standalone
+verifier above is the offline authority and does not require Gradle.
 
-## When to run
+## Troubleshooting and handoff
 
-See [#138](https://github.com/Morishima-Yoru/Mirax/issues/138) for the full functional scope. The quick cold Synthetic E2E selector `SyntheticProjectionDeviceTest#loopbackPlayback_touch_panelDisconnect` runs separately before any app launch. It cannot prove Windows behavior. Recheck the real retained path after changes to advertising, routing, negotiation, video, teardown or Cast. Pairing changes also need peer-scoped fresh pairing. Input changes need actual ADB finger and stylus, Windows native events, matching returned markers, each one-sided negative and initially-off live switching. `-InspectInput` alone covers none of those contacts. RTP/demultiplexing changes require both picture and audio; playback-only changes require audio. Before a PR run the agreed secondary combinations, full device regression and release isolation audit on the same candidate. Owner APK exploration follows automation; it is not a replacement for missing cases.
+| Symptom | Inspect first | Rule / next action |
+| --- | --- | --- |
+| Preflight failure or selector drift | `preflight.json`, `phone-preflight.json` | Fix the assigned host/session/locale or script baseline; do not bypass or tap unrelated UI. |
+| Reset refused or residual state | `host-reset.jsonl` | Wrong host/session, LogonUI, active `tech=15` topology or residual windows/packages must stop closed; hand off rather than killing unrelated state. |
+| Helper/advertise/install failure | `host-error.log`, `adb-helper/`, `advertise-start.log`, `cleanup.json`, `run-actions.json` | Preserve raw failure; verify cleanup independently; never retry the same run to green. |
+| Leg/discovery/optional observation UNKNOWN | `<leg>/discovery.json`, `<leg>/*-error.log`, `ready-after-end.jsonl`, sealed `verdict.json` | Missing/ambiguous evidence stays UNKNOWN/NOT_RUN; only a new clean run is new evidence. |
+| Artifact or tree mismatch | `candidate.json`, `artifacts.sha256`, `--checkout` verification | Rebuild/bind the reviewed candidate; never patch a manifest or reuse evidence for another tree. |
+
+**Operator-only fallback:** `Invoke-Retained.ps1` can drive a manually prepared
+and advertising receiver (caller owns clean install, reset and final cleanup),
+and `-CheckReceiver` performs the cold receiver lease check without projection
+(`-PrepareDashboard` accepts only a trusted, time-bounded script block). These
+are handoff/diagnostic paths, not substitutes for `Invoke-HostE2e.ps1`.
+
+For durable evidence, resolve from `artifacts/mirax/INDEX.md` (one line per run,
+no hash dumps), the run's `*-resolution.md` and `.scratch/goal-contract.md` beside
+the live map #184 tickets. Old Temp paths are historical only.
