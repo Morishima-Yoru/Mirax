@@ -17,6 +17,8 @@ import kotlinx.coroutines.withTimeout
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
+import me.trinitrix.mirax.baseline.Preconditions
 import me.trinitrix.mirax.host.OverlayPermission
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionEffect
@@ -24,7 +26,7 @@ import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.session.WfdOwner
 import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.wfd.WfdOwnerBridge
-import org.junit.Assume.assumeTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.atomic.AtomicInteger
@@ -32,6 +34,8 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Verifies unseen-picture recovery without a PC stream on an explicitly selected privileged device. */
 @RunWith(AndroidJUnit4::class)
 class ProjectionLaunchDeviceTest {
+    @get:Rule
+    val baseline = DeviceBaselineRule("projection-launch")
     /** A reused launcher activity must recover a connection whose initial launch was consumed. */
     @Test(timeout = 30_000)
     fun launcherNewIntent_recoversUnseenPicture(): Unit = verifyLaunch(background = false)
@@ -43,12 +47,18 @@ class ProjectionLaunchDeviceTest {
     /** The floating ball must return to an already-presented picture through the owner entry. */
     @Test(timeout = 30_000)
     fun floatingBallReturn_afterPresentation_opensPictureAgain(): Unit = runBlocking {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("projectionLaunchTestMode") == "privileged")
+        Preconditions.require(
+            InstrumentationRegistry.getArguments().getString("projectionLaunchTestMode") == "privileged",
+            "projectionLaunchTestMode=privileged required",
+        )
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val device = UiDevice.getInstance(instrumentation)
         val session = MiraxApp.instance.session
-        assumeTrue(!session.snapshot().showPicture && OverlayPermission.canDrawOverlays(context))
+        Preconditions.require(
+            !session.snapshot().showPicture && OverlayPermission.canDrawOverlays(context),
+            "Floating ball return requires an idle receiver and overlay permission",
+        )
         val originalBallEnabled = session.snapshot().floatingBallEnabled
         device.wakeUp()
         device.executeShellCommand("wm dismiss-keyguard")
@@ -122,13 +132,21 @@ class ProjectionLaunchDeviceTest {
      * @param background whether to request the picture from Home through the privileged owner
      */
     private fun verifyLaunch(background: Boolean): Unit = runBlocking {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("projectionLaunchTestMode") == "privileged")
+        Preconditions.require(
+            InstrumentationRegistry.getArguments().getString("projectionLaunchTestMode") == "privileged",
+            "projectionLaunchTestMode=privileged required",
+        )
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val device = UiDevice.getInstance(instrumentation)
         val session = MiraxApp.instance.session
-        assumeTrue(!session.snapshot().showPicture)
-        if (background) assumeTrue(!OverlayPermission.canDrawOverlays(context))
+        Preconditions.require(!session.snapshot().showPicture, "Projection launch requires an idle receiver")
+        if (background) {
+            Preconditions.require(
+                !OverlayPermission.canDrawOverlays(context),
+                "Background owner launch requires overlay permission to be absent",
+            )
+        }
         device.wakeUp()
         device.executeShellCommand("wm dismiss-keyguard")
         val launch = Intent(context, MainActivity::class.java).addFlags(

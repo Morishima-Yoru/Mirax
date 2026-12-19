@@ -29,6 +29,7 @@ import com.google.common.truth.Truth.assertWithMessage
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.MiraxUi
 import me.trinitrix.mirax.awaitActivityAction
+import me.trinitrix.mirax.baseline.DeviceBaseline
 import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.ProjectionControlButton
@@ -244,7 +245,7 @@ class ProjectionPanelEntryTest {
         val device = UiDevice.getInstance(instrumentation)
         val automation = checkNotNull(instrumentation.getUiAutomation(Configurator.getInstance().uiAutomationFlags))
         val original = app.session.snapshot()
-        val artifacts = File(app.cacheDir, "handle-continuous-drag").apply { mkdirs() }
+        val artifacts = File(DeviceBaseline.evidenceDir(app), "handle-continuous-drag").apply { mkdirs() }
         val viewport = Rect()
         val handle = Rect()
         val downTime = SystemClock.uptimeMillis()
@@ -360,7 +361,7 @@ class ProjectionPanelEntryTest {
         val automation = checkNotNull(instrumentation.getUiAutomation(Configurator.getInstance().uiAutomationFlags))
         val originalScale = app.session.snapshot().pictureScale
         val originalDebug = app.session.snapshot().showDebugOverlay
-        val artifacts = File(app.cacheDir, "handle-compositor-regression").apply { mkdirs() }
+        val artifacts = File(DeviceBaseline.evidenceDir(app), "handle-compositor-regression").apply { mkdirs() }
         fun requireVisibleHandleBounds(): Rect {
             val bounds = Rect()
             scenario.requirePictureFocus { activity ->

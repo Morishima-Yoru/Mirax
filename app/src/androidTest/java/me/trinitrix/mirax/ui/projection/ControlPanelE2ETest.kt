@@ -52,7 +52,7 @@ class ControlPanelE2ETest {
     private lateinit var device: UiDevice
     private lateinit var context: Context
     private var gesturePreference: LegacyPanelGesturePreference? = null
-    private val packageName = "me.trinitrix.mirax"
+    private val packageName = InstrumentationRegistry.getInstrumentation().targetContext.packageName
     private val launchTimeoutMs = 10000L
     private var originalOrientationLock = false
     private var originalPersistedOrientationLock: Boolean? = null

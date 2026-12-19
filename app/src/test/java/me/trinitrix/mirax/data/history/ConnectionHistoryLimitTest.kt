@@ -2,7 +2,6 @@ package me.trinitrix.mirax.data.history
 
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
-import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -12,14 +11,12 @@ import kotlinx.coroutines.flow.flow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.junit.runner.RunWith
 
 /**
  * Limit check for [ConnectionHistoryImpl] without touching real persistence.
  * Uses a cancelled scope plus a no-IO store, so load and persist never run.
  */
-@RunWith(AndroidJUnit4::class)
-class ConnectionHistoryLimitDeviceTest {
+class ConnectionHistoryLimitTest {
 
     @Test
     fun fiveHundredOneRuns_keepsNewestDropsOldest() {

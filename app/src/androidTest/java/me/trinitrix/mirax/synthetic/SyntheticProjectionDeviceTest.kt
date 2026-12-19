@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.MiraxSession
 import me.trinitrix.mirax.session.PrivilegeReport
@@ -66,12 +67,16 @@ import me.trinitrix.mirax.wfd.UibcTouchChannel
 import me.trinitrix.mirax.wfd.WfdOwnerBridge
 import me.trinitrix.mirax.wifi.WifiRadio
 import org.json.JSONObject
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /** Exercises the actual receiver and picture on an isolated debug install without a privileged owner. */
 @RunWith(AndroidJUnit4::class)
 class SyntheticProjectionDeviceTest {
+    @get:Rule
+    val baseline = DeviceBaselineRule("synthetic")
+
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
 
     /** PLAY shows fresh frames, exchanges RTCP/cursor, forwards finger and pen, and exercises the panel. */

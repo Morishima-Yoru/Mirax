@@ -21,6 +21,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
+import me.trinitrix.mirax.baseline.Preconditions
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.wfd.P2pNetworkBinder
@@ -30,7 +31,6 @@ import me.trinitrix.mirax.wfd.UibcPenContact
 import me.trinitrix.mirax.wfd.UibcTouchChannel
 import org.junit.After
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.net.InetSocketAddress
@@ -332,7 +332,7 @@ class MiraxMultiTouchInjectionTest {
     fun probeSecondSingleTouchSocket() {
         val args = InstrumentationRegistry.getArguments()
         val host = args.getString("uibcHost")
-        assumeTrue("Pass uibcHost to run the dual-socket diagnostic", !host.isNullOrBlank())
+        Preconditions.require(!host.isNullOrBlank(), "Pass uibcHost to run the dual-socket diagnostic")
         val port = args.getString("uibcPort")?.toIntOrNull() ?: 50000
         require(port in 1..65535)
         awaitConnectedActivity()

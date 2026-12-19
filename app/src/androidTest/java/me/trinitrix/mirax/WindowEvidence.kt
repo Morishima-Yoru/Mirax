@@ -13,6 +13,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.UiDevice
+import me.trinitrix.mirax.baseline.DeviceBaseline
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -137,12 +138,7 @@ object WindowEvidence {
                 "Window evidence unavailable: decor size was " + windowWidth + "x" + windowHeight + ".",
             )
         }
-        val baseDir = instrumentation.targetContext.getExternalFilesDir(null)
-        if (baseDir == null) {
-            Log.e(LOG_TAG, "windowEvidence label=" + label + " result=NO_EXTERNAL_DIR")
-            throw AssertionError("Window evidence unavailable: target external files dir was null.")
-        }
-        val outputDir = File(baseDir, "window-evidence")
+        val outputDir = File(DeviceBaseline.evidenceDir(instrumentation.targetContext), "window-evidence")
         if (!outputDir.exists() && !outputDir.mkdirs()) {
             Log.e(LOG_TAG, "windowEvidence label=" + label + " result=MKDIR_FAILED")
             throw AssertionError("Window evidence unavailable: cannot create window-evidence dir.")

@@ -15,10 +15,10 @@ import me.trinitrix.mirax.gesture.GestureLeaseRendezvousProvider
 import me.trinitrix.mirax.gesture.HelperGestureConnections
 import me.trinitrix.mirax.gesture.HelperGestureTransport
 import me.trinitrix.mirax.gesture.IGestureLeaseService
+import me.trinitrix.mirax.baseline.Preconditions
 import me.trinitrix.mirax.gesture.SocketHelperGestureTransport
 import me.trinitrix.mirax.host.HelperClient
 import org.junit.Assert.assertThrows
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CompletableFuture
@@ -31,7 +31,10 @@ import java.util.concurrent.TimeoutException
 class HelperGestureLeaseDeviceTest {
     @Test(timeout = 45_000)
     fun shellHelper_publishesAndKillsUnarmedLease() {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("helperTestMode") == "lease")
+        Preconditions.require(
+            InstrumentationRegistry.getArguments().getString("helperTestMode") == "lease",
+            "helperTestMode=lease required",
+        )
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val uid = Process.myUid()
         assertThat(app.packageName).isEqualTo("me.trinitrix.mirax")
