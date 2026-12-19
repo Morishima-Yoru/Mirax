@@ -21,6 +21,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.baseline.Preconditions
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.ScreenPhase
@@ -31,6 +32,7 @@ import me.trinitrix.mirax.wfd.UibcPenContact
 import me.trinitrix.mirax.wfd.UibcTouchChannel
 import org.junit.After
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.net.InetSocketAddress
@@ -40,6 +42,9 @@ import java.util.concurrent.FutureTask
 /** Injects Android gestures without launching the app; Windows delivery requires a separate probe. */
 @RunWith(AndroidJUnit4::class)
 class MiraxMultiTouchInjectionTest {
+    @get:Rule
+    val baseline = DeviceBaselineRule("multi-touch")
+
     private var gesturePreference: LegacyPanelGesturePreference? = null
 
     /** Restore the exact preference state after the case's existing contact cleanup. */

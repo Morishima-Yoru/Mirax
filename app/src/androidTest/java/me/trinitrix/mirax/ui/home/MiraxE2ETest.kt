@@ -57,6 +57,8 @@ import kotlinx.coroutines.withTimeout
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.RootToastPrompt
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
+import me.trinitrix.mirax.baseline.Preconditions
 import me.trinitrix.mirax.broadcast.BroadcastAutoStop
 import me.trinitrix.mirax.broadcast.BroadcastAutoStopTimer
 import me.trinitrix.mirax.data.standby.StandbyActive
@@ -90,8 +92,8 @@ import me.trinitrix.mirax.ui.standby.settings.StandbySettingsPanelView
 import org.hamcrest.MatcherAssert.assertThat
 import org.hamcrest.Matchers
 import org.junit.After
-import org.junit.Assume.assumeTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -109,6 +111,9 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class MiraxE2ETest {
+
+    @get:Rule
+    val baseline = DeviceBaselineRule("mirax-e2e")
 
     private lateinit var device: UiDevice
     private lateinit var context: Context
@@ -833,9 +838,9 @@ class MiraxE2ETest {
     fun testStartBroadcastButton() {
         launchApp()
 
-        assumeTrue(
-            "broadcast toggle requires an unfrozen phase",
+        Preconditions.require(
             MiraxApp.instance.session.snapshot().phase != ScreenPhase.FROZEN,
+            "broadcast toggle requires an unfrozen phase",
         )
         val controls = waitForStandby()
         val onDescription = currentText(R.string.standby_foreground_broadcast_desc_on)
@@ -1022,9 +1027,9 @@ class MiraxE2ETest {
         val original = captureLanguage()
         try {
             launchApp()
-            assumeTrue(
-                "language flow requires an unfrozen phase",
+            Preconditions.require(
                 MiraxApp.instance.session.snapshot().phase != ScreenPhase.FROZEN,
+                "language flow requires an unfrozen phase",
             )
             openDrawer()
             waitForDrawerCard(currentText(R.string.nav_app), 5000).click()
@@ -1154,9 +1159,9 @@ class MiraxE2ETest {
         val app = MiraxApp.instance
         val session = app.session
         val platform = SessionPlatformBinding.platform
-        assumeTrue(
-            "CHECK4_EXIT fixture=INCOMPLETE requires isolated fake platform",
+        Preconditions.require(
             platform.javaClass.name == "me.trinitrix.mirax.host.FakeSessionPlatform",
+            "CHECK4_EXIT fixture=INCOMPLETE requires isolated fake platform",
         )
         val forbidden = nativeExitField(platform.javaClass, "forbiddenCalls").get(platform) as AtomicInteger
         check(forbidden.get() == 0) { "CHECK4_EXIT fixture=INCOMPLETE forbidden platform history" }
@@ -2007,10 +2012,10 @@ class MiraxE2ETest {
         val app = MiraxApp.instance
         val session = app.session
         val platform = SessionPlatformBinding.platform
-        assumeTrue(
-            "MAIN_FOCUS fixture=INCOMPLETE isolated fake binding required",
+        Preconditions.require(
             packageName == "me.trinitrix.mirax.vanillaprobe" &&
                 platform.javaClass.name == "me.trinitrix.mirax.host.FakeSessionPlatform",
+            "MAIN_FOCUS fixture=INCOMPLETE isolated fake binding required",
         )
         val forbidden = nativeExitField(platform.javaClass, "forbiddenCalls").get(platform) as AtomicInteger
         check(forbidden.get() == 0) { "MAIN_FOCUS forbidden platform history" }

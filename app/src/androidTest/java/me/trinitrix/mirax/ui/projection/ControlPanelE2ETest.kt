@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.os.SystemClock
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -28,12 +29,14 @@ import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
 import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.SessionAction
 import org.junit.After
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.Locale
@@ -49,6 +52,9 @@ import java.util.Locale
 @RunWith(AndroidJUnit4::class)
 class ControlPanelE2ETest {
 
+    @get:Rule
+    val baseline = DeviceBaselineRule("control-panel")
+
     private lateinit var device: UiDevice
     private lateinit var context: Context
     private var gesturePreference: LegacyPanelGesturePreference? = null
@@ -62,8 +68,8 @@ class ControlPanelE2ETest {
      * Throws AssertionError if not found within timeout.
      */
     private fun waitForObject(selector: BySelector, timeout: Long): UiObject2 {
-        val startTime = System.currentTimeMillis()
-        while (System.currentTimeMillis() - startTime < timeout) {
+        val startTime = SystemClock.elapsedRealtime()
+        while (SystemClock.elapsedRealtime() - startTime < timeout) {
             val obj = device.findObject(selector)
             if (obj != null) return obj
             Thread.sleep(100)
@@ -318,8 +324,6 @@ class ControlPanelE2ETest {
     fun testMockSession_orientationLockToggle() {
         MockProjectionRule().launch { scenario ->
             scenario.onActivity { activity: PictureActivity ->
-                Thread.sleep(1000)
-
                 val session = activity.application as me.trinitrix.mirax.MiraxApp
 
                 // Initial state - orientation lock off
@@ -346,8 +350,6 @@ class ControlPanelE2ETest {
     fun testMockSession_sourceDeviceName() {
         MockProjectionRule().launch { scenario ->
             scenario.onActivity { activity: PictureActivity ->
-                Thread.sleep(1000)
-
                 val session = activity.application as me.trinitrix.mirax.MiraxApp
 
                 // Initial state - mock device name
@@ -374,8 +376,6 @@ class ControlPanelE2ETest {
     fun testMockSession_endConnectionShowsConfirm() {
         MockProjectionRule().launch { scenario ->
             scenario.onActivity { activity: PictureActivity ->
-                Thread.sleep(1000)
-
                 val session = activity.application as me.trinitrix.mirax.MiraxApp
 
                 // Request end connection
@@ -406,8 +406,6 @@ class ControlPanelE2ETest {
     fun testMockSession_initialValues() {
         MockProjectionRule().launch { scenario ->
             scenario.onActivity { activity: PictureActivity ->
-                Thread.sleep(1000)
-
                 val session = activity.application as me.trinitrix.mirax.MiraxApp
                 val snapshot = session.session.snapshot()
 

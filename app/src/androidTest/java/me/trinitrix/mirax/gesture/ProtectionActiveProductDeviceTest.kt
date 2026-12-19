@@ -20,6 +20,7 @@ import java.lang.reflect.Field
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.ui.projection.PictureActivity
@@ -37,6 +38,7 @@ import me.trinitrix.mirax.host.PrivilegeProbe
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.WfdOwner
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import rikka.shizuku.Shizuku
@@ -54,6 +56,9 @@ import rikka.shizuku.Shizuku
  */
 @RunWith(AndroidJUnit4::class)
 class ProtectionActiveProductDeviceTest {
+
+    @get:Rule
+    val baseline = DeviceBaselineRule("protection-active")
 
     /** One launched mock projection with the real coordinator/controller wired by the Activity. */
     private class Fixture(

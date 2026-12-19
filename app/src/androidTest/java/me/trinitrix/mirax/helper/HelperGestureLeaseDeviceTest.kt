@@ -15,10 +15,12 @@ import me.trinitrix.mirax.gesture.GestureLeaseRendezvousProvider
 import me.trinitrix.mirax.gesture.HelperGestureConnections
 import me.trinitrix.mirax.gesture.HelperGestureTransport
 import me.trinitrix.mirax.gesture.IGestureLeaseService
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.baseline.Preconditions
 import me.trinitrix.mirax.gesture.SocketHelperGestureTransport
 import me.trinitrix.mirax.host.HelperClient
 import org.junit.Assert.assertThrows
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CompletableFuture
@@ -29,6 +31,9 @@ import java.util.concurrent.TimeoutException
 /** Opt-in tracer for an isolated device with no Shizuku Binder and an APK-classpath shell Helper. */
 @RunWith(AndroidJUnit4::class)
 class HelperGestureLeaseDeviceTest {
+    @get:Rule
+    val baseline = DeviceBaselineRule("helper-gesture")
+
     @Test(timeout = 45_000)
     fun shellHelper_publishesAndKillsUnarmedLease() {
         Preconditions.require(

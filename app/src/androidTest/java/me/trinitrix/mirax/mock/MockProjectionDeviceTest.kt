@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.mock
 
 import android.content.Intent
+import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -68,9 +69,9 @@ class MockProjectionDeviceTest {
             }
             assertThat(device.findObject(By.text(unknownLabel))).isNull()
             scenario.onActivity { it.openControlPanelFromProtection() }
-            val deadline = System.currentTimeMillis() + 10_000
+            val deadline = SystemClock.elapsedRealtime() + 10_000
             var expanded = false
-            while (System.currentTimeMillis() < deadline && !expanded) {
+            while (SystemClock.elapsedRealtime() < deadline && !expanded) {
                 scenario.onActivity { expanded = app.session.snapshot().controlPanelExpanded }
                 if (!expanded) Thread.sleep(100)
             }
@@ -170,8 +171,8 @@ class MockProjectionDeviceTest {
     }
 
     private fun waitForText(text: String, timeoutMs: Long = 10_000): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
             if (device.findObject(By.text(text)) != null) return true
             Thread.sleep(100)
         }

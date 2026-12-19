@@ -240,9 +240,8 @@ class ScrollPositionRedTest {
                 MiraxApp.instance.session.handle(SessionAction.ClearConnectionHistory)
             }
             // Clear persists on an IO scheduler; settle so a stale clear cannot wipe the next seed.
-            Thread.sleep(1500)
-            val start = System.currentTimeMillis()
-            while (System.currentTimeMillis() - start < 10_000L) {
+            val start = SystemClock.elapsedRealtime()
+            while (SystemClock.elapsedRealtime() - start < 10_000L) {
                 if (historySize() == 0) {
                     Thread.sleep(500)
                     if (historySize() == 0) return
@@ -274,9 +273,9 @@ class ScrollPositionRedTest {
                 session.handle(SessionAction.FinishConnectionRun(false, emptyList()))
             }
         }
-        val start = System.currentTimeMillis()
+        val start = SystemClock.elapsedRealtime()
         val expected = FILLERS_EACH_SIDE * 2 + 2
-        while (System.currentTimeMillis() - start < 10_000L) {
+        while (SystemClock.elapsedRealtime() - start < 10_000L) {
             if (historySize() == expected) return
             Thread.sleep(100)
         }

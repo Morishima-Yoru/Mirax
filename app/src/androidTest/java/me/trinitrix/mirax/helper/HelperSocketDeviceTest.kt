@@ -16,7 +16,9 @@ import me.trinitrix.mirax.host.HelperCommandRendezvousProvider
 import me.trinitrix.mirax.baseline.Preconditions
 import me.trinitrix.mirax.host.HelperUnavailableException
 import me.trinitrix.mirax.host.PrivilegeProbe
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import org.junit.Assert.assertThrows
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.IOException
@@ -30,6 +32,9 @@ import java.util.concurrent.TimeUnit
 /** Opt-in tests for the production transports on isolated or explicitly provisioned devices. */
 @RunWith(AndroidJUnit4::class)
 class HelperSocketDeviceTest {
+    @get:Rule
+    val baseline = DeviceBaselineRule("helper-socket")
+
     @Test(timeout = 5_000)
     fun absentListener_is_classified_at_connect_before_any_command() {
         Preconditions.require(testMode() == "isolated", "helperTestMode=isolated required")

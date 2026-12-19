@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableStateFlow
 import me.trinitrix.mirax.MiraxApp
+import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.ui.projection.PictureActivity
@@ -37,6 +38,7 @@ import me.trinitrix.mirax.gesture.internal.ProtectionCloseRequest
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.WfdOwner
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -54,6 +56,9 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class ProtectionCloseActivityDeviceTest {
+
+    @get:Rule
+    val baseline = DeviceBaselineRule("protection-close")
 
     /** One launched mock projection with the real coordinator/controller wired by the Activity. */
     private class Fixture(
