@@ -5,8 +5,11 @@ $trace = @{
     complete=$true; avcTruncated=$false; play=@{state='PLAYING';elapsedNs=200;bootNs=2000000000}
     end=@{state='TEARDOWN';elapsedNs=800;bootNs=2600000000}
     exchanges=@(
-        @{method='GET_PARAMETER';order=1;cseq=2;query=@('wfd2_video_formats');videoFormats=@{
-            wfd2_video_formats='0000 01 0003 0040 0000000020 0000000000 00000000 00 0000 0000 11 0500 02D0'
+        @{method='GET_PARAMETER';order=1;cseq=2;query=@('wfd_video_formats','wfd2_video_formats','microsoft_video_formats');videoFormats=@{
+            wfd_video_formats='00 01 03 40 00000020 00000000 00000000 00 0000 0000 11 0500 02D0'
+            wfd2_video_formats='00 01 04 0040 000000000020 000000000000 000000000000 00 0000 0000 00, 01 01 0040 000000000020 000000000000 000000000000 00 0000 0000 00 00'
+            microsoft_video_formats='000000000000'
+            microsoft_custom_video_formats='none'
         }},
         @{method='SET_PARAMETER';order=2;cseq=3;elapsedNs=100;acceptedMode=@{width=1280;height=720;refreshHz=30};audio=@{wfd2_audio_codecs=$true}}
     )
@@ -36,7 +39,7 @@ $sample.width = 1280
 $m3,$m4 = $trace.exchanges
 $m3.elapsedNs = 50
 $m3.query = @('wfd_video_formats','wfd2_video_formats','microsoft_video_formats')
-$m3.videoFormats.wfd2_video_formats = '0000 01 0003 0040 0000000020 0000000000 00000000 00 0000 0000 11 0600 03C0'
+$m3.videoFormats.wfd2_video_formats = '00 01 04 0040 000000000020 000000000000 000000000000 00 0000 0000 00, 01 01 0040 000000000020 000000000000 000000000000 00 0000 0000 00 00'
 $m3.videoFormats.wfd_video_formats = '00 01 03 40 00000020 00000000 00000000 00 0000 0000 11 0600 03C0'
 $m3.videoFormats.microsoft_custom_video_formats = '0600 03C0 001E'
 $m4.videoFormats = @{wfd2_video_formats='00 01 04 0040 000000000020 000000000000 000000000000 00 0000 0000 00 00'}

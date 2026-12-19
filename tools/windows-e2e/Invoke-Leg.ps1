@@ -289,7 +289,7 @@ try {
             $screenBinding = Get-MiraxInputScreen $top $expectedScreen
             $portLines = Invoke-MiraxInputRead $guard adb @('-s',$Serial,'logcat','-d','-T',"$since.000",'-s','MiraxSink:I')
             $ports = @(foreach ($line in $portLines) {
-                if ($line -cmatch "\s$AppPid\s+\d+\s+I MiraxSink:\s+UIBC port (\d+) type 2$") { [int]$Matches[1] }
+                if ($line -cmatch "\s$AppPid\s+\d+\s+I MiraxSink:\s+UIBC endpoint port=(\d+) hidType=2(?:\s|$)") { [int]$Matches[1] }
             })
             if ($ports.Count -ne 1) { throw 'Input: no unique HIDC port' }
             $guard.Port = $ports[0]

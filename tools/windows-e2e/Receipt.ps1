@@ -35,8 +35,7 @@ function Get-MiraxMedia($Trace, [switch]$CustomMode) {
     $m3 = $Trace.exchanges[0]
     if ($m3.method -cne 'GET_PARAMETER' -or 'wfd2_video_formats' -cnotin $m3.query) { return $run }
     $run.m3Query = $m3.query
-    $size = if ($CustomMode) { '0600 03C0' } else { '0500 02D0' }
-    if ($m3.videoFormats.wfd2_video_formats -cne "0000 01 0003 0040 0000000020 0000000000 00000000 00 0000 0000 11 $size") { return $run }
+    if ($m3.videoFormats.wfd2_video_formats -cne '00 01 04 0040 000000000020 000000000000 000000000000 00 0000 0000 00, 01 01 0040 000000000020 000000000000 000000000000 00 0000 0000 00 00') { return $run }
     $run.offer = @($mode)
     $selections = @($sets | Where-Object { $_.acceptedMode })
     if ($selections.Count -ne 1) { return $run }
@@ -276,7 +275,7 @@ function Get-MiraxEnd($Dir, $Trace, [int]$AppPid) {
     # The diagnostic port is only a join key for the positive wire negotiation and Windows socket samples.
     $uibc = @($Trace.exchanges | Where-Object { $_.method -ceq 'SET_PARAMETER' -and $_.uibc.wfd_uibc_capability.portPresent })
     $ports = @(foreach ($line in Get-Content -LiteralPath "$Dir/sink.log") {
-        if ($line -match "\s$AppPid\s+\d+\s+I MiraxSink:\s+UIBC port (\d+) type \d+") { [int]$Matches[1] }
+        if ($line -cmatch "\s$AppPid\s+\d+\s+I MiraxSink:\s+UIBC endpoint port=(\d+) hidType=\d+(?:\s|$)") { [int]$Matches[1] }
     })
     if ($uibc.Count -ne 1 -or $ports.Count -ne 1) { return $facts }
     $prior | Add-Member -NotePropertyName ActionUtc -NotePropertyValue $prior.StartedUtc
