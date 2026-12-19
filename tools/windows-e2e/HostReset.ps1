@@ -288,7 +288,9 @@ function Invoke-MiraxHostReset {
             if ($null -eq (Get-Process -Id $processId -ErrorAction SilentlyContinue)) { return }
             Stop-Process -Id $processId -Force -ErrorAction Stop
             $deadline = [DateTimeOffset]::UtcNow.AddSeconds(5)
-            while ($null -ne (Get-Process -Id $processId -ErrorAction SilentlyContinue)) {
+            # -Id can report access denied transiently while a Windows app is terminating.
+            while (@(Get-Process -Name SystemSettings -ErrorAction SilentlyContinue |
+                Where-Object { $_.Id -eq $processId }).Count -gt 0) {
                 if ([DateTimeOffset]::UtcNow -ge $deadline) {
                     throw "SystemSettings process $processId did not stop within 5 seconds."
                 }
