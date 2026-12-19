@@ -135,7 +135,6 @@ class StructuredEvidenceRule(private val prefix: String) : TestRule {
         var runDir: File? = null
         var caseDir: File? = null
         var device: UiDevice? = null
-        var startStamp: String? = null
         var preBaseline: EvidenceFile? = null
         try {
             val instrumentation = resolveInstrumentation(active)
@@ -144,7 +143,6 @@ class StructuredEvidenceRule(private val prefix: String) : TestRule {
             val preparedRunDir = runDir
             if (preparedRunDir != null) caseDir = prepareCaseDir(preparedRunDir, label, active)
             device = resolveDevice(instrumentation, active)
-            startStamp = readStartStamp(device, active)
             if (preparedRunDir != null) preBaseline = captureBaseline(preparedRunDir, label, PHASE_PRE, active)
         } catch (failure: Throwable) {
             recordError(active, "case setup failed", failure)
@@ -175,7 +173,6 @@ class StructuredEvidenceRule(private val prefix: String) : TestRule {
                     runDir = runDir,
                     caseDir = caseDir,
                     device = device,
-                    startStamp = startStamp,
                     preBaseline = preBaseline,
                     active = active,
                 )
@@ -196,7 +193,6 @@ class StructuredEvidenceRule(private val prefix: String) : TestRule {
         runDir: File?,
         caseDir: File?,
         device: UiDevice?,
-        startStamp: String?,
         preBaseline: EvidenceFile?,
         active: ActiveCase,
     ) {
@@ -207,7 +203,7 @@ class StructuredEvidenceRule(private val prefix: String) : TestRule {
             postBaseline = captureBaseline(runDir, label, PHASE_POST, active)
             if (caseDir != null) {
                 screenshot = captureScreenshot(device, runDir, caseDir, active)
-                logcat = captureLogcat(device, startStamp, runDir, caseDir, active)
+                logcat = captureLogcat(device, runDir, caseDir, active)
             }
         }
         if (caseDir == null) {
@@ -309,21 +305,6 @@ class StructuredEvidenceRule(private val prefix: String) : TestRule {
         }
     }
 
-    private fun readStartStamp(device: UiDevice?, active: ActiveCase): String? {
-        if (device == null) {
-            active.addError("logcat start stamp skipped: UiDevice unavailable")
-            return null
-        }
-        return try {
-            val stamp = device.executeShellCommand("date '+%m-%d %H:%M:%S.000'").trim()
-            check(LOGCAT_STAMP.matches(stamp)) { "Malformed logcat start stamp: $stamp" }
-            stamp
-        } catch (failure: Throwable) {
-            recordError(active, "logcat start stamp failed", failure)
-            null
-        }
-    }
-
     private fun captureBaseline(rootDir: File, baseLabel: String, phase: String, active: ActiveCase): EvidenceFile? =
         try {
             val recorded = DeviceBaseline.record("$baseLabel-$phase")
@@ -387,9 +368,12 @@ class StructuredEvidenceRule(private val prefix: String) : TestRule {
         }
     }
 
+    /**
+     * Captures a bounded raw tail slice of the shared logcat buffer at case end. It never
+     * clears the buffer and stays bounded so per-case evidence cannot grow without limit.
+     */
     private fun captureLogcat(
         device: UiDevice?,
-        startStamp: String?,
         rootDir: File,
         caseDir: File,
         active: ActiveCase,
@@ -398,12 +382,8 @@ class StructuredEvidenceRule(private val prefix: String) : TestRule {
             active.addError("logcat slice skipped: UiDevice unavailable")
             return null
         }
-        if (startStamp == null) {
-            active.addError("logcat slice skipped: start stamp unavailable")
-            return null
-        }
         return try {
-            val output = device.executeShellCommand("logcat -d -v threadtime -T '$startStamp'")
+            val output = device.executeShellCommand("logcat -d -v threadtime -t 1200")
             val file = File(caseDir, "logcat.txt")
             file.writeBytes(output.toByteArray(Charsets.UTF_8))
             describeEvidenceFile(rootDir, file, "logcat slice")
@@ -460,7 +440,6 @@ class StructuredEvidenceRule(private val prefix: String) : TestRule {
         const val PHASE_PRE = "pre"
         const val PHASE_POST = "post"
         const val MAX_FAILURE_DETAIL = 400
-        val LOGCAT_STAMP = Regex("""\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}""")
         val CONTROL_OR_SPACE = Regex("[\\x00-\\x1F\\x7F\\s]+")
     }
 }
