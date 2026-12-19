@@ -29,6 +29,7 @@ import com.google.common.truth.Truth.assertWithMessage
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.MiraxUi
 import me.trinitrix.mirax.awaitActivityAction
+import me.trinitrix.mirax.baseline.CaseEvidence
 import me.trinitrix.mirax.baseline.DeviceBaseline
 import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.mock.MockProjection
@@ -102,7 +103,7 @@ internal fun ActivityScenario<PictureActivity>.pressPanelBack() {
 @RunWith(AndroidJUnit4::class)
 class ProjectionPanelEntryTest {
     @get:Rule
-    val baseline = DeviceBaselineRule("projection-panel")
+    val baseline = DeviceBaselineRule("projection-panel", structured = true)
 
     /** The expanded panel still owns focus but is not a valid handle-drag target. */
     @Test
@@ -298,6 +299,7 @@ class ProjectionPanelEntryTest {
             val startY = handle.centerY().toFloat()
             inject(MotionEvent.ACTION_DOWN, startX, startY)
             dragging = true
+            CaseEvidence.action("drag-started", "startX=$startX startY=$startY viewport=$viewport handle=$handle")
             val points = listOf(0.8f to 0.25f, 0.6f to 0.45f, 0.4f to 0.65f, 0.2f to 0.45f,
                 0.005f to 0.45f)
             val pictureComponent = Regex.escape("${app.packageName}/${PictureActivity::class.java.name}")
@@ -327,8 +329,14 @@ class ProjectionPanelEntryTest {
                     region.groupValues[3].toInt(), region.groupValues[4].toInt())
                 scenario.requirePictureFocus()
                 check(device.takeScreenshot(File(artifacts, "held-$index.png")))
+                CaseEvidence.action("drag-step-screenshot", "index=$index file=held-$index.png")
                 assertWithMessage("Compositor region $crop must contain logical viewport $viewport")
                     .that(crop.contains(viewport)).isTrue()
+                CaseEvidence.assertion(
+                    "compositor-region-covers-viewport-$index",
+                    true,
+                    "crop=$crop viewport=$viewport",
+                )
                 scenario.requirePictureFocus()
                 val screenshot = checkNotNull(automation.takeScreenshot())
                 try {
@@ -340,10 +348,13 @@ class ProjectionPanelEntryTest {
                     screenshot.recycle()
                 }
                 assertThat(app.session.snapshot().controlPanelExpanded).isFalse()
+                CaseEvidence.assertion("panel-stays-hidden-$index", true, "handleRight=${handle.right}")
                 if (index == points.lastIndex) {
                     assertThat(handle.right).isAtMost(MiraxUi.dp(app, 10))
+                    CaseEvidence.assertion("handle-reaches-edge", true, "handleRight=${handle.right}")
                 }
             }
+            CaseEvidence.action("drag-completed", "steps=${points.size}")
         } finally {
             try {
                 if (dragging) inject(MotionEvent.ACTION_CANCEL, viewport.centerX().toFloat(), viewport.centerY().toFloat())
@@ -395,6 +406,7 @@ class ProjectionPanelEntryTest {
             SystemClock.sleep(200)
             scenario.requirePictureFocus()
             check(device.takeScreenshot(File(artifacts, "before.png")))
+            CaseEvidence.action("before-screenshot", "file=before.png")
             val shift = MiraxUi.dp(app, 20)
             val inset = MiraxUi.dp(app, 4)
             for ((index, delta) in listOf(shift, -shift, shift).withIndex()) {
@@ -405,11 +417,17 @@ class ProjectionPanelEntryTest {
                 check(device.swipe(x, y, x, y + delta, 12))
                 instrumentation.waitForIdleSync()
                 val bounds = requireVisibleHandleBounds()
+                CaseEvidence.action("swipe-step", "index=$index delta=$delta old=$oldBounds bounds=$bounds")
                 if (delta > 0) {
                     assertThat(bounds.bottom).isGreaterThan(oldBounds.bottom + inset)
                 } else {
                     assertThat(bounds.top).isLessThan(oldBounds.top - inset)
                 }
+                CaseEvidence.assertion(
+                    "handle-bounds-moved-$index",
+                    true,
+                    "delta=$delta old=$oldBounds new=$bounds",
+                )
                 val sampleY = if (delta > 0) bounds.bottom - inset else bounds.top + inset
                 var visibleRed = 255
                 val deadline = SystemClock.uptimeMillis() + 2000
@@ -430,7 +448,9 @@ class ProjectionPanelEntryTest {
                     "view=$bounds old=$oldBounds sampleY=$sampleY red=$visibleRed",
                 )
                 assertThat(visibleRed).isLessThan(200)
+                CaseEvidence.assertion("handle-visible-red-$index", true, "sampleY=$sampleY red=$visibleRed")
             }
+            CaseEvidence.action("same-edge-drag-completed", "steps=3")
         } finally {
             scenario.onActivity { activity ->
                 SessionHost.setPictureScale(activity, originalScale)

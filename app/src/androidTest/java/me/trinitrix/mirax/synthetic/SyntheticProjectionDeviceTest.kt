@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
+import me.trinitrix.mirax.baseline.CaseEvidence
 import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.MiraxSession
@@ -76,7 +77,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class SyntheticProjectionDeviceTest {
     @get:Rule
-    val baseline = DeviceBaselineRule("synthetic")
+    val baseline = DeviceBaselineRule("synthetic", structured = true)
 
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
 
@@ -100,6 +101,8 @@ class SyntheticProjectionDeviceTest {
                 !MainActivity.isShowing() && PictureActivity.current() == null) { "Synthetic E2E needs a cold, idle app" }
             session.exportSettings()
         }
+        CaseEvidence.action("cold-idle-verified", "initialTouchEnabled=$initialTouchEnabled")
+        CaseEvidence.assertion("cold-idle-verified", true, "cold idle session snapshot verified")
         val originalWifi = WifiRadio.report(context)
         val originalBinder = P2pNetworkBinder.socketBinder
         val originalTransport = WfdOwnerBridge.groupTransport
@@ -171,6 +174,7 @@ class SyntheticProjectionDeviceTest {
                         err,
                     )
                 }
+                CaseEvidence.action("play-requested", "source serving and projection requested")
                 // Fulfill the normal owner launch effect through instrumentation, not privileged IPC.
                 ActivityScenario.launch<PictureActivity>(Intent(context, PictureActivity::class.java)).use { scenario ->
                     val decoder = SinkConnectionController.decoder
@@ -208,6 +212,8 @@ class SyntheticProjectionDeviceTest {
                     }
                     assertRtcpExchange(source)
                     assertCursorPosition(source)
+                    CaseEvidence.action("projection-active", "focused picture, RTCP and cursor verified")
+                    CaseEvidence.assertion("projection-active", true, "frame decode, RTCP and cursor checks passed")
                     source.acceptUibc().use { peer ->
                         val input = DataInputStream(peer.getInputStream().buffered())
                         val descriptor = checkNotNull(SyntheticHidcReport.read(input))
@@ -221,6 +227,7 @@ class SyntheticProjectionDeviceTest {
                                 320, 240, 2, physicalSize = expectedSize.forPicture(320, 240),
                             ),
                         )
+                        CaseEvidence.action("touch-pen-delivery", "initialTouchEnabled=$initialTouchEnabled")
                         if (initialTouchEnabled) {
                             val (down, move) = onMain { picturePoints(checkNotNull(PictureActivity.current())) }
                             scenario.tap(down)
@@ -229,6 +236,7 @@ class SyntheticProjectionDeviceTest {
                         } else {
                             scenario.assertLiveTouchGate(source, peer, input, sessionContext, fingerRequest)
                         }
+                        CaseEvidence.assertion("touch-pen-delivery", true, "UIBC finger and pen delivery checks passed")
                         openPanel(session)
                         scenario.pressPanelBack()
                         val framesAtCollapse = decoder.getDebugStats().framesDecoded
@@ -241,6 +249,8 @@ class SyntheticProjectionDeviceTest {
                             }
                         }
                         Log.i(TAG, "Panel collapsed while CONNECTED; decoder produced another frame")
+                        CaseEvidence.action("panel-collapsed", "panel collapsed while CONNECTED; decode advanced")
+                        CaseEvidence.assertion("panel-collapsed-playback", true, "panel hidden and decoder advanced")
                         openPanel(session)
                         onMain { check(checkNotNull(PictureActivity.current()).controlPanelEndButton.performClick()) }
                         await("end connection confirmation") {
@@ -259,6 +269,7 @@ class SyntheticProjectionDeviceTest {
                             }
                         }
                         check((0..64).any { SyntheticHidcReport.read(input) == null }) { "UIBC peer did not close" }
+                        CaseEvidence.action("panel-end", "END confirmed; local teardown and UIBC close verified")
                     }
                 }
             } finally {
