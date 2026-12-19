@@ -76,8 +76,11 @@ try {
 
         $helperScript = "$root/tools/adb-helper/mirax-adb-helper.ps1"
         $helperAttempted = $true
+        $helperStaging = "$dest.adb-helper"
+        $null = New-Item -ItemType Directory -Path $helperStaging -Force
         # cmd.exe waits only for the helper script; the detached adb shell process keeps the helper alive.
-        & cmd.exe /d /c "pwsh -NoProfile -NonInteractive -File `"$helperScript`" -Action start -Serial $Serial -LogDir `"$dest/adb-helper`" > `"$dest/adb-helper-start.log`" 2>&1"
+        # Live helper logs stay outside the hashed run tree until cleanup stops the helper and closes handles.
+        & cmd.exe /d /c "pwsh -NoProfile -NonInteractive -File `"$helperScript`" -Action start -Serial $Serial -LogDir `"$helperStaging`" > `"$helperStaging/start.log`" 2>&1"
         $helperStartExit = $LASTEXITCODE
         if ($helperStartExit -ne 0) { throw "ADB helper start failed (exit $helperStartExit)" }
         $helperStarted = $true
@@ -117,7 +120,7 @@ try {
         if ($installAttempted) {
             if ($helperAttempted) {
                 try {
-                    & cmd.exe /d /c "pwsh -NoProfile -NonInteractive -File `"$helperScript`" -Action stop -Serial $Serial -LogDir `"$dest/adb-helper`" > `"$dest/adb-helper-stop.log`" 2>&1"
+                    & cmd.exe /d /c "pwsh -NoProfile -NonInteractive -File `"$helperScript`" -Action stop -Serial $Serial -LogDir `"$helperStaging`" > `"$helperStaging/stop.log`" 2>&1"
                     $helperStopExit = $LASTEXITCODE
                     if ($helperStopExit -ne 0) {
                         Add-HostCleanupFailure "ADB helper stop failed (exit $helperStopExit)"
@@ -126,6 +129,18 @@ try {
                     }
                 } catch {
                     Add-HostCleanupFailure "ADB helper stop failed: $($_.Exception.Message)"
+                }
+                if ($helperStopped -and (Test-Path -LiteralPath $helperStaging -PathType Container)) {
+                    try {
+                        $helperArchive = "$dest/adb-helper"
+                        $null = New-Item -ItemType Directory -Path $helperArchive -Force
+                        foreach ($helperFile in @(Get-ChildItem -LiteralPath $helperStaging -File)) {
+                            Move-Item -LiteralPath $helperFile.FullName -Destination "$helperArchive/$($helperFile.Name)" -Force
+                        }
+                        Remove-Item -LiteralPath $helperStaging -Recurse -Force -ErrorAction SilentlyContinue
+                    } catch {
+                        Add-HostCleanupFailure "Helper log archive failed: $($_.Exception.Message)"
+                    }
                 }
             }
             try {

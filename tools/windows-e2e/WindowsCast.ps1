@@ -92,9 +92,37 @@ public static class MiraxCastWindows {
     public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")]
     public static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint attach, uint attachTo, bool doAttach);
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
 
     public static int OwnerId(IntPtr window) {
         return GetWindowThreadProcessId(window, out int processId) == 0 ? 0 : processId;
+    }
+
+    public static bool ActivateWindow(IntPtr window) {
+        if (window == IntPtr.Zero || !IsWindowVisible(window)) return false;
+        ShowWindow(window, 9);
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground == window) return true;
+        uint currentThread = GetCurrentThreadId();
+        uint foregroundThread = foreground == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foreground, out int ignored);
+        bool attached = foregroundThread != 0 && foregroundThread != currentThread &&
+            AttachThreadInput(currentThread, foregroundThread, true);
+        try {
+            BringWindowToTop(window);
+            SetForegroundWindow(window);
+        } finally {
+            if (attached) AttachThreadInput(currentThread, foregroundThread, false);
+        }
+        return GetForegroundWindow() == window;
     }
 
     public static IntPtr[] VisibleWindows(IntPtr parent, string className) {
@@ -449,6 +477,20 @@ function Invoke-MiraxCastTarget {
                 $handle = [MiraxCastWindows]::GetForegroundWindow()
                 $frame = Get-MiraxSettingsFrame $handle
                 Assert-MiraxCastReadAllowed
+                if ($null -eq $frame) {
+                    # A launch from a non-foreground harness can open Settings behind the current window.
+                    # Activate only one fresh owned Settings frame, then keep the foreground binding.
+                    $candidates = @(foreach ($candidate in [MiraxCastWindows]::VisibleWindows([IntPtr]::Zero, 'ApplicationFrameWindow')) {
+                        $found = Get-MiraxSettingsFrame $candidate
+                        if ($null -ne $found) { $found }
+                    })
+                    if ($candidates.Count -eq 1) {
+                        $null = [MiraxCastWindows]::ActivateWindow($candidates[0].Handle)
+                        $handle = $candidates[0].Handle
+                        $frame = Get-MiraxSettingsFrame $handle
+                        Assert-MiraxCastReadAllowed
+                    }
+                }
                 if ($null -ne $frame -and [MiraxCastWindows]::GetForegroundWindow() -eq $handle) { $frame }
             }
             $button = Wait-MiraxCastState 10 'Display Settings did not expose Connect under Multiple displays.' {
