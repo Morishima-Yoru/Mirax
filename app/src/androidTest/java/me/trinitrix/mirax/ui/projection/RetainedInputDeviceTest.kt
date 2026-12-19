@@ -221,7 +221,7 @@ class RetainedInputDeviceTest {
             check(snapshot.phase == ScreenPhase.FROZEN && snapshot.wfdOwner == WfdOwner.NONE &&
                 !snapshot.advertisingEnabled && !snapshot.showPicture &&
                 snapshot.wfdAdvertise == null && snapshot.selectedMode == null &&
-                snapshot.connectionOfferModes == null && snapshot.connectionPreferredMode == null &&
+                snapshot.connectionOffer == null &&
                 snapshot.preferredMode == preferred && snapshot.nextAdvertisementModes == setOf(preferred) &&
                 snapshot.touchEnabled &&
                 snapshot.pictureScale == PictureScale.PROPORTIONAL && !snapshot.autoAddWmSizeOnConnect &&
@@ -242,8 +242,8 @@ class RetainedInputDeviceTest {
             val generation = UibcTouchChannel.inputGeneration()
             (snapshot.phase == ScreenPhase.FROZEN || snapshot.phase == ScreenPhase.READY) &&
                 !snapshot.advertisingEnabled && snapshot.wfdAdvertise == null && !snapshot.showPicture &&
-                snapshot.selectedMode == null && snapshot.connectionOfferModes == null &&
-                snapshot.connectionPreferredMode == null && PictureActivity.current() == null &&
+                snapshot.selectedMode == null && snapshot.connectionOffer == null &&
+                PictureActivity.current() == null &&
                 // finishIfShowing clears current before onDestroy runs.
                 Stage.values().none { stage ->
                     stage != Stage.DESTROYED && ActivityLifecycleMonitorRegistry.getInstance()

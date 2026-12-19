@@ -10,6 +10,7 @@ import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.InetAddress
 import java.net.SocketException
+import me.trinitrix.mirax.session.FrozenAvcOffer
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SinkAttemptSource
 import me.trinitrix.mirax.session.VideoMode
@@ -26,8 +27,7 @@ class PlaybackRunTest {
 
     private val mode = VideoMode(1600, 1000, 60)
     private val offer = PlaybackOffer(
-        modes = setOf(mode),
-        preferred = mode,
+        frozen = FrozenAvcOffer.prepare(setOf(mode), mode, touchEnabled = true),
         broadcastName = "Mirax",
         touchEnabled = true,
         maxVideoBitrateBps = 12_000_000L,

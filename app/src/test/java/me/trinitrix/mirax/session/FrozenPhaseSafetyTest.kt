@@ -46,7 +46,7 @@ class FrozenPhaseSafetyTest {
         val snap = session.snapshot()
         assertThat(snap.phase).isEqualTo(ScreenPhase.CONNECTING)
         assertThat(snap.phase).isNotEqualTo(ScreenPhase.FROZEN)
-        assertThat(snap.connectionOfferModes).isNotNull()
+        assertThat(snap.connectionOffer).isNotNull()
     }
 
     @Test

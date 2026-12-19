@@ -5,6 +5,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.InetAddress
+import me.trinitrix.mirax.session.FrozenAvcOffer
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.rtsp.MpegTsDepacketizer
@@ -12,15 +13,17 @@ import me.trinitrix.mirax.wfd.rtsp.NegotiationTrace
 import me.trinitrix.mirax.wfd.rtsp.RtcpReporter
 import me.trinitrix.mirax.wfd.rtsp.RtspFailure
 
-/** Frozen M3 inputs for one per-PLAY runtime. */
+/** Frozen M3 inputs for one per-PLAY runtime; the offer is already prepared. */
 internal data class PlaybackOffer(
-    val modes: Set<VideoMode>,
-    val preferred: VideoMode?,
+    val frozen: FrozenAvcOffer,
     val broadcastName: String,
     val touchEnabled: Boolean,
     val maxVideoBitrateBps: Long,
     val displaySize: WfdDisplaySize,
-)
+) {
+    val modes: Set<VideoMode> get() = frozen.modes
+    val preferred: VideoMode? get() = frozen.preferredMode
+}
 
 /** Run-local outcome of one RTSP/PLAY exchange. */
 internal data class PlaybackResult(

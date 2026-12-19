@@ -13,9 +13,9 @@ import androidx.test.uiautomator.Configurator
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
+import me.trinitrix.mirax.session.FrozenAvcOffer
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionSnapshot
-import me.trinitrix.mirax.session.VideoMode
 
 /** Owns rotation on an exclusively assigned test device while its original launcher or mock has focus. */
 internal class TestDisplayRotation(private val app: MiraxApp) : AutoCloseable {
@@ -96,11 +96,11 @@ internal class TestDisplayRotation(private val app: MiraxApp) : AutoCloseable {
                         display.isValid && display.rotation == angle
                     }
                     lateinit var owner: PictureActivity
-                    lateinit var offer: Set<VideoMode>
+                    lateinit var offer: FrozenAvcOffer
                     scenario.requirePictureFocus(panelVisible) { activity ->
                         owner = activity
                         // The mock freezes a new offer object for each connection.
-                        offer = checkNotNull(activity.requireMockSession().connectionOfferModes) {
+                        offer = checkNotNull(activity.requireMockSession().connectionOffer) {
                             "Mock projection has no active offer"
                         }
                     }
@@ -109,7 +109,7 @@ internal class TestDisplayRotation(private val app: MiraxApp) : AutoCloseable {
                         earlyRestoreAttempted = true
                         restore(focused) {
                             scenario.requirePictureFocus(panelVisible) { activity ->
-                                check(activity === owner && activity.requireMockSession().connectionOfferModes === offer) {
+                                check(activity === owner && activity.requireMockSession().connectionOffer === offer) {
                                     "Early rotation restore requires the original mock Activity and connection"
                                 }
                             }

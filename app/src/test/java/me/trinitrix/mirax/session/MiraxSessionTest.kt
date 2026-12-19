@@ -1081,16 +1081,16 @@ class MiraxSessionTest {
 
         session.handle(SessionAction.FreezeConnectionOffer(reading))
 
-        assertThat(session.snapshot().connectionOfferModes).containsExactly(selected)
-        assertThat(session.snapshot().connectionPreferredMode).isNull()
+        assertThat(session.snapshot().connectionOffer?.modes).containsExactly(selected)
+        assertThat(session.snapshot().connectionOffer?.preferredMode).isNull()
 
         session.handle(SessionAction.ConnectionEnded)
         session.handle(SessionAction.SetStandardModeChecked(sibling, checked = true))
         session.handle(SessionAction.SetAdvertising(true))
         session.handle(SessionAction.BeaconListening)
         session.handle(SessionAction.FreezeConnectionOffer(reading))
-        assertThat(session.snapshot().connectionOfferModes).containsExactly(selected, sibling)
-        assertThat(session.snapshot().connectionPreferredMode).isEqualTo(sibling)
+        assertThat(session.snapshot().connectionOffer?.modes).containsExactly(selected, sibling)
+        assertThat(session.snapshot().connectionOffer?.preferredMode).isEqualTo(sibling)
     }
 
     @Test
@@ -1111,14 +1111,13 @@ class MiraxSessionTest {
         session.handle(SessionAction.FreezeConnectionOffer(WmSizeReading(720, 1280)))
 
         val frozen = session.snapshot()
-        assertThat(frozen.connectionPreferredMode).isEqualTo(preferred)
+        assertThat(frozen.connectionOffer?.preferredMode).isEqualTo(preferred)
         assertThat(frozen.selectedMode).isNull()
         val expectedOffer = setOf(preferred, fallback, injected, standard, microsoft)
-        assertThat(frozen.connectionOfferModes).containsExactlyElementsIn(expectedOffer)
+        assertThat(frozen.connectionOffer?.modes).containsExactlyElementsIn(expectedOffer)
         assertThat(frozen.nextAdvertisementModes).containsNoneOf(fallback, injected, uncheckedSibling)
         val rtsp = RtspSinkSession(WfdCapabilityTable(
-            requireNotNull(frozen.connectionOfferModes), frozen.connectionPreferredMode, "Mirax", frozen.touchEnabled,
-            frozen.maxVideoBitrateBps,
+            requireNotNull(frozen.connectionOffer), "Mirax", frozen.touchEnabled, frozen.maxVideoBitrateBps,
         ))
         val reply = rtsp.handle(
             "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\n\r\n" +
@@ -1144,13 +1143,13 @@ class MiraxSessionTest {
         session.handle(SessionAction.EnteredPlay)
         val active = session.snapshot()
         assertThat(active.selectedMode).isEqualTo(fallback)
-        assertThat(active.connectionOfferModes).containsExactlyElementsIn(expectedOffer)
+        assertThat(active.connectionOffer?.modes).containsExactlyElementsIn(expectedOffer)
         assertThat(active.nextAdvertisementModes).contains(uncheckedSibling)
 
         session.handle(SessionAction.BeginConnectionRun("192.0.2.2"))
         session.handle(SessionAction.FreezeConnectionOffer(null))
-        assertThat(session.snapshot().connectionOfferModes).contains(uncheckedSibling)
-        assertThat(session.snapshot().connectionOfferModes).doesNotContain(injected)
+        assertThat(session.snapshot().connectionOffer?.modes).contains(uncheckedSibling)
+        assertThat(session.snapshot().connectionOffer?.modes).doesNotContain(injected)
         assertThat(session.snapshot().selectedMode).isNull()
     }
 
@@ -1169,17 +1168,17 @@ class MiraxSessionTest {
             ),
         )
         session.handle(SessionAction.FreezeConnectionOffer(null))
-        assertThat(session.snapshot().connectionOfferModes).containsExactly(mode, oldSibling)
+        assertThat(session.snapshot().connectionOffer?.modes).containsExactly(mode, oldSibling)
 
         session.handle(SessionAction.SetStandardModeChecked(mode, checked = false))
         session.handle(SessionAction.SetStandardModeChecked(oldSibling, checked = false))
         session.handle(SessionAction.SetStandardModeChecked(newSibling, checked = true))
         assertThat(session.snapshot().nextAdvertisementModes).doesNotContain(mode)
-        assertThat(session.snapshot().connectionOfferModes).containsExactly(mode, oldSibling)
+        assertThat(session.snapshot().connectionOffer?.modes).containsExactly(mode, oldSibling)
 
         session.handle(SessionAction.SourceSelectedMode(mode))
         session.handle(SessionAction.EnteredPlay)
-        assertThat(session.snapshot().connectionOfferModes).containsExactly(mode, oldSibling)
+        assertThat(session.snapshot().connectionOffer?.modes).containsExactly(mode, oldSibling)
         assertThat(session.snapshot().selectedMode).isEqualTo(mode)
         assertThat(session.snapshot().currentResolutionText).isEqualTo("2160×1440@60")
     }
@@ -1728,7 +1727,7 @@ class MiraxSessionTest {
     }
 
     @Test
-    fun sourceSelectedMode_alwaysAcceptsNegotiatedMode_andLatchesOffer() {
+    fun sourceSelectedMode_alwaysAcceptsNegotiatedMode_withoutFrozenOffer() {
         val session = sessionWithBroadcast()
         session.handle(SessionAction.CommitPreferredModeText("2176×1812@60"))
         val advertised = session.snapshot().nextAdvertisementModes
@@ -1740,7 +1739,7 @@ class MiraxSessionTest {
         // still accept so UIBC/picture axes stay valid.
         session.handle(SessionAction.SourceSelectedMode(VideoMode(2560, 1440, 60)))
         assertThat(session.snapshot().selectedMode).isEqualTo(VideoMode(2560, 1440, 60))
-        assertThat(session.snapshot().connectionOfferModes).contains(VideoMode(2560, 1440, 60))
+        assertThat(session.snapshot().connectionOffer).isNull()
 
         session.handle(SessionAction.SourceSelectedMode(VideoMode(2176, 1812, 60)))
         assertThat(session.snapshot().selectedMode).isEqualTo(VideoMode(2176, 1812, 60))
@@ -2285,8 +2284,8 @@ class MiraxSessionTest {
         val snap = session.snapshot()
         assertThat(snap.phase).isEqualTo(ScreenPhase.CONNECTING)
         // Touch on → wm inject prefers 30 Hz (keeps panel axes).
-        assertThat(snap.connectionPreferredMode).isEqualTo(VideoMode(720, 1280, 30))
-        assertThat(snap.connectionOfferModes).contains(VideoMode(720, 1280, 30))
+        assertThat(snap.connectionOffer?.preferredMode).isEqualTo(VideoMode(720, 1280, 30))
+        assertThat(snap.connectionOffer?.modes).contains(VideoMode(720, 1280, 30))
         assertThat(snap.preferredMode).isNull()
         assertThat(snap.customModes).isEmpty()
         assertThat(snap.nextAdvertisementModes).doesNotContain(VideoMode(720, 1280, 30))
@@ -2302,14 +2301,14 @@ class MiraxSessionTest {
         assertThat(session.snapshot().preferredMode).isEqualTo(provisioned)
 
         session.handle(SessionAction.FreezeConnectionOffer(reading))
-        assertThat(session.snapshot().connectionPreferredMode).isEqualTo(interactive)
-        assertThat(session.snapshot().connectionOfferModes).containsAtLeast(provisioned, interactive)
+        assertThat(session.snapshot().connectionOffer?.preferredMode).isEqualTo(interactive)
+        assertThat(session.snapshot().connectionOffer?.modes).containsAtLeast(provisioned, interactive)
 
         session.handle(SessionAction.ConnectionEnded)
         session.handle(SessionAction.CommitPreferredModeText("720×1280@60"))
         session.handle(SessionAction.FreezeConnectionOffer(reading))
-        assertThat(session.snapshot().connectionPreferredMode).isEqualTo(provisioned)
-        assertThat(session.snapshot().connectionOfferModes).containsAtLeast(provisioned, interactive)
+        assertThat(session.snapshot().connectionOffer?.preferredMode).isEqualTo(provisioned)
+        assertThat(session.snapshot().connectionOffer?.modes).containsAtLeast(provisioned, interactive)
     }
 
     @Test
@@ -2331,9 +2330,9 @@ class MiraxSessionTest {
         )
 
         val snap = session.snapshot()
-        assertThat(snap.connectionPreferredMode).isEqualTo(fold)
-        assertThat(snap.connectionOfferModes).doesNotContain(VideoMode(720, 1280, 60))
-        assertThat(snap.connectionOfferModes).contains(fold)
+        assertThat(snap.connectionOffer?.preferredMode).isEqualTo(fold)
+        assertThat(snap.connectionOffer?.modes).doesNotContain(VideoMode(720, 1280, 60))
+        assertThat(snap.connectionOffer?.modes).contains(fold)
         assertThat(snap.customModes).containsExactly(fold).inOrder()
     }
 
