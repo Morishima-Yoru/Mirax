@@ -13,6 +13,10 @@ import android.view.Surface
 import android.widget.Toast
 import androidx.lifecycle.Lifecycle
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import me.trinitrix.mirax.broadcast.BroadcastAutoStop
 import me.trinitrix.mirax.wfd.WfdDisplaySize
 import me.trinitrix.mirax.broadcast.EndConnectionConfirm
@@ -27,6 +31,7 @@ import me.trinitrix.mirax.session.PrePlayAttemptIdGenerator
 import me.trinitrix.mirax.session.PrePlayFailureEpisodeOwner
 import me.trinitrix.mirax.session.PrePlayNonFailureReason
 import me.trinitrix.mirax.session.PrePlayPreemptReason
+import me.trinitrix.mirax.session.PrivilegeReport
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SessionEffect
@@ -68,6 +73,7 @@ object SessionHost {
     }
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val projectionLaunchGeneration = AtomicInteger(0)
     private val wmCalibration by lazy {
         val platform = SessionPlatformBinding.platform
@@ -179,19 +185,36 @@ object SessionHost {
     }
 
     /**
-     * Quick Settings tile click. Refreshes privilege first.
+     * Quick Settings tile click. Probes privilege on a worker thread first.
      *
      * Gray tile: probe only — turn advertising on when an owner appears;
      * otherwise request Shizuku authorization when offerable, else show the
      * shared Shizuku-not-open toast. Non-gray: [SessionAction.TileTap]
-     * toggles advertising.
+     * toggles advertising. [onResult] runs on the main thread with the
+     * committed snapshot.
      */
-    fun onTileClick(context: Context): SessionSnapshot {
+    fun onTileClick(context: Context, onResult: (SessionSnapshot) -> Unit = {}) {
+        val appContext = context.applicationContext ?: context
         val session = MiraxApp.instance.session
         val wasGray = session.snapshot().tileState == TileState.GRAY
         val wasAdvertising = session.snapshot().advertisingEnabled
-        session.report(SessionPlatformBinding.platform.probePrivilege(context))
-        session.report(SessionPlatformBinding.platform.reportWifi(context))
+        val platform = SessionPlatformBinding.platform
+        ioScope.launch {
+            val report = platform.probePrivilegeFresh(appContext)
+            mainHandler.post { onResult(completeTileClick(context, report, wasGray, wasAdvertising)) }
+        }
+    }
+
+    private fun completeTileClick(
+        context: Context,
+        report: PrivilegeReport,
+        wasGray: Boolean,
+        wasAdvertising: Boolean,
+    ): SessionSnapshot {
+        val session = MiraxApp.instance.session
+        val platform = SessionPlatformBinding.platform
+        session.report(report)
+        session.report(platform.reportWifi(context))
         if (wasGray) {
             // Probe success turns broadcast on (not a toggle), so a switch that
             // was already on while frozen is not flipped off.
@@ -207,7 +230,7 @@ object SessionHost {
         // MainActivity means the application context cannot show a dialog.
         val snapshot = commit(
             context,
-            tileWifiPrompt = { SessionPlatformBinding.platform.promptWifi(context) },
+            tileWifiPrompt = { platform.promptWifi(context) },
         )
         // An explicit user stop via the tile supersedes any FAILED episode.
         if (!wasGray && wasAdvertising && !snapshot.advertisingEnabled) {
@@ -627,16 +650,23 @@ object SessionHost {
      */
     fun refreshPrivilegeAndSurfaces(context: Context): SessionSnapshot {
         val appContext = context.applicationContext
-        // Root probe / su helper start off the main thread; re-commit if state moves.
-        SessionPlatformBinding.platform.refreshRoot(appContext) {
-            val session = MiraxApp.instance.session
-            session.report(SessionPlatformBinding.platform.probePrivilege(appContext))
-            commit(appContext)
-        }
+        val platform = SessionPlatformBinding.platform
         val session = MiraxApp.instance.session
-        session.report(SessionPlatformBinding.platform.probePrivilege(appContext))
-        session.report(SessionPlatformBinding.platform.reportOverlay(appContext))
-        session.report(SessionPlatformBinding.platform.reportWifi(appContext))
+        // Root probe / su helper start and helper UID probe run off the main thread;
+        // re-commit and redraw if their state changes.
+        platform.refreshRoot(appContext) {
+            session.report(platform.probePrivilege(appContext))
+            commit(appContext)
+            MainActivity.refreshIfShowing()
+        }
+        platform.refreshHelper {
+            session.report(platform.probePrivilege(appContext))
+            commit(appContext)
+            MainActivity.refreshIfShowing()
+        }
+        session.report(platform.probePrivilege(appContext))
+        session.report(platform.reportOverlay(appContext))
+        session.report(platform.reportWifi(appContext))
         return commit(appContext)
     }
 

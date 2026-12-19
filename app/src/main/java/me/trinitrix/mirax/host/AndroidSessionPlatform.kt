@@ -37,6 +37,10 @@ internal class AndroidSessionPlatform : SessionPlatform {
 
     override fun probePrivilege(context: Context): PrivilegeReport = PrivilegeProbe.probe(context)
 
+    override fun probePrivilegeFresh(context: Context): PrivilegeReport = PrivilegeProbe.probeFresh(context)
+
+    override fun refreshHelper(onChanged: () -> Unit) = PrivilegeProbe.refreshHelperAsync(onChanged)
+
     override fun refreshRoot(context: Context, onChanged: () -> Unit) {
         //Trial must never start or replace the shared helper socket.
         if (!helperPathsAllowed()) return

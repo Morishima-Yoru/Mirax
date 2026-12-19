@@ -1,6 +1,7 @@
 package me.trinitrix.mirax.debug
 
 import android.content.Intent
+import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -35,6 +36,7 @@ class DebugCommandDeviceTest {
         assertThat(before.advertisingEnabled).isFalse()
 
         instrumentation.runOnMainSync { receiver.onReceive(app, commandIntent("status")) }
+        waitForFreshProbeCommands()
 
         val after = app.session.snapshot()
         assertThat(after.advertisingEnabled).isFalse()
@@ -80,6 +82,15 @@ class DebugCommandDeviceTest {
             }
             instrumentation.waitForIdleSync()
         }
+    }
+
+    private fun waitForFreshProbeCommands() {
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        while (DebugCommandReceiver.inFlight.get() > 0 && SystemClock.elapsedRealtime() < deadline) {
+            Thread.sleep(10)
+        }
+        instrumentation.waitForIdleSync()
+        assertThat(DebugCommandReceiver.inFlight.get()).isEqualTo(0)
     }
 
     private fun query(action: String): List<String> =

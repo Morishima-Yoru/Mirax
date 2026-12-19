@@ -28,7 +28,7 @@ Mirax prefers authorized **Shizuku**, then a **root-started helper** (UID 0), th
 
 1. Install and start [Shizuku](https://shizuku.rikka.app/) on the device; enable it via wireless debugging or root as documented there.
 2. Download the latest APK from [GitHub Releases](https://github.com/Morishima-Yoru/Mirax/releases/latest) and sideload it.
-3. Open Mirax. Opening the app does not request Shizuku access. If the receiver is unavailable, tap the broadcast control. In the **Broadcast unavailable** dialog, choose **Open Shizuku authorization** if offered, then allow access for Mirax.
+3. Open Mirax. A release build asks for Shizuku access once after app initialization when Shizuku is running, Mirax is not yet authorized, and no other privilege owner resolves. If access was already denied or the receiver is unavailable, tap the broadcast control. In the **Broadcast unavailable** dialog, choose **Open Shizuku authorization** if offered, then allow access for Mirax.
 4. Turn on broadcast in Mirax or use its Quick Settings tile. If no privilege path is available, the tile can request access to a running Shizuku service. If prompted, allow Mirax and turn on broadcast again. Check that Mirax is waiting for a connection.
 5. On Windows, press **Win+K** and select the name shown in Mirax. Choose **Extend** for a second desktop. If Windows mirrors your PC, press **Win+P** and select **Extend**.
 6. For finger or stylus input, allow input from the device in Windows Cast. In Mirax, open the projection control panel, go to settings and turn on **Touch input**. Either switch can block input while the picture keeps playing. Stylus support depends on the device.
@@ -43,15 +43,25 @@ Mirax prefers authorized **Shizuku**, then a **root-started helper** (UID 0), th
 | **Rooted** | Magisk / KernelSU / `su`. Mirax starts the helper entry as UID 0 so the sink beacon runs with full WFD permission. |
 | **Manual ADB helper** | No Shizuku or root. On compatible devices, sideload the APK and start its embedded helper from a connected PC over ADB. |
 
-Mirax tries the root Unix socket first and falls back to authenticated Binder rendezvous for the shell helper. On `HA1CSQTM` (Android 14, SELinux enforcing), SELinux blocked the `@mirax-helper` Unix socket in `aa4a143` even though the helper started, so the shell helper there always uses Binder. Prefer authorized Shizuku on this setup. The separate [#136 candidate](https://github.com/Morishima-Yoru/Mirax/issues/136) (`3b0500c`) verified commands and replies over authenticated Binder with the helper from the installed APK.
+Mirax tries the root Unix socket first and falls back to authenticated Binder rendezvous for the shell helper. On `HA1CSQTM` (Android 14, SELinux enforcing), SELinux blocked the `@mirax-helper` Unix socket in `aa4a143` even though the helper started, so the shell helper there always uses the TCP wake on `127.0.0.1:24638` plus Binder. The separate [#136 candidate](https://github.com/Morishima-Yoru/Mirax/issues/136) (`3b0500c`) verified commands and replies over authenticated Binder with the helper from the installed APK.
 
-Prerequisites: Mirax APK installed, USB debugging on, and one authorized device listed by `adb devices`. No local build or `adb push` needed. Run from PowerShell 7.3+ on the PC:
+Prerequisites: Mirax APK installed, USB debugging on, and one authorized device listed by `adb devices`. No local build or `adb push` needed. Run from PowerShell 7.3+ on the repo root:
 
 ```powershell
-adb shell 'CLASSPATH=$(pm path me.trinitrix.mirax | cut -d: -f2 | tr -d "\r") app_process /system/bin me.trinitrix.mirax.helper.Helper'
+pwsh -File tools/adb-helper/mirax-adb-helper.ps1 -Action start -Serial <serial>
+pwsh -File tools/adb-helper/mirax-adb-helper.ps1 -Action verify -Serial <serial>
+pwsh -File tools/adb-helper/mirax-adb-helper.ps1 -Action logs -Serial <serial>
+pwsh -File tools/adb-helper/mirax-adb-helper.ps1 -Action stop -Serial <serial>
+pwsh -File tools/adb-helper/mirax-adb-helper.ps1 -Action restart -Serial <serial>
 ```
 
-Leave the ADB command running while Mirax uses the helper. Stop it before replacing the APK, then start it again from the newly installed version. A running process alone does not prove Mirax can reach it.
+`start` runs the helper from the installed APK classpath as shell UID 2000 in a background host adb process (host stdout/stderr logs and `helper.pid` under `.scratch/adb-helper/<serial>/`), waits for readiness, then verifies the helper PID is shell UID 2000, `127.0.0.1:24638` is listening, and the app reports `owner=HELPER` through the debug `status` adb command. It prints the helper, privilege and debug logcat tags (`MiraxHelper`, `MiraxHelperAuth`, `MiraxHelperClient`, `MiraxHelperRendezvous`, `MiraxPrivilege`, `MiraxDebugCmd`). `verify` repeats those checks; `stop` kills the shell helper, removes the pid file and confirms the wake port closed; `restart` does both.
+
+Stop the helper (`stop`) before replacing the APK, install the new APK, then `start` again so the helper runs from the newly installed APK classpath. A running process alone does not prove Mirax can reach it; use `verify`.
+
+Notes:
+- The script targets the shell UID 2000 helper used by debug builds, and the app owner check relies on the debug `status` command ([ADR 0012](docs/adr/0012-shizuku-request-policy.md)). An authorized Shizuku service outranks the helper; a rooted device's `RootHelper` replaces the shell helper with UID 0 (the script refuses to stop a non-shell helper). In those environments expect `owner=SHIZUKU` or a UID 0 helper instead.
+- When the device hotspot is active the app skips privilege probing and the helper path stays off.
 
 ## Debug build: adb verification commands
 
