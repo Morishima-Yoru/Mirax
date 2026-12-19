@@ -108,15 +108,9 @@ public static class MiraxCastWindows {
 public static class MiraxPatternCover {
     public static bool Covers(IntPtr h, int x, int y, int w, int height) => x == -1280 && y == -20 && w == 1280 && height == 720;
 }
-namespace Windows.Forms {
-    public sealed class Screen {
-        public static Screen FromHandle(IntPtr h) => new Screen();
-        public bool Primary => false;
-        public string DeviceName => @"\\.\DISPLAY4";
-    }
-}
 '@
     function Add-Type($AssemblyName) { if ($AssemblyName -cne 'System.Windows.Forms') { throw 'Unexpected assembly' } }
+    function Get-MiraxPatternScreen([IntPtr]$Handle) { [pscustomobject]@{ DeviceName = '\\.\DISPLAY4'; Primary = $false } }
     $body = $leg.Extent.Text
     $begin = $body.IndexOf("    `$script:phase = 'pattern'", [StringComparison]::Ordinal)
     $end = $body.IndexOf('    if ($AudioProbe) {', $begin, [StringComparison]::Ordinal)

@@ -45,7 +45,11 @@ if ($ObserveOverlay -and ($CustomMode -or $InspectInput -or $AudioProbe -or $Obs
 . "$PSScriptRoot/Measure-Link.ps1"
 . "$PSScriptRoot/Measure-Picture.ps1"
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
-$dest = (New-Item -ItemType Directory -Path $RunDir).FullName
+$dest = if (Test-Path -LiteralPath $RunDir -PathType Container) {
+    (Resolve-Path -LiteralPath $RunDir).Path
+} else {
+    (New-Item -ItemType Directory -Path $RunDir).FullName
+}
 $manifest = "$dest/artifacts.sha256"
 Copy-Item -LiteralPath $ArtifactManifest -Destination $manifest -ErrorAction Stop
 $identity = @{Root=$root;Serial=$Serial;SinkName=$SinkName;ExpectedTree=$ExpectedTree;ArtifactManifest=$manifest}

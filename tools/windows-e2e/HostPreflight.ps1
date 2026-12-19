@@ -69,11 +69,152 @@ public static class MiraxHostWindows {
 '@
 }
 
+function Get-MiraxSelectorLabelBaseline {
+    return [pscustomobject]@{
+        HostLocale = 'zh-TW'
+        PhoneLocalePrefix = 'en-'
+        WindowClasses = [string[]]@('ControlCenterWindow', 'Windows.UI.Input.InputSite.WindowClass', 'ApplicationFrameWindow')
+        WindowTitles = [string[]]@('WindowsPattern')
+        AutomationIds = [string[]]@(
+            'SystemSettings_Display_ConnectWireless_Button', 'PageWindow', 'ListViewDevices',
+            'TextConnectedDeviceName', 'ListViewDisplaySwitch', 'UIBCEnabledCheckBox'
+        )
+        WindowsLabels = [ordered]@{
+            CastPage = '投射'
+            ConnectedPrefix = '已連線到 '
+            Extend = '延伸'
+            Clone = '同步顯示'
+            Disconnect = '中斷連線'
+        }
+        PhoneLabels = [ordered]@{
+            START = 'Broadcast off. Activate to start broadcast.'
+            STOP = 'Broadcast on. Activate to stop broadcast.'
+            END = 'End connection'
+            ASK = 'End this Miracast connection?'
+            HANDLE = 'Open projection controls'
+            SETTINGS = 'Other settings'
+            DEBUG = 'Show debug info'
+            CLOSE = 'Close control panel'
+            WAITING = 'Preparing gesture protection…'
+            MATTER_WAITING = 'Matter status: Waiting for Connection'
+            INVITE = 'Windows · Press Win + K'
+        }
+    }
+}
+
+function Test-MiraxSelectorLabelBaseline {
+    param(
+        [Parameter(Mandatory)] [string]$Root,
+        [AllowNull()] $Baseline = $null
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Root) -or -not (Test-Path -LiteralPath $Root -PathType Container)) {
+        throw "Selector/label baseline root is not a directory: $Root"
+    }
+
+    function Read-BaselineField($Object, [string]$Name) {
+        if ($null -eq $Object) { return $null }
+        if ($Object -is [Collections.IDictionary]) {
+            if ($Object.Contains($Name)) { return $Object[$Name] }
+            return $null
+        }
+        $property = $Object.PSObject.Properties[$Name]
+        if ($null -ne $property) { return $property.Value }
+        return $null
+    }
+
+    function Get-BaselineEntries($Map) {
+        if ($null -eq $Map) { return }
+        if ($Map -is [Collections.IDictionary]) {
+            foreach ($key in $Map.Keys) {
+                [pscustomobject]@{ Key = [string]$key; Value = [string]$Map[$key] }
+            }
+            return
+        }
+        foreach ($property in $Map.PSObject.Properties) {
+            [pscustomobject]@{ Key = [string]$property.Name; Value = [string]$property.Value }
+        }
+    }
+
+    if ($null -eq $Baseline) { $Baseline = Get-MiraxSelectorLabelBaseline }
+    $rootFull = [IO.Path]::GetFullPath($Root)
+    $windowsCast = 'tools/windows-e2e/WindowsCast.ps1'
+    $connectedCast = 'tools/windows-e2e/ConnectedCast.ps1'
+    $retained = 'tools/windows-e2e/Retained.ps1'
+    $sinkUi = 'tools/windows-e2e/sink_ui.py'
+    $texts = @{}
+    foreach ($relative in @($windowsCast, $connectedCast, $retained, $sinkUi)) {
+        $path = [IO.Path]::Combine($rootFull, $relative.Replace('/', [IO.Path]::DirectorySeparatorChar))
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Missing baseline source: $relative"
+        }
+        $texts[$relative] = [IO.File]::ReadAllText($path)
+    }
+
+    $errors = [Collections.Generic.List[string]]::new()
+    function Add-BaselineDrift([string]$Relative, [string]$Value) {
+        $errors.Add("Selector/label baseline drift: $Relative lacks $Value.")
+    }
+
+    $windowClasses = @(Read-BaselineField $Baseline 'WindowClasses')
+    $windowTitles = @(Read-BaselineField $Baseline 'WindowTitles')
+    $automationIds = @(Read-BaselineField $Baseline 'AutomationIds')
+    $windowsLabels = Read-BaselineField $Baseline 'WindowsLabels'
+    $phoneLabels = Read-BaselineField $Baseline 'PhoneLabels'
+
+    # WindowsCast.ps1 owns all window classes and the Settings/connect/picker automation IDs.
+    foreach ($value in $windowClasses) {
+        if ($value -isnot [string] -or $value.Length -eq 0) { continue }
+        if (-not $texts[$windowsCast].Contains($value)) { Add-BaselineDrift $windowsCast $value }
+    }
+    foreach ($index in 0, 1, 2) {
+        if ($index -ge $automationIds.Count) { continue }
+        $value = [string]$automationIds[$index]
+        if (-not $texts[$windowsCast].Contains($value)) { Add-BaselineDrift $windowsCast $value }
+    }
+
+    # ConnectedCast.ps1 owns the two ShellHost window classes, connected IDs and zh-TW labels.
+    foreach ($index in 0, 1) {
+        if ($index -ge $windowClasses.Count) { continue }
+        $value = [string]$windowClasses[$index]
+        if (-not $texts[$connectedCast].Contains($value)) { Add-BaselineDrift $connectedCast $value }
+    }
+    foreach ($index in 1, 2, 3, 4, 5) {
+        if ($index -ge $automationIds.Count) { continue }
+        $value = [string]$automationIds[$index]
+        if (-not $texts[$connectedCast].Contains($value)) { Add-BaselineDrift $connectedCast $value }
+    }
+    foreach ($entry in @(Get-BaselineEntries $windowsLabels)) {
+        if (-not $texts[$connectedCast].Contains($entry.Value)) { Add-BaselineDrift $connectedCast $entry.Value }
+    }
+
+    # Retained.ps1 owns the pattern window title used for FindWindow.
+    foreach ($value in $windowTitles) {
+        if ($value -isnot [string] -or $value.Length -eq 0) { continue }
+        if (-not $texts[$retained].Contains($value)) { Add-BaselineDrift $retained $value }
+    }
+
+    # Phone UI labels must stay exact Final[str] constants in sink_ui.py.
+    foreach ($entry in @(Get-BaselineEntries $phoneLabels)) {
+        $pattern = '(?m)^{0}: Final\[str\] = ''{1}''$' -f ([regex]::Escape($entry.Key)), ([regex]::Escape($entry.Value))
+        if (-not [regex]::IsMatch($texts[$sinkUi], $pattern)) {
+            Add-BaselineDrift $sinkUi "$($entry.Key): Final[str] = '$($entry.Value)'"
+        }
+    }
+
+    return [pscustomobject]@{
+        Ok = ($errors.Count -eq 0)
+        Errors = [string[]]$errors.ToArray()
+        Baseline = $Baseline
+    }
+}
+
 function Test-MiraxHostPreflightState {
     param(
         [AllowNull()] $State,
         [AllowNull()] [string]$ExpectedHost,
-        [string]$ExpectedLocale = 'zh-TW'
+        [string]$ExpectedLocale = 'zh-TW',
+        [string]$Root = $null
     )
 
     function Read-HostField([string]$Name) {
@@ -156,6 +297,13 @@ function Test-MiraxHostPreflightState {
         $errors.Add("ForegroundWindow must be a nonzero Int64 handle (actual '$foreground').")
     }
 
+    if (-not [string]::IsNullOrWhiteSpace($Root)) {
+        $baseline = Test-MiraxSelectorLabelBaseline -Root $Root
+        foreach ($baselineError in $baseline.Errors) {
+            $errors.Add($baselineError)
+        }
+    }
+
     return [pscustomobject]@{
         Ok = ($errors.Count -eq 0)
         Errors = [string[]]$errors.ToArray()
@@ -199,10 +347,14 @@ function Assert-MiraxHostPreflight {
         [AllowNull()] $State,
         [AllowNull()] [string]$ExpectedHost,
         [Parameter(Mandatory)] [string]$ArtifactDir,
-        [string]$ExpectedLocale = 'zh-TW'
+        [string]$ExpectedLocale = 'zh-TW',
+        [string]$Root = $null
     )
 
-    $result = Test-MiraxHostPreflightState -State $State -ExpectedHost $ExpectedHost -ExpectedLocale $ExpectedLocale
+    $result = Test-MiraxHostPreflightState -State $State -ExpectedHost $ExpectedHost -ExpectedLocale $ExpectedLocale -Root $Root
+    if (-not [string]::IsNullOrWhiteSpace($Root)) {
+        $result | Add-Member -NotePropertyName baseline -NotePropertyValue (Get-MiraxSelectorLabelBaseline)
+    }
     $fullDir = [IO.Path]::GetFullPath($ArtifactDir)
     $null = [IO.Directory]::CreateDirectory($fullDir)
     $artifact = [ordered]@{

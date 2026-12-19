@@ -117,4 +117,136 @@ try {
     $temp.Delete($true)
 }
 
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$baseline = Get-MiraxSelectorLabelBaseline
+Assert-True ($baseline -is [pscustomobject]) 'Baseline must be a pscustomobject.'
+Assert-True ($baseline.HostLocale -ceq 'zh-TW' -and $baseline.PhoneLocalePrefix -ceq 'en-') 'Baseline must record the host locale and phone locale prefix.'
+Assert-True (($baseline.WindowClasses -join ',') -ceq 'ControlCenterWindow,Windows.UI.Input.InputSite.WindowClass,ApplicationFrameWindow') 'Baseline window classes must be ordered.'
+Assert-True (($baseline.WindowTitles -join ',') -ceq 'WindowsPattern') 'Baseline window titles must be ordered.'
+Assert-True (($baseline.AutomationIds -join ',') -ceq 'SystemSettings_Display_ConnectWireless_Button,PageWindow,ListViewDevices,TextConnectedDeviceName,ListViewDisplaySwitch,UIBCEnabledCheckBox') 'Baseline automation IDs must be ordered.'
+Assert-True ($baseline.WindowsLabels -is [Collections.Specialized.OrderedDictionary] -and
+    (@($baseline.WindowsLabels.Keys) -join ',') -ceq 'CastPage,ConnectedPrefix,Extend,Clone,Disconnect' -and
+    $baseline.WindowsLabels.CastPage -ceq '投射' -and $baseline.WindowsLabels.ConnectedPrefix -ceq '已連線到 ' -and
+    $baseline.WindowsLabels.Extend -ceq '延伸' -and $baseline.WindowsLabels.Clone -ceq '同步顯示' -and
+    $baseline.WindowsLabels.Disconnect -ceq '中斷連線') 'Baseline Windows labels must be the ordered zh-TW labels.'
+Assert-True ($baseline.PhoneLabels -is [Collections.Specialized.OrderedDictionary] -and
+    (@($baseline.PhoneLabels.Keys) -join ',') -ceq 'START,STOP,END,ASK,HANDLE,SETTINGS,DEBUG,CLOSE,WAITING,MATTER_WAITING,INVITE' -and
+    $baseline.PhoneLabels.START -ceq 'Broadcast off. Activate to start broadcast.' -and
+    $baseline.PhoneLabels.STOP -ceq 'Broadcast on. Activate to stop broadcast.' -and
+    $baseline.PhoneLabels.END -ceq 'End connection' -and
+    $baseline.PhoneLabels.ASK -ceq 'End this Miracast connection?' -and
+    $baseline.PhoneLabels.HANDLE -ceq 'Open projection controls' -and
+    $baseline.PhoneLabels.SETTINGS -ceq 'Other settings' -and
+    $baseline.PhoneLabels.DEBUG -ceq 'Show debug info' -and
+    $baseline.PhoneLabels.CLOSE -ceq 'Close control panel' -and
+    $baseline.PhoneLabels.WAITING -ceq 'Preparing gesture protection…' -and
+    $baseline.PhoneLabels.MATTER_WAITING -ceq 'Matter status: Waiting for Connection' -and
+    $baseline.PhoneLabels.INVITE -ceq 'Windows · Press Win + K') 'Baseline phone labels must match sink_ui.py exactly.'
+
+$baselineResult = Test-MiraxSelectorLabelBaseline -Root $repoRoot
+Assert-True ($baselineResult -is [pscustomobject] -and $baselineResult.Ok -is [bool] -and $baselineResult.Ok) 'Actual repository baseline must pass.'
+Assert-True ($baselineResult.Errors -is [string[]] -and $baselineResult.Errors.Count -eq 0) 'Actual repository baseline must have no errors.'
+Assert-True ($baselineResult.Baseline.HostLocale -ceq 'zh-TW') 'Baseline check must return the effective baseline.'
+$withRoot = Test-MiraxHostPreflightState -State $good -ExpectedHost 'MIRAX-HOST' -Root $repoRoot
+Assert-True ($withRoot.Ok -is [bool] -and $withRoot.Ok -and $withRoot.Errors.Count -eq 0) 'Good host state with repository baseline root must pass.'
+
+$baselineTemp = [IO.Directory]::CreateTempSubdirectory('mirax-host-baseline-')
+try {
+    $sourceNames = 'WindowsCast.ps1', 'ConnectedCast.ps1', 'Retained.ps1', 'sink_ui.py'
+    function New-BaselineFixture([string]$Name) {
+        $root = Join-Path $baselineTemp.FullName $Name
+        $dir = Join-Path $root 'tools/windows-e2e'
+        $null = [IO.Directory]::CreateDirectory($dir)
+        foreach ($sourceName in $sourceNames) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $sourceName) -Destination (Join-Path $dir $sourceName)
+        }
+        return $root
+    }
+
+    $driftCases = @(
+        @{
+            Name = 'id-drift'; File = 'WindowsCast.ps1'
+            Old = "'SystemSettings_Display_ConnectWireless_Button'"; New = "'ChangedConnectId'"
+            Error = 'Selector/label baseline drift: tools/windows-e2e/WindowsCast.ps1 lacks SystemSettings_Display_ConnectWireless_Button.'
+        },
+        @{
+            Name = 'label-drift'; File = 'ConnectedCast.ps1'
+            Old = '延伸'; New = '擴展'
+            Error = 'Selector/label baseline drift: tools/windows-e2e/ConnectedCast.ps1 lacks 延伸.'
+        },
+        @{
+            Name = 'phone-drift'; File = 'sink_ui.py'
+            Old = "END: Final[str] = 'End connection'"; New = "END: Final[str] = 'End connection drift'"
+            Error = "Selector/label baseline drift: tools/windows-e2e/sink_ui.py lacks END: Final[str] = 'End connection'."
+        }
+    )
+    foreach ($driftCase in $driftCases) {
+        $fixtureRoot = New-BaselineFixture $driftCase.Name
+        $fixtureFile = Join-Path (Join-Path $fixtureRoot 'tools/windows-e2e') $driftCase.File
+        $original = [IO.File]::ReadAllText($fixtureFile)
+        Assert-True ($original.Contains($driftCase.Old)) "Fixture must contain the original token: $($driftCase.Name)."
+        [IO.File]::WriteAllText($fixtureFile, $original.Replace($driftCase.Old, $driftCase.New), [Text.UTF8Encoding]::new($false))
+        $drift = Test-MiraxSelectorLabelBaseline -Root $fixtureRoot
+        Assert-True ($drift.Ok -is [bool] -and -not $drift.Ok) "Drift must fail the baseline: $($driftCase.Name)."
+        Assert-True ($drift.Errors -is [string[]] -and $drift.Errors.Count -eq 1) "Drift must report one stable error: $($driftCase.Name)."
+        Assert-True ($drift.Errors[0] -ceq $driftCase.Error) "Unexpected drift error for $($driftCase.Name): $($drift.Errors[0])"
+        $driftState = Test-MiraxHostPreflightState -State $good -ExpectedHost 'MIRAX-HOST' -Root $fixtureRoot
+        Assert-True (-not $driftState.Ok -and $driftState.Errors.Count -eq 1 -and
+            $driftState.Errors[0] -ceq $driftCase.Error) "Preflight state must append baseline drift unchanged: $($driftCase.Name)."
+    }
+
+    $missingRoot = New-BaselineFixture 'missing-source'
+    Remove-Item -LiteralPath (Join-Path $missingRoot 'tools/windows-e2e/Retained.ps1')
+    $missingCaught = $null
+    try {
+        $null = Test-MiraxSelectorLabelBaseline -Root $missingRoot
+    } catch {
+        $missingCaught = $_
+    }
+    Assert-True ($null -ne $missingCaught -and
+        $missingCaught.Exception.Message -ceq 'Missing baseline source: tools/windows-e2e/Retained.ps1') 'Missing baseline source must throw with its relative path.'
+
+    $absentCaught = $null
+    try {
+        $null = Test-MiraxSelectorLabelBaseline -Root (Join-Path $baselineTemp.FullName 'absent')
+    } catch {
+        $absentCaught = $_
+    }
+    Assert-True ($null -ne $absentCaught) 'Missing baseline root must throw.'
+
+    $assertRoot = New-BaselineFixture 'assert-drift'
+    $assertSource = Join-Path $assertRoot 'tools/windows-e2e/WindowsCast.ps1'
+    $assertText = [IO.File]::ReadAllText($assertSource)
+    [IO.File]::WriteAllText($assertSource, $assertText.Replace("'SystemSettings_Display_ConnectWireless_Button'", "'ChangedConnectId'"), [Text.UTF8Encoding]::new($false))
+    $driftArtifactDir = Join-Path $baselineTemp.FullName 'assert-drift-artifacts'
+    $driftCaught = $null
+    try {
+        $null = Assert-MiraxHostPreflight -State $good -ExpectedHost 'MIRAX-HOST' -ArtifactDir $driftArtifactDir -Root $assertRoot
+    } catch {
+        $driftCaught = $_
+    }
+    $expectedDrift = 'Selector/label baseline drift: tools/windows-e2e/WindowsCast.ps1 lacks SystemSettings_Display_ConnectWireless_Button.'
+    Assert-True ($null -ne $driftCaught) 'Baseline drift must fail preflight assertion.'
+    Assert-True ($driftCaught.Exception.Message -ceq "Host preflight failed: $expectedDrift") 'Failed baseline must use the stable preflight failure message.'
+    $driftArtifactPath = Join-Path $driftArtifactDir 'preflight.json'
+    Assert-True (Test-Path -LiteralPath $driftArtifactPath -PathType Leaf) 'Failed baseline assertion must still write preflight.json.'
+    $driftSaved = Get-Content -LiteralPath $driftArtifactPath -Raw | ConvertFrom-Json -DateKind String
+    Assert-True ((@($driftSaved.PSObject.Properties.Name) -join ',') -ceq 'utc,state,result') 'Failed baseline artifact top-level properties must stay utc, state and result.'
+    Assert-True ($driftSaved.result.Ok -is [bool] -and -not $driftSaved.result.Ok) 'Failed baseline artifact must record a failed result.'
+    Assert-True (@($driftSaved.result.Errors).Count -eq 1 -and $driftSaved.result.Errors[0] -ceq $expectedDrift) 'Failed baseline artifact must capture the drift error.'
+    Assert-True ($driftSaved.result.baseline.HostLocale -ceq 'zh-TW' -and
+        $driftSaved.result.baseline.PhoneLocalePrefix -ceq 'en-') 'Failed baseline artifact must include the baseline object when Root is supplied.'
+
+    $rootArtifactDir = Join-Path $baselineTemp.FullName 'root-artifacts'
+    $rootAsserted = Assert-MiraxHostPreflight -State $good -ExpectedHost 'MIRAX-HOST' -ArtifactDir $rootArtifactDir -Root $repoRoot
+    Assert-True ($rootAsserted.Ok -is [bool] -and $rootAsserted.Ok -and $rootAsserted.Errors.Count -eq 0 -and
+        $rootAsserted.baseline -is [pscustomobject] -and $rootAsserted.baseline.HostLocale -ceq 'zh-TW') 'Assert with a clean Root must return the result with baseline.'
+    $rootSaved = Get-Content -LiteralPath (Join-Path $rootArtifactDir 'preflight.json') -Raw | ConvertFrom-Json -DateKind String
+    Assert-True ((@($rootSaved.PSObject.Properties.Name) -join ',') -ceq 'utc,state,result') 'Root artifact top-level properties must stay utc, state and result.'
+    Assert-True ($rootSaved.result.Ok -is [bool] -and $rootSaved.result.Ok -and
+        $rootSaved.result.baseline.HostLocale -ceq 'zh-TW') 'Root artifact must record the clean result and baseline.'
+} finally {
+    $baselineTemp.Delete($true)
+}
+
 "Host preflight: $script:checks checks passed"

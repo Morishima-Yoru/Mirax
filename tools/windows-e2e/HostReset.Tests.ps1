@@ -93,27 +93,39 @@ try {
             param($target)
             if ($target -isnot [int]) { throw "Unexpected process target: $target" }
             $calls.Add("stop:$target")
+            $invokeState.Settings = @($invokeState.Settings | Where-Object { $_.Id -ne $target })
         } -CloseWindow {
             param($target)
             if ($target -isnot [long]) { throw "Unexpected handle target: $target" }
             $calls.Add("close:$target")
+            $invokeState.ControlCenter = [long[]]@($invokeState.ControlCenter | Where-Object { $_ -ne $target })
+            $invokeState.Pattern = [long[]]@($invokeState.Pattern | Where-Object { $_ -ne $target })
         } -RestoreTopology {
             param($target)
             $calls.Add("restore:$target")
+            $invokeState.TopologyActive = $false
         }
     Assert-True (($calls -join ',') -ceq 'stop:41,stop:42,close:513,close:514,close:769') 'Callbacks must follow the ordered reset plan.'
     Assert-True ($summary.Host -ceq 'mirax-host' -and $summary.SessionId -eq 1) 'Summary must identify the reset host and session.'
     Assert-True ((@($summary.Actions | ForEach-Object { $_.Kind }) -join ',') -ceq $expectedKinds) 'Summary must list executed actions in plan order.'
     Assert-True ((@($summary.Actions | ForEach-Object { [string]$_.Target }) -join ',') -ceq $expectedTargets) 'Summary must list executed action targets.'
+    Assert-True ($null -ne $summary.FinalState -and
+        @($summary.FinalState.Settings | Where-Object { $_.SessionId -eq 1 }).Count -eq 0 -and
+        @($summary.FinalState.ControlCenter).Count -eq 0 -and @($summary.FinalState.Pattern).Count -eq 0 -and
+        -not $summary.FinalState.TopologyActive) 'Summary FinalState must expose the verified post-reset state.'
+    Assert-True ($summary.Residual -is [object[]] -and $summary.Residual.Count -eq 0) 'Clean summary must have an empty Residual list.'
     Assert-True (Test-Path -LiteralPath $ledger -PathType Leaf) 'Invoke must create the ledger directory and JSONL file.'
     $rows = @(Read-JsonlRows $ledger)
-    Assert-True ($rows.Count -eq 5) 'Ledger must contain one row per action.'
-    Assert-True ((($rows | ForEach-Object { $_.action }) -join ',') -ceq $expectedKinds) 'Ledger actions must follow plan order.'
-    Assert-True (((@($rows | ForEach-Object { [string]$_.target })) -join ',') -ceq $expectedTargets) 'Ledger targets must match actions.'
-    foreach ($row in $rows) {
+    Assert-True ($rows.Count -eq 6) 'Ledger must contain one row per action plus the final state row.'
+    Assert-True ((($rows[0..4] | ForEach-Object { $_.action }) -join ',') -ceq $expectedKinds) 'Ledger actions must follow plan order.'
+    Assert-True (((@($rows[0..4] | ForEach-Object { [string]$_.target })) -join ',') -ceq $expectedTargets) 'Ledger targets must match actions.'
+    foreach ($row in $rows[0..4]) {
         Assert-LedgerRowShape $row
         Assert-True ($row.outcome -ceq 'Succeeded' -and $row.detail -ceq '') 'Successful ledger rows must record Succeeded with empty detail.'
     }
+    Assert-LedgerRowShape $rows[5]
+    Assert-True ($rows[5].action -ceq 'FinalState' -and $null -eq $rows[5].target -and
+        $rows[5].outcome -ceq 'Clean' -and $rows[5].detail -ceq '') 'Final ledger row must record a clean FinalState.'
 
     $refusalCases = @(
         @{ Name = 'wrong host'; Pattern = '^Host '; Change = { param($state) $state.Host = 'OTHER-HOST' } },
@@ -162,18 +174,78 @@ try {
         $null -eq $topologyPlan[5].Target) 'Active topology must append one RestoreTopology action.'
     $topologyCalls = [Collections.Generic.List[string]]::new()
     $topologyLedger = Join-Path $temp.FullName 'topology/restored.jsonl'
-    $null = Invoke-MiraxHostReset -SourceHost 'MIRAX-HOST' -LedgerPath $topologyLedger -SessionId 1 -GetState { $topologyState } `
-        -StopProcess { param($target) $topologyCalls.Add("stop:$target") } `
-        -CloseWindow { param($target) $topologyCalls.Add("close:$target") } `
+    $topologySummary = Invoke-MiraxHostReset -SourceHost 'MIRAX-HOST' -LedgerPath $topologyLedger -SessionId 1 -GetState { $topologyState } `
+        -StopProcess {
+            param($target)
+            $topologyCalls.Add("stop:$target")
+            $topologyState.Settings = @($topologyState.Settings | Where-Object { $_.Id -ne $target })
+        } `
+        -CloseWindow {
+            param($target)
+            $topologyCalls.Add("close:$target")
+            $topologyState.ControlCenter = [long[]]@($topologyState.ControlCenter | Where-Object { $_ -ne $target })
+            $topologyState.Pattern = [long[]]@($topologyState.Pattern | Where-Object { $_ -ne $target })
+        } `
         -RestoreTopology {
             param($target)
             if ($null -ne $target) { throw "Unexpected topology target: $target" }
             $topologyCalls.Add('restore:')
+            $topologyState.TopologyActive = $false
         }
     Assert-True (($topologyCalls -join ',') -ceq 'stop:41,stop:42,close:513,close:514,close:769,restore:') 'Topology restore must run last.'
+    Assert-True ($topologySummary.Residual.Count -eq 0 -and $null -ne $topologySummary.FinalState -and
+        -not $topologySummary.FinalState.TopologyActive) 'Topology restore summary must verify a clean final state.'
     $topologyRows = @(Read-JsonlRows $topologyLedger)
-    Assert-True ($topologyRows.Count -eq 6 -and $topologyRows[5].action -ceq 'RestoreTopology' -and
-        $topologyRows[5].outcome -ceq 'Succeeded' -and $null -eq $topologyRows[5].target) 'Topology ledger must record the final restore.'
+    Assert-True ($topologyRows.Count -eq 7 -and $topologyRows[5].action -ceq 'RestoreTopology' -and
+        $topologyRows[5].outcome -ceq 'Succeeded' -and $null -eq $topologyRows[5].target) 'Topology ledger must record the restore.'
+    Assert-LedgerRowShape $topologyRows[6]
+    Assert-True ($topologyRows[6].action -ceq 'FinalState' -and $null -eq $topologyRows[6].target -and
+        $topologyRows[6].outcome -ceq 'Clean' -and $topologyRows[6].detail -ceq '') 'Topology ledger must end with a clean FinalState row.'
+
+    $residualState = New-ResetPlanState
+    $residualCalls = [Collections.Generic.List[string]]::new()
+    $residualLedger = Join-Path $temp.FullName 'residual/left.jsonl'
+    $residualCaught = $null
+    try {
+        $null = Invoke-MiraxHostReset -SourceHost 'MIRAX-HOST' -LedgerPath $residualLedger -SessionId 1 -GetState { $residualState } `
+            -StopProcess { param($target) $residualCalls.Add("stop:$target") } `
+            -CloseWindow { param($target) $residualCalls.Add("close:$target") } `
+            -RestoreTopology { param($target) $residualCalls.Add("restore:$target") }
+    } catch {
+        $residualCaught = $_
+    }
+    $residualDetail = 'StopSystemSettings:41,StopSystemSettings:42,CloseControlCenterWindow:513,CloseControlCenterWindow:514,ClosePatternWindow:769'
+    Assert-True ($null -ne $residualCaught) 'Residual state must fail reset verification.'
+    Assert-True ($residualCaught.Exception.Message -ceq "Host reset left residual state: $residualDetail") 'Residual failure must use the stable message.'
+    Assert-True (($residualCalls -join ',') -ceq 'stop:41,stop:42,close:513,close:514,close:769') 'Residual callbacks must still have run.'
+    $residualRows = @(Read-JsonlRows $residualLedger)
+    Assert-True ($residualRows.Count -eq 6) 'Residual ledger must contain action rows plus one FinalState row.'
+    Assert-LedgerRowShape $residualRows[5]
+    Assert-True ($residualRows[5].action -ceq 'FinalState' -and $null -eq $residualRows[5].target -and
+        $residualRows[5].outcome -ceq 'Residual' -and $residualRows[5].detail -ceq $residualDetail) 'Residual ledger must record the remaining plan.'
+
+    $unverifiedState = New-ResetPlanState
+    $unverifiedReads = @{ Count = 0 }
+    $unverifiedLedger = Join-Path $temp.FullName 'residual/unverified.jsonl'
+    $unverifiedCaught = $null
+    try {
+        $null = Invoke-MiraxHostReset -SourceHost 'MIRAX-HOST' -LedgerPath $unverifiedLedger -SessionId 1 -GetState {
+            $unverifiedReads.Count++
+            if ($unverifiedReads.Count -gt 1) { throw 'Final state read failed.' }
+            $unverifiedState
+        } -StopProcess { param($target) $null = $target } `
+            -CloseWindow { param($target) $null = $target } `
+            -RestoreTopology { param($target) $null = $target }
+    } catch {
+        $unverifiedCaught = $_
+    }
+    Assert-True ($null -ne $unverifiedCaught -and
+        $unverifiedCaught.Exception.Message -ceq 'Host reset verification failed: Final state read failed.') 'Unreadable final state must fail verification with the stable prefix.'
+    $unverifiedRows = @(Read-JsonlRows $unverifiedLedger)
+    Assert-True ($unverifiedRows.Count -eq 6) 'Unverified ledger must contain action rows plus one FinalState row.'
+    Assert-LedgerRowShape $unverifiedRows[5]
+    Assert-True ($unverifiedRows[5].action -ceq 'FinalState' -and $null -eq $unverifiedRows[5].target -and
+        $unverifiedRows[5].outcome -ceq 'Unverified' -and $unverifiedRows[5].detail -ceq 'Final state read failed.') 'Unverified ledger must record the verification error.'
 
     $blockedState = New-ResetPlanState
     $blockedState.TopologyActive = $true

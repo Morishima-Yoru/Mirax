@@ -601,6 +601,9 @@ public static class MiraxCastShortcut {
 '@
 }
 
+# Test seam: the WinForms type resolves at call time, so offline fixtures can stub this lookup.
+function Get-MiraxPatternScreen([IntPtr]$Handle) { [Windows.Forms.Screen]::FromHandle($Handle) }
+
 function Open-ConnectedPane($Booking, [Alias('Check')][scriptblock]$BeforeOpen, [switch]$RequireNew) {
     Initialize-CastShortcut
     $session = (Get-Process -Id $PID).SessionId
@@ -616,14 +619,17 @@ function Open-ConnectedPane($Booking, [Alias('Check')][scriptblock]$BeforeOpen, 
         [MiraxCastWindows]::VisibleWindows([IntPtr]::Zero,'ControlCenterWindow').Length -gt 0) { throw 'No idle unlocked console' }
     Assert-MiraxCastBookingCurrent $Booking
     [MiraxCastShortcut]::Open()
-    $limit = [DateTimeOffset]::UtcNow.AddSeconds(8)
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $stable = 0
     do {
         $pane = [MiraxCastWindows]::VisibleWindows([IntPtr]::Zero,'ControlCenterWindow')
         if ($pane.Length -eq 1 -and $pane[0] -eq [MiraxCastWindows]::GetForegroundWindow()) {
-            Start-Sleep -Milliseconds 650
-            return
+            $stable++
+            if ($stable -ge 3) { return }
+        } else {
+            $stable = 0
         }
-        Start-Sleep -Milliseconds 100
-    } while ([DateTimeOffset]::UtcNow -lt $limit)
+        Start-Sleep -Milliseconds 50
+    } while ($watch.Elapsed.TotalSeconds -lt 8)
     throw 'Cast pane did not become foreground'
 }

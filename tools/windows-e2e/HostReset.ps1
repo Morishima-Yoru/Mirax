@@ -69,15 +69,26 @@ public static class MiraxHostWindows {
 '@
 }
 
-# Topology readback is not implemented in this chunk, so the optional probe defaults to false.
+# Read-only active topology readback through Show-WindowsPattern -Inspect.
+function New-MiraxHostResetTopologyProbe {
+    return {
+        $output = @(pwsh -NoProfile -NonInteractive -File "$PSScriptRoot/Show-WindowsPattern.ps1" -Inspect)
+        if ($LASTEXITCODE -notin 0,2) { throw 'Topology probe failed.' }
+        $verdicts = @($output | Where-Object { $_ -is [string] -and $_ -match '^VERDICT ' })
+        if ($verdicts.Count -eq 0) { throw 'Topology probe failed.' }
+        # Miracast output technology is 15; any active path with it means topology takeover is needed.
+        return [bool](@($output | Where-Object { $_ -is [string] -and $_ -match '(?:^| )tech=15(?: |$)' }).Count -ge 1)
+    }
+}
+
 function Get-MiraxHostResetState {
     param(
         [int]$SessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId,
-        [scriptblock]$TopologyProbe = { $false }
+        [scriptblock]$TopologyProbe = $null
     )
 
     Initialize-MiraxHostWindows
-    if ($null -eq $TopologyProbe) { $TopologyProbe = { $false } }
+    if ($null -eq $TopologyProbe) { $TopologyProbe = New-MiraxHostResetTopologyProbe }
     $activeValue = [long][MiraxHostWindows]::WTSGetActiveConsoleSessionId()
     $activeSessionId = if ($activeValue -le [int]::MaxValue) { [int]$activeValue } else { $activeValue }
     $logonUiCount = @(Get-Process -Name LogonUI -ErrorAction SilentlyContinue |
@@ -243,12 +254,14 @@ function Invoke-MiraxHostReset {
             Add-Content -LiteralPath $ledgerFull -Encoding utf8
     }
 
-    if ($null -eq $TopologyProbe) { $TopologyProbe = { $false } }
-    if ($null -eq $GetState) {
-        $state = Get-MiraxHostResetState -SessionId $SessionId -TopologyProbe $TopologyProbe
-    } else {
-        $state = & $GetState
+    if ($null -eq $TopologyProbe) { $TopologyProbe = New-MiraxHostResetTopologyProbe }
+    function Read-HostResetState {
+        if ($null -eq $GetState) {
+            return Get-MiraxHostResetState -SessionId $SessionId -TopologyProbe $TopologyProbe
+        }
+        return & $GetState
     }
+    $state = Read-HostResetState
 
     try {
         $actions = @(Get-MiraxHostResetPlan -State $state -SourceHost $SourceHost -SessionId $SessionId)
@@ -320,9 +333,27 @@ function Invoke-MiraxHostReset {
         Add-ResetLedgerEntry $kind $target 'Succeeded' ''
     }
 
+    try {
+        $finalState = Read-HostResetState
+        $residual = @(Get-MiraxHostResetPlan -State $finalState -SourceHost $SourceHost -SessionId $SessionId)
+    } catch {
+        $message = $_.Exception.Message
+        Add-ResetLedgerEntry 'FinalState' $null 'Unverified' $message
+        throw "Host reset verification failed: $message"
+    }
+    if ($residual.Count -eq 0) {
+        Add-ResetLedgerEntry 'FinalState' $null 'Clean' ''
+    } else {
+        $residualDetail = @($residual | ForEach-Object { "$($_.Kind):$($_.Target)" }) -join ','
+        Add-ResetLedgerEntry 'FinalState' $null 'Residual' $residualDetail
+        throw "Host reset left residual state: $residualDetail"
+    }
+
     return [pscustomobject]@{
         Host = $SourceHost
         SessionId = $SessionId
         Actions = [object[]]$actions
+        FinalState = $finalState
+        Residual = [object[]]$residual
     }
 }
