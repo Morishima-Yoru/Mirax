@@ -76,7 +76,8 @@ try {
 
         $helperScript = "$root/tools/adb-helper/mirax-adb-helper.ps1"
         $helperAttempted = $true
-        & pwsh -NoProfile -NonInteractive -File $helperScript -Action start -Serial $Serial -LogDir "$dest/adb-helper" > "$dest/adb-helper-start.log" 2>&1
+        # cmd.exe waits only for the helper script; the detached adb shell process keeps the helper alive.
+        & cmd.exe /d /c "pwsh -NoProfile -NonInteractive -File `"$helperScript`" -Action start -Serial $Serial -LogDir `"$dest/adb-helper`" > `"$dest/adb-helper-start.log`" 2>&1"
         $helperStartExit = $LASTEXITCODE
         if ($helperStartExit -ne 0) { throw "ADB helper start failed (exit $helperStartExit)" }
         $helperStarted = $true
@@ -114,7 +115,7 @@ try {
         if ($installAttempted) {
             if ($helperAttempted) {
                 try {
-                    & pwsh -NoProfile -NonInteractive -File $helperScript -Action stop -Serial $Serial -LogDir "$dest/adb-helper" > "$dest/adb-helper-stop.log" 2>&1
+                    & cmd.exe /d /c "pwsh -NoProfile -NonInteractive -File `"$helperScript`" -Action stop -Serial $Serial -LogDir `"$dest/adb-helper`" > `"$dest/adb-helper-stop.log`" 2>&1"
                     $helperStopExit = $LASTEXITCODE
                     if ($helperStopExit -ne 0) {
                         Add-HostCleanupFailure "ADB helper stop failed (exit $helperStopExit)"
