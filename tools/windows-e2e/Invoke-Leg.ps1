@@ -56,6 +56,20 @@ function Ui($Step, $Capture = $Step) {
     uv run --offline --no-project --python 3.14 --with uiautomator2==3.10.2 python "$PSScriptRoot/sink_ui.py" $Serial $AppPid $SinkName $Step | Tee-Object -FilePath "$dir/$Capture.jsonl"
     if ($LASTEXITCODE) { throw "Sink action not confirmed: $Step" }
 }
+function Get-MiraxLogBuffer {
+    $line = @(adb -s $Serial logcat -b main -g)
+    if ($LASTEXITCODE -or $line.Count -ne 1 -or $line[0] -cnotmatch '^main: ring buffer is (\d+) (KiB|MiB) \(') {
+        throw 'Log buffer: unreadable main size'
+    }
+    $kib = [int]$Matches[1]
+    if ($Matches[2] -ceq 'MiB') { $kib *= 1024 }
+    if ($kib -le 0) { throw 'Log buffer: invalid main size' }
+    return $kib
+}
+function Set-MiraxLogBuffer([int]$Kib) {
+    adb -s $Serial logcat -b main -G "${Kib}K" | Out-Null
+    if ($LASTEXITCODE -or (Get-MiraxLogBuffer) -ne $Kib) { throw 'Log buffer: resize not confirmed' }
+}
 function Topology($Step, $Budget = $null) {
     if ($Budget) {
         $lines = Invoke-MiraxInputObservation $Budget Topology
@@ -151,7 +165,15 @@ $turn = @{
     }
 }
 $since = Sink 'date +%s'
+$logBufferOriginal = $null
+$logBufferChanged = $false
 try {
+    # The 256 KiB default main ring buffer evicts early leg events under verbose H.264 logs.
+    $logBufferOriginal = Get-MiraxLogBuffer
+    if ($logBufferOriginal -lt 8192) {
+        $logBufferChanged = $true
+        Set-MiraxLogBuffer 8192
+    }
     $idle = DeviceState
     if (!$idle.Contains('groupFormed: false') -or !$idle.Contains('mGroup null') -or !$idle.Contains('curState=InactiveState')) { throw 'No idle advertising sink' }
     $turn.Original = & $turn.Read
@@ -289,7 +311,7 @@ try {
             $screenBinding = Get-MiraxInputScreen $top $expectedScreen
             $portLines = Invoke-MiraxInputRead $guard adb @('-s',$Serial,'logcat','-d','-T',"$since.000",'-s','MiraxSink:I')
             $ports = @(foreach ($line in $portLines) {
-                if ($line -cmatch "\s$AppPid\s+\d+\s+I MiraxSink:\s+UIBC port (\d+) type 2$") { [int]$Matches[1] }
+                if ($line -cmatch "\s$AppPid\s+\d+\s+I MiraxSink:\s+UIBC endpoint port=(\d+) hidType=2(?:\s|$)") { [int]$Matches[1] }
             })
             if ($ports.Count -ne 1) { throw 'Input: no unique HIDC port' }
             $guard.Port = $ports[0]
@@ -604,6 +626,16 @@ try {
         }
         if ($logExit -or $traceExit) { throw 'Incomplete diagnostic capture' }
     } finally {
+        $restoreFailure = $null
+        if ($logBufferChanged) {
+            try {
+                Set-MiraxLogBuffer $logBufferOriginal
+                "log_buffer=original:${logBufferOriginal}K active:8192K restored"
+            } catch {
+                "utc=$(Utc) error=$($_.Exception.Message)" > "$dir/log-buffer-error.log"
+                $restoreFailure = $_.Exception
+            }
+        }
         if ($turn.Original) {
             $rotationBudget.Restoring = $true
             try {
@@ -611,9 +643,10 @@ try {
                 "rotation_restored=$(Utc) mode=$($turn.Original.Mode) angle=$($turn.Original.Angle)"
             } catch {
                 "utc=$(Utc) error=$($_.Exception.Message)" > "$dir/rotation-error.log"
-                if (!$legFailed) { throw }
-                Write-Warning 'Rotation restoration not confirmed; preserving the original leg failure'
+                if ($null -eq $restoreFailure) { $restoreFailure = $_.Exception }
             }
         }
+        if ($restoreFailure -and !$legFailed) { throw $restoreFailure }
+        if ($restoreFailure) { Write-Warning 'Cleanup restore not confirmed; preserving the original leg failure' }
     }
 }
