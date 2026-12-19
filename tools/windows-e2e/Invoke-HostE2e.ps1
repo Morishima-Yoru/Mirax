@@ -81,6 +81,8 @@ try {
         $helperStartExit = $LASTEXITCODE
         if ($helperStartExit -ne 0) { throw "ADB helper start failed (exit $helperStartExit)" }
         $helperStarted = $true
+        # First privileged probe can surface an out-of-scope root prompt; wait until Mirax is foreground again.
+        $null = Wait-MiraxReceiverForeground -Serial $Serial -TimeoutSeconds 20
 
         $advertiseAttempted = $true
         & uv run --offline --no-project --python 3.14 --with uiautomator2==3.10.2 python "$root/tools/windows-e2e/sink_ui.py" $Serial $receiver.Pid $SinkName start > "$dest/advertise-start.log" 2>&1

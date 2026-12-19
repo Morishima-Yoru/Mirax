@@ -317,6 +317,36 @@ function Assert-MiraxReceiverPid {
     return $true
 }
 
+function Wait-MiraxReceiverForeground {
+    param(
+        [Parameter(Mandatory)][string]$Serial,
+        [scriptblock]$Adb = $null,
+        [int]$TimeoutSeconds = 20,
+        [scriptblock]$Sleep = $null
+    )
+    if ($null -eq $Sleep) { $Sleep = { Start-Sleep -Milliseconds 100 } }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $focus = Invoke-MiraxAdb -Serial $Serial -Arguments @('shell', 'dumpsys window displays | grep mCurrentFocus=Window') -Adb $Adb
+        $matched = 0
+        if ($focus.ExitCode -eq 0) {
+            foreach ($line in @($focus.Output)) {
+                if ($null -eq $line) { continue }
+                foreach ($part in ([string]$line -split '\r?\n')) {
+                    if ($part.Trim() -cmatch 'mCurrentFocus=Window\{[^\r\n]+ u0 me\.trinitrix\.mirax/(?:me\.trinitrix\.mirax)?(?:\.ui\.home)?\.MainActivity\}') {
+                        $matched++
+                    }
+                }
+            }
+        }
+        if ($matched -eq 1) { return $true }
+        if ($watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+            throw "Receiver did not show MainActivity within $TimeoutSeconds seconds."
+        }
+        & $Sleep
+    }
+}
+
 function Start-MiraxReceiver {
     param(
         [Parameter(Mandatory)][string]$Serial,
@@ -346,27 +376,7 @@ function Start-MiraxReceiver {
         }
         & $Sleep
     }
-    $watch.Restart()
-    while ($true) {
-        $focus = Invoke-MiraxAdb -Serial $Serial -Arguments @('shell', 'dumpsys window displays | grep mCurrentFocus=Window') -Adb $Adb
-        $matched = 0
-        if ($focus.ExitCode -eq 0) {
-            foreach ($line in @($focus.Output)) {
-                if ($null -eq $line) { continue }
-                foreach ($part in ([string]$line -split '\r?\n')) {
-                    if ($part.Trim() -cmatch 'mCurrentFocus=Window\{[^\r\n]+ u0 me\.trinitrix\.mirax/(?:me\.trinitrix\.mirax)?(?:\.ui\.home)?\.MainActivity\}') {
-                        $matched++
-                    }
-                }
-            }
-        }
-        if ($matched -eq 1) { break }
-        if ($watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-            throw "Receiver did not show MainActivity within $TimeoutSeconds seconds."
-        }
-        & $Sleep
-    }
-    $watch.Stop()
+    $null = Wait-MiraxReceiverForeground -Serial $Serial -Adb $Adb -TimeoutSeconds $TimeoutSeconds -Sleep $Sleep
     $null = Assert-MiraxReceiverPid -Serial $Serial -ExpectedPid $pidValue -Adb $Adb
     return [pscustomobject][ordered]@{
         Pid = [int]$pidValue
