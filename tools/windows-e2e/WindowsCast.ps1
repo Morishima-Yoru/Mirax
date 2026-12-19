@@ -493,13 +493,18 @@ function Invoke-MiraxCastTarget {
                 }
                 if ($null -ne $frame -and [MiraxCastWindows]::GetForegroundWindow() -eq $handle) { $frame }
             }
-            $button = Wait-MiraxCastState 10 'Display Settings did not expose Connect under Multiple displays.' {
+            $connect = Wait-MiraxCastState 10 'Display Settings did not expose Connect under Multiple displays.' {
                 $frame = Get-MiraxOwnedSettingsFrame
                 Assert-MiraxCastReadAllowed
                 if ([MiraxCastWindows]::GetForegroundWindow() -ne $frame.Handle) { throw 'Display Settings lost foreground.' }
-                Get-MiraxUniqueControl $frame.Content $connectButtonId
+                $control = Get-MiraxUniqueControl $frame.Content $connectButtonId
+                if ($null -eq $control) { return }
+                if ((Get-MiraxCurrentProperty $control ([AutomationElement]::ProcessIdProperty)) -ne $ownedSettings.SettingsId -or
+                    (Get-MiraxCurrentProperty $control ([AutomationElement]::ControlTypeProperty)) -ne [ControlType]::Button -or
+                    -not (Get-MiraxCurrentProperty $control ([AutomationElement]::IsEnabledProperty)) -or
+                    (Get-MiraxCurrentProperty $control ([AutomationElement]::IsOffscreenProperty))) { return }
+                Get-MiraxInvokePattern $control $ownedSettings.SettingsId ([ControlType]::Button) $connectButtonId
             }
-            $connect = Get-MiraxInvokePattern $button $ownedSettings.SettingsId ([ControlType]::Button) $connectButtonId
             Assert-MiraxCastReadAllowed
             $visibleControlCenters = [MiraxCastWindows]::VisibleWindows([IntPtr]::Zero, $controlCenterClass)
             Assert-MiraxCastReadAllowed
@@ -547,9 +552,20 @@ function Invoke-MiraxCastTarget {
         $rows = @(Get-MiraxCastRows $fresh)
         $result = Invoke-UniqueCastTarget -Reservation $booking -ActualSerial $booking.Serial -TargetName $booking.SinkName -ExpectedRuntimeKey $expectedRuntimeKey -Rows $rows -InvokeRow {
             param($row)
-            $current = Get-MiraxOwnedCastPicker
-            $invoke = Get-MiraxInvokePattern $row.Element $current.OwnerId ([ControlType]::ListItem) $booking.SinkName
+            $invoke = Wait-MiraxCastState 10 'The reserved Cast row did not become enabled and visible.' {
+                $current = Get-MiraxOwnedCastPicker
+                if ((Get-MiraxCurrentProperty $row.Element ([AutomationElement]::ProcessIdProperty)) -ne $current.OwnerId -or
+                    (Get-MiraxCurrentProperty $row.Element ([AutomationElement]::ControlTypeProperty)) -ne [ControlType]::ListItem -or
+                    -not [string]::Equals((Get-MiraxCurrentProperty $row.Element ([AutomationElement]::NameProperty)),
+                        $booking.SinkName, [StringComparison]::Ordinal)) {
+                    throw 'The selected control is not the expected enabled, visible control.'
+                }
+                if (-not (Get-MiraxCurrentProperty $row.Element ([AutomationElement]::IsEnabledProperty)) -or
+                    (Get-MiraxCurrentProperty $row.Element ([AutomationElement]::IsOffscreenProperty))) { return }
+                Get-MiraxInvokePattern $row.Element $current.OwnerId ([ControlType]::ListItem) $booking.SinkName
+            }
             Assert-MiraxCastReadAllowed
+            $current = Get-MiraxOwnedCastPicker
             if ([MiraxCastWindows]::GetForegroundWindow() -ne $current.Handle) { throw 'The Cast picker lost foreground.' }
             Assert-MiraxCastBookingCurrent $booking
             $invoke.Invoke()
