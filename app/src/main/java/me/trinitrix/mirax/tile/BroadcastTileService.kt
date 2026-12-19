@@ -29,8 +29,7 @@ class BroadcastTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val snapshot = SessionHost.onTileClick(this)
-        render(snapshot.tileState)
+        SessionHost.onTileClick(this) { snapshot -> render(snapshot.tileState) }
     }
 
     private fun render(tileState: TileState) {

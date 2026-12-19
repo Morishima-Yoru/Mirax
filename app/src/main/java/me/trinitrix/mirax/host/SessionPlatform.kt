@@ -34,11 +34,25 @@ internal interface SessionPlatform {
     fun promptWifi(context: Context)
 
     /**
-     * Read the available privilege paths.
+     * Read the available privilege paths without blocking on the helper exchange.
      * @param context Context used for privilege checks.
-     * @return Current privilege report.
+     * @return Current privilege report with cached helper state.
      */
     fun probePrivilege(context: Context): PrivilegeReport
+
+    /**
+     * Read all privilege paths with a fresh helper UID exchange.
+     * Blocking; call only from a worker thread.
+     * @param context Context used for privilege checks.
+     * @return Current privilege report with freshly observed helper state.
+     */
+    fun probePrivilegeFresh(context: Context): PrivilegeReport
+
+    /**
+     * Refresh the cached helper state on a worker thread.
+     * @param onChanged Callback on the main thread after a changed probe.
+     */
+    fun refreshHelper(onChanged: () -> Unit)
 
     /**
      * Refresh the root helper asynchronously.
