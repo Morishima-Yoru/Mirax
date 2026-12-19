@@ -6,6 +6,8 @@
 
 > **後續修訂（2026-12-19）**：偏好 schema、持久化與 commit 已由 [ADR 0013](0013-single-settings-module.md) 的單一 settings module 接管；`DisplayPreferences` 欄位袋與重複 `save*` 路徑已刪除。本 ADR 維持部分實現／歷史狀態。
 
+> **介面修訂（2026-12-19）**：`SinkConnectionController` 的 per-PLAY runtime 已由 [ADR 0014](0014-playback-run-module.md) 的 `PlaybackRun` deep module 與平台 adapters 接管；controller 外殼保留 group patrol、offer freeze、dial 與 history routing。ADR 0004 仍維持部分實現／歷史狀態。
+
 ## 背景
 
 `MiraxSession` 是一個超過 1,000 行的 "God Module"，處理了過多無關的職責：從 Wi-Fi Direct 的生命週期、畫面縮放 (Picture Scale) 的 UI 偏好、一直到 RTSP 交握過程的診斷日誌字串連接。

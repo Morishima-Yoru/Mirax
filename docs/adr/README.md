@@ -15,3 +15,4 @@
 | [0011](0011-settings-native-material-style.md) | Keep Mirax's native Material style when reorganizing settings | Accepted |
 | [0012](0012-shizuku-request-policy.md) | Shizuku request policy, debug adb commands, and the adb-shell Helper debug path | Accepted |
 | [0013](0013-single-settings-module.md) | Single settings module owns schema, persistence and commit | Accepted |
+| [0014](0014-playback-run-module.md) | Per-PLAY playback-run deep module behind platform adapters | Accepted |
