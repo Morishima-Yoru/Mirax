@@ -5,7 +5,7 @@ import android.os.Looper
 import me.trinitrix.mirax.ui.home.MainActivity
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
-import me.trinitrix.mirax.session.DisplayPreferences
+import me.trinitrix.mirax.session.SessionSettingsSchema
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionSnapshot
 
@@ -49,7 +49,7 @@ internal class BroadcastAutoStopTimer(
             armedToken++
             return
         }
-        val minutes = DisplayPreferences.clampAutoStopMinutes(snapshot.broadcastAutoStopMinutes)
+        val minutes = SessionSettingsSchema.clampAutoStopMinutes(snapshot.broadcastAutoStopMinutes)
         if (minutes == 0) {
             cancel()
             armedMinutes = null

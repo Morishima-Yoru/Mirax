@@ -4,6 +4,8 @@
 
 > **現況校正（2026-12-18）**：`MiraxSession` 仍是大型 facade，直接持有與路由多數 session 狀態；`SessionSnapshot` 與 `SessionAction` 仍是寬介面；`DisplayPreferences` 仍是欄位級 getter/setter，且同一設定仍有多份表示。`AdvertisingState`、`CapsAndProvisioning`、`ConnectionDiagnosticsRepository` 已存在，但未把 facade 縮到本 ADR 的目標。此 ADR 保留為歷史決定；後續拆分需另立決策／修訂，不得再以本 ADR 宣稱已完成。
 
+> **後續修訂（2026-12-19）**：偏好 schema、持久化與 commit 已由 [ADR 0013](0013-single-settings-module.md) 的單一 settings module 接管；`DisplayPreferences` 欄位袋與重複 `save*` 路徑已刪除。本 ADR 維持部分實現／歷史狀態。
+
 ## 背景
 
 `MiraxSession` 是一個超過 1,000 行的 "God Module"，處理了過多無關的職責：從 Wi-Fi Direct 的生命週期、畫面縮放 (Picture Scale) 的 UI 偏好、一直到 RTSP 交握過程的診斷日誌字串連接。

@@ -18,7 +18,7 @@ import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
-import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.TestSettingsProbe
 import me.trinitrix.mirax.session.ControlPanelEntry
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -34,9 +34,9 @@ class AdvancedEntrySelectionTest {
         val original = prefs.getString("control_panel_entry", null)
         try {
             prefs.edit().putString("control_panel_entry", "UNRECOGNIZED").commit()
-            assertThat(SessionPreferences.load(app).controlPanelEntry).isEqualTo(ControlPanelEntry.FLOATING_BUTTON)
+            assertThat(TestSettingsProbe.persisted(app).controlPanelEntry).isEqualTo(ControlPanelEntry.FLOATING_BUTTON)
             prefs.edit().remove("control_panel_entry").commit()
-            assertThat(SessionPreferences.load(app).controlPanelEntry).isEqualTo(ControlPanelEntry.FLOATING_BUTTON)
+            assertThat(TestSettingsProbe.persisted(app).controlPanelEntry).isEqualTo(ControlPanelEntry.FLOATING_BUTTON)
         } finally {
             prefs.edit().apply {
                 if (original == null) remove("control_panel_entry") else putString("control_panel_entry", original)
@@ -48,7 +48,7 @@ class AdvancedEntrySelectionTest {
     @Test
     fun controlEntrySelection_persistsBothOptions() {
         val app = ApplicationProvider.getApplicationContext<MiraxApp>()
-        val original = SessionPreferences.load(app).controlPanelEntry
+        val original = TestSettingsProbe.persisted(app).controlPanelEntry
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         try {
             scenario.onActivity { activity ->
@@ -84,7 +84,7 @@ class AdvancedEntrySelectionTest {
              */
             fun assertSelection(expected: ControlPanelEntry, label: String) {
                 assertThat(app.session.snapshot().controlPanelEntry).isEqualTo(expected)
-                assertThat(SessionPreferences.load(app).controlPanelEntry).isEqualTo(expected)
+                assertThat(TestSettingsProbe.persisted(app).controlPanelEntry).isEqualTo(expected)
                 scenario.onActivity { activity ->
                     val trigger = entryTrigger(activity)
                     assertThat(

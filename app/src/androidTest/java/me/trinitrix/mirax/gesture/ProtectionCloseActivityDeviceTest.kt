@@ -27,7 +27,7 @@ import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.SessionHost
-import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.TestSettingsProbe
 import me.trinitrix.mirax.gesture.internal.GestureActivationState
 import me.trinitrix.mirax.gesture.internal.GestureProtectionController
 import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Cleanup
@@ -409,13 +409,13 @@ class ProtectionCloseActivityDeviceTest {
             check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, true).commit()) {
                 "Failed to write the probe preference value"
             }
-            assertThat(SessionPreferences.load(context).preventGestureExit).isTrue()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isTrue()
             check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, false).commit()) {
                 "Failed to force the preference off before launch"
             }
             instrumentation.runOnMainSync { SessionHost.setPreventGestureExit(context, false) }
             assertThat(session.snapshot().preventGestureExit).isFalse()
-            assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isFalse()
 
             val rule = MockProjectionRule(MockProjection.Scenario(panelExpanded = false))
             rule.launch { owned ->
@@ -440,7 +440,7 @@ class ProtectionCloseActivityDeviceTest {
                 fixture = opened
                 body(opened)
                 assertThat(hasActiveEpoch(dormant)).isFalse()
-                assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
+                assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isFalse()
             }
         } catch (error: Throwable) {
             bodyError = error
@@ -483,7 +483,7 @@ class ProtectionCloseActivityDeviceTest {
                 check(editor.commit()) { "Failed to restore the preference key state" }
             }
             cleanup("restored state check") {
-                assertThat(SessionPreferences.load(context).preventGestureExit).isEqualTo(originalRequested)
+                assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isEqualTo(originalRequested)
                 assertThat(session.snapshot().preventGestureExit).isEqualTo(originalRequested)
                 assertThat(session.snapshot().showPicture).isFalse()
                 assertThat(session.snapshot().phase).isNotEqualTo(ScreenPhase.CONNECTED)

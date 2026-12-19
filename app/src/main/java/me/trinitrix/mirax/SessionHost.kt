@@ -26,6 +26,7 @@ import me.trinitrix.mirax.session.MiraxDisplayReport
 import me.trinitrix.mirax.session.MiraxSession
 import me.trinitrix.mirax.session.PictureRotationReport
 import me.trinitrix.mirax.session.PictureScale
+import me.trinitrix.mirax.session.SettingsIntent
 import me.trinitrix.mirax.session.PrePlayAttemptId
 import me.trinitrix.mirax.session.PrePlayAttemptIdGenerator
 import me.trinitrix.mirax.session.PrePlayFailureEpisodeOwner
@@ -305,8 +306,7 @@ object SessionHost {
             },
             publish = { snapshot ->
                 if (!snapshot.showPicture) projectionLaunchGeneration.incrementAndGet()
-                SessionPreferences.saveAdvertising(appContext, snapshot.advertisingEnabled)
-                SessionPreferences.saveResolutionSettings(appContext, session.exportSettings())
+                session.commitSettings(SessionPreferences(appContext))
                 platform.syncWifi(appContext, snapshot.advertisingEnabled)
                 BroadcastAutoStop.sync(snapshot)
                 platform.syncKeepAlive(appContext, snapshot)
@@ -473,7 +473,7 @@ object SessionHost {
             session.snapshot().canReadWmSize
         ) {
             session.handle(SessionAction.ApplyProvisioningWmSize(reading))
-            SessionPreferences.saveResolutionSettings(context.applicationContext, session.exportSettings())
+            session.commitSettings(SessionPreferences(context.applicationContext))
         }
         if (!isCurrent()) return null
         session.handle(SessionAction.FreezeConnectionOffer(reading))
@@ -524,7 +524,6 @@ object SessionHost {
     fun setFloatingBallEnabled(context: Context, enabled: Boolean): SessionSnapshot {
         val session = MiraxApp.instance.session
         session.handle(SessionAction.SetFloatingBallEnabled(enabled))
-        SessionPreferences.saveFloatingBallEnabled(context.applicationContext, enabled)
         return commit(context)
     }
 
@@ -534,7 +533,6 @@ object SessionHost {
     fun setPictureScale(context: Context, scale: PictureScale): SessionSnapshot {
         val session = MiraxApp.instance.session
         session.handle(SessionAction.SetPictureScale(scale))
-        SessionPreferences.savePictureScale(context.applicationContext, scale)
         val snapshot = commit(context)
         PictureActivity.relayoutIfShowing()
         return snapshot
@@ -546,7 +544,6 @@ object SessionHost {
     fun toggleOrientationLock(context: Context, enabled: Boolean): SessionSnapshot {
         val session = MiraxApp.instance.session
         session.handle(SessionAction.SetOrientationLock(enabled))
-        SessionPreferences.saveOrientationLockEnabled(context.applicationContext, enabled)
         return commit(context)
     }
 
@@ -560,10 +557,22 @@ object SessionHost {
     fun setPreventGestureExit(context: Context, enabled: Boolean): SessionSnapshot {
         val session = MiraxApp.instance.session
         session.handle(SessionAction.SetPreventGestureExit(enabled))
-        SessionPreferences.savePreventGestureExit(context.applicationContext, enabled)
         val snapshot = commit(context)
         PictureActivity.refreshIfShowing()
         return snapshot
+    }
+
+    /**
+     * Applies one settings intent and commits it through the single host path.
+     *
+     * @param context Activity or application context.
+     * @param intent Focused settings intent from UI or host.
+     * @return Reconciled snapshot after persistence and effects.
+     */
+    fun applySettings(context: Context, intent: SettingsIntent): SessionSnapshot {
+        val session = MiraxApp.instance.session
+        session.handle(intent)
+        return commit(context)
     }
 
     /**
@@ -631,7 +640,6 @@ object SessionHost {
     fun setControlPanelEnabled(context: Context, enabled: Boolean): SessionSnapshot {
         val session = MiraxApp.instance.session
         session.handle(SessionAction.SetControlPanelEnabled(enabled))
-        SessionPreferences.saveControlPanelEnabled(context.applicationContext, enabled)
         return commit(context)
     }
 
@@ -639,7 +647,6 @@ object SessionHost {
     fun setControlPanelEntry(context: Context, entry: ControlPanelEntry): SessionSnapshot {
         val session = MiraxApp.instance.session
         session.handle(SessionAction.SetControlPanelEntry(entry))
-        SessionPreferences.saveControlPanelEntry(context.applicationContext, entry)
         val snapshot = commit(context)
         PictureActivity.refreshIfShowing()
         return snapshot

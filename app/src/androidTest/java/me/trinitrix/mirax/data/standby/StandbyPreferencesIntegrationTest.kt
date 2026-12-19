@@ -25,6 +25,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import me.trinitrix.mirax.SessionPreferences
 import me.trinitrix.mirax.data.standby.theme.StandbyLanguage
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeMigration
@@ -93,7 +94,7 @@ class StandbyPreferencesIntegrationTest {
             assertThat(standby.data.first()[stringPreferencesKey("standby.theme.id")]).isEqualTo("matter")
 
             assertThat(legacy.edit().putString("language_preference", "FUTURE_LANGUAGE").commit()).isTrue()
-            val gateway = SessionStandbyLanguageGateway(legacy)
+            val gateway = SessionStandbyLanguageGateway(SessionPreferences(legacy))
             assertThat(gateway.currentChoice()).isNull()
             assertThat(legacy.getString("language_preference", null)).isEqualTo("FUTURE_LANGUAGE")
             gateway.selectLanguage(StandbyLanguage.TRADITIONAL_CHINESE)

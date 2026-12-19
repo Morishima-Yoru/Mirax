@@ -38,10 +38,11 @@ import me.trinitrix.mirax.ProjectionControlButton
 import me.trinitrix.mirax.ProjectionControlsLayer
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
-import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.TestSettingsProbe
 import me.trinitrix.mirax.session.ControlPanelEntry
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.SessionAction
+import me.trinitrix.mirax.session.SettingsIntent
 import me.trinitrix.mirax.wfd.DebugOverlayView
 import java.io.File
 import org.junit.Assert.assertThrows
@@ -756,7 +757,7 @@ class ProjectionPanelEntryTest {
             assertThat(button.isShown).isFalse()
             button.performClick()
             assertThat(app.session.snapshot().controlPanelExpanded).isFalse()
-            assertThat(SessionPreferences.load(activity).controlPanelEntry).isEqualTo(ControlPanelEntry.VOLUME_KEYS)
+            assertThat(TestSettingsProbe.persisted(activity).controlPanelEntry).isEqualTo(ControlPanelEntry.VOLUME_KEYS)
             assertThat(app.session.snapshot().floatingBallEnabled).isEqualTo(homeBallEnabled)
 
             sendKey(activity, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN)
@@ -767,7 +768,7 @@ class ProjectionPanelEntryTest {
             PictureActivity.refreshIfShowing()
             SessionHost.setControlPanelEntry(activity, ControlPanelEntry.FLOATING_BUTTON)
             assertThat(button.isShown).isTrue()
-            assertThat(SessionPreferences.load(activity).controlPanelEntry).isEqualTo(ControlPanelEntry.FLOATING_BUTTON)
+            assertThat(TestSettingsProbe.persisted(activity).controlPanelEntry).isEqualTo(ControlPanelEntry.FLOATING_BUTTON)
             assertThat(activity.onKeyLongPress(KeyEvent.KEYCODE_VOLUME_DOWN,
                 KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN))).isFalse()
             assertThat(app.session.snapshot().controlPanelExpanded).isFalse()
@@ -851,14 +852,12 @@ class ProjectionPanelEntryTest {
         val originalEntry = app.session.snapshot().controlPanelEntry
         val gesturePreference = LegacyPanelGesturePreference(app)
         try {
-            app.session.handle(SessionAction.SetControlPanelEntry(ControlPanelEntry.FLOATING_BUTTON))
-            SessionPreferences.saveControlPanelEntry(app, ControlPanelEntry.FLOATING_BUTTON)
+            TestSettingsProbe.applyAndCommit(app, SettingsIntent.SetControlPanelEntry(ControlPanelEntry.FLOATING_BUTTON))
             gesturePreference.pinOff()
             MockProjectionRule(MockProjection.Scenario(panelExpanded = false)).launch(block)
         } finally {
             try {
-                app.session.handle(SessionAction.SetControlPanelEntry(originalEntry))
-                SessionPreferences.saveControlPanelEntry(app, originalEntry)
+                TestSettingsProbe.applyAndCommit(app, SettingsIntent.SetControlPanelEntry(originalEntry))
             } finally {
                 gesturePreference.restore()
             }

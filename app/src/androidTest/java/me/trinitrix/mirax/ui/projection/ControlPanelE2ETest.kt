@@ -28,7 +28,7 @@ import com.google.common.truth.Truth.assertThat
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
-import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.TestSettingsProbe
 import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
@@ -268,7 +268,7 @@ class ControlPanelE2ETest {
     /** Verify tapping a scale button persists the selected picture scale. */
     @Test
     fun testMockSession_scaleClickPersistsSelection() {
-        val originalScale = SessionPreferences.load(context).pictureScale
+        val originalScale = TestSettingsProbe.persisted(context).pictureScale
         val targetScale = if (originalScale == PictureScale.CENTER_CROP) PictureScale.MATCH_EDGES else PictureScale.CENTER_CROP
         MockProjectionRule().launch { scenario ->
             try {
@@ -286,7 +286,7 @@ class ControlPanelE2ETest {
                 instrumentation.waitForIdleSync()
                 tapPanelButton(scenario, scaleLabel)
                 instrumentation.waitForIdleSync()
-                assertThat(SessionPreferences.load(context).pictureScale).isEqualTo(targetScale)
+                assertThat(TestSettingsProbe.persisted(context).pictureScale).isEqualTo(targetScale)
             } finally {
                 scenario.onActivity { activity -> SessionHost.setPictureScale(activity, originalScale) }
             }

@@ -49,16 +49,15 @@ import kotlinx.coroutines.launch
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
-import me.trinitrix.mirax.SessionPreferences
 import me.trinitrix.mirax.data.standby.theme.StandbyLanguage
 import me.trinitrix.mirax.gesture.PictureGestureProtection
 import me.trinitrix.mirax.session.BroadcastNameRules
 import me.trinitrix.mirax.session.ControlPanelEntry
-import me.trinitrix.mirax.session.DisplayPreferences
 import me.trinitrix.mirax.session.LanguagePreference
 import me.trinitrix.mirax.session.PictureScale
 import me.trinitrix.mirax.session.PreferredModeCorrection
-import me.trinitrix.mirax.session.SessionAction
+import me.trinitrix.mirax.session.SessionSettingsSchema
+import me.trinitrix.mirax.session.SettingsIntent
 import me.trinitrix.mirax.session.SessionSnapshot
 import me.trinitrix.mirax.session.StandardModeGroups
 import me.trinitrix.mirax.session.StandardModeRow
@@ -602,10 +601,6 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         return snapshot.floatingBallEnabled && !snapshot.showOverlayPermissionReminder
     }
 
-    internal fun persist(session: me.trinitrix.mirax.session.MiraxSession) {
-        me.trinitrix.mirax.SessionPreferences.saveResolutionSettings(activity, session.exportSettings())
-    }
-
     /**
      * @param snapshot Initial broadcast name and idle timeout.
      * @return The broadcast page with sanitized name entry.
@@ -743,17 +738,16 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
 
     private fun onFloatingBall(enabled: Boolean) {
         if (!enabled) {
-            val session = MiraxApp.instance.session
-            session.handle(SessionAction.SetFloatingBallEnabled(false))
-            SessionPreferences.saveFloatingBallEnabled(activity, false)
-            activity.navigation.render(session.snapshot())
+            activity.navigation.render(
+                SessionHost.applySettings(activity, SettingsIntent.SetFloatingBallEnabled(false)),
+            )
             return
         }
         val session = MiraxApp.instance.session
         if (!session.snapshot().showOverlayPermissionReminder) {
-            session.handle(SessionAction.SetFloatingBallEnabled(true))
-            SessionPreferences.saveFloatingBallEnabled(activity, true)
-            activity.navigation.render(session.snapshot())
+            activity.navigation.render(
+                SessionHost.applySettings(activity, SettingsIntent.SetFloatingBallEnabled(true)),
+            )
             return
         }
         MaterialAlertDialogBuilder(activity)
@@ -786,11 +780,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
      */
     internal fun persistBroadcastName(field: EditText): SessionSnapshot {
         val session = MiraxApp.instance.session
-        session.handle(SessionAction.SetDisplayNameOverride(field.text?.toString().orEmpty()))
-        SessionPreferences.saveDisplayNameOverride(
-            activity,
-            session.snapshot().displayNameOverride,
-        )
+        session.handle(SettingsIntent.SetDisplayNameOverride(field.text?.toString().orEmpty()))
         return SessionHost.commit(activity)
     }
 
@@ -813,7 +803,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             scope = activity.lifecycleScope,
             onStateChanged = { model ->
                 val session = MiraxApp.instance.session
-                session.handle(SessionAction.SetLanguagePreference(model.language.toSessionPreference()))
+                session.handle(SettingsIntent.SetLanguagePreference(model.language.toSessionPreference()))
                 val current = session.snapshot()
                 if (activity.appliedAppLanguage == current.appLanguage) activity.navigation.render(current)
             },
@@ -838,7 +828,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 val session = MiraxApp.instance.session
                 val preference = choice.toSessionPreference()
                 if (session.snapshot().languagePreference != preference) {
-                    session.handle(SessionAction.SetLanguagePreference(preference))
+                    session.handle(SettingsIntent.SetLanguagePreference(preference))
                 }
                 val current = session.snapshot()
                 if (activity.appliedAppLanguage == current.appLanguage) {
@@ -977,17 +967,17 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             onClick = ::showScaleDialog,
         ))
         addView(settingsSwitch(R.string.section_touch, "touch", snapshot.touchEnabled) {
-            SessionAction.SetTouchEnabled(it)
+            SettingsIntent.SetTouchEnabled(it)
         })
         addView(settingsSwitch(R.string.control_panel_lock_orientation, "orientation-lock", snapshot.orientationLockEnabled) {
-            SessionAction.SetOrientationLock(it)
+            SettingsIntent.SetOrientationLockEnabled(it)
         })
         addView(settingsSwitch(
             R.string.settings_timestamped_vsync,
             "timestamped-vsync",
             snapshot.timestampedVsyncEnabled,
         ) {
-            SessionAction.SetTimestampedVsync(it)
+            SettingsIntent.SetTimestampedVsyncEnabled(it)
         })
     }
 
@@ -1113,7 +1103,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         titleRes: Int,
         focusTag: String,
         checked: Boolean,
-        action: (Boolean) -> SessionAction,
+        action: (Boolean) -> SettingsIntent,
     ): MaterialSwitch = switchRow(activity.getString(titleRes), checked) { applyResolutionSetting(action(it)) }
         .styleSettingsSwitch(focusTag)
 
@@ -1131,12 +1121,9 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         clipRipple(this)
     }
 
-    /** @param action Settings action to apply, persist and render in that order. */
-    private fun applyResolutionSetting(action: SessionAction) {
-        val session = MiraxApp.instance.session
-        session.handle(action)
-        persist(session)
-        activity.navigation.render(session.snapshot())
+    /** @param intent Settings intent to apply, persist and render through the host commit path. */
+    private fun applyResolutionSetting(intent: SettingsIntent) {
+        activity.navigation.render(SessionHost.applySettings(activity, intent))
     }
 
     /**
@@ -1238,8 +1225,10 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             return session.snapshot()
         }
         markFieldInvalid(field, false)
-        session.handle(SessionAction.SetMaxVideoBitrateBps(StandardVideoModes.maxBitrateBpsFromKbps(kbps)))
-        val snapshot = session.snapshot()
+        val snapshot = SessionHost.applySettings(
+            activity,
+            SettingsIntent.SetMaxVideoBitrateBps(StandardVideoModes.maxBitrateBpsFromKbps(kbps)),
+        )
         val applied = StandardVideoModes.maxBitrateKbps(snapshot.maxVideoBitrateBps)
         val shown = applied.toString()
         if (field.text?.toString() != shown) {
@@ -1249,7 +1238,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         if (kbps != applied) {
             field.announceForAccessibility(activity.getString(R.string.max_video_bitrate_adjusted, applied))
         }
-        return SessionHost.commit(activity)
+        return snapshot
     }
 
     /** @param anchor Scale row to refocus after applying or cancelling the choice. */
@@ -1352,7 +1341,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
     internal fun buildCustom(snapshot: SessionSnapshot): LinearLayout = column().apply {
         addView(customHeading())
         addView(settingsSwitch(R.string.auto_wm_size, "auto-wm", snapshot.autoAddWmSizeOnConnect) {
-            SessionAction.SetAutoAddWmSizeOnConnect(it)
+            SettingsIntent.SetAutoAddWmSizeOnConnect(it)
         })
         val labels = listOf(R.string.custom_width, R.string.custom_height, R.string.custom_refresh).map(activity::getString)
         val inputs = listOf("w", "h", "hz").zip(labels).map { (focusTag, label) ->
@@ -1474,14 +1463,15 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             inputs.first().announceForAccessibility(activity.getString(R.string.custom_duplicate))
             return
         }
-        session.handle(SessionAction.AddCustomMode(width, height, refresh))
-        val snapshot = session.snapshot()
+        val snapshot = SessionHost.applySettings(
+            activity,
+            SettingsIntent.AddCustomMode(width, height, refresh),
+        )
         if (corrected !in snapshot.customModes) {
             inputs.forEach { markFieldInvalid(it, true) }
             inputs.first().announceForAccessibility(activity.getString(R.string.custom_invalid))
             return
         }
-        persist(session)
         inputs.forEach {
             markFieldInvalid(it, false)
             it.setText("")
@@ -1592,7 +1582,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 val index = list.indexOfChild(this)
                 if (index < 0) return@setOnClickListener
                 val hadFocus = remove.isFocused
-                applyResolutionSetting(SessionAction.RemoveCustomMode(mode))
+                applyResolutionSetting(SettingsIntent.RemoveCustomMode(mode))
                 if (hadFocus) {
                     val neighbor = list.getChildAt(minOf(index, list.childCount - 1)) as? CustomModeRow
                     val target = neighbor?.remove ?: list.rootView.findViewWithTag<View>("custom-add")
@@ -1629,7 +1619,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
             val index = list.indexOfChild(this)
             if (index < 0 || index + delta !in 0 until list.childCount) return
             val hadFocus = control.isFocused
-            applyResolutionSetting(SessionAction.MoveCustomMode(index, index + delta))
+            applyResolutionSetting(SettingsIntent.MoveCustomMode(index, index + delta))
             if (hadFocus) (control.takeIf { it.isEnabled } ?: alternate).requestFocus()
         }
 
@@ -1684,7 +1674,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                     view.parent?.requestDisallowInterceptTouchEvent(false)
                     paintCustomDrag(list, null)
                     if (from != null && over != null && from != over) {
-                        applyResolutionSetting(SessionAction.MoveCustomMode(from, over))
+                        applyResolutionSetting(SettingsIntent.MoveCustomMode(from, over))
                     }
                     true
                 }
@@ -1795,13 +1785,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
                 else -> MaterialCheckBox.STATE_INDETERMINATE
             }
             frame.addRateRow(activity.getString(R.string.modes_all_refresh_rates), "rate-all", state) {
-                SessionAction.SetStandardModesChecked(rows.map { row -> row.mode }, it)
+                SettingsIntent.SetStandardModesChecked(rows.map { row -> row.mode }, it)
             }
         }
         for (row in rows) {
             val state = if (row.checked) MaterialCheckBox.STATE_CHECKED else MaterialCheckBox.STATE_UNCHECKED
             frame.addRateRow("${row.mode.refreshHz} Hz", "rate-${row.mode.format()}", state) {
-                SessionAction.SetStandardModeChecked(row.mode, it)
+                SettingsIntent.SetStandardModeChecked(row.mode, it)
             }
         }
         column.addView(frame)
@@ -1966,7 +1956,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         label: String,
         focusTag: String,
         state: Int,
-        action: (Boolean) -> SessionAction,
+        action: (Boolean) -> SettingsIntent,
     ) {
         val gap = if (childCount > 1) dp(8) else 0
         addView(MaterialCheckBox(activity).apply {
@@ -2035,7 +2025,7 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         addView(switchRow(activity.getString(R.string.show_floating_ball), ballOn(snapshot), ::onFloatingBall)
             .styleSettingsSwitch("ball"))
         addView(switchRow(activity.getString(R.string.camera_cutout_affects_layout), snapshot.cameraCutoutAffectsLayout) {
-            applyResolutionSetting(SessionAction.SetCameraCutoutAffectsLayout(it))
+            applyResolutionSetting(SettingsIntent.SetCameraCutoutAffectsLayout(it))
             activity.navigation.refreshDashboardInsets()
         }.styleSettingsSwitch("cutout"))
     }
@@ -2171,12 +2161,13 @@ internal class SettingsPagesHost(private val activity: MainActivity) {
         val session = MiraxApp.instance.session
         val current = session.snapshot().broadcastAutoStopMinutes
         val next = (current + delta).coerceIn(
-            DisplayPreferences.AUTO_STOP_DISABLED_MINUTES,
-            DisplayPreferences.AUTO_STOP_MAX_MINUTES,
+            SessionSettingsSchema.AUTO_STOP_DISABLED_MINUTES,
+            SessionSettingsSchema.AUTO_STOP_MAX_MINUTES,
         )
         if (next == current) return false
-        session.handle(SessionAction.SetBroadcastAutoStopMinutes(next))
-        activity.navigation.render(SessionHost.commit(activity))
+        activity.navigation.render(
+            SessionHost.applySettings(activity, SettingsIntent.SetBroadcastAutoStopMinutes(next)),
+        )
         return true
     }
 

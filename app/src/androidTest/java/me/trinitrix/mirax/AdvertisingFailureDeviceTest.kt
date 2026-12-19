@@ -48,7 +48,7 @@ class AdvertisingFailureDeviceTest {
             instrumentation.runOnMainSync {
                 val started = SessionHost.setAdvertising(context, true)
                 assertThat(started.advertisingEnabled).isTrue()
-                assertThat(SessionPreferences.load(context).advertisingEnabled).isTrue()
+                assertThat(TestSettingsProbe.persisted(context).advertisingEnabled).isTrue()
             }
             Log.i("MiraxAdvertisingDevice", "WAITING_FOR_EXTERNAL_CAST")
             withTimeout(60_000) {
@@ -74,7 +74,7 @@ class AdvertisingFailureDeviceTest {
                 assertThat(failed.wfdAdvertise).isNull()
                 assertThat(failed.showPicture).isFalse()
                 assertThat(failed.showFloatingBall).isFalse()
-                assertThat(SessionPreferences.load(context).advertisingEnabled).isFalse()
+                assertThat(TestSettingsProbe.persisted(context).advertisingEnabled).isFalse()
                 val repeated = SessionHost.commit(context)
                 assertThat(repeated.advertisingEnabled).isFalse()
                 assertThat(repeated.showPicture).isFalse()

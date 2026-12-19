@@ -25,7 +25,7 @@ import me.trinitrix.mirax.mock.MockProjection
 import me.trinitrix.mirax.mock.MockProjectionRule
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.SessionHost
-import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.TestSettingsProbe
 import me.trinitrix.mirax.gesture.GestureLeaseUserService
 import me.trinitrix.mirax.gesture.internal.GestureProtectionController
 import me.trinitrix.mirax.gesture.internal.GestureProtectionController.Cleanup
@@ -165,13 +165,13 @@ class ProtectionActiveProductDeviceTest {
             check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, false).commit()) {
                 "Failed to write the probe preference value"
             }
-            assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isFalse()
             check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, true).commit()) {
                 "Failed to force the preference on before launch"
             }
             instrumentation.runOnMainSync { SessionHost.setPreventGestureExit(context, true) }
             assertThat(session.snapshot().preventGestureExit).isTrue()
-            assertThat(SessionPreferences.load(context).preventGestureExit).isTrue()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isTrue()
 
             val rule = MockProjectionRule(MockProjection.Scenario(panelExpanded = false))
             rule.launch { owned ->
@@ -260,7 +260,7 @@ class ProtectionActiveProductDeviceTest {
                 check(editor.commit()) { "Failed to restore the preference key state" }
             }
             cleanup("restored state check") {
-                assertThat(SessionPreferences.load(context).preventGestureExit).isEqualTo(originalRequested)
+                assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isEqualTo(originalRequested)
                 assertThat(session.snapshot().preventGestureExit).isEqualTo(originalRequested)
                 assertThat(session.snapshot().showPicture).isFalse()
                 assertThat(session.snapshot().phase).isNotEqualTo(ScreenPhase.CONNECTED)
@@ -349,13 +349,13 @@ class ProtectionActiveProductDeviceTest {
             check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, false).commit()) {
                 "Failed to write the probe preference value"
             }
-            assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isFalse()
             check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, true).commit()) {
                 "Failed to force the preference on before launch"
             }
             instrumentation.runOnMainSync { SessionHost.setPreventGestureExit(context, true) }
             assertThat(session.snapshot().preventGestureExit).isTrue()
-            assertThat(SessionPreferences.load(context).preventGestureExit).isTrue()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isTrue()
 
             val rule = MockProjectionRule(MockProjection.Scenario(panelExpanded = false))
             rule.launch { owned ->
@@ -465,7 +465,7 @@ class ProtectionActiveProductDeviceTest {
                 check(editor.commit()) { "Failed to restore the preference key state" }
             }
             cleanup("restored state check") {
-                assertThat(SessionPreferences.load(context).preventGestureExit).isEqualTo(originalRequested)
+                assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isEqualTo(originalRequested)
                 assertThat(session.snapshot().preventGestureExit).isEqualTo(originalRequested)
                 assertThat(session.snapshot().showPicture).isFalse()
                 assertThat(session.snapshot().phase).isNotEqualTo(ScreenPhase.CONNECTED)
@@ -693,13 +693,13 @@ class ProtectionActiveProductDeviceTest {
             check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, false).commit()) {
                 "Failed to write the probe preference value"
             }
-            assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isFalse()
             check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, true).commit()) {
                 "Failed to force the preference on before launch"
             }
             instrumentation.runOnMainSync { SessionHost.setPreventGestureExit(context, true) }
             assertThat(session.snapshot().preventGestureExit).isTrue()
-            assertThat(SessionPreferences.load(context).preventGestureExit).isTrue()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isTrue()
 
             val rule = MockProjectionRule(MockProjection.Scenario(panelExpanded = false))
             rule.launch { owned ->
@@ -760,7 +760,7 @@ class ProtectionActiveProductDeviceTest {
                 check(editor.commit()) { "Failed to restore the preference key state" }
             }
             cleanup("restored state check") {
-                assertThat(SessionPreferences.load(context).preventGestureExit).isEqualTo(originalRequested)
+                assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isEqualTo(originalRequested)
                 assertThat(session.snapshot().preventGestureExit).isEqualTo(originalRequested)
                 assertThat(session.snapshot().showPicture).isFalse()
                 assertThat(session.snapshot().phase).isNotEqualTo(ScreenPhase.CONNECTED)
@@ -840,13 +840,13 @@ class ProtectionActiveProductDeviceTest {
             check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, false).commit()) {
                 "Failed to write the probe preference value"
             }
-            assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isFalse()
             check(prefs.edit().putBoolean(KEY_PREVENT_GESTURE_EXIT, true).commit()) {
                 "Failed to force the preference on before launch"
             }
             instrumentation.runOnMainSync { SessionHost.setPreventGestureExit(context, true) }
             assertThat(session.snapshot().preventGestureExit).isTrue()
-            assertThat(SessionPreferences.load(context).preventGestureExit).isTrue()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isTrue()
 
             val rule = MockProjectionRule(MockProjection.Scenario(panelExpanded = false))
             rule.launch { owned ->
@@ -907,7 +907,7 @@ class ProtectionActiveProductDeviceTest {
                 check(editor.commit()) { "Failed to restore the preference key state" }
             }
             cleanup("restored state check") {
-                assertThat(SessionPreferences.load(context).preventGestureExit).isEqualTo(originalRequested)
+                assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isEqualTo(originalRequested)
                 assertThat(session.snapshot().preventGestureExit).isEqualTo(originalRequested)
                 assertThat(session.snapshot().showPicture).isFalse()
                 assertThat(session.snapshot().phase).isNotEqualTo(ScreenPhase.CONNECTED)

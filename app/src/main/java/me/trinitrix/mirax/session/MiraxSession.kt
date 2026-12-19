@@ -7,9 +7,8 @@ import me.trinitrix.mirax.data.history.ConnectionHistory
  * Mirax product session facade: the single external test seam preserving
  * [handle] and [snapshot] while delegating domain responsibilities to
  * focused deep modules:
+ * - [SessionSettingsModule]: preference schema, defaults, validation, persistence and commit.
  * - [AdvertisingState]: WFD ownership and listen beacon lifecycle.
- * - [CapsAndProvisioning]: Video mode catalogs, bitrate cap, custom modes, and one-time wm size provisioning.
- * - [DisplayPreferences]: UI preferences (picture scale, control panel, floating ball, debug toggles).
  * - [ActiveConnectionState]: Ephemeral states of the currently running connection.
  * - [ConnectionDiagnosticsRepository]: Finished and active connection run logs and facts (in-memory).
  * - [ConnectionHistory]: Persisted connection history (DataStore, 500 runs).
@@ -22,34 +21,13 @@ class MiraxSession(
     /** Notifies the dashboard when an initial history read finishes without a session action. */
     val historyLoadState = connectionHistory.loadState
 
-    private val advertisingState = AdvertisingState(initialSettings.advertisingEnabled)
-    private val caps = CapsAndProvisioning(
-        initialPreferredMode = initialSettings.preferredMode,
-        initialCheckedStandardModes = initialSettings.checkedStandardModes,
-        initialMaxVideoBitrateBps = initialSettings.maxVideoBitrateBps,
-        initialProvisioningConsumed = initialSettings.provisioningConsumed,
-        initialCustomModes = initialSettings.customModes,
-        initialAutoAddWmSizeOnConnect = initialSettings.autoAddWmSizeOnConnect,
-    )
-    private val display = DisplayPreferences(
-        initialFloatingBallEnabled = initialSettings.floatingBallEnabled,
-        initialPictureScale = initialSettings.pictureScale,
-        initialTouchEnabled = initialSettings.touchEnabled,
-        initialShowDebugMessages = initialSettings.showDebugMessages,
-        initialCameraCutoutAffectsLayout = initialSettings.cameraCutoutAffectsLayout,
-        initialBroadcastAutoStopMinutes = initialSettings.broadcastAutoStopMinutes,
-        initialShowDebugOverlay = initialSettings.showDebugOverlay,
-        initialControlPanelEnabled = initialSettings.controlPanelEnabled,
-        initialControlPanelEntry = initialSettings.controlPanelEntry,
-        initialOrientationLockEnabled = initialSettings.orientationLockEnabled,
-        initialPreventGestureExit = initialSettings.preventGestureExit,
-        initialTimestampedVsyncEnabled = initialSettings.timestampedVsyncEnabled,
+    private val settingsModule = SessionSettingsModule(initialSettings)
+    private val advertisingState = AdvertisingState(
+        advertisingEnabled = { settingsModule.projection().advertisingEnabled },
+        setAdvertisingEnabled = { settingsModule.handle(SettingsIntent.SetAdvertisingEnabled(it)) },
     )
     private var activeConnection = ActiveConnectionState()
     private val diagnostics = ConnectionDiagnosticsRepository()
-
-    private var languagePreference: LanguagePreference = initialSettings.languagePreference
-    private var displayNameOverride: String? = normalizeOverride(initialSettings.displayNameOverride)
     private var privilege: PrivilegeReport = PrivilegeReport()
     private var wifiEnabled: Boolean = true
     private var systemLocale: SystemLocaleReport = SystemLocaleReport()
@@ -68,6 +46,7 @@ class MiraxSession(
     private var pendingPermissionRequest: Boolean = false
     private var privilegeReported: Boolean = false
     private var pendingLaunchShizukuRequest: Boolean = false
+    private var provisioningReadRequested: Boolean = false
     private var pendingEffects: List<SessionEffect> = emptyList()
 
     internal companion object {
@@ -79,13 +58,7 @@ class MiraxSession(
         @Volatile
         internal var shizukuAskedThisProcess: Boolean = false
 
-        fun clampAutoStopMinutes(minutes: Int): Int = DisplayPreferences.clampAutoStopMinutes(minutes)
-
-        private fun normalizeOverride(value: String?): String? {
-            if (value == null) return null
-            val sanitized = BroadcastNameRules.sanitize(value).trim()
-            return sanitized.ifEmpty { null }
-        }
+        fun clampAutoStopMinutes(minutes: Int): Int = SessionSettingsSchema.clampAutoStopMinutes(minutes)
     }
 
     fun report(report: PrivilegeReport) {
@@ -96,7 +69,7 @@ class MiraxSession(
         if (nextOwner == WfdOwner.NONE) {
             advertisingState.onOwnerNone()
             clearConnectionEphemerals()
-            caps.provisioningReadRequested = false
+            provisioningReadRequested = false
             pendingEffects = pendingEffects.filterNot {
                 it is SessionEffect.ReadPlainWmSizeForProvisioning
             }
@@ -146,6 +119,12 @@ class MiraxSession(
         maybeEndHomeStayWithoutBall()
     }
 
+    /** Applies one settings intent and returns whether it was accepted/applied. */
+    fun handle(intent: SettingsIntent): Boolean = settingsModule.handle(intent)
+
+    /** Persists only settings changed since the previous commit. */
+    internal fun commitSettings(persistence: SettingsPersistence) = settingsModule.commit(persistence)
+
     fun handle(action: SessionAction) {
         when (action) {
             SessionAction.OpenApp -> onOpenApp()
@@ -164,10 +143,10 @@ class MiraxSession(
                     >()
             }
             SessionAction.BecameDiscoverable -> {
-                activeConnection.freezeConnectionAdvertisedModes(caps.resolveNextAdvertisementModes())
+                activeConnection.freezeConnectionAdvertisedModes(settingsModule.advertisementModes())
             }
             SessionAction.PrePlayProgress -> {
-                activeConnection.onPrePlayProgress(caps.resolveNextAdvertisementModes())
+                activeConnection.onPrePlayProgress(settingsModule.advertisementModes())
             }
             is SessionAction.SourceSelectedMode -> {
                 val mode = action.mode
@@ -175,7 +154,7 @@ class MiraxSession(
                 if (!H264Level51.fits(mode)) {
                     Log.w(TAG, "SourceSelectedMode ${mode.format()} exceeds Level 5.1, rejecting")
                 } else {
-                    activeConnection.onSourceSelectedMode(mode, caps.resolveNextAdvertisementModes())
+                    activeConnection.onSourceSelectedMode(mode, settingsModule.advertisementModes())
                 }
             }
             SessionAction.EnteredPlay, SessionAction.ConnectionEstablished -> {
@@ -187,7 +166,7 @@ class MiraxSession(
             is SessionAction.BeginConnectionRun -> {
                 if (activeConnection.frozenOffer != null) activeConnection = ActiveConnectionState()
                 sourceDeviceName = action.sourceDeviceName?.trim()?.ifEmpty { null }
-                activeConnection.onPrePlayProgress(caps.resolveNextAdvertisementModes())
+                activeConnection.onPrePlayProgress(settingsModule.advertisementModes())
                 diagnostics.beginRun(action.remoteHost, configurationBackup())
                 connectionHistory.start(action.remoteHost, configurationBackup())
             }
@@ -203,28 +182,31 @@ class MiraxSession(
                 endConnectionState(emitDrop = false)
             }
             is SessionAction.SetLanguagePreference -> {
-                languagePreference = action.preference
+                settingsModule.handle(SettingsIntent.SetLanguagePreference(action.preference))
             }
             is SessionAction.SetDisplayNameOverride -> {
-                displayNameOverride = normalizeOverride(action.value)
+                settingsModule.handle(SettingsIntent.SetDisplayNameOverride(action.value))
             }
             SessionAction.PreferredModeFieldEdited -> {
                 preferredModeGeneration++
-                consumeProvisioning()
+                settingsModule.handle(SettingsIntent.PreferredModeFieldEdited)
+                pendingEffects = pendingEffects.filterNot {
+                    it is SessionEffect.ReadPlainWmSizeForProvisioning
+                }
             }
             is SessionAction.CommitPreferredModeText -> {
                 preferredModeGeneration++
-                caps.commitPreferredModeText(action.text)
+                settingsModule.handle(SettingsIntent.CommitPreferredModeText(action.text))
             }
             is SessionAction.SetStandardModeChecked -> {
-                caps.setStandardModeChecked(action.mode, action.checked)
+                settingsModule.handle(SettingsIntent.SetStandardModeChecked(action.mode, action.checked))
             }
             is SessionAction.SetStandardModesChecked -> {
-                caps.setStandardModesChecked(action.modes, action.checked)
+                settingsModule.handle(SettingsIntent.SetStandardModesChecked(action.modes, action.checked))
             }
             is SessionAction.UseThisScreen -> {
                 if (resolveOwner(privilege) != WfdOwner.NONE) {
-                    caps.useThisScreen(action.reading, pictureRotationDegrees)
+                    settingsModule.handle(SettingsIntent.UseThisScreen(action.reading, pictureRotationDegrees))
                     pendingEffects = pendingEffects - SessionEffect.ReadPlainWmSizeForProvisioning
                 }
             }
@@ -246,17 +228,17 @@ class MiraxSession(
                 }
             }
             is SessionAction.SetControlPanelEnabled -> {
-                display.setControlPanelEnabled(action.enabled)
+                settingsModule.handle(SettingsIntent.SetControlPanelEnabled(action.enabled))
             }
             is SessionAction.SetControlPanelEntry -> {
-                display.setControlPanelEntry(action.entry)
+                settingsModule.handle(SettingsIntent.SetControlPanelEntry(action.entry))
             }
             is SessionAction.SetFloatingBallEnabled -> {
-                display.setFloatingBallEnabled(action.enabled)
+                settingsModule.handle(SettingsIntent.SetFloatingBallEnabled(action.enabled))
                 maybeEndHomeStayWithoutBall()
             }
             is SessionAction.SetShowDebugOverlay -> {
-                display.setShowDebugOverlay(action.enabled)
+                settingsModule.handle(SettingsIntent.SetShowDebugOverlay(action.enabled))
             }
             SessionAction.RequestOverlayPermission -> {
                 onRequestOverlayPermission()
@@ -277,28 +259,31 @@ class MiraxSession(
                 onFloatingBallTapped()
             }
             is SessionAction.SetPictureScale -> {
-                display.setPictureScale(action.scale)
+                settingsModule.handle(SettingsIntent.SetPictureScale(action.scale))
             }
-            is SessionAction.AddCustomMode -> caps.addCustomMode(action.width, action.height, action.refreshHz)
-            is SessionAction.RemoveCustomMode -> caps.removeCustomMode(action.mode)
-            is SessionAction.MoveCustomMode -> caps.moveCustomMode(action.from, action.to)
+            is SessionAction.AddCustomMode -> settingsModule.handle(
+                SettingsIntent.AddCustomMode(action.width, action.height, action.refreshHz),
+            )
+            is SessionAction.RemoveCustomMode -> settingsModule.handle(SettingsIntent.RemoveCustomMode(action.mode))
+            is SessionAction.MoveCustomMode ->
+                settingsModule.handle(SettingsIntent.MoveCustomMode(action.from, action.to))
             is SessionAction.SetAutoAddWmSizeOnConnect -> {
-                caps.setAutoAddWmSizeOnConnect(action.enabled)
+                settingsModule.handle(SettingsIntent.SetAutoAddWmSizeOnConnect(action.enabled))
             }
             is SessionAction.SetTouchEnabled -> {
-                display.setTouchEnabled(action.enabled)
+                settingsModule.handle(SettingsIntent.SetTouchEnabled(action.enabled))
             }
             is SessionAction.SetShowDebugMessages -> {
-                display.setShowDebugMessages(action.enabled)
+                settingsModule.handle(SettingsIntent.SetShowDebugMessages(action.enabled))
             }
             is SessionAction.SetCameraCutoutAffectsLayout -> {
-                display.setCameraCutoutAffectsLayout(action.enabled)
+                settingsModule.handle(SettingsIntent.SetCameraCutoutAffectsLayout(action.enabled))
             }
             is SessionAction.SetBroadcastAutoStopMinutes -> {
-                display.setBroadcastAutoStopMinutes(action.minutes)
+                settingsModule.handle(SettingsIntent.SetBroadcastAutoStopMinutes(action.minutes))
             }
             is SessionAction.SetMaxVideoBitrateBps -> {
-                caps.setMaxVideoBitrateBps(action.bps)
+                settingsModule.handle(SettingsIntent.SetMaxVideoBitrateBps(action.bps))
             }
             is SessionAction.FreezeConnectionOffer -> freezeConnectionOffer(action.reading)
             SessionAction.ClearConnectionHistory -> connectionHistory.clear().subscribe(
@@ -309,13 +294,13 @@ class MiraxSession(
                 activeConnection.setControlPanelExpanded(!activeConnection.controlPanelExpandedState)
             }
             is SessionAction.SetOrientationLock -> {
-                display.setOrientationLockEnabled(action.enabled)
+                settingsModule.handle(SettingsIntent.SetOrientationLockEnabled(action.enabled))
             }
             is SessionAction.SetPreventGestureExit -> {
-                display.setPreventGestureExit(action.enabled)
+                settingsModule.handle(SettingsIntent.SetPreventGestureExit(action.enabled))
             }
             is SessionAction.SetTimestampedVsync -> {
-                display.setTimestampedVsyncEnabled(action.enabled)
+                settingsModule.handle(SettingsIntent.SetTimestampedVsyncEnabled(action.enabled))
             }
             is SessionAction.SetSourceDeviceName -> {
                 sourceDeviceName = action.name
@@ -324,6 +309,7 @@ class MiraxSession(
     }
 
     fun snapshot(): SessionSnapshot {
+        val settings = settingsModule.projection()
         val owner = resolveOwner(privilege)
         val phase = composeScreenPhase(
             owner = owner,
@@ -332,22 +318,22 @@ class MiraxSession(
             advertisingPhase = advertisingState.phase,
             connectionPhase = activeConnection.phase,
         )
-        val followsDevice = displayNameOverride == null
-        val effectiveName = if (followsDevice) deviceName else displayNameOverride.orEmpty()
+        val followsDevice = settings.displayNameOverride == null
+        val effectiveName = if (followsDevice) deviceName else settings.displayNameOverride.orEmpty()
         val canRead = owner != WfdOwner.NONE
-        val nextModes = caps.resolveNextAdvertisementModes()
-        val standardRows = StandardVideoModes.catalog(caps.maxVideoBitrateBps).map { mode ->
-            StandardModeRow(mode = mode, checked = mode in caps.checkedStandardModes)
+        val nextModes = settingsModule.advertisementModes()
+        val standardRows = StandardVideoModes.catalog(settings.maxVideoBitrateBps).map { mode ->
+            StandardModeRow(mode = mode, checked = mode in settings.checkedStandardModes)
         }
         val resolutionText = (if (activeConnection.isConnected) activeConnection.selectedMode else null)
-            ?.format() ?: caps.preferredMode?.format().orEmpty()
+            ?.format() ?: settings.preferredMode?.format().orEmpty()
         val handleResolution = activeConnection.selectedMode?.let { "${it.width}×${it.height}" }.orEmpty()
         val handleRefresh = activeConnection.selectedMode?.refreshHz
         val showBall =
             phase == ScreenPhase.CONNECTED &&
                 activeConnection.awayOnHomeScreenState &&
                 overlayGranted &&
-                display.floatingBallEnabled
+                settings.floatingBallEnabled
         return SessionSnapshot(
             phase = phase,
             wfdOwner = owner,
@@ -361,52 +347,52 @@ class MiraxSession(
             showCompatibilityNotice = phase == ScreenPhase.FROZEN || advertisingState.isDeniedByPrivilege(),
             rootAvailable = privilege.rootAvailable,
             effects = pendingEffects,
-            languagePreference = languagePreference,
-            appLanguage = resolveAppLanguage(),
+            languagePreference = settings.languagePreference,
+            appLanguage = resolveAppLanguage(settings.languagePreference),
             effectiveBroadcastName = effectiveName,
-            displayNameOverride = displayNameOverride,
+            displayNameOverride = settings.displayNameOverride,
             displayNameFollowsDevice = followsDevice,
             displayNameFieldHint = if (followsDevice) deviceName else "",
-            preferredMode = caps.preferredMode,
-            preferredModeText = caps.preferredMode?.format().orEmpty(),
+            preferredMode = settings.preferredMode,
+            preferredModeText = settings.preferredMode?.format().orEmpty(),
             canUseThisScreen = canRead,
             standardModes = standardRows,
-            hiddenCheckedModeCount = if (caps.maxVideoBitrateBps == StandardVideoModes.BITRATE_CAP_BPS) 0 else {
-                StandardVideoModes.catalog().count { it in caps.checkedStandardModes } - standardRows.count { it.checked }
+            hiddenCheckedModeCount = if (settings.maxVideoBitrateBps == StandardVideoModes.BITRATE_CAP_BPS) 0 else {
+                StandardVideoModes.catalog().count { it in settings.checkedStandardModes } - standardRows.count { it.checked }
             },
             microsoftModes = MicrosoftVideoModes.catalog().map { mode ->
-                StandardModeRow(mode = mode, checked = mode in caps.checkedStandardModes)
+                StandardModeRow(mode = mode, checked = mode in settings.checkedStandardModes)
             },
             nextAdvertisementModes = nextModes,
             currentResolutionText = resolutionText,
             miraxDisplayId = miraxDisplayId,
-            maxVideoBitrateBps = caps.maxVideoBitrateBps,
+            maxVideoBitrateBps = settings.maxVideoBitrateBps,
             wfdAdvertise = resolveWfdAdvertise(owner, effectiveName, nextModes),
             selectedMode = activeConnection.selectedMode,
             showPicture = phase == ScreenPhase.CONNECTED,
             handleResolutionText = if (activeConnection.isConnected && activeConnection.selectedMode != null) handleResolution else "",
             handleRefreshRateHz = if (activeConnection.isConnected && activeConnection.selectedMode != null) handleRefresh else null,
-            floatingBallEnabled = display.floatingBallEnabled,
+            floatingBallEnabled = settings.floatingBallEnabled,
             showOverlayPermissionReminder = !overlayGranted,
             showFloatingBall = showBall,
-            pictureScale = display.pictureScale,
+            pictureScale = settings.pictureScale,
             // Read readiness first: a concurrent load must not mark a stale empty list as final.
             historyLoadState = historyLoadState.value,
             connectionRuns = connectionHistory.runs(),
-            customModes = caps.customModes,
-            autoAddWmSizeOnConnect = caps.autoAddWmSizeOnConnect,
-            touchEnabled = display.touchEnabled,
-            showDebugMessages = display.showDebugMessages,
-            showDebugOverlay = display.showDebugOverlay,
-            cameraCutoutAffectsLayout = display.cameraCutoutAffectsLayout,
-            broadcastAutoStopMinutes = display.broadcastAutoStopMinutes,
+            customModes = settings.customModes,
+            autoAddWmSizeOnConnect = settings.autoAddWmSizeOnConnect,
+            touchEnabled = settings.touchEnabled,
+            showDebugMessages = settings.showDebugMessages,
+            showDebugOverlay = settings.showDebugOverlay,
+            cameraCutoutAffectsLayout = settings.cameraCutoutAffectsLayout,
+            broadcastAutoStopMinutes = settings.broadcastAutoStopMinutes,
             controlPanelExpanded = activeConnection.controlPanelExpandedState,
-            controlPanelEntry = display.controlPanelEntry,
-            orientationLockEnabled = display.orientationLockEnabled,
+            controlPanelEntry = settings.controlPanelEntry,
+            orientationLockEnabled = settings.orientationLockEnabled,
             sourceDeviceName = sourceDeviceName,
-            preventGestureExit = display.preventGestureExit,
-            timestampedVsyncEnabled = display.timestampedVsyncEnabled,
-            handshakeLog = if (phase == ScreenPhase.CONNECTING && display.showDebugMessages) {
+            preventGestureExit = settings.preventGestureExit,
+            timestampedVsyncEnabled = settings.timestampedVsyncEnabled,
+            handshakeLog = if (phase == ScreenPhase.CONNECTING && settings.showDebugMessages) {
                 diagnostics.currentHandshakeLog()
             } else {
                 ""
@@ -416,31 +402,7 @@ class MiraxSession(
         )
     }
 
-    fun exportSettings(): SessionSettings {
-        return SessionSettings(
-            advertisingEnabled = advertisingState.advertisingEnabledState,
-            languagePreference = languagePreference,
-            displayNameOverride = displayNameOverride,
-            preferredMode = caps.preferredMode,
-            checkedStandardModes = caps.checkedStandardModes,
-            maxVideoBitrateBps = caps.maxVideoBitrateBps,
-            provisioningConsumed = caps.provisioningConsumed,
-            floatingBallEnabled = display.floatingBallEnabled,
-            pictureScale = display.pictureScale,
-            customModes = caps.customModes,
-            autoAddWmSizeOnConnect = caps.autoAddWmSizeOnConnect,
-            touchEnabled = display.touchEnabled,
-            showDebugMessages = display.showDebugMessages,
-            showDebugOverlay = display.showDebugOverlay,
-            cameraCutoutAffectsLayout = display.cameraCutoutAffectsLayout,
-            broadcastAutoStopMinutes = display.broadcastAutoStopMinutes,
-            controlPanelEnabled = display.controlPanelEnabled,
-            controlPanelEntry = display.controlPanelEntry,
-            orientationLockEnabled = display.orientationLockEnabled,
-            preventGestureExit = display.preventGestureExit,
-            timestampedVsyncEnabled = display.timestampedVsyncEnabled,
-        )
-    }
+    fun exportSettings(): SessionSettings = settingsModule.projection()
 
     private fun onOpenApp() {
         // Release asks once after initialization reports privilege; debug never
@@ -464,7 +426,7 @@ class MiraxSession(
 
     private fun onLeftProjectionToHome() {
         if (!activeConnection.isConnected) return
-        if (overlayGranted && display.floatingBallEnabled) {
+        if (overlayGranted && settingsModule.projection().floatingBallEnabled) {
             activeConnection.setAwayOnHomeScreen(true)
             return
         }
@@ -479,7 +441,9 @@ class MiraxSession(
     }
 
     private fun maybeEndHomeStayWithoutBall() {
-        if (activeConnection.isConnected && activeConnection.awayOnHomeScreenState && (!overlayGranted || !display.floatingBallEnabled)) {
+        if (activeConnection.isConnected && activeConnection.awayOnHomeScreenState &&
+            (!overlayGranted || !settingsModule.projection().floatingBallEnabled)
+        ) {
             endConnectionFromUser()
         }
     }
@@ -591,20 +555,21 @@ class MiraxSession(
         if (resolveOwner(privilege) == WfdOwner.NONE || !advertisingState.advertisingEnabledState || !wifiEnabled) {
             return
         }
-        val savedModes = caps.resolveNextAdvertisementModes()
+        val settings = settingsModule.projection()
+        val savedModes = settingsModule.advertisementModes()
         val fixtureModes = ProjectionFixtureDefaults.offeredModes
-        val injectedMode = if (caps.autoAddWmSizeOnConnect) {
-            modeFromWmSize(reading, display.touchEnabled, pictureRotationDegrees)
+        val injectedMode = if (settings.autoAddWmSizeOnConnect) {
+            modeFromWmSize(reading, settings.touchEnabled, pictureRotationDegrees)
                 ?.takeIf { !MicrosoftVideoModes.contains(it) || it in savedModes }
         } else {
             null
         }
         val offeredModes = savedModes + listOfNotNull(injectedMode) + fixtureModes
-        val savedPreference = caps.preferredMode
+        val savedPreference = settings.preferredMode
         val explicitPreference = savedPreference?.takeUnless { it === provisionedPreferredMode }
-        val preferredMode = (listOfNotNull(explicitPreference, injectedMode) + fixtureModes + caps.customModes +
+        val preferredMode = (listOfNotNull(explicitPreference, injectedMode) + fixtureModes + settings.customModes +
             listOfNotNull(savedPreference)).firstOrNull { it in offeredModes && FrozenAvcOffer.isOfferable(it) }
-        activeConnection.freezeOffer(offeredModes, preferredMode, display.touchEnabled)
+        activeConnection.freezeOffer(offeredModes, preferredMode, settings.touchEnabled)
     }
 
     private fun modeFromWmSize(reading: WmSizeReading?, touchEnabled: Boolean, pictureRotationDegrees: Int): VideoMode? {
@@ -676,8 +641,8 @@ class MiraxSession(
 
     private fun applyProvisioningWmSize(reading: WmSizeReading) {
         if (resolveOwner(privilege) == WfdOwner.NONE) return
-        if (caps.applyProvisioningWmSize(reading, pictureRotationDegrees)) {
-            provisionedPreferredMode = caps.preferredMode
+        if (settingsModule.handle(SettingsIntent.ApplyProvisioningWmSize(reading, pictureRotationDegrees))) {
+            provisionedPreferredMode = settingsModule.projection().preferredMode
             pendingEffects = pendingEffects.filterNot {
                 it is SessionEffect.ReadPlainWmSizeForProvisioning
             }
@@ -685,19 +650,13 @@ class MiraxSession(
     }
 
     private fun maybeRequestProvisioningRead() {
-        if (caps.provisioningConsumed || caps.preferredMode != null) return
+        val settings = settingsModule.projection()
+        if (settings.provisioningConsumed || settings.preferredMode != null) return
         if (resolveOwner(privilege) == WfdOwner.NONE) return
-        if (caps.provisioningReadRequested) return
+        if (provisioningReadRequested) return
         if (SessionEffect.ReadPlainWmSizeForProvisioning in pendingEffects) return
-        caps.provisioningReadRequested = true
+        provisioningReadRequested = true
         pendingEffects = pendingEffects + SessionEffect.ReadPlainWmSizeForProvisioning
-    }
-
-    private fun consumeProvisioning() {
-        caps.consumeProvisioning()
-        pendingEffects = pendingEffects.filterNot {
-            it is SessionEffect.ReadPlainWmSizeForProvisioning
-        }
     }
 
     private fun resolveWfdAdvertise(
@@ -715,8 +674,8 @@ class MiraxSession(
         )
     }
 
-    private fun resolveAppLanguage(): AppLanguage {
-        return when (languagePreference) {
+    private fun resolveAppLanguage(preference: LanguagePreference): AppLanguage {
+        return when (preference) {
             LanguagePreference.TRADITIONAL_CHINESE -> AppLanguage.TRADITIONAL_CHINESE
             LanguagePreference.ENGLISH -> AppLanguage.ENGLISH
             LanguagePreference.FOLLOW_SYSTEM -> {
@@ -763,19 +722,20 @@ class MiraxSession(
     }
 
     private fun configurationBackup(): List<ConnectionRunFact> {
-        val name = if (displayNameOverride == null) deviceName else displayNameOverride.orEmpty()
-        val standards = caps.checkedStandardModes
+        val settings = settingsModule.projection()
+        val name = if (settings.displayNameOverride == null) deviceName else settings.displayNameOverride.orEmpty()
+        val standards = settings.checkedStandardModes
             .sortedWith(compareBy({ it.width * it.height }, { it.refreshHz }))
             .joinToString(", ") { it.format() }
             .ifEmpty { "none" }
-        val customs = CapsAndProvisioning.distinctModes(caps.customModes + listOfNotNull(caps.preferredMode))
+        val customs = CapsAndProvisioning.distinctModes(settings.customModes + listOfNotNull(settings.preferredMode))
             .joinToString(", ") { it.format() }
             .ifEmpty { "none" }
         return listOf(
             ConnectionRunFact("broadcast name", name.ifEmpty { "none" }),
             ConnectionRunFact("custom resolutions", customs),
             ConnectionRunFact("standard modes", standards),
-            ConnectionRunFact("touch", if (display.touchEnabled) "on" else "off"),
+            ConnectionRunFact("touch", if (settings.touchEnabled) "on" else "off"),
         )
     }
 

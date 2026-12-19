@@ -13,7 +13,10 @@ import org.junit.Test
  */
 class AdvertisingStateTest {
 
-    private fun freshState() = AdvertisingState()
+    private fun freshState(): AdvertisingState {
+        var enabled = false
+        return AdvertisingState({ enabled }, { enabled = it })
+    }
 
     @Test
     fun initialPhaseIsIdle() {
