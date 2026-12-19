@@ -148,7 +148,7 @@ object DeviceBaseline {
     }
 
     /** @return SHA-256 hex of [file], or "absent" when the file does not exist. */
-    private fun fileSha256(file: File): String {
+    internal fun fileSha256(file: File): String {
         if (!file.isFile) return "absent"
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
@@ -167,17 +167,29 @@ object DeviceBaseline {
     private fun hex(bytes: ByteArray): String =
         bytes.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
 
-    private fun sanitize(value: String?, fallback: String): String =
-        value?.replace(Regex("[^A-Za-z0-9_-]+"), "_")?.take(64)?.trim('_')?.ifEmpty { fallback } ?: fallback
+    /**
+     * Keeps file names to [maxLength] safe characters, falling back to [fallback] when empty.
+     * @param value Raw label to sanitize.
+     * @param fallback Non-empty fallback label.
+     * @param maxLength Maximum length after sanitization.
+     * @return Sanitized label.
+     */
+    internal fun sanitize(value: String?, fallback: String, maxLength: Int = 64): String =
+        value?.replace(Regex("[^A-Za-z0-9_-]+"), "_")?.take(maxLength)?.trim('_')?.ifEmpty { fallback } ?: fallback
 }
 
 /**
  * Records pre/post baseline snapshots around one JUnit rule evaluation.
  * @param prefix Label and file-name prefix for the recorded snapshots.
+ * @param structured Whether to also write structured per-case evidence via [StructuredEvidenceRule].
  */
-class DeviceBaselineRule(private val prefix: String = "baseline") : TestRule {
-    override fun apply(base: Statement, description: Description): Statement =
-        object : Statement() {
+class DeviceBaselineRule(
+    private val prefix: String = "baseline",
+    private val structured: Boolean = false,
+) : TestRule {
+    override fun apply(base: Statement, description: Description): Statement {
+        if (structured) return StructuredEvidenceRule(prefix).apply(base, description)
+        return object : Statement() {
             override fun evaluate() {
                 val label = "$prefix-${description.methodName}"
                 try {
@@ -202,4 +214,5 @@ class DeviceBaselineRule(private val prefix: String = "baseline") : TestRule {
                 }
             }
         }
+    }
 }

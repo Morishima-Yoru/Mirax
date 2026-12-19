@@ -28,6 +28,7 @@ param(
     [Parameter(ParameterSetName='Projection')][switch]$InspectInput,
     [Parameter(ParameterSetName='Projection')][switch]$ObserveGroup,
     [Parameter(ParameterSetName='Projection')][switch]$ObserveOverlay,
+    [Parameter(ParameterSetName='Projection')][switch]$DeferSeal,
     [Parameter(Mandatory)][string]$RunDir
 )
 $ErrorActionPreference = 'Stop'
@@ -42,6 +43,7 @@ if ($ObserveOverlay -and ($CustomMode -or $InspectInput -or $AudioProbe -or $Obs
 . "$PSScriptRoot/Candidate.ps1"
 . "$PSScriptRoot/Retained.ps1"
 . "$PSScriptRoot/Receipt.ps1"
+. "$PSScriptRoot/Evidence.ps1"
 . "$PSScriptRoot/Measure-Link.ps1"
 . "$PSScriptRoot/Measure-Picture.ps1"
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
@@ -161,29 +163,49 @@ foreach ($name in 'panel','windows','readiness') {
     }
 }
 
-# Freeze the same raw evidence for each leg, including the next PLAY before operator cleanup.
-$evidence = [ordered]@{}
-foreach ($file in Get-ChildItem -LiteralPath $dest -File -Recurse) {
-    $key = [IO.Path]::GetRelativePath($dest,$file.FullName).Replace('\','/')
-    $evidence[$key] = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+# A later PLAY proves the previous leg retired cleanly; the final readiness leg observes the sink back on its dashboard.
+if ($legs.Contains('readiness') -and $legs['readiness'].ContainsKey('Run') -and $legs['readiness'].ContainsKey('End') -and
+    $legs['readiness'].End.projectionStopped -eq $true) {
+    $probeDir = "$dest/readiness"
+    $probePath = "$probeDir/ready-after-end.jsonl"
+    try {
+        & uv run --offline --no-project --python 3.14 --with uiautomator2==3.10.2 python "$PSScriptRoot/sink_ui.py" $Serial $AppPid $SinkName ready > $probePath 2> "$probeDir/ready-after-end.err"
+        $probeExit = $LASTEXITCODE
+        if ($probeExit -ne 0) { throw "Readiness probe failed (exit $probeExit)" }
+        $rows = @(Get-Content -LiteralPath $probePath | Where-Object { $_.Trim().Length -gt 0 } | ForEach-Object { $_ | ConvertFrom-Json -DateKind String })
+        if ($rows.Count -ne 1 -or $rows[0].step -cne 'ready' -or $rows[0].listening -ne $true -or
+            $rows[0].pid -ne $AppPid -or $rows[0].serial -cne $Serial -or $rows[0].sinkName -cne $SinkName -or
+            $rows[0].node.checked -ne $true -or $rows[0].node.className -cne 'android.widget.Switch' -or
+            $rows[0].window -cnotmatch 'mCurrentFocus=Window\{[0-9a-f]+ u0 me\.trinitrix\.mirax/(?:me\.trinitrix\.mirax)?(?:\.ui\.home)?\.MainActivity\}') {
+            throw 'Readiness observation did not show the listening dashboard'
+        }
+        $legs['readiness'].End.sinkReady = $true
+    } catch {
+        Write-Warning "Final readiness observation incomplete: $($_.Exception.Message)"
+    }
 }
+
+# Seal the entire run directory and recompute the aggregate with the offline verifier.
+$pendingLegs = [ordered]@{}
 foreach ($name in $legs.Keys) {
     $leg = $legs[$name]
-    $record = "$dest/$name.v1.json"
     if ($leg.ContainsKey('DiscoveryNonce')) {
-        $bound = $binding + [ordered]@{scenario="discovery-$name";nonce=$leg.DiscoveryNonce;driverExit=$leg.Exit}
-        $receipt = [ordered]@{ruleVersion=1;binding=$bound;evidence=$evidence}
+        $pendingLegs[$name] = [ordered]@{ kind = 'discovery'; nonce = [string]$leg.DiscoveryNonce; driverExit = [int]$leg.Exit }
     } else {
-        $bound = $binding + [ordered]@{scenario="retained-$name";sessionId=$leg.Trace.sessionId;nonce=$leg.Trace.nonce;driverExit=$leg.Exit}
-        if ($ObserveGroup -and $name -ceq 'panel') { $bound.observeGroup = $true }
-        if ($ObserveOverlay -and $name -ceq 'readiness') { $bound.observeOverlay = $true }
-        $receipt = [ordered]@{ruleVersion=1;binding=$bound;evidence=$evidence;run=$leg.Run}
+        $pendingLegs[$name] = [ordered]@{ kind = 'retained'; sessionId = [string]$leg.Trace.sessionId;
+            nonce = [string]$leg.Trace.nonce; driverExit = [int]$leg.Exit; run = $leg.Run }
     }
-    $receipt | ConvertTo-Json -Depth 10 | Out-File -NoClobber $record
-    & "$root/gradlew.bat" -p $root -q :app:replayWindowsE2e "-PwindowsE2eRecord=$record" --offline --stacktrace --console plain `
-        > "$dest/$name.verdict.json" 2> "$dest/$name.verdict.err"
-    if ($LASTEXITCODE) { throw "Verdict runner failed for $name" }
-    $result = Get-Content -LiteralPath "$dest/$name.verdict.json" -Raw | ConvertFrom-Json -DateKind String
-    "$name $($result.results | ConvertTo-Json -Compress)"
+}
+$pending = [ordered]@{
+    binding = $binding
+    options = [ordered]@{ customMode = [bool]$CustomMode; audioProbe = [bool]$AudioProbe; inspectInput = [bool]$InspectInput;
+        observeGroup = [bool]$ObserveGroup; observeOverlay = [bool]$ObserveOverlay }
+    legs = $pendingLegs
+}
+$pendingPath = "$dest/retained-pending.json"
+[IO.File]::WriteAllText($pendingPath, (($pending | ConvertTo-Json -Depth 20).Replace("`r`n", "`n")), [Text.UTF8Encoding]::new($false))
+if (-not $DeferSeal) {
+    $null = Seal-MiraxRunEvidence -Root $root -RunDir $dest -Kind 'windows-retained'
+    Write-Host 'Sealed run manifest and verdict.json via tools/windows-e2e/verify_evidence.py'
 }
 if ($failure) { throw $failure }
