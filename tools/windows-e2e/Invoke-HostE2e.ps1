@@ -4,10 +4,11 @@
     Single unattended host entry for the assigned Windows host and device.
 .DESCRIPTION
     Starts with host reset and preflight, then clean-installs the candidate APKs, seeds the
-    selected preference profile, launches the receiver and starts advertising. It invokes
-    Invoke-Retained.ps1 for the retained projection legs, records its exit status, then stops
-    advertising, stops the receiver, uninstalls the exact Mirax packages and resets the host
-    again. B5 seals the replay evidence; this entry does not grade verdicts.
+    selected preference profile, launches the receiver, starts the adb-shell helper and starts
+    advertising. It invokes Invoke-Retained.ps1 for the retained projection legs, records its
+    exit status, then stops advertising, stops the helper, stops the receiver, uninstalls the
+    exact Mirax packages and resets the host again. B5 seals the replay evidence; this entry
+    does not grade verdicts.
 #>
 [CmdletBinding()]
 param(
@@ -40,6 +41,8 @@ $dest = (New-Item -ItemType Directory -Path $RunDir).FullName
 $resetLedger = "$dest/host-reset.jsonl"
 $installAttempted = $false
 $receiver = $null
+$helperAttempted = $false
+$helperStarted = $false
 $advertiseAttempted = $false
 $cleanupErrors = [Collections.Generic.List[string]]::new()
 $receiverStopped = $false
@@ -70,6 +73,13 @@ try {
             serial = $receiver.Serial
             utc = $receiver.StartedUtc
         } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$dest/receiver.json" -Encoding utf8
+
+        $helperScript = "$root/tools/adb-helper/mirax-adb-helper.ps1"
+        $helperAttempted = $true
+        & pwsh -NoProfile -NonInteractive -File $helperScript -Action start -Serial $Serial -LogDir "$dest/adb-helper" > "$dest/adb-helper-start.log" 2>&1
+        $helperStartExit = $LASTEXITCODE
+        if ($helperStartExit -ne 0) { throw "ADB helper start failed (exit $helperStartExit)" }
+        $helperStarted = $true
 
         $advertiseAttempted = $true
         & uv run --offline --no-project --python 3.14 --with uiautomator2==3.10.2 python "$root/tools/windows-e2e/sink_ui.py" $Serial $receiver.Pid $SinkName start > "$dest/advertise-start.log" 2>&1
@@ -102,6 +112,19 @@ try {
             }
         }
         if ($installAttempted) {
+            if ($helperAttempted) {
+                try {
+                    & pwsh -NoProfile -NonInteractive -File $helperScript -Action stop -Serial $Serial -LogDir "$dest/adb-helper" > "$dest/adb-helper-stop.log" 2>&1
+                    $helperStopExit = $LASTEXITCODE
+                    if ($helperStopExit -ne 0) {
+                        Add-HostCleanupFailure "ADB helper stop failed (exit $helperStopExit)"
+                    } else {
+                        $helperStopped = $true
+                    }
+                } catch {
+                    Add-HostCleanupFailure "ADB helper stop failed: $($_.Exception.Message)"
+                }
+            }
             try {
                 Stop-MiraxReceiver -Serial $Serial
                 $receiverStopped = $true
@@ -125,6 +148,9 @@ try {
         }
         $cleanupSummary = [ordered]@{
             receiverPid = if ($null -ne $receiver) { [int]$receiver.Pid } else { $null }
+            helperAttempted = [bool]$helperAttempted
+            helperStarted = [bool]$helperStarted
+            helperStopped = [bool]$helperStopped
             advertiseStopExit = $advertiseStopExit
             receiverStopped = [bool]$receiverStopped
             packagesRemoved = [string[]]$packagesRemoved
