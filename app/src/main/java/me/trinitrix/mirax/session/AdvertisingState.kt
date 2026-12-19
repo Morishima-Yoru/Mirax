@@ -1,21 +1,20 @@
 package me.trinitrix.mirax.session
 
 /**
- * Encapsulates WFD ownership and listen-beacon state machine.
- * Deep module: exposes a small interface (AdvertisingPhase) over a complex lifecycle implementation.
+ * Encapsulates WFD listen-beacon lifecycle for the advertising preference
+ * owned by [SessionSettingsModule]. Exposes a small interface over phase
+ * progression while forwarding enabled-state changes to the settings module.
  */
 internal class AdvertisingState(
-    initialAdvertisingEnabled: Boolean = false,
+    private val advertisingEnabled: () -> Boolean,
+    private val setAdvertisingEnabled: (Boolean) -> Unit,
 ) {
-    private var _phase: AdvertisingPhase = if (initialAdvertisingEnabled) AdvertisingPhase.ADVERTISING else AdvertisingPhase.IDLE
+    private var _phase: AdvertisingPhase = if (advertisingEnabled()) AdvertisingPhase.ADVERTISING else AdvertisingPhase.IDLE
     val phase: AdvertisingPhase
         get() = _phase
 
-    private var advertisingEnabled: Boolean = initialAdvertisingEnabled
-        private set
-
     val advertisingEnabledState: Boolean
-        get() = advertisingEnabled
+        get() = advertisingEnabled()
 
     private var beaconListening: Boolean = false
         private set
@@ -27,7 +26,7 @@ internal class AdvertisingState(
         if (enabled && !wifiEnabled) {
             return SetAdvertisingResult.WifiDisabled
         }
-        advertisingEnabled = enabled
+        setAdvertisingEnabled(enabled)
         if (!enabled) {
             _phase = AdvertisingPhase.IDLE
             beaconListening = false
@@ -47,7 +46,7 @@ internal class AdvertisingState(
     }
 
     fun onBeaconListening(owner: WfdOwner) {
-        if (!advertisingEnabled || owner == WfdOwner.NONE) {
+        if (!advertisingEnabled() || owner == WfdOwner.NONE) {
             return
         }
         beaconListening = true
@@ -55,11 +54,11 @@ internal class AdvertisingState(
     }
 
     fun onBeaconFailed(): Boolean {
-        if (!advertisingEnabled) {
+        if (!advertisingEnabled()) {
             beaconListening = false
             return false
         }
-        advertisingEnabled = false
+        setAdvertisingEnabled(false)
         beaconListening = false
         _phase = AdvertisingPhase.DENIED
         return true
@@ -74,7 +73,7 @@ internal class AdvertisingState(
 
     /** Invalidates old-owner readiness without changing advertising intent. */
     fun onOwnerAvailable() {
-        if (!advertisingEnabled) return
+        if (!advertisingEnabled()) return
         beaconListening = false
         _phase = AdvertisingPhase.ADVERTISING
     }

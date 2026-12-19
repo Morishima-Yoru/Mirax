@@ -19,6 +19,7 @@ import me.trinitrix.mirax.data.history.ConnectionHistory
 import me.trinitrix.mirax.data.history.ConnectionHistoryFactory
 import me.trinitrix.mirax.session.DeviceNameReport
 import me.trinitrix.mirax.session.MiraxSession
+import me.trinitrix.mirax.session.SessionSettingsModule
 import me.trinitrix.mirax.session.SystemLocaleReport
 import me.trinitrix.mirax.ui.standby.StandbyMediaOwner
 import me.trinitrix.mirax.ui.standby.settings.SessionStandbyLanguageGateway
@@ -78,13 +79,14 @@ class MiraxApp : Application() {
             storageDir = standbyMediaDir,
         )
         standbyMediaOwner = StandbyMediaOwner(this, standbyMediaStore, standbyMediaDir)
-        standbyLanguageGateway = SessionStandbyLanguageGateway(
-            getSharedPreferences("mirax_session", Context.MODE_PRIVATE),
-        )
+        val settingsPersistence = SessionPreferences(this)
+        standbyLanguageGateway = SessionStandbyLanguageGateway(settingsPersistence)
 
         // A new process waits to broadcast. A previous stay does not resume advertising.
         session = MiraxSession(
-            initialSettings = SessionPreferences.load(this).copy(advertisingEnabled = false),
+            initialSettings = SessionSettingsModule.load(settingsPersistence)
+                .projection()
+                .copy(advertisingEnabled = false),
             connectionHistory = connectionHistory,
         )
         session.report(SystemLocaleReport(HostEnvironment.isSystemTraditionalChinese(this)))

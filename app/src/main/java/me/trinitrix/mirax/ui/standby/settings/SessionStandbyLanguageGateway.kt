@@ -1,6 +1,5 @@
 package me.trinitrix.mirax.ui.standby.settings
 
-import android.content.SharedPreferences
 import android.util.Log
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -15,6 +14,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.trinitrix.mirax.SessionPreferences
 import me.trinitrix.mirax.data.standby.theme.StandbyLanguage
 
 /**
@@ -37,10 +37,10 @@ class SessionStandbyLanguageGateway internal constructor(
     private val writeRaw: (String?) -> Boolean,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : StandbyLanguageGateway {
-    /** Uses the existing `mirax_session` shared preferences. */
-    constructor(preferences: SharedPreferences) : this(
-        readRaw = { preferences.getString(KEY_LANGUAGE, null) },
-        writeRaw = { preferences.edit().putString(KEY_LANGUAGE, it).commit() },
+    /** Uses the settings module's `mirax_session` adapter language channel. */
+    internal constructor(persistence: SessionPreferences) : this(
+        readRaw = { persistence.readLanguageRaw() },
+        writeRaw = { persistence.commitLanguageRaw(it) },
     )
 
     override val choiceFlow: Flow<StandbyLanguage?> = flow {
@@ -111,7 +111,6 @@ class SessionStandbyLanguageGateway internal constructor(
     }
 
     companion object {
-        private const val KEY_LANGUAGE = "language_preference"
         private const val TAG = "StandbyLanguageGateway"
         private val writeLock = Mutex()
         private val changes = MutableSharedFlow<Result<StandbyLanguage?>>(replay = 1)

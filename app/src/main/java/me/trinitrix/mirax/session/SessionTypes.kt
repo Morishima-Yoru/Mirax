@@ -346,7 +346,7 @@ data class SessionSettings(
     val cameraCutoutAffectsLayout: Boolean = false,
     /** Minutes of advertising before it turns itself off. 0 disables. Default five minutes. */
     val broadcastAutoStopMinutes: Int = 5,
-    /** Show debug overlay with stream info, frame tree, and crop controls. */
+    /** Process/runtime-only debug overlay with stream info, frame tree, and crop controls; not persisted. */
     val showDebugOverlay: Boolean = false,
     /** Enable/disable the control panel. Default true. */
     val controlPanelEnabled: Boolean = true,
@@ -517,7 +517,7 @@ data class SessionSnapshot(
     val touchEnabled: Boolean = true,
     val showDebugMessages: Boolean = true,
     /**
-     * Show debug overlay with stream info, frame tree, and crop controls.
+     * Process/runtime-only debug overlay toggle; not persisted.
      */
     val showDebugOverlay: Boolean = false,
     /**
@@ -746,7 +746,7 @@ sealed interface SessionAction {
 
     /**
      * User toggled the debug overlay switch in the control panel.
-     * Persisted; defaults off.
+     * Process/runtime-only; not persisted. Defaults off.
      */
     data class SetShowDebugOverlay(val enabled: Boolean) : SessionAction
 

@@ -31,7 +31,7 @@ import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.R
 import me.trinitrix.mirax.SessionHost
-import me.trinitrix.mirax.SessionPreferences
+import me.trinitrix.mirax.TestSettingsProbe
 import me.trinitrix.mirax.awaitActivityAction
 import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.session.ScreenPhase
@@ -77,7 +77,7 @@ class PreventGestureExitSettingsDeviceTest {
             val removed = prefs.edit().remove(KEY_PREVENT_GESTURE_EXIT).commit()
             assertThat(removed).isTrue()
 
-            val loaded = SessionPreferences.load(context)
+            val loaded = TestSettingsProbe.persisted(context)
             assertThat(loaded.preventGestureExit).isFalse()
 
             assertThat(Process.myUid()).isEqualTo(initialUid)
@@ -250,12 +250,12 @@ class PreventGestureExitSettingsDeviceTest {
             val snapshotOn = session.snapshot()
             assertThat(snapshotOn.preventGestureExit).isTrue()
             assertThat(session.exportSettings().preventGestureExit).isTrue()
-            assertThat(SessionPreferences.load(context).preventGestureExit).isTrue()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isTrue()
             assertThat(prefs.getBoolean(KEY_PREVENT_GESTURE_EXIT, false)).isTrue()
 
             assertThat(snapshotOn.touchEnabled).isEqualTo(originalTouch)
             assertThat(session.exportSettings().touchEnabled).isEqualTo(originalTouch)
-            assertThat(SessionPreferences.load(context).touchEnabled).isEqualTo(originalTouch)
+            assertThat(TestSettingsProbe.persisted(context).touchEnabled).isEqualTo(originalTouch)
 
             assertThat(PictureActivity.current()).isNull()
             assertThat(snapshotOn.showPicture).isFalse()
@@ -289,12 +289,12 @@ class PreventGestureExitSettingsDeviceTest {
             val snapshotOff = session.snapshot()
             assertThat(snapshotOff.preventGestureExit).isFalse()
             assertThat(session.exportSettings().preventGestureExit).isFalse()
-            assertThat(SessionPreferences.load(context).preventGestureExit).isFalse()
+            assertThat(TestSettingsProbe.persisted(context).preventGestureExit).isFalse()
             assertThat(prefs.getBoolean(KEY_PREVENT_GESTURE_EXIT, true)).isFalse()
 
             assertThat(snapshotOff.touchEnabled).isEqualTo(originalTouch)
             assertThat(session.exportSettings().touchEnabled).isEqualTo(originalTouch)
-            assertThat(SessionPreferences.load(context).touchEnabled).isEqualTo(originalTouch)
+            assertThat(TestSettingsProbe.persisted(context).touchEnabled).isEqualTo(originalTouch)
 
             assertThat(PictureActivity.current()).isNull()
             assertThat(snapshotOff.showPicture).isFalse()
