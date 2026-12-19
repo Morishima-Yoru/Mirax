@@ -179,24 +179,20 @@ try {
     $dispatch = [DateTimeOffset]::UtcNow
     "cast_begin=$($dispatch.ToString('o')) nonce=$nonce"
     $search = @{}
-    $cast = Invoke-MiraxCastTarget @castArgs -Discovery $search -OpenPicker {
-        Open-ConnectedPane $booking -RequireNew -Check {
-            $current = DeviceState
-            if (!$current.Contains('mGroup null') -or !$current.Contains('curState=InactiveState') -or
-                (Get-MiraxDisplay $current) -notmatch ' u0 me\.trinitrix\.mirax/(me\.trinitrix\.mirax)?\.(ui\.home\.)?MainActivity\}') { throw 'Idle sink changed before Win+K' }
-        }
-        Write-Host "picker=Win+K opened=$(Utc)"
-    }
+    # Deterministic Settings Connect opener: no Win+K shortcut and no fixed settle.
+    $cast = Invoke-MiraxCastTarget @castArgs -Discovery $search
+    Write-Host "picker=settings-connect dispatched=$(Utc)"
     "cast_end=$(Utc) result=$cast"
     if ($cast -cne 'Dispatched') { throw 'No unique Cast dispatch' }
-    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(55)
+    # Monotonic 55s bound: wall-clock changes must not extend or shorten the cast wait.
+    $castWatch = [Diagnostics.Stopwatch]::StartNew()
     do {
         $live = DeviceState
         if ($live -match 'mCurrentFocus=Window\{[^\n]+PictureActivity\}') { break }
         if ($live -match 'groupFormed: true') { $hadGroup = $true }
         if ($hadGroup -and $live -match 'groupFormed: false') { throw 'Group lost before picture' }
         Start-Sleep -Milliseconds 400
-    } while ([DateTimeOffset]::UtcNow -lt $deadline)
+    } while ($castWatch.Elapsed.TotalSeconds -lt 55)
     if ($live -notmatch 'groupFormed: true isGroupOwner: false groupOwnerIpAddress: ([0-9.]+)') { throw 'Not a P2P client' }
     $origin = $Matches[1]
     $ips = [regex]::Matches($live,' inet ([0-9.]+)/')
@@ -263,14 +259,15 @@ try {
     if ($inspection.SelectedMode -cne '延伸') { throw 'Expected the bound extended output' }
     & $check
     Set-MiraxLegRotation $turn
-    $settle = [DateTimeOffset]::UtcNow.AddSeconds(8)
+    # Monotonic 8s bound for the landscape settle.
+    $landscapeWatch = [Diagnostics.Stopwatch]::StartNew()
     do {
         $turned = Get-MiraxDisplay (DeviceState)
         $verified = $turned -match ' cur=(\d+)x(\d+)' -and [int]$Matches[1] -gt [int]$Matches[2] -and
             (Sink 'wm user-rotation') -ceq $turn.Landscape
         if ($verified) { break }
         Start-Sleep -Milliseconds 200
-    } while ([DateTimeOffset]::UtcNow -lt $settle)
+    } while ($landscapeWatch.Elapsed.TotalSeconds -lt 8)
     if (!$verified) { throw 'Landscape not verified' }
     $captureDensity = (Invoke-MiraxInputRead $rotationBudget adb @('-s',$Serial,'shell','wm density -d 0')) -join "`n"
     if (!$captureDensity) { Write-Warning 'Capture display: missing density observation' }
@@ -386,7 +383,7 @@ try {
             $job.Refresh()
             $hwnd = [MiraxCastShortcut]::PatternWindow()
             if ($hwnd -ne [IntPtr]::Zero -and [MiraxCastWindows]::IsWindowVisible($hwnd) -and $i -lt 5) {
-                $screen = [Windows.Forms.Screen]::FromHandle($hwnd)
+                $screen = Get-MiraxPatternScreen $hwnd
                 if ([MiraxCastWindows]::OwnerId($hwnd) -ne $job.Id -or $screen.Primary -or
                     !($top -match ('^VERDICT result=CONFIRMED .* screen=' + [regex]::Escape($screen.DeviceName) + ' primary=false '))) { throw 'Pattern window moved' }
                 $i++

@@ -92,9 +92,37 @@ public static class MiraxCastWindows {
     public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")]
     public static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint attach, uint attachTo, bool doAttach);
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
 
     public static int OwnerId(IntPtr window) {
         return GetWindowThreadProcessId(window, out int processId) == 0 ? 0 : processId;
+    }
+
+    public static bool ActivateWindow(IntPtr window) {
+        if (window == IntPtr.Zero || !IsWindowVisible(window)) return false;
+        ShowWindow(window, 9);
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground == window) return true;
+        uint currentThread = GetCurrentThreadId();
+        uint foregroundThread = foreground == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foreground, out int ignored);
+        bool attached = foregroundThread != 0 && foregroundThread != currentThread &&
+            AttachThreadInput(currentThread, foregroundThread, true);
+        try {
+            BringWindowToTop(window);
+            SetForegroundWindow(window);
+        } finally {
+            if (attached) AttachThreadInput(currentThread, foregroundThread, false);
+        }
+        return GetForegroundWindow() == window;
     }
 
     public static IntPtr[] VisibleWindows(IntPtr parent, string className) {
@@ -449,15 +477,39 @@ function Invoke-MiraxCastTarget {
                 $handle = [MiraxCastWindows]::GetForegroundWindow()
                 $frame = Get-MiraxSettingsFrame $handle
                 Assert-MiraxCastReadAllowed
+                if ($null -eq $frame) {
+                    # A launch from a non-foreground harness can open Settings behind the current window.
+                    # Activate only one fresh owned Settings frame, then keep the foreground binding.
+                    $candidates = @(foreach ($candidate in [MiraxCastWindows]::VisibleWindows([IntPtr]::Zero, 'ApplicationFrameWindow')) {
+                        $found = Get-MiraxSettingsFrame $candidate
+                        if ($null -ne $found) { $found }
+                    })
+                    if ($candidates.Count -eq 1) {
+                        $null = [MiraxCastWindows]::ActivateWindow($candidates[0].Handle)
+                        $handle = $candidates[0].Handle
+                        $frame = Get-MiraxSettingsFrame $handle
+                        Assert-MiraxCastReadAllowed
+                    }
+                }
                 if ($null -ne $frame -and [MiraxCastWindows]::GetForegroundWindow() -eq $handle) { $frame }
             }
-            $button = Wait-MiraxCastState 10 'Display Settings did not expose Connect under Multiple displays.' {
+            $connect = Wait-MiraxCastState 15 'Display Settings did not expose Connect under Multiple displays.' {
                 $frame = Get-MiraxOwnedSettingsFrame
                 Assert-MiraxCastReadAllowed
                 if ([MiraxCastWindows]::GetForegroundWindow() -ne $frame.Handle) { throw 'Display Settings lost foreground.' }
-                Get-MiraxUniqueControl $frame.Content $connectButtonId
+                $control = Get-MiraxUniqueControl $frame.Content $connectButtonId
+                if ($null -eq $control) { return }
+                if ((Get-MiraxCurrentProperty $control ([AutomationElement]::ProcessIdProperty)) -ne $ownedSettings.SettingsId -or
+                    (Get-MiraxCurrentProperty $control ([AutomationElement]::ControlTypeProperty)) -ne [ControlType]::Button) { return }
+                if (Get-MiraxCurrentProperty $control ([AutomationElement]::IsOffscreenProperty)) {
+                    # The Connect row sits below the Display Settings fold; scroll only that row into view.
+                    $scroll = $null
+                    if ($control.TryGetCurrentPattern([ScrollItemPattern]::Pattern, [ref] $scroll)) { $null = $scroll.ScrollIntoView() }
+                    return
+                }
+                if (-not (Get-MiraxCurrentProperty $control ([AutomationElement]::IsEnabledProperty))) { return }
+                Get-MiraxInvokePattern $control $ownedSettings.SettingsId ([ControlType]::Button) $connectButtonId
             }
-            $connect = Get-MiraxInvokePattern $button $ownedSettings.SettingsId ([ControlType]::Button) $connectButtonId
             Assert-MiraxCastReadAllowed
             $visibleControlCenters = [MiraxCastWindows]::VisibleWindows([IntPtr]::Zero, $controlCenterClass)
             Assert-MiraxCastReadAllowed
@@ -505,9 +557,24 @@ function Invoke-MiraxCastTarget {
         $rows = @(Get-MiraxCastRows $fresh)
         $result = Invoke-UniqueCastTarget -Reservation $booking -ActualSerial $booking.Serial -TargetName $booking.SinkName -ExpectedRuntimeKey $expectedRuntimeKey -Rows $rows -InvokeRow {
             param($row)
-            $current = Get-MiraxOwnedCastPicker
-            $invoke = Get-MiraxInvokePattern $row.Element $current.OwnerId ([ControlType]::ListItem) $booking.SinkName
+            $invoke = Wait-MiraxCastState 10 'The reserved Cast row did not become enabled and visible.' {
+                $current = Get-MiraxOwnedCastPicker
+                if ((Get-MiraxCurrentProperty $row.Element ([AutomationElement]::ProcessIdProperty)) -ne $current.OwnerId -or
+                    (Get-MiraxCurrentProperty $row.Element ([AutomationElement]::ControlTypeProperty)) -ne [ControlType]::ListItem -or
+                    -not [string]::Equals((Get-MiraxCurrentProperty $row.Element ([AutomationElement]::NameProperty)),
+                        $booking.SinkName, [StringComparison]::Ordinal)) {
+                    throw 'The selected control is not the expected enabled, visible control.'
+                }
+                if (-not (Get-MiraxCurrentProperty $row.Element ([AutomationElement]::IsEnabledProperty))) { return }
+                if (Get-MiraxCurrentProperty $row.Element ([AutomationElement]::IsOffscreenProperty)) {
+                    $scroll = $null
+                    if ($row.Element.TryGetCurrentPattern([ScrollItemPattern]::Pattern, [ref] $scroll)) { $null = $scroll.ScrollIntoView() }
+                    return
+                }
+                Get-MiraxInvokePattern $row.Element $current.OwnerId ([ControlType]::ListItem) $booking.SinkName
+            }
             Assert-MiraxCastReadAllowed
+            $current = Get-MiraxOwnedCastPicker
             if ([MiraxCastWindows]::GetForegroundWindow() -ne $current.Handle) { throw 'The Cast picker lost foreground.' }
             Assert-MiraxCastBookingCurrent $booking
             $invoke.Invoke()
