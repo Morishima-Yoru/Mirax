@@ -283,10 +283,14 @@ if ($null -eq $stepDefinition -or $null -eq $confirmDefinition) {
   $ctxIncomplete = New-SearchObservation
   $script:pickerMode='ok'
   $script:rowsError='The Cast list returned an unknown or incomplete peer inventory.'
-  $stepResult = try { Get-MiraxCastSearchStep $ctxIncomplete.Observed $ctxIncomplete.Discovery $reservation.SinkName } catch { $_.Exception.Message }
-  Assert-Equal $stepResult 'The Cast list returned an unknown or incomplete peer inventory.' 'incomplete read throws'
+  $script:capturedWarnings=@()
+  $stepResult = Get-MiraxCastSearchStep $ctxIncomplete.Observed $ctxIncomplete.Discovery $reservation.SinkName
+  Assert-Equal $stepResult $null 'incomplete read waits for a complete inventory'
   Assert-Equal $ctxIncomplete.Observed.Samples.Count 0 'incomplete read records zero samples'
-  Assert-Equal $ctxIncomplete.Observed.InFlight $true 'incomplete read leaves InFlight'
+  Assert-Equal $ctxIncomplete.Observed.InFlight $false 'incomplete read clears InFlight for bounded retry'
+  Assert-Equal $ctxIncomplete.Discovery['state'] 'Incomplete' 'incomplete read keeps Incomplete'
+  Assert-Equal $script:capturedWarnings.Count 1 'incomplete read warns once'
+  Assert-Equal ($script:capturedWarnings[0].Contains($reservation.SinkName)) $false 'incomplete warning omits peer names'
   $ctxInterrupt = New-SearchObservation
   $script:rowsError='The reserved sink did not appear in the Cast picker.'
   $stepResult = try { Get-MiraxCastSearchStep $ctxInterrupt.Observed $ctxInterrupt.Discovery $reservation.SinkName } catch { $_.Exception.Message }

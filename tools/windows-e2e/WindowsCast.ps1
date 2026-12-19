@@ -219,7 +219,16 @@ function Invoke-MiraxCastTarget {
     function Get-MiraxCastSearchStep($Observed, [hashtable] $Discovery, [string] $SinkName) {
         if ($null -ne $Observed) { $Observed.InFlight = $true }
         $surface = Get-MiraxOwnedCastPicker
-        $rows = @(Get-MiraxCastRows $surface)
+        try {
+            $rows = @(Get-MiraxCastRows $surface)
+        } catch {
+            if ($_.Exception.Message -cnotlike 'The Cast list returned an unknown or incomplete peer inventory*') { throw }
+            # A freshly opened Cast list can expose an unrealized row before peers populate.
+            # Keep the bounded observation waiting; the fresh pre-dispatch read still fails closed.
+            if ($null -ne $Observed) { $Observed.InFlight = $false }
+            Write-Warning "Cast inventory incomplete during discovery; waiting for a complete peer list. $($_.Exception.Message)"
+            return $null
+        }
         $exact = @(Find-MiraxCastMatches $rows $SinkName)
         if ($null -ne $Observed) {
             $Observed.Samples.Add([pscustomobject]@{ms = [int]$Observed.Watch.ElapsedMilliseconds; total = [int]$rows.Count; exact = [int]$exact.Count})
@@ -427,11 +436,16 @@ function Invoke-MiraxCastTarget {
             Assert-MiraxCastReadAllowed
             $runtimeKey = $element.GetRuntimeId() -join ':'
             $name = Get-MiraxCurrentProperty $element ([AutomationElement]::NameProperty) $true
-            if ($seen.Count -ge 128 -or [string]::IsNullOrEmpty($runtimeKey) -or -not $seen.Add($runtimeKey) -or
-                (Get-MiraxCurrentProperty $element ([AutomationElement]::ProcessIdProperty)) -ne $Surface.OwnerId -or
-                (Get-MiraxCurrentProperty $element ([AutomationElement]::ControlTypeProperty)) -ne [ControlType]::ListItem -or
-                $name -isnot [string] -or [string]::IsNullOrWhiteSpace($name)) {
-                throw 'The Cast list returned an unknown or incomplete peer inventory.'
+            $ownerId = Get-MiraxCurrentProperty $element ([AutomationElement]::ProcessIdProperty)
+            $controlType = Get-MiraxCurrentProperty $element ([AutomationElement]::ControlTypeProperty)
+            $reason = if ($seen.Count -ge 128) { 'row limit' }
+                elseif ([string]::IsNullOrEmpty($runtimeKey)) { 'empty runtime id' }
+                elseif (-not $seen.Add($runtimeKey)) { 'duplicate runtime id' }
+                elseif ($ownerId -ne $Surface.OwnerId) { 'foreign owner' }
+                elseif ($controlType -ne [ControlType]::ListItem) { 'unexpected control type' }
+                elseif ($name -isnot [string] -or [string]::IsNullOrWhiteSpace($name)) { 'empty name' }
+            if ($null -ne $reason) {
+                throw "The Cast list returned an unknown or incomplete peer inventory ($reason)."
             }
             [pscustomobject] @{ Name = $name; RuntimeKey = $runtimeKey; Element = $element }
         }
