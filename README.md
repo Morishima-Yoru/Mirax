@@ -53,6 +53,25 @@ adb shell 'CLASSPATH=$(pm path me.trinitrix.mirax | cut -d: -f2 | tr -d "\r") ap
 
 Leave the ADB command running while Mirax uses the helper. Stop it before replacing the APK, then start it again from the newly installed version. A running process alone does not prove Mirax can reach it.
 
+## Debug build: adb verification commands
+
+Debug builds accept deterministic, allowlisted adb broadcasts for verification; release builds never register this receiver. Results are logged under the `MiraxDebugCmd` logcat tag as `result ...` lines.
+
+```powershell
+# Report owner/helper/privilege status after a fresh probe.
+adb -s <serial> shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command status
+
+# Request Shizuku authorization without tapping the app (debug only).
+adb -s <serial> shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command shizuku-request
+
+# Present a mock device scenario on the real projection UI.
+adb -s <serial> shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command mock
+
+adb -s <serial> logcat -d -s MiraxDebugCmd:I
+```
+
+The debug build never opens the Shizuku permission dialog from the app UI; `shizuku-request` is its explicit adb trigger. Release builds ask Shizuku once after app initialization when no WFD owner resolves. See [ADR 0012](docs/adr/0012-shizuku-request-policy.md).
+
 ## Build from source
 
 ```powershell

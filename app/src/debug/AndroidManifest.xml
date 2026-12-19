@@ -12,10 +12,12 @@
             android:exported="true"
             android:label="@string/picture_title"
             tools:replace="android:exported" />
+        <!-- Debug-only adb verification commands (ADR 0012); release never declares this receiver. -->
         <receiver
-            android:name=".mock.MockProjectionReceiver"
-            android:exported="false">
+            android:name=".debug.DebugCommandReceiver"
+            android:exported="true">
             <intent-filter>
+                <action android:name="me.trinitrix.mirax.debug.COMMAND" />
                 <action android:name="me.trinitrix.mirax.mock.PROJECTION" />
             </intent-filter>
         </receiver>
