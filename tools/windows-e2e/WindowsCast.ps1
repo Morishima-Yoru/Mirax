@@ -493,16 +493,21 @@ function Invoke-MiraxCastTarget {
                 }
                 if ($null -ne $frame -and [MiraxCastWindows]::GetForegroundWindow() -eq $handle) { $frame }
             }
-            $connect = Wait-MiraxCastState 10 'Display Settings did not expose Connect under Multiple displays.' {
+            $connect = Wait-MiraxCastState 15 'Display Settings did not expose Connect under Multiple displays.' {
                 $frame = Get-MiraxOwnedSettingsFrame
                 Assert-MiraxCastReadAllowed
                 if ([MiraxCastWindows]::GetForegroundWindow() -ne $frame.Handle) { throw 'Display Settings lost foreground.' }
                 $control = Get-MiraxUniqueControl $frame.Content $connectButtonId
                 if ($null -eq $control) { return }
                 if ((Get-MiraxCurrentProperty $control ([AutomationElement]::ProcessIdProperty)) -ne $ownedSettings.SettingsId -or
-                    (Get-MiraxCurrentProperty $control ([AutomationElement]::ControlTypeProperty)) -ne [ControlType]::Button -or
-                    -not (Get-MiraxCurrentProperty $control ([AutomationElement]::IsEnabledProperty)) -or
-                    (Get-MiraxCurrentProperty $control ([AutomationElement]::IsOffscreenProperty))) { return }
+                    (Get-MiraxCurrentProperty $control ([AutomationElement]::ControlTypeProperty)) -ne [ControlType]::Button) { return }
+                if (Get-MiraxCurrentProperty $control ([AutomationElement]::IsOffscreenProperty)) {
+                    # The Connect row sits below the Display Settings fold; scroll only that row into view.
+                    $scroll = $null
+                    if ($control.TryGetCurrentPattern([ScrollItemPattern]::Pattern, [ref] $scroll)) { $null = $scroll.ScrollIntoView() }
+                    return
+                }
+                if (-not (Get-MiraxCurrentProperty $control ([AutomationElement]::IsEnabledProperty))) { return }
                 Get-MiraxInvokePattern $control $ownedSettings.SettingsId ([ControlType]::Button) $connectButtonId
             }
             Assert-MiraxCastReadAllowed
@@ -560,8 +565,12 @@ function Invoke-MiraxCastTarget {
                         $booking.SinkName, [StringComparison]::Ordinal)) {
                     throw 'The selected control is not the expected enabled, visible control.'
                 }
-                if (-not (Get-MiraxCurrentProperty $row.Element ([AutomationElement]::IsEnabledProperty)) -or
-                    (Get-MiraxCurrentProperty $row.Element ([AutomationElement]::IsOffscreenProperty))) { return }
+                if (-not (Get-MiraxCurrentProperty $row.Element ([AutomationElement]::IsEnabledProperty))) { return }
+                if (Get-MiraxCurrentProperty $row.Element ([AutomationElement]::IsOffscreenProperty)) {
+                    $scroll = $null
+                    if ($row.Element.TryGetCurrentPattern([ScrollItemPattern]::Pattern, [ref] $scroll)) { $null = $scroll.ScrollIntoView() }
+                    return
+                }
                 Get-MiraxInvokePattern $row.Element $current.OwnerId ([ControlType]::ListItem) $booking.SinkName
             }
             Assert-MiraxCastReadAllowed
