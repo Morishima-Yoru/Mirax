@@ -108,13 +108,14 @@ class NegotiationTraceTest {
         for (cseq in 3..4) {
             val request = request("SET_PARAMETER", cseq, body)
             val replies = session.handle(request)
-            assertEquals(mode, session.selectedMode)
+            assertEquals(mode, session.snapshot.selectedMode)
             trace.record(request, replies, mode)
         }
         val uibcOnly = request("SET_PARAMETER", 5, "wfd_uibc_setting: enable\r\n")
         trace.record(uibcOnly, session.handle(uibcOnly), null)
         val bitmap = request("SET_PARAMETER", 6, "wfd2_video_formats: $WINDOWS_M4_BITMAP\r\n")
-        trace.record(bitmap, session.handle(bitmap), session.selectedMode)
+        val bitmapOutcome = session.handle(bitmap)
+        trace.record(bitmap, bitmapOutcome, bitmapOutcome.acceptedMode)
         trace.finish()
 
         val file = results(cache).single()
@@ -144,14 +145,15 @@ class NegotiationTraceTest {
             WfdCapabilityTable(setOf(firstMode, VideoMode(1600, 1200, 60)), firstMode, FRIENDLY_NAME),
         )
         val first = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
-        trace.record(first, session.handle(first), session.messageSelection)
-        assertEquals(firstMode, session.messageSelection)
+        val firstOutcome = session.handle(first)
+        trace.record(first, firstOutcome, firstOutcome.acceptedMode)
+        assertEquals(firstMode, firstOutcome.acceptedMode)
 
         val second = " \t" + request("SET_PARAMETER", 4, "wfd2_video_formats: $WINDOWS_M4_BITMAP\r\n")
         val replies = session.handle(second)
         assertEquals(listOf("RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n"), replies)
-        assertEquals(VideoMode(1600, 1200, 60), session.messageSelection)
-        trace.record(second, replies, session.messageSelection)
+        assertEquals(VideoMode(1600, 1200, 60), replies.acceptedMode)
+        trace.record(second, replies, replies.acceptedMode)
         trace.finish()
 
         val json = parse(results(cache).single())
@@ -170,14 +172,15 @@ class NegotiationTraceTest {
             WfdCapabilityTable(setOf(firstMode, VideoMode(1600, 1200, 60)), firstMode, FRIENDLY_NAME),
         )
         val first = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
-        trace.record(first, session.handle(first), session.messageSelection)
-        assertEquals(firstMode, session.messageSelection)
+        val firstOutcome = session.handle(first)
+        trace.record(first, firstOutcome, firstOutcome.acceptedMode)
+        assertEquals(firstMode, firstOutcome.acceptedMode)
 
         val second = "\r" + request("SET_PARAMETER", 4, "wfd2_video_formats: $WINDOWS_M4_BITMAP\r\n")
         val replies = session.handle(second)
         assertEquals(listOf("RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n"), replies)
-        assertEquals(VideoMode(1600, 1200, 60), session.messageSelection)
-        trace.record(second, replies, session.messageSelection)
+        assertEquals(VideoMode(1600, 1200, 60), replies.acceptedMode)
+        trace.record(second, replies, replies.acceptedMode)
         trace.finish()
 
         assertEquals("Malformed framing must invalidate the whole receipt", 0, results(cache).size)
@@ -325,10 +328,11 @@ class NegotiationTraceTest {
         active = true
         session.replyAndFlush(request("SET_PARAMETER", 5, "wfd_uibc_setting: enable\r\n"), output, trace) {}
         frame()
-        val rejected = session.handle(request("SET_PARAMETER", 6, "microsoft_custom_video_formats: none\r\n")).single()
+        val rejectedOutcome = session.handle(request("SET_PARAMETER", 6, "microsoft_custom_video_formats: none\r\n"))
+        val rejected = rejectedOutcome.single()
         assertTrue(rejected.startsWith("RTSP/1.0 451 Parameter Not Understood\r\nCSeq: 6\r\n"))
-        assertNull(session.messageSelection)
-        assertEquals(mode, session.selectedMode)
+        assertNull(rejectedOutcome.acceptedMode)
+        assertEquals(mode, session.snapshot.selectedMode)
         trace.finish()
         assertEquals(0, trace.streamEpoch)
         frame()
@@ -530,10 +534,10 @@ class NegotiationTraceTest {
         val firstReply = "RTSP/1.0 200 OK\r\nCSeq: 1\r\nSession: 12345678\r\n" +
             "Transport: $firstTransport\r\n\r\n"
         session.replyAndFlush(firstReply, output, trace) {}
-        assertEquals("READY_TO_PLAY", session.state)
+        assertEquals("READY_TO_PLAY", session.snapshot.state)
         session.replyAndFlush(response(2, ""), output, trace) {}
         session.replyAndFlush(response(3, ""), output, trace) {}
-        assertEquals("PLAYING", session.state)
+        assertEquals("PLAYING", session.snapshot.state)
 
         session.replyAndFlush(request("SET_PARAMETER", 4, "wfd_trigger_method: SETUP\r\n"), output, trace) {}
         val secondTransport =
@@ -542,7 +546,7 @@ class NegotiationTraceTest {
             "Transport: $secondTransport\r\n\r\n"
         session.replyAndFlush(padded, output, trace) {}
         session.replyAndFlush(response(5, ""), output, trace) {}
-        assertEquals("PLAYING", session.state)
+        assertEquals("PLAYING", session.snapshot.state)
         trace.receiveAudio()
         val tone = toneWindow(750)
         trace.pcmObserver { true }?.invoke(tone, 0, tone.size)
@@ -679,8 +683,8 @@ class NegotiationTraceTest {
         )
         try {
             val first = request("SET_PARAMETER", 3, "microsoft_custom_video_formats: 0140 00F0 000F\r\n")
-            session.replyAndFlush(first, ByteArrayOutputStream(), trace) {}
-            assertEquals(firstMode, session.messageSelection)
+            val outcome = session.replyAndFlush(first, ByteArrayOutputStream(), trace) {}
+            assertEquals(firstMode, outcome?.acceptedMode)
 
             val second = request(
                 "SET_PARAMETER", 4,

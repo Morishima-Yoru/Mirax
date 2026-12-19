@@ -26,7 +26,7 @@ class RtspAdaptiveBitrateTest {
         val noSession = Peer()
         noSession.query()
         noSession.startPlaying(sessionHeader = "")
-        assertThat(noSession.session.state).isEqualTo("ERROR")
+        assertThat(noSession.session.snapshot.state).isEqualTo("ERROR")
         assertThat(noSession.offer(1)).isFalse()
         assertThat(noSession.writes).isEmpty()
 
@@ -198,8 +198,8 @@ class RtspAdaptiveBitrateTest {
         assertThat(released).hasSize(1)
         val pause = released.single()
         assertThat(pause).startsWith("PAUSE ")
-        assertThat(peer.session.state).isEqualTo("PLAYING")
-        assertThat(peer.session.terminalFailure).isNull()
+        assertThat(peer.session.snapshot.state).isEqualTo("PLAYING")
+        assertThat(peer.session.snapshot.terminalFailure).isNull()
 
         peer.reply(pause)
         val play = peer.trigger("PLAY").last()
@@ -234,8 +234,8 @@ class RtspAdaptiveBitrateTest {
             assertThat(released).hasSize(1)
             val pause = released.single()
             assertThat(pause).startsWith("PAUSE ")
-            assertThat(peer.session.state).isEqualTo("PLAYING")
-            assertThat(peer.session.terminalFailure).isNull()
+            assertThat(peer.session.snapshot.state).isEqualTo("PLAYING")
+            assertThat(peer.session.snapshot.terminalFailure).isNull()
             assertThat(peer.reply(decrease)).isEmpty()
             assertThat(peer.session.tick()).isEmpty()
 
@@ -270,7 +270,7 @@ class RtspAdaptiveBitrateTest {
         val released = peer.session.tick()
         assertThat(released).hasSize(1)
         assertThat(released.single()).startsWith("PAUSE ")
-        assertThat(peer.session.state).isEqualTo("PLAYING")
+        assertThat(peer.session.snapshot.state).isEqualTo("PLAYING")
     }
 
     @Test
@@ -283,9 +283,9 @@ class RtspAdaptiveBitrateTest {
         peer.nowMs = 500L
 
         assertThat(peer.session.handle("RTSP/1.0 200 OK\r\n\r\n")).isEmpty()
-        assertThat(peer.session.state).isEqualTo("ERROR")
+        assertThat(peer.session.snapshot.state).isEqualTo("ERROR")
         assertThat(peer.session.tick()).isEmpty()
-        assertThat(peer.session.state).isEqualTo("ERROR")
+        assertThat(peer.session.snapshot.state).isEqualTo("ERROR")
     }
 
     private class Peer(

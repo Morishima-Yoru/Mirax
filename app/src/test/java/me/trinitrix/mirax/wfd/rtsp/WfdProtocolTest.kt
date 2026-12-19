@@ -99,8 +99,8 @@ class WfdProtocolTest {
                 "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: ${index + 3}\r\n\r\n" +
                     "microsoft_custom_video_formats: 0500 02D0 $wire\r\n",
             )
-            assertThat(session.selectedMode).isEqualTo(expected)
-            assertThat(session.formatChosen).isTrue()
+            assertThat(session.snapshot.selectedMode).isEqualTo(expected)
+            assertThat(session.snapshot.formatChosen).isTrue()
         }
     }
 
@@ -120,7 +120,7 @@ class WfdProtocolTest {
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
                 "microsoft_custom_video_formats: 02D0 0500 00F0\r\n",
         )
-        assertThat(session.selectedMode).isEqualTo(mode)
+        assertThat(session.snapshot.selectedMode).isEqualTo(mode)
     }
 
     /** Verifies unrepresentable dimensions, pixel clocks, and vertical limits never wrap. */
@@ -233,9 +233,9 @@ class WfdProtocolTest {
 
             session.handle("SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n$body")
 
-            assertThat(session.selectedMode).isEqualTo(mode)
-            assertThat(session.formatChosen).isTrue()
-            assertThat(session.state).isEqualTo("CONFIGURED")
+            assertThat(session.snapshot.selectedMode).isEqualTo(mode)
+            assertThat(session.snapshot.formatChosen).isTrue()
+            assertThat(session.snapshot.state).isEqualTo("CONFIGURED")
         }
     }
 
@@ -321,7 +321,7 @@ class WfdProtocolTest {
                 "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
                     "microsoft_video_formats: ${hex.lowercase()}\r\n",
             )
-            assertThat(session.selectedMode).isEqualTo(mode)
+            assertThat(session.snapshot.selectedMode).isEqualTo(mode)
         }
     }
 
@@ -354,14 +354,14 @@ class WfdProtocolTest {
                 "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
                     "microsoft_video_formats: $value\r\n",
             )
-            assertThat(session.selectedMode).isNull()
-            assertThat(session.formatChosen).isFalse()
+            assertThat(session.snapshot.selectedMode).isNull()
+            assertThat(session.snapshot.formatChosen).isFalse()
             session.handle(
                 "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n\r\n" +
                     "microsoft_video_formats: $value\r\n" +
                     "wfd_video_formats: 00 00 02 40 00000100 00000000 00000000 00 0000 0000 00 none none\r\n",
             )
-            assertThat(session.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
+            assertThat(session.snapshot.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
         }
     }
 
@@ -409,7 +409,7 @@ class WfdProtocolTest {
                 "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
                     "wfd2_video_formats: 00 01 04 0040 $mask 00 0000 0000 00 00\r\n",
             )
-            assertThat(session.selectedMode).isEqualTo(expected)
+            assertThat(session.snapshot.selectedMode).isEqualTo(expected)
         }
         val unoffered = VideoMode(2560, 1440, 60)
         for (reserved in listOf(
@@ -422,7 +422,7 @@ class WfdProtocolTest {
                 "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
                     "wfd2_video_formats: 00 01 04 0040 $reserved 00 0000 0000 00 00\r\n",
             )
-            assertThat(session.selectedMode).isNull()
+            assertThat(session.snapshot.selectedMode).isNull()
         }
     }
 
@@ -436,12 +436,12 @@ class WfdProtocolTest {
             val mode = VideoMode(2160, 1440, 60)
             val session = RtspSinkSession(WfdCapabilityTable(defaults + mode, foldPreferred, "Mirax"))
             session.handle("SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n$body")
-            assertThat(session.selectedMode).isEqualTo(foldPreferred)
+            assertThat(session.snapshot.selectedMode).isEqualTo(foldPreferred)
 
             session.handle("SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n\r\n$microsoft")
-            assertThat(session.selectedMode).isEqualTo(mode)
+            assertThat(session.snapshot.selectedMode).isEqualTo(mode)
             session.handle("SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 5\r\n\r\n$standard")
-            assertThat(session.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
+            assertThat(session.snapshot.selectedMode).isEqualTo(VideoMode(1920, 1080, 60))
         }
     }
 
@@ -524,12 +524,12 @@ class WfdProtocolTest {
         assertThat(m1[0]).contains("RTSP/1.0 200 OK")
         assertThat(m1[0]).contains("Public: org.wfa.wfd1.0")
         assertThat(m1[1]).startsWith("OPTIONS * RTSP/1.0\r\n")
-        assertThat(session.state).isEqualTo("WAIT_M2")
+        assertThat(session.snapshot.state).isEqualTo("WAIT_M2")
 
         session.handle(
             "RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER\r\n\r\n",
         )
-        assertThat(session.state).isEqualTo("READY")
+        assertThat(session.snapshot.state).isEqualTo("READY")
 
         val capsResp = session.handle(
             "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\n" +
@@ -555,8 +555,8 @@ class WfdProtocolTest {
                 "wfd_presentation_URL: rtsp://192.168.49.1/wfd1.0/streamid=0 none\r\n" +
                 "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 19000 0 mode=play\r\n",
         )
-        assertThat(session.formatChosen).isTrue()
-        assertThat(session.selectedMode).isEqualTo(foldPreferred)
+        assertThat(session.snapshot.formatChosen).isTrue()
+        assertThat(session.snapshot.selectedMode).isEqualTo(foldPreferred)
 
         val triggered = session.handle(
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n" +
@@ -570,11 +570,11 @@ class WfdProtocolTest {
             "RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 12345678;timeout=30\r\n" +
                 "Transport: RTP/AVP/UDP;unicast;client_port=19000-19001;server_port=5000-5001\r\n\r\n",
         )
-        assertThat(session.rtcpServerPort).isEqualTo(5001)
+        assertThat(session.snapshot.rtcpServerPort).isEqualTo(5001)
         val afterPlay = session.handle(
             "RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 12345678\r\n\r\n",
         )
-        assertThat(session.state).isEqualTo("PLAYING")
+        assertThat(session.snapshot.state).isEqualTo("PLAYING")
         assertThat(afterPlay[0]).contains("wfd_idr_request")
 
         val startupIdrCseq = extractCSeq(afterPlay[0])
@@ -602,8 +602,8 @@ class WfdProtocolTest {
                 "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n\r\n" +
                     "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=SingleTouch/USB; port=50010\r\n",
             )
-            assertThat(session.uibcPort).isEqualTo(50010)
-            assertThat(session.uibcHidType).isEqualTo(2)
+            assertThat(session.snapshot.uibcPort).isEqualTo(50010)
+            assertThat(session.snapshot.uibcHidType).isEqualTo(2)
         }
     }
 
@@ -670,8 +670,8 @@ class WfdProtocolTest {
                 "Content-Type: text/parameters\r\nContent-Length: 80\r\n\r\n" +
                 "wfd_uibc_capability: input_category_list=HIDC; port=50123\r\n",
         )
-        assertThat(session.uibcPort).isEqualTo(50123)
-        assertThat(session.uibcHidType).isEqualTo(3)
+        assertThat(session.snapshot.uibcPort).isEqualTo(50123)
+        assertThat(session.snapshot.uibcHidType).isEqualTo(3)
     }
 
     @Test
@@ -681,7 +681,7 @@ class WfdProtocolTest {
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n\r\n" +
                 "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=SingleTouch/USB, MultiTouch/USB; port=50010\r\n",
         )
-        assertThat(session.uibcHidType).isEqualTo(2)
+        assertThat(session.snapshot.uibcHidType).isEqualTo(2)
     }
 
     @Test
@@ -691,14 +691,14 @@ class WfdProtocolTest {
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n\r\n" +
                 "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=SingleTouch/USB; port=50010\r\n",
         )
-        assertThat(session.uibcPort).isEqualTo(50010)
-        assertThat(session.uibcHidType).isEqualTo(2)
+        assertThat(session.snapshot.uibcPort).isEqualTo(50010)
+        assertThat(session.snapshot.uibcHidType).isEqualTo(2)
         session.handle(
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 5\r\n\r\n" +
                 "wfd_uibc_setting: disable\r\n",
         )
-        assertThat(session.uibcPort).isEqualTo(50010)
-        assertThat(session.uibcEnabled).isFalse()
+        assertThat(session.snapshot.uibcPort).isEqualTo(50010)
+        assertThat(session.snapshot.uibcEnabled).isFalse()
     }
 
     @Test
@@ -711,8 +711,8 @@ class WfdProtocolTest {
         )
         session.handle("SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 5\r\n\r\nwfd_uibc_setting: disable\r\n")
         session.handle("SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 6\r\n\r\nwfd_uibc_setting: enable\r\n")
-        assertThat(session.uibcPort).isEqualTo(50123)
-        assertThat(session.uibcEnabled).isTrue()
+        assertThat(session.snapshot.uibcPort).isEqualTo(50123)
+        assertThat(session.snapshot.uibcEnabled).isTrue()
     }
 
     @Test
@@ -723,9 +723,9 @@ class WfdProtocolTest {
                 "wfd_uibc_capability: input_category_list=HIDC; hidc_cap_list=MultiTouch/USB; port=50123\r\n" +
                 "wfd_uibc_setting: enable\r\n",
         )
-        assertThat(session.uibcPort).isEqualTo(50123)
-        assertThat(session.uibcHidType).isEqualTo(3)
-        assertThat(session.uibcEnabled).isTrue()
+        assertThat(session.snapshot.uibcPort).isEqualTo(50123)
+        assertThat(session.snapshot.uibcHidType).isEqualTo(3)
+        assertThat(session.snapshot.uibcEnabled).isTrue()
     }
 
     @Test
@@ -738,8 +738,8 @@ class WfdProtocolTest {
         session.handle(
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 5\r\n\r\nwfd_uibc_setting: enable\r\n",
         )
-        assertThat(session.uibcPort).isEqualTo(50123)
-        assertThat(session.uibcEnabled).isTrue()
+        assertThat(session.snapshot.uibcPort).isEqualTo(50123)
+        assertThat(session.snapshot.uibcEnabled).isTrue()
     }
 
     @Test
@@ -761,14 +761,14 @@ class WfdProtocolTest {
         val idrOut = session.handle("RTSP/1.0 200 OK\r\nCSeq: $playCseq\r\nSession: 1\r\n\r\n")
         val idrCseq = extractCSeq(idrOut.last())
         session.handle("RTSP/1.0 200 OK\r\nCSeq: $idrCseq\r\n\r\n")
-        assertThat(session.state).isEqualTo("PLAYING")
+        assertThat(session.snapshot.state).isEqualTo("PLAYING")
         val enable = session.requestUibcEnable()
         assertThat(enable).contains("wfd_uibc_setting: enable")
         val enableCseq = extractCSeq(enable)
-        assertThat(session.uibcEnabled).isFalse()
+        assertThat(session.snapshot.uibcEnabled).isFalse()
         session.handle("RTSP/1.0 200 OK\r\nCSeq: $enableCseq\r\n\r\n")
-        assertThat(session.uibcEnabled).isTrue()
-        assertThat(session.state).isEqualTo("PLAYING")
+        assertThat(session.snapshot.uibcEnabled).isTrue()
+        assertThat(session.snapshot.state).isEqualTo("PLAYING")
         assertThat(session.requestUibcEnable()).isEmpty()
     }
 
@@ -794,8 +794,8 @@ class WfdProtocolTest {
         val enable = session.requestUibcEnable()
         val enableCseq = extractCSeq(enable)
         session.handle("RTSP/1.0 403 Forbidden\r\nCSeq: $enableCseq\r\n\r\n")
-        assertThat(session.uibcEnabled).isFalse()
-        assertThat(session.state).isEqualTo("PLAYING")
+        assertThat(session.snapshot.uibcEnabled).isFalse()
+        assertThat(session.snapshot.state).isEqualTo("PLAYING")
     }
 
     @Test
@@ -820,13 +820,13 @@ class WfdProtocolTest {
         val playCseq = extractCSeq(playOut.last())
         val idrOut = session.handle("RTSP/1.0 200 OK\r\nCSeq: $playCseq\r\nSession: 1\r\n\r\n")
         val idrCseq = extractCSeq(idrOut.last())
-        assertThat(session.state).isEqualTo("PLAYING")
+        assertThat(session.snapshot.state).isEqualTo("PLAYING")
         session.handle("RTSP/1.0 200 OK\r\nCSeq: $idrCseq\r\n\r\n")
         session.requestIdr()
         assertThat(session.requestUibcEnable()).isEmpty()
         now += 5_000L
         assertThat(session.requestUibcEnable()).isEmpty()
-        assertThat(session.state).isEqualTo("ERROR")
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
     }
 
     @Test
@@ -854,8 +854,9 @@ class WfdProtocolTest {
         session.handle("RTSP/1.0 200 OK\r\nCSeq: $idrCseq\r\n\r\n")
         assertThat(session.requestUibcEnable()).isNotEmpty()
         now += 5_000L
-        assertThat(session.checkExchangeTimeout()).isTrue()
-        assertThat(session.state).isEqualTo("ERROR")
+        val ended = session.tick().effects.filterIsInstance<RtspEffect.SessionEnded>().single()
+        assertThat(ended.reason).isEqualTo(RtspEndReason.ERROR)
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
     }
 
     @Test
@@ -869,7 +870,7 @@ class WfdProtocolTest {
         now += 5_000L
         val out = session.handle("RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: org.wfa.wfd1.0\r\n\r\n")
         assertThat(out).isEmpty()
-        assertThat(session.state).isEqualTo("ERROR")
+        assertThat(session.snapshot.state).isEqualTo("ERROR")
     }
 
     @Test
