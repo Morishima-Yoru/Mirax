@@ -112,3 +112,28 @@ The E2E suite identifies the source; cadence identifies when to run a case. Both
 | Pre-PR routine | On the final candidate, run the agreed secondary combinations once: e.g. alternate panel entry and return, non-default scale/geometry and display-mode combinations on the assigned devices. Use Android UI tests where a real Windows source adds no evidence. | Not per edit. Run on the final PR candidate; repeat only invalidated evidence. The release APK/Helper debug-control isolation audit also belongs here (an artifact check, not an E2E case); run it earlier if build types, manifests, source sets or Helper packaging change. |
 
 **Cost and reuse:** Proposed quick budget: two minutes from ready artifacts through clean install, identity checks, assertions, evidence capture and restored device state, unattended and without a retry to get green. Track build time and host/device queue time separately; a case that routinely needs a booked Windows host is change-triggered even if its assertions are fast. Measure actual wall time and first-attempt failures before promoting a case. A known failure is not a stable pre-PR-only case. Changes to a case's fixture, observer, host/driver or device baseline invalidate that case's evidence. An untriggered case is not a new PASS; the active candidate's acceptance requirements still apply. The owner's APK playtest follows the automated checks.
+
+## 7. Minimal Shizuku-scoped device test (ADR 0012)
+
+Separate from universal E2E (which uses debug + the adb-shell Helper), `me.trinitrix.mirax.shizuku.ShizukuAssistanceDeviceTest` verifies that authorized Shizuku resolves as the WFD owner and that the production owner path reaches confirmed listening (`ScreenPhase.ADVERTISING`) through the shell-UID Shizuku user service while the app itself does not hold `CONFIGURE_WIFI_DISPLAY`. Run it only on an assigned device, after clean-installing the candidate debug and test APKs:
+
+```powershell
+adb -s <serial> uninstall me.trinitrix.mirax
+adb -s <serial> install -r app/build/outputs/apk/debug/app-debug.apk
+adb -s <serial> install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s <serial> shell am start -n me.trinitrix.mirax/.ui.home.MainActivity
+
+# Deterministic debug trigger (ADR 0012 item 3).
+adb -s <serial> shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command shizuku-request
+adb -s <serial> logcat -d -s MiraxDebugCmd:I
+```
+
+If a Shizuku `Allow Mirax to access Shizuku?` dialog appears, handle it only per Step A1 above (confirm attribution to the Mirax package under test, tap `Allow` at its reported bounds, verify the dialog is gone and Mirax is foreground, record the handling). Confirm authorization with the debug status command (`result command=status status=accepted owner=SHIZUKU ... shizukuAuthorized=true ...`), then run the test and capture its logcat tag `MiraxShizukuTest`:
+
+```powershell
+adb -s <serial> shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command status
+adb -s <serial> shell am instrument -w -e class me.trinitrix.mirax.shizuku.ShizukuAssistanceDeviceTest me.trinitrix.mirax.test/androidx.test.runner.AndroidJUnitRunner
+adb -s <serial> logcat -d -s MiraxShizukuTest:I MiraxShellService:I MiraxWfdBridge:V MiraxDebugCmd:I
+```
+
+Missing Shizuku service or an ungranted permission skips the test (`UNKNOWN`/`NOT RUN`; never `PASS`). Never treat an unattributed dialog as authorization and never run Shizuku operations on devices outside the ticket assignment.
