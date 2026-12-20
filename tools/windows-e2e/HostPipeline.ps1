@@ -266,6 +266,11 @@ function Ensure-MiraxCandidateInstalled {
     if ($testResult.ExitCode -ne 0 -or -not (Test-MiraxAdbSuccess $testResult)) {
         throw "Failed to install test APK (exit $($testResult.ExitCode)): $($testResult.Output -join '; ')"
     }
+    # Clear any auto-restored legacy data (observed on Fold 5) before seeding the clean baseline.
+    $clearResult = Invoke-MiraxAdb -Serial $Serial -Arguments @('shell','pm','clear','me.trinitrix.mirax') -Adb $Adb
+    if ($clearResult.ExitCode -ne 0 -or -not (Test-MiraxAdbSuccess $clearResult)) {
+        throw "Failed to clear installed app data (exit $($clearResult.ExitCode)): $($clearResult.Output -join '; ')"
+    }
     return [pscustomobject][ordered]@{
         AppApk = $appApk
         TestApk = $testApk

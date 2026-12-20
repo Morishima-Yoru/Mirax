@@ -92,6 +92,7 @@ try {
     $script:fakeLog = [Collections.Generic.List[string]]::new()
     $script:fakeInstallError = $null
     $script:fakeUninstallError = $null
+    $script:fakeClearError = $null
     $packageAdb = {
         param([string]$Serial, [string[]]$Arguments)
         $script:fakeLog.Add("$Serial|$($Arguments -join ' ')")
@@ -117,6 +118,16 @@ try {
             if ($idx -ge 0) { $script:fakePackages.RemoveAt($idx) }
             return [pscustomobject]@{ ExitCode = 0; Output = [string[]]@('Success') }
         }
+        if ($Arguments.Count -eq 4 -and $Arguments[0] -ceq 'shell' -and $Arguments[1] -ceq 'pm' -and
+            $Arguments[2] -ceq 'clear' -and $Arguments[3] -ceq 'me.trinitrix.mirax') {
+            if ($null -ne $script:fakeClearError) {
+                return [pscustomobject]@{
+                    ExitCode = [int]$script:fakeClearError.ExitCode
+                    Output = [string[]]@($script:fakeClearError.Output)
+                }
+            }
+            return [pscustomobject]@{ ExitCode = 0; Output = [string[]]@('Success') }
+        }
         if ($Arguments.Count -eq 3 -and $Arguments[0] -ceq 'install' -and $Arguments[1] -ceq '-r') {
             $apk = $Arguments[2]
             if ($null -ne $script:fakeInstallError -and $apk -clike $script:fakeInstallError.Match) {
@@ -138,6 +149,7 @@ try {
         $script:fakeLog.Clear()
         $script:fakeInstallError = $null
         $script:fakeUninstallError = $null
+        $script:fakeClearError = $null
     }
 
     Reset-FakePackages @('me.trinitrix.mirax', 'me.trinitrix.mirax.test', 'me.trinitrix.mirax.standbytrial', 'me.trinitrix.mirax.peerprobe')
@@ -153,6 +165,7 @@ try {
         'SERIAL1|shell pm list packages me.trinitrix.mirax'
         "SERIAL1|install -r $appFull"
         "SERIAL1|install -r $testFull"
+        'SERIAL1|shell pm clear me.trinitrix.mirax'
     )
     Assert-True (($script:fakeLog -join "`n") -ceq ($expectedEnsureLog -join "`n")) "Install command order: $($script:fakeLog -join '; ')"
 
@@ -165,6 +178,9 @@ try {
     Assert-Rejected { Ensure-MiraxCandidateInstalled -Root $root -Serial 'SERIAL1' -Adb $packageAdb } 'Nonzero test install must fail' '^Failed to install test APK'
     $installLines = @($script:fakeLog | Where-Object { $_ -clike 'SERIAL1|install -r *' })
     Assert-True ($installLines.Count -eq 2 -and $installLines[0] -ceq "SERIAL1|install -r $appFull" -and $installLines[1] -ceq "SERIAL1|install -r $testFull") 'Installs must run app first then test APK.'
+    Reset-FakePackages @()
+    $script:fakeClearError = @{ ExitCode = 1; Output = @('Success') }
+    Assert-Rejected { Ensure-MiraxCandidateInstalled -Root $root -Serial 'SERIAL1' -Adb $packageAdb } 'App data clear failure must fail' '^Failed to clear installed app data'
     Assert-Rejected { Ensure-MiraxCandidateInstalled -Root $root -Serial 'bad-serial' -Adb $packageAdb } 'Invalid serial must fail' '^Invalid device serial\.$'
     Assert-Rejected { Ensure-MiraxCandidateInstalled -Root $emptyRoot -Serial 'SERIAL1' -Adb $packageAdb } 'Missing APKs must fail' '^Missing app APK'
 
