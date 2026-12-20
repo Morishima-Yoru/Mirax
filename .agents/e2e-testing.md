@@ -33,9 +33,10 @@ before opening a PR; the owner waived HITL for map #184 PRs. See the
 
 ## 1. Assigned environment, baseline and reset boundaries
 
-- **Assigned hardware only:** phones `HA1CSQTM` (Vanilla Android 14) and
-  `FILFVGGQGAF6WSSW` (TCL Android 15), and the assigned Windows 11 host
-  (`DESKTOP-2JHJLHH`, session 1). Never touch an unassigned device or display.
+- **Assigned hardware only:** phones `HA1CSQTM` (Vanilla Android 14),
+  `FILFVGGQGAF6WSSW` (TCL Android 15) and `RFCW91N2T2T` (Samsung Galaxy Z Fold 5,
+  Android 16), and the assigned Windows 11 host (`DESKTOP-2JHJLHH`, session 1).
+  Never touch an unassigned device or display.
 - **Phone baseline:** exact `adb get-serialno` match, user 0, awake/unlocked
   display, launcher foreground, English locale (`en`/`en-*`), Wi-Fi Direct idle,
   no foreign dialog, and explicit privilege state. Unattended E2E uses the debug
@@ -50,10 +51,13 @@ before opening a PR; the owner waived HITL for map #184 PRs. See the
 - **Clean install and binding:** derive the reviewed Git tree from a clean
   checkout (`git rev-parse 'HEAD^{tree}'`), bind it with the candidate APK/test
   APK/Helper hashes in `artifacts.sha256`, clean-uninstall both Mirax packages,
-  install both APKs and compare installed hashes. Seed
-  `shared_prefs/mirax_session.xml` from `standard.xml`/`custom.xml` only on the
-  newly installed app via `run-as` and verify its hash; require empty history
-  absence before launch where applicable. Never clear all system peers.
+  install both APKs and compare installed hashes. Clear restored app data with
+  `adb -s <serial> shell pm clear me.trinitrix.mirax` after install before any
+  seed or launch; Fold 5 restores legacy preinstalled preferences from Android
+  backup otherwise. Seed `shared_prefs/mirax_session.xml` from
+  `standard.xml`/`custom.xml` only on the newly installed app via `run-as` and
+  verify its hash; require empty history absence before launch where applicable.
+  Never clear all system peers.
 - **Logs and preservation:** never run `logcat -c`. Use `logcat -d` for
   diagnosis and supporting evidence; JUnit assertions/structured verdicts, not
   log text, decide pass/fail. Preserve raw failures untouched.
@@ -97,6 +101,7 @@ adb -s $serial uninstall me.trinitrix.mirax
 adb -s $serial uninstall me.trinitrix.mirax.test
 adb -s $serial install -r app/build/outputs/apk/debug/app-debug.apk
 adb -s $serial install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s $serial shell pm clear me.trinitrix.mirax
 adb -s $serial shell input keyevent KEYCODE_WAKEUP
 adb -s $serial shell wm dismiss-keyguard
 adb -s $serial shell input keyevent KEYCODE_HOME
@@ -288,6 +293,7 @@ adb -s $serial uninstall me.trinitrix.mirax
 adb -s $serial uninstall me.trinitrix.mirax.test
 adb -s $serial install -r app/build/outputs/apk/debug/app-debug.apk
 adb -s $serial install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb -s $serial shell pm clear me.trinitrix.mirax
 adb -s $serial shell am start -n me.trinitrix.mirax/.ui.home.MainActivity
 adb -s $serial shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command shizuku-request
 adb -s $serial shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command status

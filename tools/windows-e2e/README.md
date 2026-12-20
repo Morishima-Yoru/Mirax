@@ -26,10 +26,11 @@ gate.
   active console session, unlocked, no LogonUI, Miracast/Extend available. Run
   from an unlocked console in that session; other locales/builds are out of
   scope.
-- **Phone:** only an assigned serial (`HA1CSQTM` Android 14 or
-  `FILFVGGQGAF6WSSW` TCL Android 15), English UI (`en`/`en-*`), user 0,
-  unlocked with launcher foreground, Wi-Fi Direct idle. Serial is checked with
-  `get-serialno` on every leg.
+- **Phone:** only an assigned serial (`HA1CSQTM` Android 14,
+  `FILFVGGQGAF6WSSW` TCL Android 15 or `RFCW91N2T2T` Samsung Galaxy Z Fold 5
+  Android 16), English UI (`en`/`en-*`), user 0, unlocked with launcher
+  foreground, Wi-Fi Direct idle. Serial is checked with `get-serialno` on every
+  leg.
 - **Sink:** the assigned phone's currently advertised Mirax receiver name
   (`TrebleDroid vanilla` on `HA1CSQTM`). Never touch an unassigned display,
   device or foreground app.
@@ -84,8 +85,10 @@ pwsh -NoProfile -NonInteractive -STA -File tools/windows-e2e/Invoke-HostE2e.ps1 
 The pipeline performs, in order:
 
 1. Host reset ledger, host preflight and phone locale preflight.
-2. Clean uninstall of exactly `me.trinitrix.mirax` and `me.trinitrix.mirax.test`
-   and install both candidate APKs. The retained driver's
+2. Clean uninstall of exactly `me.trinitrix.mirax` and `me.trinitrix.mirax.test`,
+   install both candidate APKs and clear restored app data with
+   `pm clear me.trinitrix.mirax` (Fold 5 otherwise restores legacy preinstalled
+   preferences from backup). The retained driver's
    `Confirm-MiraxCandidate` then checks the exact installed `base.apk` SHA-256
    for both packages via `pm path`/`sha256sum` before each leg.
 3. Seed only the new app's `shared_prefs/mirax_session.xml` from
