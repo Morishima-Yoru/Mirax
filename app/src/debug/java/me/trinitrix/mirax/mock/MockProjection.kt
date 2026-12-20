@@ -146,16 +146,21 @@ object MockProjection {
      *
      * @param context context used for the session commit.
      * @param scenario scenario to present.
+     * @param offeredModes modes frozen as the M3 offer; defaults to the scenario mode.
      * @return true when the session reached the connected picture; false
      * when admission refused, leaving the live session untouched. Main
      * thread only.
      */
-    fun presentSession(context: Context, scenario: Scenario): Boolean {
+    fun presentSession(
+        context: Context,
+        scenario: Scenario,
+        offeredModes: Set<VideoMode> = setOf(scenario.mode),
+    ): Boolean {
         val appContext = context.applicationContext ?: context
         val session = MiraxApp.instance.session
         if (!canStart(appContext, session.snapshot())) return false
         val presented = session.presentConnection(
-            offeredModes = setOf(scenario.mode),
+            offeredModes = offeredModes,
             selectedMode = scenario.mode,
             sourceName = scenario.name?.trim()?.ifEmpty { null },
         )

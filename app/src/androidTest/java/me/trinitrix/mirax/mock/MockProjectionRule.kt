@@ -12,6 +12,7 @@ import me.trinitrix.mirax.awaitActivityAction
 import me.trinitrix.mirax.baseline.DeviceBaselineRule
 import me.trinitrix.mirax.session.ScreenPhase
 import me.trinitrix.mirax.session.SessionAction
+import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.ui.projection.PictureActivity
 import me.trinitrix.mirax.ui.projection.requireUnlockedDisplay
 import org.junit.rules.TestRule
@@ -27,6 +28,7 @@ import org.junit.runners.model.Statement
  */
 class MockProjectionRule(
     private val scenario: MockProjection.Scenario = MockProjection.Scenario(),
+    private val offeredModes: Set<VideoMode> = setOf(scenario.mode),
 ) : TestRule {
     private val app: MiraxApp = ApplicationProvider.getApplicationContext()
     private var activityScenario: ActivityScenario<PictureActivity>? = null
@@ -48,7 +50,7 @@ class MockProjectionRule(
         check(PictureActivity.current() == null) { "Another projection Activity is already present" }
         var presented = false
         instrumentation.runOnMainSync {
-            presented = MockProjection.presentSession(app, scenario)
+            presented = MockProjection.presentSession(app, scenario, offeredModes)
         }
         check(presented) { "Mock projection did not reach the connected picture" }
         try {

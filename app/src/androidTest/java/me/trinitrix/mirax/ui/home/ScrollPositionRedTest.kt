@@ -2,8 +2,6 @@ package me.trinitrix.mirax.ui.home
 
 import android.graphics.Rect
 import android.os.SystemClock
-import android.view.InputDevice
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -29,7 +27,7 @@ import org.junit.runner.RunWith
 
 /**
  * Lane 41 RED: History toggle keeps scroll position. Seeded via public session actions.
- * Overflow from filler rows, not the Terminal. 200-line log verifies the inner Terminal.
+ * Overflow from filler rows, not the terminal. The detail opens its 200-line log as a child page.
  */
 @RunWith(AndroidJUnit4::class)
 class ScrollPositionRedTest {
@@ -84,26 +82,19 @@ class ScrollPositionRedTest {
                 onActivity(scenario) { headers(it)[HEADER_B].performClick() }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 assertHistorySelection(scenario, HEADER_B)
+                assertHistoryLog(scenario, HEADER_B)
                 val before = scrollHeaderToVisible(scenario, HEADER_A, 200)
                 assertTrue("History fixture INCOMPLETE: no nonzero scroll", before.scrollY > 0)
                 assertTrue("History fixture INCOMPLETE: header not visible", before.headerVisible)
                 onActivity(scenario) { headers(it)[HEADER_A].performClick() }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 assertHistorySelection(scenario, HEADER_A)
-                val terminal = terminalState(scenario, HEADER_A)
-                assertTrue("History terminal height INCOMPLETE: ${terminal.first}", terminal.first in 1..1000)
-                assertTrue("History terminal must scroll internally", terminal.second)
-                assertHistoryUx(scenario, HEADER_A, terminal.first)
-                onActivity(scenario) { innerScroll(it, HEADER_A).scrollTo(0, 100_000) }
-                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-                val innerAfter = terminalState(scenario, HEADER_A)
-                assertTrue("History terminal did not retain inner scroll", innerAfter.third > 0)
+                assertHistoryDetailUx(scenario, HEADER_A)
                 val after = scrollAndRowY(scenario, HEADER_A)
                 assertEquals(before.rowY, after.rowY)
-                // Only the inline detail shares the history list's outer scroll.
-                if (onActivityValue(scenario) { !it.findViewById<View>(R.id.paneEnd).isShown }) {
-                    assertNestedHandoffToOuter(scenario, HEADER_A)
-                }
+                assertHistoryLog(scenario, HEADER_A)
+                val afterLog = scrollAndRowY(scenario, HEADER_A)
+                assertEquals(before.rowY, afterLog.rowY)
 
                 onActivity(scenario) { activity ->
                     assertEquals(fromDashboard, activity.navigation.navState)
@@ -342,16 +333,16 @@ class ScrollPositionRedTest {
     }
 
     /**
-     * Verifies no fixture row is selected and no detail terminal is attached.
+     * Verifies no fixture row is selected and its detail link is detached.
      * @param scenario The active History scenario.
      */
     private fun assertHistoryClosed(scenario: ActivityScenario<MainActivity>) = onActivity(scenario) { activity ->
         assertTrue(headers(activity).none { it.isSelected })
-        assertNull(activity.window.decorView.findViewWithTag<ScrollView>("history-terminal"))
+        assertNull(activity.window.decorView.findViewWithTag<View>("history-open-log"))
     }
 
     /**
-     * Verifies the expected fixture row is the sole selection and shows its own log.
+     * Verifies the expected fixture row is the sole selection and owns the detail link.
      * @param scenario The active History scenario.
      * @param index The expected row index among the fixture headers.
      */
@@ -360,9 +351,9 @@ class ScrollPositionRedTest {
             assertEquals(StandbyDestination.HISTORY, activity.navigation.page)
             val rows = headers(activity)
             assertEquals(listOf(rows[index]), rows.filter { it.isSelected })
-            val log = innerScroll(activity, index).getChildAt(0) as TextView
-            val marker = if (index == HEADER_A) "target a log line " else "target b log line "
-            assertTrue("History detail must show the selected run", log.text.contains(marker))
+            requireNotNull(historyDetailRoot(activity, index).findViewWithTag<View>("history-open-log")) {
+                "History detail must link to the selected log"
+            }
         }
 
     /**
@@ -377,14 +368,9 @@ class ScrollPositionRedTest {
             headers(activity)[index].parent as View
         }
 
-    private fun innerScroll(activity: MainActivity, index: Int): ScrollView =
-        requireNotNull(historyDetailRoot(activity, index).findViewWithTag("history-terminal"))
-
-    private data class HistoryUxSetup(val screenHeightDp: Int, val density: Float)
-
-    /** History UX acceptance on the already-open row; leaves row open and modes collapsed. */
-    private fun assertHistoryUx(scenario: ActivityScenario<MainActivity>, index: Int, terminalHeight: Int) {
-        val setup = onActivityValue(scenario) { activity ->
+    /** History detail UX on the already-open row; leaves row open and modes collapsed. */
+    private fun assertHistoryDetailUx(scenario: ActivityScenario<MainActivity>, index: Int) =
+        onActivity(scenario) { activity ->
             val host = headers(activity)[index].contentDescription.toString().split(",").first().trim()
             val run = MiraxApp.instance.session.snapshot().connectionRuns
                 .firstOrNull { it.remoteHost == host }
@@ -397,7 +383,6 @@ class ScrollPositionRedTest {
             val less = activity.getString(R.string.history_standard_modes_less)
             val collapsed = activity.getString(R.string.history_collapsed)
             val expanded = activity.getString(R.string.history_expanded)
-            val logHint = activity.getString(R.string.history_log_hint)
             val modesLabel = activity.getString(R.string.fact_standard_modes)
             val muted = activity.getColor(R.color.mirax_muted)
             fun isBold(view: TextView): Boolean =
@@ -437,33 +422,63 @@ class ScrollPositionRedTest {
                 "History modes must re-collapse, got ${toggle.stateDescription}"
             }
             check(visibleModeLines() == preview + more) { "History modes must hide the extra modes again" }
-            val terminal = frame.findViewWithTag<ScrollView>("history-terminal")
-            val hintViews = shownTextViews(frame).filter { it.text.toString() == logHint }
-            check(hintViews.size == 1) { "History log hint count=${hintViews.size}, need 1" }
-            var parent = hintViews.single().parent as? View
-            while (parent != null && parent !== frame) {
+        }
+
+    /**
+     * Opens the selected run's log child page, checks its inner terminal, and returns.
+     * @param scenario The active History scenario.
+     * @param index The selected fixture row index.
+     */
+    private fun assertHistoryLog(scenario: ActivityScenario<MainActivity>, index: Int) {
+        onActivity(scenario) { activity ->
+            val link = requireNotNull(historyDetailRoot(activity, index).findViewWithTag<View>("history-open-log"))
+            link.performClick()
+        }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        val marker = if (index == HEADER_A) "target a log line " else "target b log line "
+        onActivity(scenario) { activity ->
+            assertEquals(StandbyDestination.HISTORY_LOG, activity.navigation.page)
+            val terminal = requireNotNull(activity.window.decorView.findViewWithTag<ScrollView>("history-terminal"))
+            val log = terminal.getChildAt(0) as TextView
+            assertTrue("History log must show the selected run", log.text.contains(marker))
+            val page = ancestorTagged(terminal, StandbyDestination.HISTORY_LOG)
+            requireNotNull(page) { "History terminal must sit inside the log page" }
+            val hint = activity.getString(R.string.history_log_hint)
+            val hints = shownTextViews(page).filter { it.text.toString() == hint }
+            assertEquals("History log hint count=${hints.size}, need 1", 1, hints.size)
+            var parent = hints.single().parent as? View
+            while (parent != null && parent !== page) {
                 check(parent !== terminal) { "History log hint must sit outside history-terminal" }
                 parent = parent.parent as? View
             }
-            HistoryUxSetup(activity.resources.configuration.screenHeightDp, activity.resources.displayMetrics.density)
-        }
-        val heightDp = (terminalHeight / setup.density).toInt()
-        InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
-            putString("history_terminal", "h=${terminalHeight}px (${heightDp}dp) screen=${setup.screenHeightDp}dp")
-        })
-        val dp220 = (220 * setup.density).toInt()
-        val dp280 = (280 * setup.density).toInt()
-        assertTrue(
-            "History terminal too tall: ${terminalHeight}px (${heightDp}dp), cap 280dp",
-            terminalHeight <= dp280 + 1,
-        )
-        if (setup.screenHeightDp / 2 >= 220) {
+            assertTrue("History terminal height INCOMPLETE: ${terminal.height}", terminal.height > 0)
+            val pageScroll = page as? ScrollView
+            requireNotNull(pageScroll) { "History log page must own the page scroller" }
             assertTrue(
-                "History terminal too short: ${terminalHeight}px (${heightDp}dp), need 220..280dp",
-                terminalHeight >= dp220 - 1,
+                "History log page must scroll its terminal: content=${pageScroll.getChildAt(0)?.height} page=${pageScroll.height}",
+                (pageScroll.getChildAt(0)?.height ?: 0) > pageScroll.height,
             )
+            pageScroll.scrollTo(0, 100_000)
         }
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        onActivity(scenario) { activity ->
+            val terminal = requireNotNull(activity.window.decorView.findViewWithTag<ScrollView>("history-terminal"))
+            val page = requireNotNull(ancestorTagged(terminal, StandbyDestination.HISTORY_LOG)) as ScrollView
+            assertTrue("History log page did not scroll", page.scrollY > 0)
+            activity.onBackPressedDispatcher.onBackPressed()
+        }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        assertHistorySelection(scenario, index)
+    }
+
+    /** @return the nearest ancestor carrying [tag], or null when detached from it. */
+    private fun ancestorTagged(start: View, tag: Any): View? {
+        var cursor = start.parent as? View
+        while (cursor != null) {
+            if (cursor.tag == tag) return cursor
+            cursor = cursor.parent as? View
+        }
+        return null
     }
 
     private fun shownTextViews(root: View): List<TextView> {
@@ -474,88 +489,6 @@ class ScrollPositionRedTest {
         }
         walk(root)
         return out
-    }
-
-    private fun terminalState(scenario: ActivityScenario<MainActivity>, index: Int): Triple<Int, Boolean, Int> =
-        onActivityValue(scenario) { activity ->
-            val terminal = innerScroll(activity, index)
-            Triple(
-                terminal.height,
-                (terminal.getChildAt(0)?.height ?: 0) > terminal.height,
-                terminal.scrollY,
-            )
-        }
-
-    private data class TerminalGeometry(val bounds: Rect, val innerMax: Int, val outerRoom: Int)
-
-    /** One real gesture through the decor root; inner hits boundary and same stream moves outer. */
-    private fun assertNestedHandoffToOuter(scenario: ActivityScenario<MainActivity>, index: Int) {
-        val geometry = onActivityValue(scenario) { activity ->
-            val terminal = innerScroll(activity, index)
-            val outer = pageScroll(activity)
-            outer.scrollTo(0, outer.scrollY + rowYOnScreen(terminal) - rowYOnScreen(outer))
-            val bounds = Rect()
-            check(terminal.getGlobalVisibleRect(bounds)) { "History terminal fixture INCOMPLETE: not visible" }
-            val innerMax = requireNotNull(terminal.getChildAt(0)).height - terminal.height
-            val outerRoom = requireNotNull(outer.getChildAt(0)).height - outer.height - outer.scrollY
-            TerminalGeometry(bounds, innerMax, outerRoom)
-        }
-        val bounds = geometry.bounds
-        val inset = (bounds.height() / 5).coerceAtLeast(16)
-        assertTrue(
-            "History terminal fixture INCOMPLETE: insufficient drag or scroll range",
-            bounds.height() - inset * 2 > 80 && geometry.innerMax > 80 && geometry.outerRoom > 80,
-        )
-        val primed = onActivityValue(scenario) { activity ->
-            val terminal = innerScroll(activity, index)
-            terminal.scrollTo(0, geometry.innerMax - 32)
-            terminal.scrollY to pageScroll(activity).scrollY
-        }
-        assertEquals("History terminal fixture INCOMPLETE: could not prime", geometry.innerMax - 32, primed.first)
-        val rootX = bounds.centerX().toFloat()
-        val rootStartY = (bounds.bottom - inset).toFloat()
-        val rootEndY = (bounds.top + inset).toFloat()
-        val moved = onActivityValue(scenario) { activity ->
-            val decor = activity.window.decorView
-            val downTime = SystemClock.uptimeMillis()
-            var dispatched = true
-            var eventTime = downTime
-            fun send(action: Int, y: Float) {
-                eventTime += 8
-                var event: MotionEvent? = null
-                try {
-                    event = MotionEvent.obtain(downTime, eventTime, action, rootX, y, 0).apply {
-                        source = InputDevice.SOURCE_TOUCHSCREEN
-                    }
-                    dispatched = decor.dispatchTouchEvent(event) && dispatched
-                } finally {
-                    event?.recycle()
-                }
-            }
-            send(MotionEvent.ACTION_DOWN, rootStartY)
-            val steps = 24
-            for (step in 1..steps) {
-                send(MotionEvent.ACTION_MOVE, rootStartY + (rootEndY - rootStartY) * step / steps)
-            }
-            val innerAtBoundary = innerScroll(activity, index).scrollY
-            val outerDuringStream = pageScroll(activity).scrollY
-            send(MotionEvent.ACTION_UP, rootEndY)
-            Triple(dispatched, innerAtBoundary, outerDuringStream)
-        }
-        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-        assertEquals(
-            "Terminal gesture missed inner boundary during stream; dispatched=${moved.first} " +
-                "inner ${primed.first} -> ${moved.second}/${geometry.innerMax} " +
-                "outer ${primed.second} -> ${moved.third}",
-            geometry.innerMax,
-            moved.second,
-        )
-        assertTrue(
-            "Terminal gesture did not continue scrolling the page during stream; dispatched=${moved.first} " +
-                "inner ${primed.first} -> ${moved.second}/${geometry.innerMax} " +
-                "outer ${primed.second} -> ${moved.third}",
-            moved.third > primed.second,
-        )
     }
 
     private fun snapshotMinutes(): Int {

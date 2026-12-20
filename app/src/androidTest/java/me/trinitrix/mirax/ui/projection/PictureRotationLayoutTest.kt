@@ -47,7 +47,10 @@ class PictureRotationLayoutTest {
     fun proportional_sourceReselectsMode_repositionsVisiblePicture() {
         val clone = VideoMode(1600, 1200, 60)
         val extend = VideoMode(1920, 1200, 60)
-        MockProjectionRule(MockProjection.Scenario(mode = clone, panelExpanded = false)).launch { active ->
+        MockProjectionRule(
+            MockProjection.Scenario(mode = clone, panelExpanded = false),
+            offeredModes = setOf(clone, extend),
+        ).launch { active ->
             val before = scene(active)
             assertThat(before.scale).isEqualTo(PictureScale.PROPORTIONAL)
             assertThat(before.mode).isEqualTo(clone)
