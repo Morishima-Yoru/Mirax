@@ -19,3 +19,4 @@
 | [0015](0015-rtsp-session-ordered-effects.md) | RTSP sink session returns ordered domain effects | Accepted |
 | [0016](0016-frozen-avc-offer-typed-value.md) | Frozen AVC offer as a typed domain value | Accepted |
 | [0017](0017-settings-pages-and-style-kit.md) | Settings page modules, shared style kit, routing-only navigation | Accepted |
+| [0018](0018-projection-presentation-interlock.md) | Projection presentation interlock as one deep module | Accepted |

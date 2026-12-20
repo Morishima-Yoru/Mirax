@@ -6,7 +6,7 @@
 
 > **後續修訂（2026-12-19）**：偏好 schema、持久化與 commit 已由 [ADR 0013](0013-single-settings-module.md) 的單一 settings module 接管；`DisplayPreferences` 欄位袋與重複 `save*` 路徑已刪除。本 ADR 維持部分實現／歷史狀態。
 
-> **介面修訂（2026-12-19）**：`SinkConnectionController` 的 per-PLAY runtime 已由 [ADR 0014](0014-playback-run-module.md) 的 `PlaybackRun` deep module 與平台 adapters 接管；controller 外殼保留 group patrol、offer freeze、dial 與 history routing。`RtspSinkSession` 的欄位袋與 pump 欄位比對已由 [ADR 0015](0015-rtsp-session-ordered-effects.md) 的有序 domain effects 介面取代；連線供給由 [ADR 0016](0016-frozen-avc-offer-typed-value.md) 的 `FrozenAvcOffer` 真型別跨過 snapshot／controller／capability 接縫。設定頁面與共用 widget kit 已由 [ADR 0017](0017-settings-pages-and-style-kit.md) 拆分為頁面模組、`SettingsStyle` 與只做路由的 navigation。ADR 0004 仍維持部分實現／歷史狀態。
+> **介面修訂（2026-12-19）**：`SinkConnectionController` 的 per-PLAY runtime 已由 [ADR 0014](0014-playback-run-module.md) 的 `PlaybackRun` deep module 與平台 adapters 接管；controller 外殼保留 group patrol、offer freeze、dial 與 history routing。`RtspSinkSession` 的欄位袋與 pump 欄位比對已由 [ADR 0015](0015-rtsp-session-ordered-effects.md) 的有序 domain effects 介面取代；連線供給由 [ADR 0016](0016-frozen-avc-offer-typed-value.md) 的 `FrozenAvcOffer` 真型別跨過 snapshot／controller／capability 接縫。設定頁面與共用 widget kit 已由 [ADR 0017](0017-settings-pages-and-style-kit.md) 拆分為頁面模組、`SettingsStyle` 與只做路由的 navigation；投影呈現與輸入互鎖決策已集中到 [ADR 0018](0018-projection-presentation-interlock.md) 的 `ProjectionPresentation` deep module。ADR 0004 仍維持部分實現／歷史狀態。
 
 ## 背景
 
