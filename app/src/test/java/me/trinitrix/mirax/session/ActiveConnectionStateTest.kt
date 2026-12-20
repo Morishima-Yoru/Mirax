@@ -17,7 +17,7 @@ class ActiveConnectionStateTest {
     private fun freshState() = ActiveConnectionState()
 
     private fun setupPlayingState(state: ActiveConnectionState) {
-        state.onPrePlayProgress(advertisedModes = setOf(VideoMode(1920, 1080, 60)))
+        state.onPrePlayProgress()
         state.freezeOffer(
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
@@ -35,14 +35,14 @@ class ActiveConnectionStateTest {
     @Test
     fun negotiationStartMovesToNegotiating() {
         val state = freshState()
-        state.onPrePlayProgress(advertisedModes = setOf(VideoMode(1920, 1080, 60)))
+        state.onPrePlayProgress()
         assertThat(state.phase).isEqualTo(ConnectionPhase.NEGOTIATING)
     }
 
     @Test
     fun freezeOfferMovesToOfferFrozen() {
         val state = freshState()
-        state.onPrePlayProgress(advertisedModes = setOf(VideoMode(1920, 1080, 60)))
+        state.onPrePlayProgress()
         state.freezeOffer(
             offeredModes = setOf(VideoMode(1920, 1080, 60), VideoMode(1280, 720, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
@@ -54,7 +54,7 @@ class ActiveConnectionStateTest {
     @Test
     fun freezeOfferWithNullPreferredMode() {
         val state = freshState()
-        state.onPrePlayProgress(advertisedModes = setOf(VideoMode(1920, 1080, 60)))
+        state.onPrePlayProgress()
         state.freezeOffer(
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = null,
@@ -66,7 +66,7 @@ class ActiveConnectionStateTest {
     @Test
     fun playStartedMovesToPlaying() {
         val state = freshState()
-        state.onPrePlayProgress(advertisedModes = setOf(VideoMode(1920, 1080, 60)))
+        state.onPrePlayProgress()
         state.freezeOffer(
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
@@ -79,7 +79,7 @@ class ActiveConnectionStateTest {
     @Test
     fun connectionEndedMovesToEnded() {
         val state = freshState()
-        state.onPrePlayProgress(advertisedModes = setOf(VideoMode(1920, 1080, 60)))
+        state.onPrePlayProgress()
         state.freezeOffer(
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
@@ -100,7 +100,7 @@ class ActiveConnectionStateTest {
     @Test
     fun illegalTransitionFromEndedIsNoOp() {
         val state = freshState()
-        state.onPrePlayProgress(advertisedModes = setOf(VideoMode(1920, 1080, 60)))
+        state.onPrePlayProgress()
         state.freezeOffer(
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
@@ -120,7 +120,7 @@ class ActiveConnectionStateTest {
     @Test
     fun multipleOnConnectionEndedCallsAreIdempotent() {
         val state = freshState()
-        state.onPrePlayProgress(advertisedModes = setOf(VideoMode(1920, 1080, 60)))
+        state.onPrePlayProgress()
         state.freezeOffer(
             offeredModes = setOf(VideoMode(1920, 1080, 60)),
             preferredMode = VideoMode(1920, 1080, 60),
@@ -135,7 +135,7 @@ class ActiveConnectionStateTest {
     @Test
     fun freezeOfferWithEmptyOfferedModesStillMovesToOfferFrozen() {
         val state = freshState()
-        state.onPrePlayProgress(advertisedModes = setOf())
+        state.onPrePlayProgress()
         state.freezeOffer(
             offeredModes = emptySet(),
             preferredMode = null,
@@ -147,11 +147,39 @@ class ActiveConnectionStateTest {
     @Test
     fun onPrePlayProgressCalledTwiceDoesNotRegressPhase() {
         val state = freshState()
-        state.onPrePlayProgress(advertisedModes = setOf(VideoMode(1920, 1080, 60)))
+        state.onPrePlayProgress()
         assertThat(state.phase).isEqualTo(ConnectionPhase.NEGOTIATING)
         // Second call should not change phase
-        state.onPrePlayProgress(advertisedModes = setOf(VideoMode(1280, 720, 60)))
+        state.onPrePlayProgress()
         assertThat(state.phase).isEqualTo(ConnectionPhase.NEGOTIATING)
+    }
+
+    @Test
+    fun frozenOffer_isTypedAndRejectsSelectionOutsideOffer() {
+        val state = freshState()
+        val selected = VideoMode(1600, 1000, 60)
+        val offered = VideoMode(1280, 960, 60)
+        state.onPrePlayProgress()
+        state.freezeOffer(offeredModes = setOf(offered, selected), preferredMode = selected, touchEnabled = false)
+        val offer = requireNotNull(state.connectionOffer)
+
+        assertThat(offer.preferredMode).isEqualTo(selected)
+        assertThat(offer.modes).containsExactly(selected, offered).inOrder()
+        state.onSourceSelectedMode(VideoMode(640, 480, 60))
+        assertThat(state.selectedMode).isNull()
+        state.onSourceSelectedMode(selected)
+        assertThat(state.selectedMode).isEqualTo(selected)
+    }
+
+    @Test
+    fun selectionWithoutFrozenOffer_isAcceptedWithoutCreatingOne() {
+        val state = freshState()
+        val selected = VideoMode(1600, 1000, 60)
+        state.onPrePlayProgress()
+        state.onSourceSelectedMode(selected)
+
+        assertThat(state.connectionOffer).isNull()
+        assertThat(state.selectedMode).isEqualTo(selected)
     }
 
     @Test

@@ -542,12 +542,10 @@ data class SessionSnapshot(
      */
     val handshakeLog: String = "",
     /**
-     * Modes frozen for the current connection's M3 offer, or null before the
+     * Frozen M3 offer for the current connection, or null before the
      * offer is frozen. May include a wm-size mode that is not in the saved set.
      */
-    val connectionOfferModes: Set<VideoMode>? = null,
-    /** Preferred mode for this connection's M3, or null before the offer is frozen. */
-    val connectionPreferredMode: VideoMode? = null,
+    val connectionOffer: FrozenAvcOffer? = null,
     /** Requested preference only; does not report active gesture-exit protection. */
     val preventGestureExit: Boolean = false,
     /** Experimental timestamped-vsync release setting; off by default. */

@@ -2,23 +2,35 @@ package me.trinitrix.mirax.session
 
 import me.trinitrix.mirax.wfd.rtsp.WfdVideoFormatCodec
 
-/** Ordered, immutable M3 modes carried by the existing connection snapshot's set field. */
-internal class FrozenAvcOffer private constructor(
-    private val modes: Set<VideoMode>,
+/**
+ * Immutable M3 offer frozen for one connection: ordered modes and preferred hint.
+ *
+ * Prepared once when the connection offer freezes; the same value crosses the
+ * session snapshot, controller and capability table without casts or a Set adapter.
+ */
+class FrozenAvcOffer private constructor(
+    val modes: Set<VideoMode>,
     val preferredMode: VideoMode?,
-) : AbstractSet<VideoMode>() {
-    override val size: Int get() = modes.size
-    override fun contains(element: VideoMode): Boolean = element in modes
-    override fun iterator(): Iterator<VideoMode> = modes.iterator()
+) {
+    val size: Int get() = modes.size
+    val isEmpty: Boolean get() = modes.isEmpty()
+
+    operator fun contains(mode: VideoMode): Boolean = mode in modes
+
+    override fun equals(other: Any?): Boolean =
+        other is FrozenAvcOffer && other.modes == modes && other.preferredMode == preferredMode
+
+    override fun hashCode(): Int = 31 * modes.hashCode() + (preferredMode?.hashCode() ?: 0)
+
+    override fun toString(): String = "FrozenAvcOffer(modes=$modes, preferredMode=$preferredMode)"
 
     companion object {
         private const val INTERACTIVE_REFRESH_HZ = 30
         private const val MAX_WIRE_FIELD = 0xFFFF
 
-        /** Reuses a snapshot's frozen offer; otherwise prepares a new one from settings. */
-        fun prepare(modes: Set<VideoMode>, preferred: VideoMode?, touchEnabled: Boolean): FrozenAvcOffer {
-            if (modes is FrozenAvcOffer) return modes
-            val base = modes.filter(::isOfferable)
+        /** Prepares one frozen offer from settings; the only place offer modes are widened. */
+        fun prepare(offeredModes: Set<VideoMode>, preferred: VideoMode?, touchEnabled: Boolean): FrozenAvcOffer {
+            val base = offeredModes.filter(::isOfferable)
             val preferredMode = preferred?.takeIf { it in base }
             return FrozenAvcOffer(
                 buildSet {

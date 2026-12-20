@@ -169,7 +169,7 @@ internal class PlaybackRun(
             return PlaybackResult(false, null, null)
         }
         val capabilities = WfdCapabilityTable(
-            offer.modes, offer.preferred, offer.broadcastName, offer.touchEnabled, offer.maxVideoBitrateBps,
+            offer.frozen, offer.broadcastName, offer.touchEnabled, offer.maxVideoBitrateBps,
         )
         if (offer.touchEnabled) {
             note(

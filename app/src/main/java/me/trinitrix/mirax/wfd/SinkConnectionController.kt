@@ -15,7 +15,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import me.trinitrix.mirax.SessionHost
-import me.trinitrix.mirax.session.FrozenAvcOffer
 import me.trinitrix.mirax.session.SessionAction
 import me.trinitrix.mirax.session.SinkAttemptSource
 import me.trinitrix.mirax.session.VideoMode
@@ -919,14 +918,16 @@ object SinkConnectionController {
                                 WfdOwnerBridge.isCurrentGroupOwner(observation)
                         },
                     ) ?: return@post
-                    val frozen = snap.connectionOfferModes as? FrozenAvcOffer ?: return@post
+                    val frozen = snap.connectionOffer ?: run {
+                        sinkWarn(runToken, "Offer freeze produced no frozen AVC offer")
+                        return@post
+                    }
                     if (!request.isActive() || !isCurrentRun(runToken) ||
                         !eventArbiter.offerFrozen(runToken, snap.touchEnabled)
                     ) return@post
                     request.complete(
                         PlaybackOffer(
-                            modes = frozen,
-                            preferred = frozen.preferredMode,
+                            frozen = frozen,
                             broadcastName = snap.effectiveBroadcastName.ifEmpty { fallback.broadcastName },
                             touchEnabled = snap.touchEnabled,
                             maxVideoBitrateBps = snap.maxVideoBitrateBps,

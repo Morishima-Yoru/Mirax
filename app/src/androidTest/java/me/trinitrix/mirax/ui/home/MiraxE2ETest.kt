@@ -1233,8 +1233,7 @@ class MiraxE2ETest {
                 check(value.phase == baseline.phase && value.wfdOwner == baseline.wfdOwner &&
                     value.advertisingEnabled == baseline.advertisingEnabled && value.wfdAdvertise == baseline.wfdAdvertise &&
                     value.showPicture == baseline.showPicture && value.connectionRuns == baseline.connectionRuns &&
-                    value.connectionOfferModes == baseline.connectionOfferModes &&
-                    value.connectionPreferredMode == baseline.connectionPreferredMode && value.selectedMode == baseline.selectedMode &&
+                    value.connectionOffer == baseline.connectionOffer && value.selectedMode == baseline.selectedMode &&
                     session.exportSettings() == originalSettings) { "CHECK4_EXIT session/command/settings changed" }
                 check((nativeExitField(BroadcastAutoStopTimer::class.java, "armedMinutes").get(timer) != null) == ready.first.idleArmed &&
                     (nativeExitField(BroadcastAutoStop::class.java, "pendingStop").get(BroadcastAutoStop) != null) == ready.first.idlePending
@@ -2038,8 +2037,7 @@ class MiraxE2ETest {
             check(current.phase == baseline.phase && current.wfdOwner == baseline.wfdOwner &&
                 current.advertisingEnabled == baseline.advertisingEnabled && current.wfdAdvertise == baseline.wfdAdvertise &&
                 current.showPicture == baseline.showPicture && current.connectionRuns == baseline.connectionRuns &&
-                current.connectionOfferModes == baseline.connectionOfferModes &&
-                current.connectionPreferredMode == baseline.connectionPreferredMode && current.selectedMode == baseline.selectedMode &&
+                current.connectionOffer == baseline.connectionOffer && current.selectedMode == baseline.selectedMode &&
                 !value.idleArmed && !value.idlePending && !value.rootPending && value.rootSince == null &&
                 main.mediaEditor == null &&
                 main.mediaOverlay == null &&
@@ -2790,8 +2788,7 @@ class MiraxE2ETest {
                 session.phase == baseline.phase && session.wfdOwner == baseline.wfdOwner &&
                     session.advertisingEnabled == baseline.advertisingEnabled && session.wfdAdvertise == baseline.wfdAdvertise &&
                     session.showPicture == baseline.showPicture && session.connectionRuns == baseline.connectionRuns &&
-                    session.connectionOfferModes == baseline.connectionOfferModes &&
-                    session.connectionPreferredMode == baseline.connectionPreferredMode && session.selectedMode == baseline.selectedMode &&
+                    session.connectionOffer == baseline.connectionOffer && session.selectedMode == baseline.selectedMode &&
                     session.effectiveBroadcastName == baseline.effectiveBroadcastName && session.displayNameOverride == baseline.displayNameOverride &&
                     session.languagePreference == baseline.languagePreference && session.appLanguage == baseline.appLanguage &&
                     session.customModes == baseline.customModes && session.standardModes == baseline.standardModes &&

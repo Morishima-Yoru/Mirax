@@ -142,11 +142,9 @@ class MiraxSession(
                     SessionEffect.ReadPlainWmSizeForProvisioning
                     >()
             }
-            SessionAction.BecameDiscoverable -> {
-                activeConnection.freezeConnectionAdvertisedModes(settingsModule.advertisementModes())
-            }
+            SessionAction.BecameDiscoverable -> Unit
             SessionAction.PrePlayProgress -> {
-                activeConnection.onPrePlayProgress(settingsModule.advertisementModes())
+                activeConnection.onPrePlayProgress()
             }
             is SessionAction.SourceSelectedMode -> {
                 val mode = action.mode
@@ -154,7 +152,7 @@ class MiraxSession(
                 if (!H264Level51.fits(mode)) {
                     Log.w(TAG, "SourceSelectedMode ${mode.format()} exceeds Level 5.1, rejecting")
                 } else {
-                    activeConnection.onSourceSelectedMode(mode, settingsModule.advertisementModes())
+                    activeConnection.onSourceSelectedMode(mode)
                 }
             }
             SessionAction.EnteredPlay, SessionAction.ConnectionEstablished -> {
@@ -164,9 +162,9 @@ class MiraxSession(
                 endConnectionState(emitDrop = false)
             }
             is SessionAction.BeginConnectionRun -> {
-                if (activeConnection.frozenOffer != null) activeConnection = ActiveConnectionState()
+                if (activeConnection.connectionOffer != null) activeConnection = ActiveConnectionState()
                 sourceDeviceName = action.sourceDeviceName?.trim()?.ifEmpty { null }
-                activeConnection.onPrePlayProgress(settingsModule.advertisementModes())
+                activeConnection.onPrePlayProgress()
                 diagnostics.beginRun(action.remoteHost, configurationBackup())
                 connectionHistory.start(action.remoteHost, configurationBackup())
             }
@@ -397,8 +395,7 @@ class MiraxSession(
             } else {
                 ""
             },
-            connectionOfferModes = activeConnection.connectionAdvertisedModes,
-            connectionPreferredMode = if (activeConnection.phase == ConnectionPhase.OFFER_FROZEN) activeConnection.connectionPreferredMode else null,
+            connectionOffer = activeConnection.connectionOffer,
         )
     }
 

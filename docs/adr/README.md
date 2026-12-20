@@ -17,3 +17,4 @@
 | [0013](0013-single-settings-module.md) | Single settings module owns schema, persistence and commit | Accepted |
 | [0014](0014-playback-run-module.md) | Per-PLAY playback-run deep module behind platform adapters | Accepted |
 | [0015](0015-rtsp-session-ordered-effects.md) | RTSP sink session returns ordered domain effects | Accepted |
+| [0016](0016-frozen-avc-offer-typed-value.md) | Frozen AVC offer as a typed domain value | Accepted |

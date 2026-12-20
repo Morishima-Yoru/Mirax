@@ -2543,7 +2543,7 @@ class MainActivityStandbyIntegrationTest {
             check(value.phase == baseline.phase && value.advertisingEnabled == baseline.advertisingEnabled &&
                 value.wfdOwner == baseline.wfdOwner && value.wfdAdvertise == baseline.wfdAdvertise &&
                 value.showPicture == baseline.showPicture && value.connectionRuns == baseline.connectionRuns &&
-                value.connectionOfferModes == baseline.connectionOfferModes && value.connectionPreferredMode == baseline.connectionPreferredMode &&
+                value.connectionOffer == baseline.connectionOffer &&
                 value.selectedMode == baseline.selectedMode && session.exportSettings() == settings && forbidden.get() == 0 &&
                 armed.get(timer) == null && pending.get(BroadcastAutoStop) == null
             ) { "CHECK4_EDITOR session/platform/idle invariant changed" }

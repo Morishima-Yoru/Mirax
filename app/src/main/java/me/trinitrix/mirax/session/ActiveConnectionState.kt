@@ -41,15 +41,10 @@ internal class ActiveConnectionState {
     val selectedMode: VideoMode?
         get() = _selectedMode
 
-    private var connectionAdvertisedModesInternal: Set<VideoMode>? = null
-    val connectionAdvertisedModes: Set<VideoMode>?
-        get() = connectionAdvertisedModesInternal
-
-    val frozenOffer: FrozenAvcOffer?
-        get() = connectionAdvertisedModesInternal as? FrozenAvcOffer
-
-    val connectionPreferredMode: VideoMode?
-        get() = frozenOffer?.preferredMode
+    private var connectionOfferInternal: FrozenAvcOffer? = null
+    /** Offer frozen for this connection, or null before an M3 offer is frozen. */
+    val connectionOffer: FrozenAvcOffer?
+        get() = connectionOfferInternal
 
     var awayOnHomeScreen: Boolean = false
         private set
@@ -72,24 +67,17 @@ internal class ActiveConnectionState {
         controlPanelExpanded = value
     }
 
-    fun onPrePlayProgress(advertisedModes: Set<VideoMode>) {
+    fun onPrePlayProgress() {
         if (_phase == ConnectionPhase.NONE) {
             _phase = ConnectionPhase.NEGOTIATING
-            freezeConnectionAdvertisedModes(advertisedModes)
-        }
-    }
-
-    fun freezeConnectionAdvertisedModes(advertisedModes: Set<VideoMode>) {
-        if (connectionAdvertisedModesInternal == null) {
-            connectionAdvertisedModesInternal = advertisedModes
         }
     }
 
     /** Freezes the wire offer once per run. A preferred hint is not a source selection. */
     fun freezeOffer(offeredModes: Set<VideoMode>, preferredMode: VideoMode?, touchEnabled: Boolean) {
-        if (frozenOffer != null || _phase == ConnectionPhase.PLAYING || _phase == ConnectionPhase.ENDED) return
+        if (connectionOfferInternal != null || _phase == ConnectionPhase.PLAYING || _phase == ConnectionPhase.ENDED) return
         _phase = ConnectionPhase.OFFER_FROZEN
-        connectionAdvertisedModesInternal = FrozenAvcOffer.prepare(offeredModes, preferredMode, touchEnabled)
+        connectionOfferInternal = FrozenAvcOffer.prepare(offeredModes, preferredMode, touchEnabled)
         _selectedMode = null
     }
 
@@ -109,15 +97,13 @@ internal class ActiveConnectionState {
         controlPanelExpanded = false
         awayOnHomeScreen = false
         _selectedMode = null
-        connectionAdvertisedModesInternal = null
+        connectionOfferInternal = null
     }
 
     /** Requires frozen membership for RTSP runs, preserving direct legacy input without an M3 offer. */
-    fun onSourceSelectedMode(mode: VideoMode, fallbackModes: Set<VideoMode>) {
-        val offer = frozenOffer
-        if (offer == null) {
-            connectionAdvertisedModesInternal = (connectionAdvertisedModesInternal ?: fallbackModes) + mode
-        } else if (mode !in offer) {
+    fun onSourceSelectedMode(mode: VideoMode) {
+        val offer = connectionOfferInternal
+        if (offer != null && mode !in offer) {
             Log.w(TAG, "Ignoring selection outside the frozen offer: ${mode.format()}")
             return
         }

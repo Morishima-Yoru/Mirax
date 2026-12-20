@@ -201,8 +201,8 @@ class SessionHostAdvertisingTest {
         assertThat(fixture.published.last().preferredMode).isEqualTo(calibrated)
 
         fixture.session.handle(SessionAction.FreezeConnectionOffer(null))
-        assertThat(fixture.session.snapshot().connectionPreferredMode).isEqualTo(calibrated)
-        assertThat(fixture.session.snapshot().connectionOfferModes).contains(calibrated)
+        assertThat(fixture.session.snapshot().connectionOffer?.preferredMode).isEqualTo(calibrated)
+        assertThat(fixture.session.snapshot().connectionOffer?.modes).contains(calibrated)
     }
 
     @Test

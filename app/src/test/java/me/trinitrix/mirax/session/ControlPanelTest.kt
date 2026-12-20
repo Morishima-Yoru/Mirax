@@ -23,8 +23,11 @@ class ControlPanelTest {
             canReadWmSize = true,
             selectedMode = VideoMode(1920, 1080, 60),
             nextAdvertisementModes = setOf(VideoMode(1920, 1080, 60)),
-            connectionOfferModes = setOf(VideoMode(1920, 1080, 60)),
-            connectionPreferredMode = VideoMode(1920, 1080, 60),
+            connectionOffer = FrozenAvcOffer.prepare(
+                setOf(VideoMode(1920, 1080, 60)),
+                VideoMode(1920, 1080, 60),
+                touchEnabled = false,
+            ),
             preferredMode = null,
             maxVideoBitrateBps = StandardVideoModes.BITRATE_CAP_BPS,
             wfdAdvertise = null,
