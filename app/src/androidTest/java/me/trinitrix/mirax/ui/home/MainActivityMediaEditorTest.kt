@@ -60,7 +60,7 @@ class MainActivityMediaEditorTest {
                     StandbyFraming.CENTERED,
                 )
                 val edit = StandbyMediaEdit(candidate, StandbyFramingControlsModel(), StandbyMediaEditStatus.EDITING)
-                activity.showMediaEditor(edit)
+                activity.standby.showMediaEditor(edit)
                 val overlay = root.getChildAt(root.childCount - 1)
                 assertTrue(overlay.isClickable)
                 assertTrue(overlay.hasFocus())
@@ -76,7 +76,7 @@ class MainActivityMediaEditorTest {
                 assertEquals(ViewGroup.FOCUS_BLOCK_DESCENDANTS, drawer.descendantFocusability)
                 assertFalse(scrim.isFocusable)
 
-                activity.removeMediaEditor(false)
+                activity.standby.removeMediaEditor(false)
                 assertEquals(-1, root.indexOfChild(overlay))
                 assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_YES, split.importantForAccessibility)
                 assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, drawer.importantForAccessibility)
@@ -97,41 +97,41 @@ class MainActivityMediaEditorTest {
                 )
                 val edit = StandbyMediaEdit(candidate, StandbyFramingControlsModel(), StandbyMediaEditStatus.EDITING)
                 try {
-                    activity.renderMediaPresentation(false, null, edit, false)
-                    val editor = checkNotNull(activity.mediaEditor)
+                    activity.standby.renderMediaPresentation(false, null, edit, false)
+                    val editor = checkNotNull(activity.standby.mediaEditor)
                     layoutEditor(editor)
                     assertFalse(confirmButton(editor).isEnabled)
-                    activity.renderMediaPresentation(false, Size(1920, 1080), edit, false)
+                    activity.standby.renderMediaPresentation(false, Size(1920, 1080), edit, false)
                     assertFalse(confirmButton(editor).isEnabled)
-                    activity.renderMediaPresentation(true, Size(1920, 1080), edit, false)
+                    activity.standby.renderMediaPresentation(true, Size(1920, 1080), edit, false)
                     assertTrue(confirmButton(editor).isEnabled)
-                    activity.renderMediaPresentation(false, Size(1920, 1080), edit, false)
+                    activity.standby.renderMediaPresentation(false, Size(1920, 1080), edit, false)
                     assertFalse(confirmButton(editor).isEnabled)
-                    activity.renderMediaPresentation(true, Size(1920, 1080), edit, false)
+                    activity.standby.renderMediaPresentation(true, Size(1920, 1080), edit, false)
                     assertTrue(confirmButton(editor).isEnabled)
 
                     val replacement = edit.copy(candidate = candidate.copy(generation = 11L))
-                    activity.renderMediaPresentation(true, null, replacement, false)
-                    val next = checkNotNull(activity.mediaEditor)
+                    activity.standby.renderMediaPresentation(true, null, replacement, false)
+                    val next = checkNotNull(activity.standby.mediaEditor)
                     layoutEditor(next)
                     assertFalse(confirmButton(next).isEnabled)
-                    activity.renderMediaPresentation(false, Size(1280, 720), replacement, false)
+                    activity.standby.renderMediaPresentation(false, Size(1280, 720), replacement, false)
                     assertFalse(confirmButton(next).isEnabled)
 
                     val committing = replacement.copy(
                         candidate = candidate.copy(generation = 12L), status = StandbyMediaEditStatus.COMMITTING,
                     )
-                    activity.renderMediaPresentation(false, Size(1280, 720), committing, false)
-                    val pending = checkNotNull(activity.mediaEditor)
+                    activity.standby.renderMediaPresentation(false, Size(1280, 720), committing, false)
+                    val pending = checkNotNull(activity.standby.mediaEditor)
                     layoutEditor(pending)
                     assertTrue(pending.isCommitPending)
                     assertFalse(pending.isConfirmed)
-                    activity.renderMediaPresentation(false, null, committing.copy(status = StandbyMediaEditStatus.UNKNOWN), false)
+                    activity.standby.renderMediaPresentation(false, null, committing.copy(status = StandbyMediaEditStatus.UNKNOWN), false)
                     assertTrue(pending.isCommitPending)
                     assertFalse(pending.isConfirmed)
                     assertFalse(confirmButton(pending).isEnabled)
                 } finally {
-                    activity.removeMediaEditor(false)
+                    activity.standby.removeMediaEditor(false)
                 }
             }
             val deadline = SystemClock.elapsedRealtime() + 5_000L
@@ -368,10 +368,10 @@ class MainActivityMediaEditorTest {
                 awaitDrawerAction(scenario, expectedMain) { currentMain ->
                     prepareBaseline(currentMain)
                     dragStarted = true
-                    currentMain.beginDrawerDrag()
+                    currentMain.navigation.beginDrawerDrag()
                     assertDrawerIsolation(currentMain)
                     // Synthetic helper boundary, not a physical swipe.
-                    currentMain.finishDrawerDrag(0f, 0f)
+                    currentMain.navigation.finishDrawerDrag(0f, 0f)
                     dragStarted = false
                     assertDrawerClosingOrRestored(currentMain)
                 }
@@ -395,7 +395,7 @@ class MainActivityMediaEditorTest {
                             StandbyMediaKind.IMAGE, StandbyFraming.CENTERED,
                         )
                         try {
-                            currentMain.showMediaEditor(StandbyMediaEdit(
+                            currentMain.standby.showMediaEditor(StandbyMediaEdit(
                                 candidate, StandbyFramingControlsModel(), StandbyMediaEditStatus.EDITING,
                             ))
                         } catch (failure: Throwable) {
@@ -407,7 +407,7 @@ class MainActivityMediaEditorTest {
                         assertDrawerIsolation(currentMain)
                         if (removeEditorFirst) {
                             requireDrawerEditor(currentMain, expectedEditor)
-                            currentMain.removeMediaEditor(false)
+                            currentMain.standby.removeMediaEditor(false)
                             assertDrawerClosingOrRestored(currentMain)
                         }
                     }
@@ -424,7 +424,7 @@ class MainActivityMediaEditorTest {
                         awaitDrawerAction(scenario, expectedMain) { currentMain ->
                             requireDrawerEditor(currentMain, expectedEditor)
                             assertDrawerIsolation(currentMain)
-                            currentMain.removeMediaEditor(false)
+                            currentMain.standby.removeMediaEditor(false)
                             assertDrawerRestored(currentMain)
                         }
                     }
@@ -442,10 +442,10 @@ class MainActivityMediaEditorTest {
                         if (previous == null) cleanupFailure = failure else previous.addSuppressed(failure)
                     }
                 }
-                if (fixture == null) clean { awaitActivityAction(scenario) { currentMain -> currentMain.removeMediaEditor(false) } }
+                if (fixture == null) clean { awaitActivityAction(scenario) { currentMain -> currentMain.standby.removeMediaEditor(false) } }
                 clean {
                     awaitActivityAction(scenario) { currentMain ->
-                        if (dragStarted) currentMain.finishDrawerDrag(0f, 0f)
+                        if (dragStarted) currentMain.navigation.finishDrawerDrag(0f, 0f)
                         if (!drawerGone(currentMain)) {
                             requireNotNull(currentMain.findViewById<View>(R.id.drawerScrim)).performClick()
                         }
@@ -481,7 +481,7 @@ class MainActivityMediaEditorTest {
             try {
                 awaitActivityAction(scenario, remaining) { currentMain ->
                     val sameMain = currentMain.isCurrentInstance()
-                    val languageReady = currentMain.languageReady
+                    val languageReady = currentMain.settings.language.languageReady
                     val appliedLanguage = currentMain.appliedAppLanguage
                     val language = MiraxApp.instance.session.snapshot().appLanguage
                     val locale = currentMain.resources.configuration.locales[0]
@@ -498,7 +498,7 @@ class MainActivityMediaEditorTest {
                     ) readyMain = currentMain
                     observation = "languageReady=$languageReady appliedLanguage=$appliedLanguage sameMain=$sameMain " +
                         "expectedAppLanguage=$language locale=${locale.toLanguageTag()} localeReady=$localeReady " +
-                        "standbyTheme=${currentMain.standbyTheme} menuFound=${menu != null} " +
+                        "standbyTheme=${currentMain.standby.standbyTheme} menuFound=${menu != null} " +
                         "menuShown=$menuShown menuEnabled=$menuEnabled menuClickable=$menuClickable"
                 }
                 lastObservation = observation
@@ -553,8 +553,8 @@ class MainActivityMediaEditorTest {
      * @return Actual editor and overlay identities.
      */
     internal fun readDrawerEditor(activity: MainActivity): DrawerEditorFixture {
-        val editor: StandbyFramingEditorView? = activity.mediaEditor
-        val overlay: FrameLayout? = activity.mediaOverlay as FrameLayout?
+        val editor: StandbyFramingEditorView? = activity.standby.mediaEditor
+        val overlay: FrameLayout? = activity.standby.mediaOverlay as FrameLayout?
         if (editor == null || overlay == null) drawerFixtureIncomplete("stage=editor reason=modal_absent")
         return DrawerEditorFixture(editor, overlay)
     }

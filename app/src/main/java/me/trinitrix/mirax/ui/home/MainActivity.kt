@@ -3,36 +3,24 @@ package me.trinitrix.mirax.ui.home
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
-import android.util.Size
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.widget.EditText
-import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import me.trinitrix.mirax.MiraxApp
 import me.trinitrix.mirax.SessionHost
-import me.trinitrix.mirax.data.standby.theme.StandbyThemeId
 import me.trinitrix.mirax.databinding.ActivityMainBinding
 import me.trinitrix.mirax.host.HostEnvironment
 import me.trinitrix.mirax.session.AppLanguage
 import me.trinitrix.mirax.session.DeviceNameReport
 import me.trinitrix.mirax.session.MiraxDisplayReport
-import me.trinitrix.mirax.session.PrePlayFailureCause
-import me.trinitrix.mirax.session.RootExitConfirmation
 import me.trinitrix.mirax.session.SessionAction
-import me.trinitrix.mirax.session.SessionSnapshot
-import me.trinitrix.mirax.session.StandbyDestination
-import me.trinitrix.mirax.session.StandbyNavigationState
 import me.trinitrix.mirax.session.SystemLocaleReport
 import me.trinitrix.mirax.ui.projection.PictureActivity
-import me.trinitrix.mirax.ui.standby.BigStandbyHost
-import me.trinitrix.mirax.ui.standby.StandbyMediaEdit
-import me.trinitrix.mirax.ui.standby.framing.StandbyFramingEditorView
-import me.trinitrix.mirax.ui.standby.runtime.StandbyRuntimeHost
 
 /**
  * Slim Android lifecycle shell over the home hosts.
@@ -136,7 +124,7 @@ class MainActivity : AppCompatActivity() {
         navigation.render(session.snapshot())
         lifecycleScope.launch {
             session.historyLoadState.collect {
-                if (activityStarted && (page == Page.HISTORY || page == Page.HISTORY_LOG || drawerOpen)) renderFromHost()
+                if (activityStarted && (navigation.page == Page.HISTORY || navigation.page == Page.HISTORY_LOG || navigation.drawerOpen)) renderFromHost()
             }
         }
     }
@@ -237,58 +225,6 @@ class MainActivity : AppCompatActivity() {
     internal fun refreshPrivilege() {
         SessionHost.refreshPrivilegeAndSurfaces(this)
     }
-
-    internal val navState: StandbyNavigationState get() = navigation.navState
-    internal val rootExit: RootExitConfirmation get() = navigation.rootExit
-    internal val page: Page get() = navigation.page
-    internal val drawerOpen: Boolean get() = navigation.drawerOpen
-    internal val splitPreviousFocus: View? get() = navigation.splitPreviousFocus
-    internal val standbyHost: BigStandbyHost? get() = standby.standbyHost
-    internal fun setStandbyHostForTest(host: BigStandbyHost?) { standby.standbyHost = host }
-    internal var standbyTheme: StandbyThemeId?
-        get() = standby.standbyTheme
-        set(value) { standby.standbyTheme = value }
-    internal var standbyCopyMotionAllowed: Boolean?
-        get() = standby.standbyCopyMotionAllowed
-        set(value) { standby.standbyCopyMotionAllowed = value }
-    internal val mediaLease: Long? get() = standby.mediaLease
-    internal val mediaAcquireGeneration: Long get() = standby.mediaAcquireGeneration
-    internal fun bumpMediaAcquireGenerationForTest() { standby.mediaAcquireGeneration += 1 }
-    internal val mediaCleanupCancel: (() -> Unit)? get() = standby.mediaCleanupCancel
-    internal var standbyMediaReady: Boolean
-        get() = standby.standbyMediaReady
-        set(value) { standby.standbyMediaReady = value }
-    internal val mediaEdit: StandbyMediaEdit? get() = standby.mediaEdit
-    internal val mediaEditorEdit: StandbyMediaEdit? get() = standby.mediaEditorEdit
-    internal val mediaEditor: StandbyFramingEditorView? get() = standby.mediaEditor
-    internal val mediaOverlay: FrameLayout? get() = standby.mediaOverlay
-    internal val mediaStaging: Boolean get() = standby.mediaStaging
-    internal val hasPendingMediaPresentation: Boolean get() = standby.hasPendingMediaPresentation
-    internal val renderingMediaPresentation: Boolean get() = standby.renderingMediaPresentation
-    internal val standbyRuntime: StandbyRuntimeHost get() = standby.standbyRuntime
-    internal var languageReady: Boolean
-        get() = settings.languageReady
-        set(value) { settings.languageReady = value }
-    internal val frozenDialog: androidx.appcompat.app.AlertDialog? get() = standby.frozenDialog
-
-    internal fun render(snapshot: SessionSnapshot) = navigation.render(snapshot)
-    internal fun openPage(target: StandbyDestination) = navigation.openPage(target)
-    internal fun openHome(home: StandbyDestination) = navigation.openHome(home)
-    internal fun openDrawer() = navigation.openDrawer()
-    internal fun closeDrawer() = navigation.closeDrawer()
-    internal fun onDrawerSwipe(ev: MotionEvent): Boolean = navigation.onDrawerSwipe(ev)
-    internal fun beginDrawerDrag() = navigation.beginDrawerDrag()
-    internal fun finishDrawerDrag(dx: Float, velocityX: Float) = navigation.finishDrawerDrag(dx, velocityX)
-    internal fun syncStandbyForeground(snapshot: SessionSnapshot) = standby.syncStandbyForeground(snapshot)
-    internal fun prePlayFailureCause(snapshot: SessionSnapshot): PrePlayFailureCause? = standby.prePlayFailureCause(snapshot)
-    internal fun refreshPrePlayFailureViews(snapshot: SessionSnapshot = MiraxApp.instance.session.snapshot()) =
-        standby.refreshPrePlayFailureViews(snapshot)
-    internal fun showFrozenInfoDialog(snapshot: SessionSnapshot) = standby.showFrozenInfoDialog(snapshot)
-    internal fun updateStandby(root: View, snapshot: SessionSnapshot) = standby.updateStandby(root, snapshot)
-    internal fun showMediaEditor(edit: StandbyMediaEdit) = standby.showMediaEditor(edit)
-    internal fun removeMediaEditor(sync: Boolean) = standby.removeMediaEditor(sync)
-    internal fun renderMediaPresentation(ready: Boolean, size: Size?, edit: StandbyMediaEdit?, staging: Boolean) =
-        standby.renderMediaPresentation(ready, size, edit, staging)
 
     companion object {
         internal const val AUTO_WAIT_MS = 2_000L

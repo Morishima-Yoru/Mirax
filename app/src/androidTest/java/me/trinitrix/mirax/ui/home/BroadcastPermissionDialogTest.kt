@@ -38,18 +38,18 @@ class BroadcastPermissionDialogTest {
         val ready = live.copy(phase = ScreenPhase.READY, canOfferShizukuPermission = false, shouldRequestShizukuPermission = false, effects = emptyList())
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
-                activity.showFrozenInfoDialog(ineligible)
+                activity.standby.showFrozenInfoDialog(ineligible)
                 val first = checkNotNull(dialog(activity))
                 checkBody(activity, first)
                 assertThat(neutral(first, activity).visibility).isEqualTo(View.GONE)
-                activity.render(eligible)
+                activity.navigation.render(eligible)
                 val second = checkNotNull(dialog(activity))
                 assertThat(second).isSameInstanceAs(first)
                 checkBody(activity, second)
                 assertThat(neutral(second, activity).visibility).isEqualTo(View.VISIBLE)
-                activity.render(ready)
+                activity.navigation.render(ready)
                 assertThat(first.isShowing).isFalse()
-                activity.showFrozenInfoDialog(ineligible)
+                activity.standby.showFrozenInfoDialog(ineligible)
             }
             var captured: Intent? = null
             val monitor = object : Instrumentation.ActivityMonitor() {
@@ -88,8 +88,8 @@ class BroadcastPermissionDialogTest {
                     val stage = ActivityLifecycleMonitorRegistry.getInstance().getLifecycleStageOf(activity)
                     val current = activity.isCurrentInstance()
                     val focused = activity.hasWindowFocus()
-                    val page = activity.page
-                    val host = activity.standbyHost
+                    val page = activity.navigation.page
+                    val host = activity.standby.standbyHost
                     val hostBlocker = when {
                         host == null -> "host-null"
                         !host.isAttachedToWindow -> "detached"
@@ -101,8 +101,8 @@ class BroadcastPermissionDialogTest {
                         page != StandbyDestination.STANDBY || hostBlocker != null
                     ) return@awaitActivityAction
 
-                    activity.standbyTheme = StandbyThemeId.LANDSCAPE
-                    activity.render(frozen)
+                    activity.standby.standbyTheme = StandbyThemeId.LANDSCAPE
+                    activity.navigation.render(frozen)
                     val decor = activity.window.decorView
                     val dock = checkNotNull(decor.findViewWithTag<View>("foreground_broadcast")) { "Standby dock missing" }
                     assertThat(dock.isShown).isTrue()
@@ -121,7 +121,7 @@ class BroadcastPermissionDialogTest {
         }
     }
 
-    private fun dialog(activity: MainActivity): AlertDialog? = activity.frozenDialog as? AlertDialog
+    private fun dialog(activity: MainActivity): AlertDialog? = activity.standby.frozenDialog as? AlertDialog
 
     private fun neutral(dialog: AlertDialog, activity: MainActivity): TextView {
         val button = checkNotNull(dialog.getButton(DialogInterface.BUTTON_NEUTRAL))

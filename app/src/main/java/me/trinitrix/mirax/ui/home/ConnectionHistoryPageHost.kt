@@ -33,7 +33,7 @@ import me.trinitrix.mirax.session.SessionSnapshot
 
 /** Read-only connection list and its single detail, inline or in the end pane. */
 internal class ConnectionHistoryPageHost(private val activity: MainActivity) {
-    private val settings get() = activity.settings
+    private val settings get() = activity.settings.style
     private val configuration get() = activity.resources.configuration
     private val dateFormat by lazy { SimpleDateFormat("yyyy-MM-dd HH:mm", configuration.locales[0]) }
     private val touchExploration get() =

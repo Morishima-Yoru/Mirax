@@ -209,7 +209,7 @@ class AdvancedAutoStopStepperTest {
     private fun openPage(scenario: ActivityScenario<MainActivity>, page: StandbyDestination) =
         awaitReady(scenario, "Foreground Main before $page") { activity, foreground ->
             if (!foreground) return@awaitReady "not foreground"
-            activity.openPage(page)
+            activity.navigation.openPage(page)
             null
         }
 
@@ -245,7 +245,7 @@ class AdvancedAutoStopStepperTest {
         find: (MainActivity) -> View?,
     ) = awaitReady(scenario, "$page layout target=$target") { activity, foreground ->
         val view = find(activity) ?: return@awaitReady "target missing"
-        if (foreground && activity.page == page && view.isAttachedToWindow &&
+        if (foreground && activity.navigation.page == page && view.isAttachedToWindow &&
             view.isLaidOut && !view.isLayoutRequested && view.width > 0 && view.height > 0
         ) {
             null
@@ -274,7 +274,7 @@ class AdvancedAutoStopStepperTest {
                 val finishing = activity.isFinishing
                 val foreground = stage == Stage.RESUMED && current && focused && !finishing
                 blocked = blocker(activity, foreground)?.let {
-                    "stage=$stage current=$current focus=$focused finishing=$finishing page=${activity.page} $it"
+                    "stage=$stage current=$current focus=$focused finishing=$finishing page=${activity.navigation.page} $it"
                 }
             }
             last = blocked ?: return

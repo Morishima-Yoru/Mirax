@@ -55,7 +55,7 @@ class ScrollPositionRedTest {
                     } else {
                         headers(activity)[HEADER_A].performClick()
                     }
-                    assertEquals(StandbyDestination.HISTORY, activity.page)
+                    assertEquals(StandbyDestination.HISTORY, activity.navigation.page)
                 }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 assertHistoryClosed(scenario)
@@ -76,9 +76,9 @@ class ScrollPositionRedTest {
                 seedHistoryWithFillers()
                 val fromDashboard = StandbyNavigationState(StandbyDestination.HISTORY, StandbyDestination.DASHBOARD)
                 onActivity(scenario) { activity ->
-                    activity.openHome(StandbyDestination.DASHBOARD)
+                    activity.navigation.openHome(StandbyDestination.DASHBOARD)
                     openPage(activity, StandbyDestination.HISTORY)
-                    assertEquals(fromDashboard, activity.navState)
+                    assertEquals(fromDashboard, activity.navigation.navState)
                 }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 onActivity(scenario) { headers(it)[HEADER_B].performClick() }
@@ -106,9 +106,9 @@ class ScrollPositionRedTest {
                 }
 
                 onActivity(scenario) { activity ->
-                    assertEquals(fromDashboard, activity.navState)
+                    assertEquals(fromDashboard, activity.navigation.navState)
                     activity.onBackPressedDispatcher.onBackPressed()
-                    assertEquals(fromDashboard, activity.navState)
+                    assertEquals(fromDashboard, activity.navigation.navState)
                 }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 assertHistoryClosed(scenario)
@@ -116,7 +116,7 @@ class ScrollPositionRedTest {
                     activity.onBackPressedDispatcher.onBackPressed()
                     assertEquals(
                         StandbyNavigationState(StandbyDestination.STANDBY, StandbyDestination.STANDBY),
-                        activity.navState,
+                        activity.navigation.navState,
                     )
                 }
             } finally {
@@ -223,7 +223,7 @@ class ScrollPositionRedTest {
     }
 
     private fun openPage(activity: MainActivity, target: StandbyDestination) {
-        activity.openPage(target)
+        activity.navigation.openPage(target)
     }
 
     private fun historySize(): Int {
@@ -357,7 +357,7 @@ class ScrollPositionRedTest {
      */
     private fun assertHistorySelection(scenario: ActivityScenario<MainActivity>, index: Int) =
         onActivity(scenario) { activity ->
-            assertEquals(StandbyDestination.HISTORY, activity.page)
+            assertEquals(StandbyDestination.HISTORY, activity.navigation.page)
             val rows = headers(activity)
             assertEquals(listOf(rows[index]), rows.filter { it.isSelected })
             val log = innerScroll(activity, index).getChildAt(0) as TextView

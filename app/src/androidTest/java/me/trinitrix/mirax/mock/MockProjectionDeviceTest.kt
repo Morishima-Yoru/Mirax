@@ -117,7 +117,7 @@ class MockProjectionDeviceTest {
                             MockProjection.Scenario(name = "Home Source"),
                         ),
                     ) { "Mock projection did not reach the connected picture" }
-                    activity.render(app.session.snapshot())
+                    activity.navigation.render(app.session.snapshot())
                     statusText = activity.getString(R.string.standby_foreground_phase_projecting_eyebrow)
                     hintText = activity.getString(R.string.standby_foreground_phase_projecting_title)
                 }

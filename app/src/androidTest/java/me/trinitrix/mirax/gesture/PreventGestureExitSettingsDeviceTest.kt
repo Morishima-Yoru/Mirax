@@ -428,8 +428,8 @@ class PreventGestureExitSettingsDeviceTest {
                 val current = activity.isCurrentInstance()
                 val focused = activity.hasWindowFocus()
                 val finishing = activity.isFinishing
-                val theme = activity.standbyTheme
-                val page = activity.page
+                val theme = activity.standby.standbyTheme
+                val page = activity.navigation.page
                 val menuButton = activity.findViewById<View>(R.id.menuButton)
                 val menu = when {
                     menuButton == null -> "missing"
