@@ -27,33 +27,6 @@ import me.trinitrix.mirax.session.PictureTouchMap
 import me.trinitrix.mirax.session.VideoMode
 import me.trinitrix.mirax.wfd.SinkConnectionController
 
-/**
- * Whether the measured host bounds and mode match the full default-display root.
- *
- * Public MAIN metadata is a gate, not proof of when the OS commits a windowing transition.
- *
- * @param displayId Display id of the attached host decor.
- * @param currentWidth Bounded current window width, not a display-wide estimate.
- * @param maximumWidth Maximum bounded window width available on that display.
- */
-internal fun isFullscreenHost(
-    attached: Boolean,
-    displayId: Int,
-    inMultiWindowMode: Boolean,
-    inPictureInPictureMode: Boolean,
-    currentWidth: Int,
-    currentHeight: Int,
-    maximumWidth: Int,
-    maximumHeight: Int,
-): Boolean {
-    if (!attached) return false
-    if (displayId != Display.DEFAULT_DISPLAY) return false
-    if (inMultiWindowMode || inPictureInPictureMode) return false
-    if (currentWidth <= 0 || currentHeight <= 0) return false
-    if (maximumWidth <= 0 || maximumHeight <= 0) return false
-    return currentWidth == maximumWidth && currentHeight == maximumHeight
-}
-
 /** Owns the video surface, picture placement and fullscreen projection window. */
 internal class ProjectionViewportController(
     private val activity: Activity,
@@ -386,7 +359,7 @@ internal class ProjectionViewportController(
             val maximum = activity.windowManager.maximumWindowMetrics.bounds
             val origin = IntArray(2)
             decor.getLocationOnScreen(origin)
-            isFullscreenHost(
+            ProjectionPresentation.fullscreenHost(
                 attached = decor.isAttachedToWindow,
                 displayId = display.displayId,
                 inMultiWindowMode = activity.isInMultiWindowMode,
@@ -403,10 +376,13 @@ internal class ProjectionViewportController(
     }
 
     /** Requests Back-gesture ownership only for the focused, unobstructed picture. */
-    fun updateGestureExclusion(panelVisible: Boolean?, protectionWaiting: Boolean) {
+    fun updateGestureExclusion(panelVisible: Boolean?, presentation: ProjectionPresentation) {
         if (!::stage.isInitialized || panelVisible == null) return
-        val pictureActive = activity.hasWindowFocus() && MiraxApp.instance.session.snapshot().showPicture &&
-            !panelVisible && !protectionWaiting
+        val pictureActive = presentation.gestureExclusionActive(
+            showPicture = MiraxApp.instance.session.snapshot().showPicture,
+            windowFocused = activity.hasWindowFocus(),
+            panelVisible = panelVisible,
+        )
         // Sticky immersive hides navigation; mandatory Home/Recents gestures remain system-owned.
         stage.systemGestureExclusionRects = if (pictureActive && stage.width > 0 && stage.height > 0) {
             listOf(Rect(0, 0, stage.width, stage.height))

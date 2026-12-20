@@ -35,17 +35,10 @@ import me.trinitrix.mirax.wfd.UibcTouchChannel
 import me.trinitrix.mirax.wfd.rtsp.WfdCapabilityTable
 import kotlin.math.roundToInt
 
-/** @return Whether cancellation applies to one lifted pointer rather than the whole stream. */
-internal fun isCanceledPointerUp(actionMasked: Int, flags: Int): Boolean =
-    actionMasked == MotionEvent.ACTION_POINTER_UP && (flags and MotionEvent.FLAG_CANCELED) != 0
-
-/** @return Whether an armed handle must cancel before splitting can hide the extra pointer. */
-internal fun cancelsArmedHandleBeforeSplit(actionMasked: Int): Boolean = actionMasked == MotionEvent.ACTION_POINTER_DOWN
-
 /** Routes Android contacts to local controls or UIBC, and renders the source cursor. */
 internal class ProjectionInputRouter(
     private val activity: Activity,
-    private val isProtectionWaiting: () -> Boolean,
+    private val presentation: ProjectionPresentation,
     private val isPanelVisible: () -> Boolean,
     private val controlButton: () -> ProjectionControlButton?,
     private val debugOverlay: () -> DebugOverlayView?,
@@ -132,19 +125,23 @@ internal class ProjectionInputRouter(
     private fun admitDesktop(hidType: Int): Long? {
         val snapshot = MiraxApp.instance.session.snapshot()
         val frame = currentFrame(snapshot)
-        if (!activity.hasWindowFocus() || isPanelVisible() || isProtectionWaiting() ||
-            snapshot.controlPanelExpanded || snapshot.selectedMode == null || frame == null ||
-            !snapshot.touchEnabled || !snapshot.showPicture
-        ) {
+        val generation = UibcTouchChannel.inputGeneration()
+        val allowed = presentation.desktopInputAllowed(
+            snapshot = snapshot,
+            hasAppliedFrame = frame != null,
+            channelAcceptsInput = UibcTouchChannel.canForwardInput(hidType, generation),
+            windowFocused = activity.hasWindowFocus(),
+            panelVisible = isPanelVisible(),
+        )
+        if (!allowed) {
             endDesktop()
             return null
         }
-        val generation = UibcTouchChannel.inputGeneration()
         if (desktopGeneration != generation) {
             mouse.reset()
             desktopGeneration = generation
         }
-        return generation.takeIf { UibcTouchChannel.canForwardInput(hidType, generation) }
+        return generation
     }
 
     private fun endDesktop(mouseOnly: Boolean = false) {
@@ -203,7 +200,12 @@ internal class ProjectionInputRouter(
     /** Reconciles contact ownership after the session or waiting cover changes. */
     fun updateInputAdmission(snapshot: SessionSnapshot) {
         val generation = observeInputIdentity().generation
-        val inputAllowed = canForwardPictureInput(snapshot, generation)
+        val frame = currentFrame(snapshot)
+        val inputAllowed = presentation.pictureInputAllowed(
+            snapshot = snapshot,
+            hasAppliedFrame = frame != null,
+            channelAcceptsInput = UibcTouchChannel.canForwardInput(generation),
+        )
         if (!inputAllowed) {
             endPictureContacts()
             endDesktop()
@@ -442,20 +444,6 @@ internal class ProjectionInputRouter(
         return identity
     }
 
-    /**
-     * Only an available HIDC socket can own new Android picture contacts.
-     * Presentation, not this predicate, parks touch; the waiting cover is the visible
-     * interlock and the pending panel/dialog release keeps it closed.
-     *
-     * @param snapshot current session preferences and negotiated picture mode
-     * @param generation current transport generation for the captured sample
-     * @return true when new input can reach the current UIBC channel
-     */
-    private fun canForwardPictureInput(snapshot: SessionSnapshot, generation: Long): Boolean =
-        snapshot.touchEnabled && snapshot.showPicture && snapshot.selectedMode != null &&
-            !snapshot.controlPanelExpanded && currentFrame(snapshot) != null &&
-            UibcTouchChannel.canForwardInput(generation) && !isProtectionWaiting()
-
     /** @return all visible phone control bounds in picture-view coordinates */
     private fun phoneControlBounds(): List<RectF> {
         val location = IntArray(2)
@@ -491,7 +479,7 @@ internal class ProjectionInputRouter(
      * @return true only for an uncovered, visible picture sample
      */
     private fun isInsideVisiblePicture(x: Float, y: Float): Boolean {
-        if (isPanelVisible() || isProtectionWaiting() || !surfaceView.getLocalVisibleRect(visiblePictureBounds)) {
+        if (presentation.pointerBlocked(isPanelVisible()) || !surfaceView.getLocalVisibleRect(visiblePictureBounds)) {
             return false
         }
         if (x < visiblePictureBounds.left || x >= visiblePictureBounds.right ||
@@ -565,14 +553,18 @@ internal class ProjectionInputRouter(
     }
 
     private fun forwardPictureHover(event: MotionEvent, generation: Long = UibcTouchChannel.inputGeneration()) {
-        if (observeInputIdentity().generation != generation || isProtectionWaiting()) {
-            if (isProtectionWaiting()) endPictureContacts()
+        if (observeInputIdentity().generation != generation || presentation.isWaiting) {
+            if (presentation.isWaiting) endPictureContacts()
             return
         }
         val snapshot = MiraxApp.instance.session.snapshot()
         val mode = snapshot.selectedMode
         val frame = currentFrame(snapshot)
-        val inputAllowed = canForwardPictureInput(snapshot, generation)
+        val inputAllowed = presentation.pictureInputAllowed(
+            snapshot = snapshot,
+            hasAppliedFrame = frame != null,
+            channelAcceptsInput = UibcTouchChannel.canForwardInput(generation),
+        )
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
         }
@@ -642,7 +634,7 @@ internal class ProjectionInputRouter(
     private fun forwardPictureTouch(event: MotionEvent, generation: Long = UibcTouchChannel.inputGeneration()) {
         if (observeInputIdentity().generation != generation) return
         // Waiting cover parks ordinary touch; held contacts are dropped, never revived or replayed.
-        if (isProtectionWaiting()) {
+        if (presentation.isWaiting) {
             endPictureContacts()
             pictureContacts.cancelAll()
             return
@@ -651,7 +643,11 @@ internal class ProjectionInputRouter(
         val snapshot = MiraxApp.instance.session.snapshot()
         val mode = snapshot.selectedMode
         val frame = currentFrame(snapshot)
-        val inputAllowed = canForwardPictureInput(snapshot, generation)
+        val inputAllowed = presentation.pictureInputAllowed(
+            snapshot = snapshot,
+            hasAppliedFrame = frame != null,
+            channelAcceptsInput = UibcTouchChannel.canForwardInput(generation),
+        )
         if (!lastInputAllowed && inputAllowed) {
             endPictureContacts()
         }

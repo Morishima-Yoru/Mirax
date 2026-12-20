@@ -35,6 +35,7 @@ internal class ProjectionControlPanelHost(
     private val activity: Activity,
     private val viewport: ProjectionViewportController,
     private val inputRouter: ProjectionInputRouter,
+    private val presentation: ProjectionPresentation,
     private val protection: () -> PictureGestureProtection?,
     private val isCurrentHost: () -> Boolean,
     private val applySession: (SessionSnapshot) -> Unit,
@@ -58,8 +59,8 @@ internal class ProjectionControlPanelHost(
         private set
     var isConfirmDialogPending: Boolean = false
         private set
-    var isProtectionWaiting = false
-        private set
+    val isProtectionWaiting: Boolean
+        get() = presentation.isWaiting
 
     private lateinit var protectionWaitingCover: FrameLayout
     private lateinit var controlPanelScrim: View
@@ -297,7 +298,7 @@ internal class ProjectionControlPanelHost(
         val confirmationBound = ::controlPanelRoot.isInitialized && controlPanelRoot.parent === viewport.stage &&
             ::controlPanelEndButton.isInitialized && controlPanelEndButton.isAttachedToWindow &&
             controlPanelEndButton.visibility == View.VISIBLE && canActivate(controlPanelEndButton)
-        return isSelectedEntryOperable(
+        return ProjectionPresentation.entryOperable(
             entry = entry,
             volumeKeysSupported = entry == ControlPanelEntry.VOLUME_KEYS && inputRouter.hasVolumeKeyEntry(),
             handleUsable = entry == ControlPanelEntry.FLOATING_BUTTON && ::controlButton.isInitialized &&
@@ -906,25 +907,26 @@ internal class ProjectionControlPanelHost(
         ) View.VISIBLE else View.GONE
         inputRouter.cancelHiddenControls()
         // Cover and panel have separate owners; waiting never holds controlPanelExpanded true.
-        updateProtectionWaiting(snapshot)
-        if (isProtectionWaiting) {
-            controlPanelRoot.visibility = View.GONE
-            viewport.updateGestureExclusion(isPanelVisible, isProtectionWaiting)
-            return
+        val decision = applyPresentation(snapshot)
+        when (decision.panelSurface) {
+            PanelSurface.WAITING_COVER -> {
+                controlPanelRoot.visibility = View.GONE
+                viewport.updateGestureExclusion(isPanelVisible, presentation)
+                return
+            }
+            PanelSurface.HIDDEN -> {
+                showSettingsPage(false)
+                controlPanelRoot.visibility = View.GONE
+                inputRouter.endCoveredContacts()
+                viewport.updateGestureExclusion(isPanelVisible, presentation)
+                return
+            }
+            PanelSurface.HOLD_PENDING -> {
+                controlPanelRoot.visibility = View.GONE
+                return
+            }
+            PanelSurface.VISIBLE -> Unit
         }
-        if (!snapshot.controlPanelExpanded) {
-            showSettingsPage(false)
-            controlPanelRoot.visibility = View.GONE
-            inputRouter.endCoveredContacts()
-            viewport.updateGestureExclusion(isPanelVisible, isProtectionWaiting)
-            return
-        }
-
-        if (isPanelOpenPending || !checkNotNull(protection()).controlsReleased()) {
-            controlPanelRoot.visibility = View.GONE
-            return
-        }
-
         if (controlPanelRoot.visibility != View.VISIBLE) {
             inputRouter.endProtectedContacts()
         }
@@ -982,7 +984,7 @@ internal class ProjectionControlPanelHost(
             controlPanelPreventGestureExitSwitch.isChecked = snapshot.preventGestureExit
         }
         controlPanelRoot.visibility = if (snapshot.controlPanelExpanded) View.VISIBLE else View.GONE
-        viewport.updateGestureExclusion(isPanelVisible, isProtectionWaiting)
+        viewport.updateGestureExclusion(isPanelVisible, presentation)
     }
 
     /**
@@ -990,24 +992,34 @@ internal class ProjectionControlPanelHost(
      * decision. No panel/session ownership change; decoder Surface and panel scrim untouched.
      */
     fun updateProtectionWaiting(snapshot: SessionSnapshot) {
+        applyPresentation(snapshot)
+    }
+
+    /**
+     * Evaluates the presentation interlock and renders its waiting cover; drops held
+     * contacts only when the waiting state changes.
+     */
+    private fun applyPresentation(snapshot: SessionSnapshot): PresentationDecision {
         val gestureProtection = protection()
-        val waiting = picturePresentation(
-            showPicture = snapshot.showPicture,
-            panelExpanded = snapshot.controlPanelExpanded,
-            preventGestureExit = snapshot.preventGestureExit,
-            coordinatorInitialized = gestureProtection != null,
-            transitionPending = isPanelOpenPending || isConfirmDialogPending ||
-                (snapshot.controlPanelExpanded && gestureProtection != null && !gestureProtection.controlsReleased()),
-            state = gestureProtection?.currentProductState() ?: PictureGestureProtection.ProductState.Starting,
-        ) == PicturePresentation.WAITING
-        if (waiting != isProtectionWaiting) {
+        val decision = presentation.evaluate(
+            PresentationFacts(
+                showPicture = snapshot.showPicture,
+                panelExpanded = snapshot.controlPanelExpanded,
+                preventGestureExit = snapshot.preventGestureExit,
+                panelOpenPending = isPanelOpenPending,
+                confirmDialogPending = isConfirmDialogPending,
+                protectionState = gestureProtection?.currentProductState(),
+                controlsReleased = gestureProtection?.controlsReleased() == true,
+            ),
+        )
+        if (decision.waitingChanged) {
             // Drop contacts held across the transition; the next fresh DOWN is not replayed.
             inputRouter.endProtectedContacts()
-            isProtectionWaiting = waiting
         }
         if (::protectionWaitingCover.isInitialized) {
-            protectionWaitingCover.visibility = if (isProtectionWaiting) View.VISIBLE else View.GONE
+            protectionWaitingCover.visibility = if (decision.waiting) View.VISIBLE else View.GONE
         }
+        return decision
     }
 
     /** Switch the right-hand pane in landscape, or the whole body in portrait. */
@@ -1019,51 +1031,4 @@ internal class ProjectionControlPanelHost(
     }
 
     private fun currentSnapshot(): SessionSnapshot = MiraxApp.instance.session.snapshot()
-}
-
-/** @return Whether the selected source and the shared confirmation route are wired. */
-internal fun isSelectedEntryOperable(
-    entry: ControlPanelEntry,
-    volumeKeysSupported: Boolean,
-    handleUsable: Boolean,
-    confirmationBound: Boolean,
-): Boolean = confirmationBound && when (entry) {
-    ControlPanelEntry.VOLUME_KEYS -> volumeKeysSupported
-    ControlPanelEntry.FLOATING_BUTTON -> handleUsable
-}
-
-/** In-App picture presentation while protection reacquires; panel/session ownership unchanged. */
-internal enum class PicturePresentation { READY, WAITING }
-
-/**
- * Whether collapse must show a visibly distinct waiting surface instead of the usable picture.
- * PGE On + projecting + release still pending must WAIT, even if the logical panel is
- * already expanded but not yet shown; after controls own the surface, the expanded panel
- * keeps its normal rendering. Off and known Unavailable keep the ADR0006 fallback and
- * never trap. CleanupFailed is a distinct unsettled terminal, never forwarded as settled.
- */
-internal fun picturePresentation(
-    showPicture: Boolean,
-    panelExpanded: Boolean,
-    preventGestureExit: Boolean,
-    coordinatorInitialized: Boolean,
-    transitionPending: Boolean,
-    state: PictureGestureProtection.ProductState,
-): PicturePresentation {
-    if (!showPicture) return PicturePresentation.READY
-    if (!preventGestureExit) return PicturePresentation.READY
-    if (state is PictureGestureProtection.ProductState.Unavailable &&
-        state.reason == PictureGestureProtection.UnavailableReason.CleanupFailed
-    ) return PicturePresentation.WAITING
-    if (!coordinatorInitialized) return PicturePresentation.WAITING
-    if (transitionPending) return PicturePresentation.WAITING
-    if (panelExpanded) return PicturePresentation.READY
-    return if (admitsInteractivePicture(state)) PicturePresentation.READY else PicturePresentation.WAITING
-}
-
-/** @return Whether in-App picture may accept fresh input; Starting/Paused wait, Off/Unavailable keep ADR0006. */
-internal fun admitsInteractivePicture(state: PictureGestureProtection.ProductState): Boolean = when (state) {
-    PictureGestureProtection.ProductState.Active, PictureGestureProtection.ProductState.Off,
-    is PictureGestureProtection.ProductState.Unavailable -> true
-    PictureGestureProtection.ProductState.Starting, is PictureGestureProtection.ProductState.Paused -> false
 }

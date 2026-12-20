@@ -32,9 +32,10 @@ class PictureActivity : AppCompatActivity() {
         onCutoutPaddingChanged = { inputRouter.endPictureContacts() },
         onPictureLaidOut = { inputRouter.layoutCursor() },
     )
+    private val presentation = ProjectionPresentation()
     private val inputRouter: ProjectionInputRouter = ProjectionInputRouter(
         activity = this,
-        isProtectionWaiting = { controlPanel.isProtectionWaiting },
+        presentation = presentation,
         isPanelVisible = { controlPanel.isPanelVisible == true },
         controlButton = { controlPanel.controlButtonOrNull },
         debugOverlay = { debugOverlay.viewOrNull },
@@ -45,6 +46,7 @@ class PictureActivity : AppCompatActivity() {
         activity = this,
         viewport = viewport,
         inputRouter = inputRouter,
+        presentation = presentation,
         protection = ::protectionOrNull,
         isCurrentHost = { current() === this },
         applySession = ::applySession,
@@ -266,11 +268,11 @@ class PictureActivity : AppCompatActivity() {
     }
 
     private fun syncSystemBars() {
-        viewport.syncSystemBars(protectionOrNull()?.currentProductState() == PictureGestureProtection.ProductState.Active)
+        viewport.syncSystemBars(ProjectionPresentation.systemBarsForProtection(protectionOrNull()?.currentProductState()))
     }
 
     private fun updateGestureExclusion() {
-        viewport.updateGestureExclusion(controlPanel.isPanelVisible, isProtectionWaiting)
+        viewport.updateGestureExclusion(controlPanel.isPanelVisible, presentation)
     }
 
     internal fun gestureProtectionState(): PictureGestureProtection.ProductState =
