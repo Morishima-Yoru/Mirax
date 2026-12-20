@@ -28,8 +28,9 @@ and overlay pixels — remain follow-up coverage and are never claimed complete.
 **#139** (0.1.1 performance/quality evaluation harness) remains valid, reuses
 this harness later and is not part of the B9 gate. **HITL** means giving the
 owner the tested candidate APK for exploratory use after automated checks,
-before opening a PR; the owner waived HITL for map #184 PRs. See the
-[domain definitions](../docs/CONTEXT.md#e2e-測試與驗證).
+before integrating into `dev` (development pushes go directly to `dev`, no PR
+required; `main` receives releases only); the owner waived HITL for map #184
+changes. See the [domain definitions](../docs/CONTEXT.md#e2e-測試與驗證).
 
 ## 1. Assigned environment, baseline and reset boundaries
 

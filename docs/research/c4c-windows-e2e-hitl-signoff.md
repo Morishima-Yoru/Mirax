@@ -1,6 +1,6 @@
 # C4c 歷史紀錄：Windows 11 互通觀測項目與 Synthetic E2E 收據
 
-**Windows E2E：UNKNOWN，C4c 沒有執行真實 Windows 投放。** 以下保留 [#128](https://github.com/Morishima-Yoru/Mirax/issues/128) 當時提出的步驟與 [#73](https://github.com/Morishima-Yoru/Mirax/issues/73) 原始證據參考，供追溯；它們不是現行執行指示，也不要求維護者按清單操作或簽核。現行定義見[端到端測試與 PR 前試玩](../CONTEXT.md#e2e-測試與驗證)。
+**Windows E2E：UNKNOWN，C4c 沒有執行真實 Windows 投放。** 以下保留 [#128](https://github.com/Morishima-Yoru/Mirax/issues/128) 當時提出的步驟與 [#73](https://github.com/Morishima-Yoru/Mirax/issues/73) 原始證據參考，供追溯；它們不是現行執行指示，也不要求維護者按清單操作或簽核。現行定義見[端到端測試與整合前試玩](../CONTEXT.md#e2e-測試與驗證)。
 
 **Probe：** [`tools/pointer-probe/MultiTouchProbe.cs`](../../tools/pointer-probe/MultiTouchProbe.cs)，SHA-256 `1FBE529B6C2288E0B1F105E8063DACDBF641B1F86C9FD6DE78D25111D00DA5F5`。用於收集 Win32 原生指筆證據，不是投放所需的 Windows 服務或驅動。
 
