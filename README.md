@@ -1,51 +1,68 @@
 # Mirax
 
-Use a general Android 14+ device (`minSdk = 34`) as a Windows 11 Miracast second screen. Windows stays on inbox Win+K; zero Windows driver or software. The device owns the sink: discovery, RTSP, decode, and UIBC touch/pen input.
+Mirror a Windows 11 desktop onto an Android 14+ phone over the inbox Miracast
+receiver. Windows stays on **Win+K** with no extra driver or software: the phone
+owns the sink — advertising, RTSP negotiation, decode, rendering, and UIBC touch
+and stylus input.
 
-Compatibility depends on privilege availability. This is not a blanket guarantee for all stock OEM Android devices.
+Compatibility depends on which privilege path the device supports; this is not
+a blanket guarantee for every stock OEM Android device.
 
-Vocabulary: [`docs/CONTEXT.md`](docs/CONTEXT.md). Design: [`docs/design.md`](docs/design.md).
+Vocabulary: [`docs/CONTEXT.md`](docs/CONTEXT.md). Design:
+[`docs/design.md`](docs/design.md). License: [MIT](LICENSE).
 
 ## Requirements
 
 | Item | Detail |
 |------|--------|
-| Device | Android 14 (API 34)+, Wi-Fi available |
-| PC | Windows 11 with inbox Win+K Miracast |
-| Privilege | One supported privilege path below |
+| Device | Android 14 (API 34) or later, Wi-Fi available |
+| PC | Windows 11 with the inbox Win+K Miracast receiver |
+| Privilege | One supported path below |
 
 ## Privilege mechanism
 
-Miracast sink advertising calls `WifiP2pManager.setWfdInfo()`, which requires `CONFIGURE_WIFI_DISPLAY`.
+Miracast sink advertising calls `WifiP2pManager.setWfdInfo()`, which requires
+`CONFIGURE_WIFI_DISPLAY`. On Android 14, AOSP defines that permission as
+`signature|knownSigner` with an empty trusted-signer list; the platform Shell
+package holds it as shell UID 2000. Sideloaded or Play-installed apps cannot
+call it under their own UID. Mirax therefore uses one of these paths, in order
+of preference:
 
-On Android 14, AOSP defines `CONFIGURE_WIFI_DISPLAY` as `signature|knownSigner`. The list of additional trusted signers is empty by default. AOSP's Shell package requests the permission and is signed with the platform certificate, so shell UID 2000 has it. The platform XML also lists it for a CTS Wi-Fi test; running CTS or installing Google Play services does not grant it. See the [Android permission sources](docs/research/daemon-privilege.md).
+1. **Authorized Shizuku** — shell UID 2000 (wireless debugging) or UID 0 (root).
+2. **Root-started helper** — UID 0 via Magisk, KernelSU, or `su`.
+3. **Manual ADB helper** — shell UID 2000 started from a connected PC over ADB.
 
-A normal Play or sideloaded APK cannot call it directly. Elevated paths work via shell UID 2000 or UID 0, with no GMS requirement and no `UiAutomation` involvement.
+No GMS or `UiAutomation` is required. See
+[Android permission sources](docs/research/daemon-privilege.md) and
+[ADR 0012](docs/adr/0012-shizuku-request-policy.md).
 
-Mirax prefers authorized **Shizuku**, then a **root-started helper** (UID 0), then a **manual ADB helper** (shell UID 2000). On an unrooted device the shell must have the WFD permission for the ADB or wireless-debugging Shizuku path to work. Mirax does not advertise under the sideloaded app's own UID.
+## Install and use (Shizuku path, recommended)
 
-## Install (Shizuku path, recommended)
+1. Install and start [Shizuku](https://shizuku.rikka.app/) on the device.
+2. Download the latest APK from
+   [GitHub Releases](https://github.com/Morishima-Yoru/Mirax/releases/latest) and
+   sideload it.
+3. Open Mirax. A release build asks for Shizuku access once after app
+   initialization when Shizuku is running, Mirax is not yet authorized, and no
+   other privilege owner resolves. If access was already denied or the receiver
+   is unavailable, tap the broadcast control and choose **Open Shizuku
+   authorization** in the **Broadcast unavailable** dialog.
+4. Turn on broadcast in Mirax or from its Quick Settings tile. If prompted,
+   allow Mirax, then turn broadcast on again. Mirax should show that it is
+   waiting for a connection.
+5. On Windows, press **Win+K**, select the device name Mirax shows, and choose
+   **Extend**. If Windows mirrors instead, press **Win+P** and choose **Extend**.
+6. For touch or stylus input, allow input from the device in Windows Cast and
+   enable **Touch input** in Mirax settings. Stylus support depends on the
+   device.
 
-1. Install and start [Shizuku](https://shizuku.rikka.app/) on the device; enable it via wireless debugging or root as documented there.
-2. Download the latest APK from [GitHub Releases](https://github.com/Morishima-Yoru/Mirax/releases/latest) and sideload it.
-3. Open Mirax. A release build asks for Shizuku access once after app initialization when Shizuku is running, Mirax is not yet authorized, and no other privilege owner resolves. If access was already denied or the receiver is unavailable, tap the broadcast control. In the **Broadcast unavailable** dialog, choose **Open Shizuku authorization** if offered, then allow access for Mirax.
-4. Turn on broadcast in Mirax or use its Quick Settings tile. If no privilege path is available, the tile can request access to a running Shizuku service. If prompted, allow Mirax and turn on broadcast again. Check that Mirax is waiting for a connection.
-5. On Windows, press **Win+K** and select the name shown in Mirax. Choose **Extend** for a second desktop. If Windows mirrors your PC, press **Win+P** and select **Extend**.
-6. For finger or stylus input, allow input from the device in Windows Cast. In Mirax, open the projection control panel, go to settings and turn on **Touch input**. Either switch can block input while the picture keeps playing. Stylus support depends on the device.
+> Release APKs are signed with the Android debug keystore for sideloading and
+> testing only; they are not Play Store submissions.
 
-> The Release APK is signed with the Android debug keystore for sideload/testing only. It is not a Play Store signing key.
+## Manual ADB helper (no Shizuku or root)
 
-## Other privilege paths
-
-| Privilege path | How Mirax gets the privilege |
-|--------|------------------------------|
-| **Shizuku** | Authorize Mirax to use the Shizuku service. Its identity depends on how it was started: shell UID 2000 via debugging, or UID 0 via root. |
-| **Rooted** | Magisk / KernelSU / `su`. Mirax starts the helper entry as UID 0 so the sink beacon runs with full WFD permission. |
-| **Manual ADB helper** | No Shizuku or root. On compatible devices, sideload the APK and start its embedded helper from a connected PC over ADB. |
-
-Mirax tries the root Unix socket first and falls back to authenticated Binder rendezvous for the shell helper. On `HA1CSQTM` (Android 14, SELinux enforcing), SELinux blocked the `@mirax-helper` Unix socket in `aa4a143` even though the helper started, so the shell helper there always uses the TCP wake on `127.0.0.1:24638` plus Binder. The separate [#136 candidate](https://github.com/Morishima-Yoru/Mirax/issues/136) (`3b0500c`) verified commands and replies over authenticated Binder with the helper from the installed APK.
-
-Prerequisites: Mirax APK installed, USB debugging on, and one authorized device listed by `adb devices`. No local build or `adb push` needed. Run from PowerShell 7.3+ on the repo root:
+Prerequisites: the Mirax APK installed, USB debugging enabled, and the device
+listed by `adb devices`. From the repository root in PowerShell 7.3+:
 
 ```powershell
 pwsh -File tools/adb-helper/mirax-adb-helper.ps1 -Action start -Serial <serial>
@@ -55,23 +72,49 @@ pwsh -File tools/adb-helper/mirax-adb-helper.ps1 -Action stop -Serial <serial>
 pwsh -File tools/adb-helper/mirax-adb-helper.ps1 -Action restart -Serial <serial>
 ```
 
-`start` runs the helper from the installed APK classpath as shell UID 2000 in a background host adb process (host stdout/stderr logs and `helper.pid` under `.scratch/adb-helper/<serial>/`), waits for readiness, then verifies the helper PID is shell UID 2000, `127.0.0.1:24638` is listening, and the app reports `owner=HELPER` through the debug `status` adb command. It prints the helper, privilege and debug logcat tags (`MiraxHelper`, `MiraxHelperAuth`, `MiraxHelperClient`, `MiraxHelperRendezvous`, `MiraxPrivilege`, `MiraxDebugCmd`). `verify` repeats those checks; `stop` kills the shell helper, removes the pid file and confirms the wake port closed; `restart` does both.
-
-Stop the helper (`stop`) before replacing the APK, install the new APK, then `start` again so the helper runs from the newly installed APK classpath. A running process alone does not prove Mirax can reach it; use `verify`.
+`start` runs the helper embedded in the installed APK as shell UID 2000 in a
+background host adb process (host logs and `helper.pid` under
+`.scratch/adb-helper/<serial>/`), waits for readiness, then verifies the helper
+PID and UID, the local wake port, and that the debug `status` command reports
+`owner=HELPER`. `stop` kills the shell helper, removes the pid file, and
+confirms the port closed. Stop the helper before replacing the APK, then start
+it again so it runs from the new APK classpath; use `verify` to confirm.
 
 Notes:
-- The script targets the shell UID 2000 helper used by debug builds, and the app owner check relies on the debug `status` command ([ADR 0012](docs/adr/0012-shizuku-request-policy.md)). An authorized Shizuku service outranks the helper; a rooted device's `RootHelper` replaces the shell helper with UID 0 (the script refuses to stop a non-shell helper). In those environments expect `owner=SHIZUKU` or a UID 0 helper instead.
-- When the device hotspot is active the app skips privilege probing and the helper path stays off.
+
+- The script targets the shell UID 2000 helper used by debug builds. An
+  authorized Shizuku service outranks the helper; a rooted device's UID 0
+  helper replaces the shell helper (the script refuses to stop it). Expect
+  `owner=SHIZUKU` or a UID 0 helper in those environments.
+- When the device hotspot is active, the app skips privilege probing and the
+  helper path stays off.
+
+## Projection controls and gesture protection
+
+While projecting, the phone controls are reachable from the
+**projection control panel**: by default a draggable handle that snaps to the
+left or right edge, or optionally any volume key. The selected entry opens the
+panel, which shows the connection summary and in-projection actions; Back only
+closes the panel or a secondary page. See
+[ADR 0006](docs/adr/0006-projection-control-entry.md).
+
+**Prevent gesture exit** is an optional setting, off by default, that keeps the
+system gestures from leaving the picture while it is active. It only takes
+effect when the device supports the verified privilege path and the configured
+entry is reachable; while active, leave projection through the control panel.
+See [ADR 0007](docs/adr/0007-prevent-gesture-exit.md).
 
 ## Debug build: adb verification commands
 
-Debug builds accept deterministic, allowlisted adb broadcasts for verification; release builds never register this receiver. Results are logged under the `MiraxDebugCmd` logcat tag as `result ...` lines.
+Debug builds accept deterministic, allowlisted adb broadcasts; release builds
+never register this receiver. Results are logged under the `MiraxDebugCmd`
+logcat tag.
 
 ```powershell
 # Report owner/helper/privilege status after a fresh probe.
 adb -s <serial> shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command status
 
-# Request Shizuku authorization without tapping the app (debug only).
+# Request Shizuku authorization without tapping the app.
 adb -s <serial> shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.debug.COMMAND --es command shizuku-request
 
 # Present a mock device scenario on the real projection UI.
@@ -80,9 +123,14 @@ adb -s <serial> shell am broadcast -p me.trinitrix.mirax -a me.trinitrix.mirax.d
 adb -s <serial> logcat -d -s MiraxDebugCmd:I
 ```
 
-The debug build never opens the Shizuku permission dialog from the app UI; `shizuku-request` is its explicit adb trigger. Release builds ask Shizuku once after app initialization when no WFD owner resolves. See [ADR 0012](docs/adr/0012-shizuku-request-policy.md).
+Debug builds never open the Shizuku permission dialog from the app UI;
+`shizuku-request` is the explicit adb trigger. Release builds ask Shizuku once
+after app initialization when no WFD owner resolves. See
+[ADR 0012](docs/adr/0012-shizuku-request-policy.md).
 
 ## Build from source
+
+Requires JDK 17 and the Android SDK (compile SDK 36; min/target SDK 34).
 
 ```powershell
 .\gradlew.bat :app:assembleRelease
@@ -96,18 +144,42 @@ Output: `app/build/outputs/apk/release/`.
 .\gradlew.bat :app:testDebugUnitTest :app:lintDebug :wfd-helper:lintDebug :app:detekt :app:detektDebug
 ```
 
-Enable the local pre-commit hook once per clone: `git config core.hooksPath .githooks` (runs `git diff --cached --check` and `:app:detekt`). CI runs unit tests, Android lint and `:app:detektDebug` for pushes and pull requests (`.github/workflows/ci.yml`).
+Enable the per-clone pre-commit hook once: `git config core.hooksPath .githooks`
+(runs `git diff --cached --check` and `:app:detekt`). CI
+(`.github/workflows/ci.yml`) runs debug unit tests, Android lint for both
+modules, and `:app:detektDebug` on pushes and pull requests.
 
 ## Verification
 
-[Synthetic E2E](.agents/e2e-testing.md) uses a synthetic source to test the Android receiver. [Windows E2E](tools/windows-e2e/README.md) starts real Windows 11 projection and checks negotiation, the changing picture on the phone and disconnects. Replaying a saved result does not test another APK. After automation, the maintainer tries the same candidate APK before the PR. This playtest does not replace either E2E suite.
+- **Synthetic E2E** — Android instrumentation with a synthetic source covering
+  receiver discovery, negotiation, picture, touch, panel, and disconnect; see
+  [`.agents/e2e-testing.md`](.agents/e2e-testing.md).
+- **Windows E2E** — unattended Windows 11 projection checks negotiation,
+  advancing picture, and disconnect with sealed, offline-replayable evidence;
+  see [`tools/windows-e2e/README.md`](tools/windows-e2e/README.md).
+- **Exploratory playtest** — the maintainer tries the candidate APK on real
+  hardware before merging product changes; it complements, not replaces, the
+  automated suites.
+
+Replaying saved evidence does not test another APK. CI is JVM, lint, and static
+analysis only; hardware projection tests run locally on assigned devices and a
+Windows host.
 
 ## Code layout
 
-- [`app/`](app/) — Android sink UI and receive path
-- [`wfd-helper/`](wfd-helper/) — Standalone Gradle module for the privileged WFD beacon and helper entry (embedded into `:app` for all three paths; `:wfd-helper:packageHelperJar` is dev/test only)
-- [`tools/pointer-probe/`](tools/pointer-probe/): observes native Windows touch and pen input during projection.
-- [`docs/research/`](docs/research/) — Key research notes
+- [`app/`](app/) — Android sink: session state, WFD/RTSP/RTP/UIBC receive path,
+  projection UI, settings, standby, and history.
+- [`wfd-helper/`](wfd-helper/) — privileged WFD beacon and helper entry shared
+  by the Shizuku, root, and manual ADB paths; embedded into `:app`.
+- [`tools/adb-helper/`](tools/adb-helper/) — manual ADB helper lifecycle
+  script.
+- [`tools/windows-e2e/`](tools/windows-e2e/) — unattended Windows projection
+  harness.
+- [`tools/android-e2e/`](tools/android-e2e/) — Android evidence sealing and
+  offline verification.
+- [`tools/pointer-probe/`](tools/pointer-probe/) — observes native Windows
+  touch and pen input during projection.
+- [`docs/`](docs/) — design, vocabulary, ADRs, specs, research, and archive.
 
 ## Documentation map
 
@@ -121,6 +193,4 @@ Enable the local pre-commit hook once per clone: `git config core.hooksPath .git
 | [`docs/archive/README.md`](docs/archive/README.md) | Historical Fold 5 / Samsung PoC records |
 | [`AGENTS.md`](AGENTS.md) | Agent working agreements |
 
-## For agents
-
-Issues live in `Morishima-Yoru/Mirax`. See [`AGENTS.md`](AGENTS.md).
+Issues live in [Morishima-Yoru/Mirax](https://github.com/Morishima-Yoru/Mirax).
