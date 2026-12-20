@@ -424,20 +424,20 @@ class StandbyMediaOwnerTest {
         val oldLease = fixture.recorder.lease
         withAsyncCleanupActivity(fixture) { scenario ->
             scenario.onActivity { activity ->
-                assertThat(activity.mediaLease).isNull()
-                assertThat(activity.mediaCleanupCancel).isNotNull()
+                assertThat(activity.standby.mediaLease).isNull()
+                assertThat(activity.standby.mediaCleanupCancel).isNotNull()
                 fixture.driver.pendingRelease = false
                 fixture.first.listener.onReleased(fixture.first.file, fixture.first.token)
-                assertThat(activity.mediaLease).isNull()
+                assertThat(activity.standby.mediaLease).isNull()
             }
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             scenario.onActivity { activity ->
-                val lease = activity.mediaLease
+                val lease = activity.standby.mediaLease
                 assertThat(lease).isNotNull()
-                assertThat(activity.mediaCleanupCancel).isNull()
+                assertThat(activity.standby.mediaCleanupCancel).isNull()
                 fixture.first.listener.onReleased(fixture.first.file, fixture.first.token)
                 fixture.owner.release(oldLease)
-                assertThat(activity.mediaLease).isEqualTo(lease)
+                assertThat(activity.standby.mediaLease).isEqualTo(lease)
                 assertThat(fixture.driver.releaseCalls).isEqualTo(2)
             }
         }
@@ -450,7 +450,7 @@ class StandbyMediaOwnerTest {
             lateinit var stopped: MainActivity
             scenario.onActivity { activity ->
                 stopped = activity
-                assertThat(activity.mediaCleanupCancel).isNotNull()
+                assertThat(activity.standby.mediaCleanupCancel).isNotNull()
             }
             scenario.moveToState(Lifecycle.State.CREATED)
             onMain {
@@ -461,7 +461,7 @@ class StandbyMediaOwnerTest {
             }
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             onMain {
-                assertThat(stopped.mediaLease).isNull()
+                assertThat(stopped.standby.mediaLease).isNull()
                 assertThat(fixture.driver.releaseCalls).isEqualTo(2)
                 assertThat(fixture.driver.opens).isEmpty()
             }
@@ -483,7 +483,7 @@ class StandbyMediaOwnerTest {
                 }
                 InstrumentationRegistry.getInstrumentation().waitForIdleSync()
                 onMain {
-                    assertThat(checkNotNull(activity).mediaLease).isNull()
+                    assertThat(checkNotNull(activity).standby.mediaLease).isNull()
                     assertThat(fixture.driver.releaseCalls).isEqualTo(2)
                     assertThat(fixture.driver.opens).isEmpty()
                 }
@@ -498,13 +498,13 @@ class StandbyMediaOwnerTest {
         val fixture = createFixture()
         withAsyncCleanupActivity(fixture) { scenario ->
             scenario.onActivity { activity ->
-                activity.bumpMediaAcquireGenerationForTest()
+                activity.standby.mediaAcquireGeneration += 1
                 fixture.driver.pendingRelease = false
                 fixture.first.listener.onReleased(fixture.first.file, fixture.first.token)
             }
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             scenario.onActivity { activity ->
-                assertThat(activity.mediaLease).isNull()
+                assertThat(activity.standby.mediaLease).isNull()
                 assertThat(fixture.driver.releaseCalls).isEqualTo(2)
                 assertThat(fixture.driver.opens).isEmpty()
             }
@@ -520,8 +520,8 @@ class StandbyMediaOwnerTest {
             }
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
             scenario.onActivity { activity ->
-                assertThat(activity.mediaLease).isNull()
-                assertThat(activity.mediaCleanupCancel).isNull()
+                assertThat(activity.standby.mediaLease).isNull()
+                assertThat(activity.standby.mediaCleanupCancel).isNull()
                 assertThat(fixture.driver.releaseCalls).isEqualTo(2)
                 assertThat(fixture.driver.opens).isEmpty()
             }

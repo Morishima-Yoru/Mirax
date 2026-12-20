@@ -1088,7 +1088,7 @@ class MiraxE2ETest {
             if (initial.navigation.current != dashboard) {
                 // Dashboard has no drawer card; use its existing route only for fixture setup.
                 step(dashboard, dashboard) { start ->
-                    readNativeBackOnMain(start) { initial.main.openHome(dashboard) }
+                    readNativeBackOnMain(start) { initial.main.navigation.openHome(dashboard) }
                 }
             }
             rootBack()
@@ -1097,7 +1097,7 @@ class MiraxE2ETest {
             drawerRoute(standby, R.string.nav_standby, standby)
             rootBack()
             step(dashboard, dashboard) { start ->
-                readNativeBackOnMain(start) { initial.main.openHome(dashboard) }
+                readNativeBackOnMain(start) { initial.main.navigation.openHome(dashboard) }
             }
             drawerRoute(StandbyDestination.ABOUT, R.string.nav_about, dashboard)
             backToHome(standby)
@@ -1122,7 +1122,7 @@ class MiraxE2ETest {
             if (initial.first.navigation.current != StandbyDestination.DASHBOARD) {
                 // Dashboard has no drawer card; use its existing route only for fixture setup.
                 step(StandbyDestination.DASHBOARD, StandbyDestination.DASHBOARD) { start ->
-                    readNativeBackOnMain(start) { initial.first.main.openHome(StandbyDestination.DASHBOARD) }
+                    readNativeBackOnMain(start) { initial.first.main.navigation.openHome(StandbyDestination.DASHBOARD) }
                 }
             }
             drawerRoute(StandbyDestination.APP, R.string.nav_app, StandbyDestination.DASHBOARD)
@@ -1257,7 +1257,7 @@ class MiraxE2ETest {
             fixture.observe {
                 Log.i("MiraxCheck4Back", "CHECK4_EXIT locked main=${System.identityHashCode(main)} task=$oldTaskId startupCreated=${startupCreations.get()}")
                 step(dashboard.current, dashboard.homeOrigin) { start ->
-                    readNativeBackOnMain(start) { main.openHome(dashboard.current) }
+                    readNativeBackOnMain(start) { main.navigation.openHome(dashboard.current) }
                 }
                 drawerRoute(StandbyDestination.STANDBY, R.string.nav_standby, StandbyDestination.STANDBY)
                 val dialogStart = SystemClock.elapsedRealtime()
@@ -1271,7 +1271,7 @@ class MiraxE2ETest {
                         val value = nativeBackReading(main)
                         check(value.navigation == standby && StandbyDestination.STANDBY in value.visiblePages &&
                             !value.rootPending && value.rootSince == null) { "CHECK4_EXIT dialog changed route/root confirmation" }
-                        val dialog = main.frozenDialog as Dialog?
+                        val dialog = main.standby.frozenDialog as Dialog?
                         if (dialog?.isShowing != true || dialog.window?.decorView?.hasWindowFocus() != true) {
                             null
                         } else {
@@ -1307,7 +1307,7 @@ class MiraxE2ETest {
                 readNativeBackOnMain(dismissStart) {
                     unchanged()
                     check(ownDialog?.isShowing == true &&
-                        main.frozenDialog === ownDialog
+                        main.standby.frozenDialog === ownDialog
                     ) { "CHECK4_EXIT fixture=INCOMPLETE own dialog missing before Back" }
                 }
                 within(dismissStart)
@@ -1319,7 +1319,7 @@ class MiraxE2ETest {
                 while (true) {
                     val gone = readNativeBackOnMain(dismissStart) {
                         unchanged()
-                        ownDialog?.isShowing == false && main.frozenDialog == null
+                        ownDialog?.isShowing == false && main.standby.frozenDialog == null
                     }
                     if (gone) {
                         val value = reading(dismissStart)
@@ -1617,9 +1617,9 @@ class MiraxE2ETest {
         val driver = nativeExitField(StandbyMediaOwner::class.java, "driver").get(owner) as AndroidStandbyMediaDriver
         val leases = nativeExitField(StandbyMediaOwner::class.java, "leases").get(owner) as StandbyHostLease
         val tracked = nativeExitField(StandbyMediaOwner::class.java, "trackedDriver").get(owner) as StandbyTrackedDriver
-        val host = main.standbyHost ?: return null
+        val host = main.standby.standbyHost ?: return null
         val underlay = host.mediaUnderlay
-        val lease = main.mediaLease ?: return null
+        val lease = main.standby.mediaLease ?: return null
         val bindingField = nativeExitField(StandbyMediaOwner::class.java, "binding")
         val binding = bindingField.get(owner) ?: return null
         val bindingLease = nativeExitField(binding.javaClass, "lease")
@@ -1633,7 +1633,7 @@ class MiraxE2ETest {
         val sourceLease = nativeExitField(request.javaClass, "sourceLease")
         val drawableField = nativeExitField(AndroidStandbyMediaDriver::class.java, "drawable")
         val drawable = drawableField.get(driver) as? BitmapDrawable ?: return null
-        val runtime = main.standbyRuntime
+        val runtime = main.standby.standbyRuntime
 
         /** Reads an owner Boolean; never formats private state. @param name Fixed field name. @return Current flag. */
         fun ownerFlag(name: String): Boolean = nativeExitField(StandbyMediaOwner::class.java, name).getBoolean(owner)
@@ -1652,7 +1652,7 @@ class MiraxE2ETest {
             val size = underlay.decodedContentSize()
             val bitmap = drawable.bitmap
             check(driverNull("closeFailure")) { "CHECK4_EXIT driver close failure" }
-            main.mediaLease == lease && leases.isCurrent(lease) && bindingField.get(owner) === binding &&
+            main.standby.mediaLease == lease && leases.isCurrent(lease) && bindingField.get(owner) === binding &&
                 bindingLease.getLong(binding) == lease && bindingView.get(binding) === underlay &&
                 requestField.get(driver) === request && tokenField.getLong(request) == token && fileField.get(request) == file &&
                 !nativeExitField(request.javaClass, "isVideo").getBoolean(request) &&
@@ -1673,7 +1673,7 @@ class MiraxE2ETest {
             terminal.updateAndGet { it.copy(closeFailureAbsent = closeFailureAbsent) }
             check(closeFailureAbsent) { "CHECK4_EXIT driver close failure after exit" }
             // Static IMAGE uses no source pin; null-to-null is not asserted as a pin-release witness.
-            val result = (main.mediaLease == null && !leases.isCurrent(lease) && bindingField.get(owner) == null)
+            val result = (main.standby.mediaLease == null && !leases.isCurrent(lease) && bindingField.get(owner) == null)
                 .also { value -> terminal.updateAndGet { it.copy(leaseBinding = value) } } &&
                 (requestField.get(driver) == null && driverNull("closing") &&
                     !nativeExitField(AndroidStandbyMediaDriver::class.java, "loading").getBoolean(driver) &&
@@ -1689,9 +1689,9 @@ class MiraxE2ETest {
                     ownerNull("decodedSize") && !ownerFlag("mediaReady") && !ownerFlag("visible") &&
                     nativeExitField(StandbyMediaOwner::class.java, "active").get(owner) == active)
                     .also { value -> terminal.updateAndGet { it.copy(ownerSettled = value) } } &&
-                (main.mediaCleanupCancel == null &&
+                (main.standby.mediaCleanupCancel == null &&
                     !main.activityStarted &&
-                    !main.standbyMediaReady)
+                    !main.standby.standbyMediaReady)
                     .also { value -> terminal.updateAndGet { it.copy(mainStopped = value) } } &&
                 (runtime.currentVisibility() == StandbyVisibilityState.Background && !runtime.shouldRunAmbient() &&
                     !runtime.isHoldingSensors() && !runtime.shouldHoldKeepAwake() && !awake())
@@ -2039,10 +2039,10 @@ class MiraxE2ETest {
                 current.showPicture == baseline.showPicture && current.connectionRuns == baseline.connectionRuns &&
                 current.connectionOffer == baseline.connectionOffer && current.selectedMode == baseline.selectedMode &&
                 !value.idleArmed && !value.idlePending && !value.rootPending && value.rootSince == null &&
-                main.mediaEditor == null &&
-                main.mediaOverlay == null &&
-                main.mediaEdit == null &&
-                !main.mediaStaging
+                main.standby.mediaEditor == null &&
+                main.standby.mediaOverlay == null &&
+                main.standby.mediaEdit == null &&
+                !main.standby.mediaStaging
             ) { "MAIN_FOCUS navigation input changed session/idle/root/media state" }
         }
         val fixture = NativeBackFixture(ready.first) { expectedMain ->
@@ -2120,7 +2120,7 @@ class MiraxE2ETest {
                 nativeFocusMeaningful(main, focus) && focus != null && focus.isFocused && focus.hasWindowFocus(),
                 root.isFocused && focus === root && root.hasWindowFocus(), root.isFocusable,
                 checkNotNull(base.settingsFocus).imeVisibility, draft,
-                main.drawerOpen,
+                main.navigation.drawerOpen,
                 drawer.visibility == View.GONE, main.findViewById<View>(R.id.drawerScrim).visibility == View.GONE,
                 focus != null && nativeFocusWithin(focus, drawer) && focus.isFocused && focus.hasWindowFocus(),
                 split.importantForAccessibility, split.descendantFocusability, split.hasFocus(),
@@ -2241,7 +2241,7 @@ class MiraxE2ETest {
                     nativeFocusWithin(focus, drawer) && nativeFocusMeaningful(main, focus) &&
                     focus.isFocused && focus.hasWindowFocus()
                 ) { "MAIN_FOCUS fixture=INCOMPLETE native Menu did not yield an owned meaningful drawer child" }
-                check(main.splitPreviousFocus === prior.first) {
+                check(main.navigation.splitPreviousFocus === prior.first) {
                     "MAIN_FOCUS drawer did not save the positively captured eligible Menu identity"
                 }
             }
@@ -2479,7 +2479,7 @@ class MiraxE2ETest {
             within(openStart)
             awaitState(openStart) { it.drawerOpen && !it.drawerGone && !it.scrimGone && it.drawerOwnsFocus && it.meaningful }
             val previous = readNativeBackOnMain(openStart) {
-                val captured = main.splitPreviousFocus
+                val captured = main.navigation.splitPreviousFocus
                 val eligible = captured != null && captured !== main.findViewById<View>(R.id.root) &&
                     nativeFocusWithin(captured, main.findViewById<View>(R.id.split)) && nativeFocusMeaningful(main, captured)
                 captured to eligible
@@ -2537,7 +2537,7 @@ class MiraxE2ETest {
         private fun dialogState(start: Long, expected: Dialog? = null): NativeFocusDialog? = readNativeBackOnMain(start) {
             val base = readNativeBackFacts(main)
             common(base)
-            val dialog = main.frozenDialog as Dialog?
+            val dialog = main.standby.frozenDialog as Dialog?
             if (expected != null) check(dialog === expected && dialog.isShowing) { "MAIN_FOCUS own Dialog replaced or dismissed" }
             if (dialog?.isShowing != true) return@readNativeBackOnMain null
             val decor = dialog.window?.decorView
@@ -2619,7 +2619,7 @@ class MiraxE2ETest {
             while (true) {
                 val gone = readNativeBackOnMain(closeStart) {
                     common(readNativeBackFacts(main))
-                    val current = main.frozenDialog as Dialog?
+                    val current = main.standby.frozenDialog as Dialog?
                     check(current == null || current === held.dialog) { "MAIN_FOCUS another Dialog replaced the dismissed one" }
                     !held.dialog.isShowing && current == null && main.hasWindowFocus()
                 }
@@ -2743,7 +2743,7 @@ class MiraxE2ETest {
         val observerFailure = AtomicReference<Throwable?>(null)
         val observer = ViewTreeObserver.OnPreDrawListener {
             try {
-                val navigation = main.navState
+                val navigation = main.navigation.navState
                 val visibleHomes = listOf(R.id.pageStart, R.id.pageEnd).mapNotNull { id ->
                     main.findViewById<ViewGroup>(id).getChildAt(0)?.takeIf(::isVisible)
                         ?.tag as? StandbyDestination
@@ -3253,7 +3253,7 @@ class MiraxE2ETest {
             mainIdentity = System.identityHashCode(main),
             sameMain = expectedMain?.let { main === it },
             windowFocused = main.hasWindowFocus(),
-            navigation = main.navState,
+            navigation = main.navigation.navState,
             pages = roots.map { (pane, root) ->
                 NativeBackDiagnosticPage(pane, root?.tag as? StandbyDestination, root?.isAttachedToWindow, root?.let(::isVisible))
             },
@@ -3264,7 +3264,7 @@ class MiraxE2ETest {
             focusShown = focus?.isShown,
             focusPage = roots.firstOrNull { (_, root) -> focus != null && root?.findFocus() === focus }
                 ?.second?.tag as? StandbyDestination,
-            mediaEditorPresent = main.mediaEditor != null,
+            mediaEditorPresent = main.standby.mediaEditor != null,
             imeVisibility = when (insets?.isVisible(WindowInsetsCompat.Type.ime())) {
                 true -> NativeBackImeVisibility.VISIBLE
                 false -> NativeBackImeVisibility.HIDDEN
@@ -3300,7 +3300,7 @@ class MiraxE2ETest {
         val main = resumedActivity() ?: throw AssertionError("CHECK4_BACK fixture=INCOMPLETE no RESUMED Main")
         try {
             check(main.currentFocus !is EditText &&
-                main.mediaEditor == null
+                main.standby.mediaEditor == null
             ) { "CHECK4_BACK fixture=INCOMPLETE unexpected editable focus/editor" }
         } catch (error: IllegalStateException) {
             try {
@@ -3322,7 +3322,7 @@ class MiraxE2ETest {
             "CHECK4_BACK fixture=INCOMPLETE settings Main/route changed during observation"
         }
         check(!focus.mediaEditorPresent) { "CHECK4_BACK fixture=INCOMPLETE settings media editor present" }
-        val dialog = main.frozenDialog as android.app.Dialog?
+        val dialog = main.standby.frozenDialog as android.app.Dialog?
         check(dialog?.isShowing != true) { "CHECK4_BACK fixture=INCOMPLETE settings dialog present" }
         check(focus.imeVisibility != NativeBackImeVisibility.UNKNOWN) {
             "CHECK4_BACK fixture=INCOMPLETE settings IME visibility unavailable"
@@ -3337,8 +3337,8 @@ class MiraxE2ETest {
 
     /** Reads the original base facts after the family's own prerequisites. @param main Observed Main. @return Original navigation/session facts. */
     private fun readNativeBackFacts(main: MainActivity): NativeBackReading {
-        val navigation = main.navState
-        val root = main.rootExit
+        val navigation = main.navigation.navState
+        val root = main.navigation.rootExit
         val pages = listOf(R.id.pageStart, R.id.pageEnd).mapNotNull { id ->
             main.findViewById<ViewGroup>(id).getChildAt(0)?.takeIf(::isVisible)
         }
@@ -3589,7 +3589,7 @@ class MiraxE2ETest {
         waitForPageTag("legacyIdentity")
         val navigation = readNativeBackOnMain(SystemClock.elapsedRealtime()) {
             val activity = checkNotNull(resumedActivity()) { "Legacy Standby Main is not resumed" }
-            activity.navState
+            activity.navigation.navState
         }
         assertThat("Legacy theme stays on Standby with Standby as its home origin", navigation,
             Matchers.equalTo(StandbyNavigationState(StandbyDestination.STANDBY, StandbyDestination.STANDBY)))

@@ -500,7 +500,7 @@ internal class StandbyHomeHost(private val activity: MainActivity) {
                 )
                 val retry = Button(activity).apply {
                     setText(R.string.standby_media_retry_confirmation)
-                    minHeight = activity.settings.dp(48)
+                    minHeight = activity.settings.style.dp(48)
                     visibility = View.GONE
                     setOnClickListener { mediaLease?.let { MiraxApp.instance.standbyMediaOwner.retryUnknown(it) } }
                 }
@@ -800,7 +800,7 @@ internal class StandbyHomeHost(private val activity: MainActivity) {
     }
 
     private fun buildStandby(snapshot: SessionSnapshot): LinearLayout {
-        val settings = activity.settings
+        val settings = activity.settings.style
         val column = settings.column()
         val frozen = snapshot.phase == ScreenPhase.FROZEN
         column.addView(settings.phaseTitle(activity.getString(R.string.standby_title)).apply { tag = "phase" })
@@ -889,7 +889,7 @@ internal class StandbyHomeHost(private val activity: MainActivity) {
             // card column once inside the theme host, then keep it updated in place.
             if (host.legacyHost.childCount == 0) {
                 host.legacyHost.addView(
-                    activity.settings.scroll(buildDashboard(snapshot)),
+                    activity.settings.style.scroll(buildDashboard(snapshot)),
                     FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.MATCH_PARENT,
                         FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1005,7 +1005,7 @@ internal class StandbyHomeHost(private val activity: MainActivity) {
         return TextView(activity).apply {
             text = value
             textSize = 44f
-            typeface = activity.settings.weight(700)
+            typeface = activity.settings.style.weight(700)
             setTextColor(activity.getColor(R.color.mirax_on_surface))
             setLineSpacing(0f, 1.1f)
             contentDescription = activity.getString(R.string.standby_clock_description, value)
@@ -1013,7 +1013,7 @@ internal class StandbyHomeHost(private val activity: MainActivity) {
     }
 
     internal fun buildDashboard(snapshot: SessionSnapshot): LinearLayout {
-        val settings = activity.settings
+        val settings = activity.settings.style
         val column = settings.column()
         val frozen = snapshot.phase == ScreenPhase.FROZEN
         column.tag = "legacyIdentity"
@@ -1050,7 +1050,7 @@ internal class StandbyHomeHost(private val activity: MainActivity) {
         if (snapshot.phase == ScreenPhase.FROZEN) {
             return
         }
-        val settings = activity.settings
+        val settings = activity.settings.style
         val column = settings.contentColumn(root)
         column.findViewWithTag<TextView>("phase")?.text = dashboardTitle(snapshot)
         column.findViewWithTag<TextView>("hint")?.text = dashboardHint(snapshot)
