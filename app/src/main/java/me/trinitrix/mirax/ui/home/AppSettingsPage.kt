@@ -16,10 +16,14 @@ internal class AppSettingsPage(
     override fun signature(page: Page, snapshot: SessionSnapshot): String = page.name
 
     /**
+     * @param page APP for the links page or APPEARANCE for its controls.
      * @param snapshot Initial language preference.
-     * @return The application page with appearance and language links.
+     * @return The requested application-family page.
      */
-    override fun build(page: Page, snapshot: SessionSnapshot): LinearLayout = column().apply {
+    override fun build(page: Page, snapshot: SessionSnapshot): LinearLayout =
+        if (page == Page.APPEARANCE) buildAppearance() else buildApp(snapshot)
+
+    private fun buildApp(snapshot: SessionSnapshot): LinearLayout = column().apply {
         addView(pageTitle(activity.getString(R.string.nav_app)).apply { isAccessibilityHeading = true })
         addView(style.SettingLink(R.string.nav_appearance, "link-APPEARANCE", "") {
             activity.navigation.openPage(Page.APPEARANCE)
